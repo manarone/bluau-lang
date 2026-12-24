@@ -33,7 +33,9 @@ Everything else is meant to be identical. A difference belongs here only if it i
 - **Machine code.** `bluau` compiles functions that run a lot unless `--no-codegen` is given, where `luau` needs `--codegen-lazy`
   for that. `--codegen` and its variants execute machine code on x64 Linux only. Elsewhere they print the warning of a Luau
   build without support and interpret. The code is another one than upstream's, so `--dump-promotion` gives other sizes. Hooks that
-  call C functions by their address (`CALL_ATOMIC_*`) can only be printed. `math.sin` and others can differ in the last digit, with and
+  call C functions by their address (`CALL_ATOMIC_*`) can only be printed. A loop over `next` or a call of a builtin like `table.unpack`,
+  either of them taken from a local, can use what the register held before in upstream's machine code, and even call it. Ours does
+  what the interpreter does. `math.sin` and others can differ in the last digit, with and
   without machine code, because they are ported too.
 - **Folder order.** A command given a folder visits its files in sorted order. Upstream visits them in the order the file
   system returns them, which differs between machines.
