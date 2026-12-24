@@ -1,0 +1,408 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+// Access to properties and indexers.
+
+/// `PropertyTypes`
+priv struct PropertyTypes {
+    /// all the types assigned to the given property.
+    types_of_prop: Vec<TypeId> = []
+    /// all the types that are missing the given property.
+    missing_prop: Vec<TypeId> = []
+    /// Upstream's `normValid`: false once anything was too complex. Then the rest isn't looked at.
+    is_valid: bool = true
+}
+
+/// `PropertyType`
+@derive(Copy) priv struct PropertyType { present: NormalizationResult, result: Option<TypeId> = .None }
+
+/// What is looked up. It stays the same for all the parts of a type.
+@derive(Copy) priv struct PropertyQuery { prop: Name, context: ValueContext, loc: luau.ast.Location, index_expr_type: TypeId }
+
+/// `visit(AstExprIndexName*)`, and an index expression whose index is a string literal.
+priv fn tc_index_name(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, expr: luau.ast.ExprId, q: PropertyQuery, is_private: bool) fails { InternalCompilerError } {
+    tc_expr(mut c, mut types, tree, expr, .RValue)?
+    let ty = tc_lookup(mut c, mut types, tree, expr)?
+    let left = tc_strip_nil_and_report(mut c, mut types, ty, q.loc)?
+    if is_private {
+        tc_check_private_access(mut c, mut types, left, q.loc, q.prop, q.context)?
+    } else {
+        tc_check_index(mut c, mut types, left, q)?
+    }
+}
+
+/// `stripFromNilAndReport`
+priv fn tc_strip_nil_and_report(mut c: TypeChecker2, mut types: TypeStore, start: TypeId, loc: luau.ast.Location) -> TypeId fails { InternalCompilerError } {
+    let ty = types.follow(start)
+    let .Union(u) = types.get(ty) else { return ty }
+    let options = types.union_options(u)
+    let count = options.len()
+    options.retain { option => !types.is_nil(option) }
+    if options.len() == count || options.is_empty() { return ty }
+    let stripped = if options.len() == 1 { options[0] } else { types.add_union(c.arena, move options) }
+    tc_report_unless_suppressed(mut c, mut types, loc, ty, .OptionalValueAccess(ty))?
+    types.follow(stripped)
+}
+
+/// `visit(AstExprIndexExpr*)`
+priv fn tc_index_expr(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, id: luau.ast.ExprId, expr: luau.ast.ExprId, index: luau.ast.ExprId, context: ValueContext) fails { InternalCompilerError } {
+    let loc = tree.expr(id).loc
+    // CLI-169235: This should probably all be the same logic as `index`, we
+    // do some really weird stuff here.
+    if tree.expr_kind(index) is .ConstantString { value, .. } {
+        let index_expr_type = tc_lookup(mut c, mut types, tree, index)?
+        let q = PropertyQuery { prop: types.names.intern(tree.bytes(value)), context, loc, index_expr_type }
+        tc_index_name(mut c, mut types, tree, expr, q, false)?
+        return
+    }
+
+    tc_expr(mut c, mut types, tree, expr, .RValue)?
+    tc_expr(mut c, mut types, tree, index, .RValue)?
+    let indexed = types.follow(tc_lookup(mut c, mut types, tree, expr)?)
+    let index_type = types.follow(tc_lookup(mut c, mut types, tree, index)?)
+    let index_loc = tree.expr(index).loc
+    let no_indexer = TypeErrorData.CannotExtendTable { table_type: indexed, context: .Indexer, prop: types.names.intern("indexer??") }
+
+    match types.get(indexed) {
+        .Table(t) => {
+            let .Some(indexer) = types.tables[t.raw].indexer else {
+                tc_report(mut c, types, loc, move no_indexer)
+                return
+            }
+            let _ = tc_test_subtype(mut c, mut types, index_type, indexer.index_type, index_loc)?
+            if context == .LValue && indexer.is_read_only {
+                let key = types.names.intern("indexer")
+                tc_report(mut c, types, loc, .PropertyAccessViolation { table: indexed, key, context: .CannotWrite })
+            }
+        }
+        .Metatable(m) => {
+            if indexer_of_metatable(types, m) is .Some(indexer) {
+                let _ = tc_test_subtype(mut c, mut types, index_type, indexer.index_type, index_loc)?
+            } else {
+                // CLI-122161: We're not handling unions correctly (probably).
+                tc_report(mut c, types, loc, move no_indexer)
+            }
+        }
+        .Primitive(PrimitiveType { kind: .Table, .. }) => tc_report(mut c, types, loc, move no_indexer)
+        .Extern(e) => if types.externs[e.raw].indexer is .Some(indexer) {
+            let _ = tc_test_subtype(mut c, mut types, index_type, indexer.index_type, index_loc)?
+        } else {
+            tc_report(mut c, types, loc, .DynamicPropertyLookupOnExternTypesUnsafe(indexed))
+        }
+        .Union(u) => {
+            if types.is_optional(indexed) {
+                tc_report_unless_suppressed(mut c, mut types, loc, indexed, .OptionalValueAccess(indexed))?
+            } else if !types.union_options(u).all({ option => types.get_table_type(option).is_some() }) {
+                // if all of the types are a table type, the union must be a table, and so we shouldn't error.
+                tc_report_unless_suppressed(mut c, mut types, loc, indexed, .NotATable(indexed))?
+            }
+        }
+        .Intersection(i) => {
+            // if any of the types are a table type, the intersection must be a table, and so we shouldn't error.
+            if !types.intersection_parts(i).any({ part => types.get_table_type(part).is_some() }) { tc_report(mut c, types, loc, .NotATable(indexed)) }
+        }
+        .Never => ()
+        _ => tc_report_unless_suppressed(mut c, mut types, loc, indexed, .NotATable(indexed))?
+    }
+}
+
+/// `indexExprMetatableHelper`: the indexer of a table with a metatable.
+priv fn indexer_of_metatable(types: TypeStore, start: MetatableType) -> Option<TableIndexer> {
+    let m = start
+    for _ in 0..types.nodes.len() {
+        let table = types.followed(m.table)
+        if table is .Table(t) && types.tables[t.raw].indexer.is_some() { return types.tables[t.raw].indexer }
+        if table is .Metatable(next) {
+            m = next
+            continue
+        }
+        match types.followed(m.metatable) {
+            .Table(t) => return types.tables[t.raw].indexer
+            .Metatable(next) => m = next
+            _ => return .None
+        }
+    }
+    // Upstream's recursion doesn't end if a metatable is its own metatable.
+    .None
+}
+
+// Private members of classes, which upstream only has with the flag DebugLuauUserDefinedClasses.
+
+/// `checkPrivateFieldAccess`
+priv fn tc_check_private_access(mut c: TypeChecker2, mut types: TypeStore, ty: TypeId, loc: luau.ast.Location, prop_name: Name, context: ValueContext) fails { InternalCompilerError } {
+    let .Extern(cls) = types.followed(ty) else {
+        let .Some(norm) = c.normalizer.normalize(mut types, ty)? else {
+            tc_report(mut c, types, loc, .NormalizationTooComplex)
+            return
+        }
+        let suppressed = c.normalizer.normal(norm).should_suppress_errors(types)
+        c.normalizer.release(norm)
+        // if no enclosing class has this prop, then we report an error anyway
+        if suppressed && c.class_stack.items_view().any({ e => types.lookup_private_prop(e, prop_name, loc).is_some() }) { return }
+        tc_report(mut c, types, loc, .IllegalPrivateAccess { class_name: EMPTY_NAME, prop_name, reasoning: if suppressed { .UnknownProp } else { .NotAClass } })
+        return
+    }
+    let class_name = types.externs[cls.raw].name
+    // Is this a user-defined class?
+    let .Some(relation) = types.externs[cls.raw].relation else {
+        tc_report(mut c, types, loc, .IllegalPrivateAccess { class_name: EMPTY_NAME, prop_name, reasoning: .NotAClass })
+        return
+    }
+
+    if relation is .Obj(instance) { // cls is a class
+        // Unlike instances, we don't need to walk the ancestry chain, since class objects aren't polymorphic
+        // Does this class have this private property?
+        if !types.externs[cls.raw].private_props.contains(prop_name) {
+            tc_report(mut c, types, loc, .IllegalPrivateAccess { class_name, prop_name, reasoning: .UnknownPropOnClass })
+            return
+        }
+        // Can we access this class's private properties?
+        if !(types.get(instance) is .Extern(e) && c.class_stack.contains(e)) {
+            tc_report(mut c, types, loc, .IllegalPrivateAccess { class_name, prop_name, reasoning: .NonMethodContext })
+            return
+        }
+        // Are we trying to write to a static private?
+        if context == .LValue { tc_report(mut c, types, loc, .PropertyAccessViolation { table: ty, key: prop_name, context: .CannotWrite }) }
+        return
+    }
+
+    // cls is an instance
+    // Does this class or an enclosing ancestor have this private property?
+    let found = false
+    let current = cls
+    loop {
+        // Are we trying to write to a static private?
+        if context == .LValue && types.externs[current.raw].relation is .Some(.Klass(class_ty)) && types.get(class_ty) is .Extern(class) &&
+            types.externs[class.raw].private_props.contains(prop_name) {
+            tc_report(mut c, types, loc, .PropertyAccessViolation { table: ty, key: prop_name, context: .CannotWrite })
+            return
+        }
+        // Does this class have this private property?
+        if types.class_private_prop(current, prop_name).is_some() {
+            found = true
+            // Can we access this class's private properties?
+            if c.class_stack.contains(current) { return }
+        }
+        let .Some(parent) = types.externs[current.raw].parent else { break }
+        let .Extern(next) = types.get(parent) else { break }
+        current = next
+    }
+    tc_report(mut c, types, loc, .IllegalPrivateAccess { class_name, prop_name, reasoning: if found { .NonMethodContext } else { .UnknownPropOnInstance } })
+}
+
+/// `privateAccessOutsideMethodError`: an access that looks like it means a private member.
+priv fn private_access_error(types: TypeStore, e: ExternId, prop_name: Name) -> Option<TypeErrorData> {
+    let relation = types.externs[e.raw].relation?
+    let text = types.names.bytes(prop_name)
+    if text.is_empty() || text[0] != '_' || text.len() > 1 && text[1] == '_' { return .None }
+    let reasoning: PrivateAccessReasoning = if types.class_private_prop(e, prop_name).is_some() { .NonMethodContext }
+        else if relation is .Klass(_) { .UnknownPropOnInstance } else { .UnknownPropOnClass }
+    .Some(.IllegalPrivateAccess { class_name: types.externs[e.raw].name, prop_name, reasoning })
+}
+
+// Looking properties up
+
+/// `checkIndexTypeFromType`: if the provided type does not have the named property, report an error.
+priv fn tc_check_index(mut c: TypeChecker2, mut types: TypeStore, table: TypeId, q: PropertyQuery) fails { InternalCompilerError } {
+    let .Some(norm) = c.normalizer.normalize(mut types, table)? else {
+        tc_report(mut c, types, q.loc, .NormalizationTooComplex)
+        return
+    }
+    // if the type is error suppressing, we don't actually have any work left to do.
+    if !c.normalizer.normal(norm).should_suppress_errors(types) { tc_check_index_of_norm(mut c, mut types, table, norm, q)? }
+    c.normalizer.release(norm)
+}
+
+priv fn tc_check_index_of_norm(mut c: TypeChecker2, mut types: TypeStore, table: TypeId, norm: NormalId, q: PropertyQuery) fails { InternalCompilerError } {
+    let found = tc_lookup_prop(mut c, mut types, norm, q.prop, q.context, q.loc, q.index_expr_type)?
+    if found.missing_prop.is_empty() { return }
+    if !found.types_of_prop.is_empty() {
+        tc_report(mut c, types, q.loc, .MissingUnionProperty { ty: table, missing: move found.missing_prop, key: q.prop })
+        return
+    }
+
+    // Maybe the property is there but only for the other kind of access. Errors from this lookup don't count.
+    let other: ValueContext = if q.context == .LValue { .RValue } else { .LValue }
+    let error_count = c.module.errors.len()
+    let other_way = tc_lookup_prop(mut c, mut types, norm, q.prop, other, q.loc, q.index_expr_type)?
+    c.module.errors.truncate(error_count)
+    if !other_way.types_of_prop.is_empty() && other_way.missing_prop.is_empty() {
+        let violation: PropertyAccess = if q.context == .LValue { .CannotWrite } else { .CannotRead }
+        tc_report(mut c, types, q.loc, .PropertyAccessViolation { table, key: q.prop, context: violation })
+        return
+    }
+
+    // For class LValues, we don't want to report an extension error,
+    // because extern types come into being with full knowledge of their
+    // shape. We instead want to report the unknown property error.
+    let kind = types.get(table)
+    if kind is .Extern(e) && private_access_error(types, e, q.prop) is .Some(error) {
+        tc_report(mut c, types, q.loc, move error)
+        return
+    }
+    if q.context == .RValue {
+        tc_report(mut c, types, q.loc, .UnknownProperty { table, key: q.prop })
+        return
+    }
+    let error: TypeErrorData = match kind {
+        .Primitive(_) | .Function(_) => .NotATable(table)
+        .Extern(e) => if types.externs[e.raw].indexer.is_some() { .UnknownProperty { table, key: q.prop } }
+            else { .PropertyAccessViolation { table, key: q.prop, context: .CannotWrite } }
+        _ => .CannotExtendTable { table_type: table, context: .Property, prop: q.prop }
+    }
+    tc_report(mut c, types, q.loc, move error)
+}
+
+/// `lookupProp`: which parts of the normalized type have the property, and which don't.
+///
+/// Errors go into the module's: where upstream has another list for them, truncate the module's list afterwards.
+priv fn tc_lookup_prop(
+    mut c: TypeChecker2, mut types: TypeStore, id: NormalId, prop: Name, context: ValueContext, loc: luau.ast.Location, index_expr_type: TypeId
+) -> PropertyTypes fails { InternalCompilerError } {
+    let q = PropertyQuery { prop, context, loc, index_expr_type }
+    let found = PropertyTypes {}
+    let parts: Vec<TypeId> = [c.normalizer.normal(id).tops, c.normalizer.normal(id).booleans]
+    let externs: Vec<TypeId> = c.normalizer.normal(id).extern_types.parts.map { p => p.ty }
+    // Upstream does this for all extern types if DebugLuauUserDefinedClasses is on.
+    for ty in externs { if types.get(ty) is .Extern(e) && types.externs[e.raw].relation.is_some() { parts.push(ty) } }
+    for ty in parts { tc_fetch(mut c, mut types, ty, q, mut found)? }
+    if !found.is_valid { return found }
+
+    // TODO: the subsequent code here is basically proof that this broader approach to doing indexing isn't quite right.
+    // we _should_ be leveraging one unified implementation of indexing here, shared with e.g. the `index` type function.
+
+    // each individual extern type consists of a collection of extern types in a normal form, and a collection of table types describing the
+    // shapes further. extern types and tables are both open to extension in general, and therefore, we need to consider the possibility that a
+    // subset of these types might not be contributing to the type of the index, but that the index should nevertheless be valid still. towards
+    // that end, we want to look through all of the components to see if any of them have the index before making a judgment if the extern types
+    // portion as a whole has the index.
+    let of_externs = PropertyTypes {}
+    externs.append_copy(c.normalizer.normal(id).extern_types.shape_extensions.items().to_vec())
+    for ty in externs {
+        // Upstream goes on here if something is too complex.
+        of_externs.is_valid = true
+        tc_fetch(mut c, mut types, ty, q, mut of_externs)?
+        if !of_externs.is_valid { found.is_valid = false }
+    }
+    if of_externs.types_of_prop.is_empty() { found.missing_prop.append_copy(externs) } else { found.types_of_prop.append_copy(of_externs.types_of_prop) }
+
+    let rest: Vec<TypeId> = [c.normalizer.normal(id).errors, c.normalizer.normal(id).nils, c.normalizer.normal(id).numbers]
+    if !c.normalizer.normal(id).strings.is_never() { rest.push(STRING_TYPE) }
+    rest.push(c.normalizer.normal(id).threads)
+    rest.push(c.normalizer.normal(id).buffers)
+    rest.append_copy(c.normalizer.normal(id).tables.items().to_vec())
+    if c.normalizer.normal(id).functions.is_top {
+        rest.push(FUNCTION_TYPE)
+    } else if !c.normalizer.normal(id).functions.is_never() {
+        let functions = c.normalizer.normal(id).functions.parts.items().to_vec()
+        rest.push(if functions.len() == 1 { functions[0] } else { types.add_intersection(c.arena, move functions) })
+    }
+    for ty in rest { tc_fetch(mut c, mut types, ty, q, mut found)? }
+
+    for ty in tc_tyvar_parts(c, mut types, id) { tc_fetch(mut c, mut types, ty, q, mut found)? }
+    found
+}
+
+/// The type variables of a normalized type, each with what it is intersected with.
+priv fn tc_tyvar_parts(c: TypeChecker2, mut types: TypeStore, id: NormalId) -> Vec<TypeId> {
+    let parts: Vec<TypeId> = []
+    for slot in c.normalizer.normal(id).tyvars.slots {
+        if !slot.present { continue }
+        if slot.inter.tops == NEVER_TYPE {
+            let ty = type_from_normalized(mut types, c.arena, slot.inter)
+            parts.push(types.add_intersection(c.arena, [slot.ty, ty]))
+        } else {
+            parts.push(types.follow(slot.ty))
+        }
+    }
+    parts
+}
+
+/// The `fetch` in upstream's `lookupProp`: looks at one part, unless something was too complex before.
+priv fn tc_fetch(mut c: TypeChecker2, mut types: TypeStore, ty: TypeId, q: PropertyQuery, mut found: PropertyTypes) fails { InternalCompilerError } {
+    if !found.is_valid { return }
+    let inhabited = c.normalizer.is_inhabited(mut types, ty)?
+    if inhabited == .HitLimits { found.is_valid = false }
+    if inhabited != .True { return }
+    let seen: Set<TypeId> = Set.new()
+    let answer = tc_has_index(mut c, mut types, ty, q, mut seen)?
+    match answer.present {
+        .HitLimits => found.is_valid = false
+        .True => if answer.result is .Some(result) { found.types_of_prop.push(result) }
+        .False => found.missing_prop.push(ty)
+    }
+}
+
+/// `hasIndexTypeFromType`
+priv fn tc_has_index(mut c: TypeChecker2, mut types: TypeStore, start: TypeId, q: PropertyQuery, mut seen: Set<TypeId>) -> PropertyType fails { InternalCompilerError } {
+    let missing = PropertyType { present: .False }
+    // If we have already encountered this type, we must assume that some
+    // other codepath will do the right thing and signal false if the
+    // property is not present.
+    if !seen.insert(start) { return PropertyType { present: .True } }
+
+    let ty = start
+    if types.get(ty) is .Error(_) | .Any | .Never { return PropertyType { present: .True, result: .Some(ty) } }
+    if types.is_string(ty) { ty = types.find_metatable_entry(mut c.module.errors, STRING_TYPE, META_INDEX, q.loc) ?? NEVER_TYPE }
+
+    if types.get_table_type(ty) is .Some(t) {
+        let result = types.find_table_property_respecting_meta(mut c.module.errors, ty, q.prop, q.context, q.loc, true)?
+        if result.is_some() { return PropertyType { present: .True, result } }
+        if types.tables[t.raw].indexer is .Some(indexer) {
+            let given = types.add_type(c.arena, .Singleton(.String(q.prop)))
+            let scope = c.module.module_scope()
+            if c.subtyping.is_subtype(mut types, mut c.normalizer, mut c.runtime, given, types.follow(indexer.index_type), scope)?.is_subtype {
+                if q.context == .LValue && indexer.is_read_only { return missing }
+                return PropertyType { present: .True, result: .Some(indexer.index_result_type) }
+            }
+        }
+        return PropertyType { present: .False, result: .Some(UNKNOWN_TYPE) }
+    }
+
+    match types.get(ty) {
+        .Extern(e) => {
+            // If the property doesn't exist on the class, we consult the indexer
+            // We need to check if the type of the index expression foo (x[foo])
+            // is compatible with the indexer's indexType
+            // Construct the intersection and test inhabitedness!
+            if types.lookup_extern_type_prop(e, q.prop) is .Some(prop) { return access_to(prop, q.context) }
+            if types.externs[e.raw].indexer is .Some(indexer) {
+                let overlap = types.add_intersection(c.arena, [indexer.index_type, q.index_expr_type])
+                return PropertyType { present: c.normalizer.is_inhabited(mut types, overlap)?, result: .Some(indexer.index_result_type) }
+            }
+            // For user-defined classes, the object metatable holds metamethods (e.g. __add)
+            // directly in its props rather than under an __index table.
+            if types.externs[e.raw].relation.is_some() && types.externs[e.raw].metatable is .Some(metatable) && types.followed(metatable) is .Table(t) {
+                if types.tables[t.raw].props.get(types.names, q.prop) is .Some(prop) { return access_to(prop, q.context) }
+            }
+            missing
+        }
+        .Union(u) => {
+            let parts: Vec<TypeId> = []
+            for option in types.union_options(u) {
+                let answer = tc_has_index(mut c, mut types, option, q, mut seen)?
+                if answer.present != .True { return PropertyType { present: answer.present } }
+                if answer.result is .Some(result) { parts.push(result) }
+            }
+            if parts.is_empty() { return missing }
+            if parts.len() == 1 { return PropertyType { present: .True, result: .Some(parts[0]) } }
+            let result = if q.context == .LValue { types.add_intersection(c.arena, move parts) } else { types.add_union(c.arena, move parts) }
+            PropertyType { present: .True, result: .Some(result) }
+        }
+        .Intersection(i) => {
+            for part in types.intersection_parts(i) {
+                let answer = tc_has_index(mut c, mut types, part, q, mut seen)?
+                if answer.present != .False { return answer }
+            }
+            missing
+        }
+        .Primitive(p) => PropertyType { present: if c.context == .Condition && p.kind == .Table { .True } else { .False }, result: .Some(ty) }
+        _ => missing
+    }
+}
+
+/// The type of a property that is there, unless it can't be accessed this way.
+priv fn access_to(prop: Property, context: ValueContext) -> PropertyType {
+    let result = if context == .LValue { prop.write_ty } else { prop.read_ty }
+    PropertyType { present: if result.is_some() { .True } else { .False }, result }
+}

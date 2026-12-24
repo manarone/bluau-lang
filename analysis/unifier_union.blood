@@ -1,0 +1,278 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+@derive(Copy)
+priv enum UnifyParts { Union(UnionId), Intersection(IntersectionId) }
+
+priv fn UnifyParts.items(p: UnifyParts, types: TypeStore) -> [TypeId] from types {
+    match p {
+        .Union(i) => types.unions[i.raw].options.view_of()
+        .Intersection(i) => types.intersections[i.raw].parts.view_of()
+    }
+}
+
+/// A | B <: T and T <: A & B both require all checks to succeed.
+/// Union options are independent. Intersection parts share prior bindings.
+priv fn unify_all(mut u: Unifier, mut types: TypeStore, sub: TypeId, super: TypeId, parts: UnifyParts) {
+    let union = parts is .Union(_)
+    let combined = if union { types.new_log(NO_LOG) } else { NO_LOG }
+    let first: Option<Box<TypeError>> = .None
+    let complex = false
+    let failed = false
+    let suppressed = true
+    for i in 0..parts.items(types).len() {
+        let part = parts.items(types)[i]
+        let save = unify_child(mut u, mut types)
+        if union { unify_pair(mut u, mut types, part, super) }
+        else { old_unify_types(mut u, mut types, sub, part, false, true, []) }
+        let child = unify_restore(mut u, move save)
+        if unify_complex(child.errors) { complex = true }
+        else if child.failure {
+            failed = true
+            if child.errors.is_empty() {
+                if union { combined.concat_as_union(mut types, child.log, u.normalizer.arena) }
+            } else {
+                suppressed = false
+                if first.is_none() && (!union || !types.is_nil(part)) { first = .Some(Box.new(child.errors[0].clone())) }
+            }
+        }
+        unify_join(mut u, mut types, child, !union)
+    }
+    if union {
+        u.state.log.concat_as_union(mut types, combined, u.normalizer.arena)
+        types.drop_log(combined)
+    }
+    if complex { unify_error(mut u, .UnificationTooComplex) }
+    else if failed {
+        u.state.failure = true
+        if first.is_some() {
+            let reason = if union { "Not all union options are compatible." } else { "Not all intersection parts are compatible." }
+            unify_mismatch(mut u, sub, super, reason, move first)
+        } else if !suppressed { unify_mismatch(mut u, sub, super, "", .None) }
+    }
+}
+
+priv fn unify_match_tag(types: TypeStore, ty: TypeId) -> Option<(Name, SingletonType)> {
+    let t = types.get_table_type(ty)?
+    for entry in types.tables[t.raw].props.entries {
+        if types.followed(old_prop_type(entry.prop)) is .Singleton(s) { return .Some((entry.name, s)) }
+    }
+    .None
+}
+
+priv fn unify_first_option(u: Unifier, types: TypeStore, sub: TypeId, super: TypeId, parts: UnifyParts, cache: bool) -> (u64, bool) {
+    let options = parts.items(types)
+    let union = parts is .Union(_)
+    if union {
+        let named: Option<u64> = .None
+        if types.get_name(sub) is .Some(name) {
+            for i in 0..options.len() {
+                if types.get_name(options[i]) == .Some(name) {
+                    named = .Some(i)
+                    break
+                }
+            }
+        }
+        if unify_match_tag(types, sub) is .Some(tag) {
+            for i in 0..options.len() { if unify_match_tag(types, options[i]) == .Some(tag) { return (i, true) } }
+        }
+        if named is .Some(i) { return (i, true) }
+        for i in 0..options.len() { if sub == options[i] { return (i, true) } }
+    }
+    if cache {
+        for i in 0..options.len() {
+            let key = if union { (sub, options[i]) } else { (options[i], super) }
+            if u.cached.contains(key) { return (i, false) }
+        }
+    }
+    (0, false)
+}
+
+/// T <: A | B and A & B <: T try each branch, then use normalization
+/// for cases like boolean <: true | false.
+priv fn unify_one(mut u: Unifier, mut types: TypeStore, sub: TypeId, super: TypeId, parts: UnifyParts, cache: bool, call: bool) {
+    let (start, heuristic) = unify_first_option(u, types, sub, super, parts, cache)
+    let union = parts is .Union(_)
+    let n = parts.items(types).len()
+    let complex = false
+    let found = false
+    let suppressed = false
+    let first: Option<Box<TypeError>> = .None
+    let count: u64 = 0
+    let fallback = if union { NO_LOG } else { types.new_log(NO_LOG) }
+    for i in 0..n {
+        let part = parts.items(types)[(i + start) % n]
+        let save = unify_child(mut u, mut types)
+        u.state.normalize = false
+        if union { old_unify_types(mut u, mut types, sub, part, call, false, []) }
+        else { old_unify_types(mut u, mut types, part, super, call, false, []) }
+        let child = unify_restore(mut u, move save)
+        if !child.failure {
+            unify_join(mut u, mut types, child, true)
+            found = true
+            break
+        }
+        if child.errors.is_empty() {
+            if !union && !suppressed { fallback.concat(mut types, child.log) }
+            suppressed = true
+        } else if unify_complex(child.errors) { complex = true }
+        else if union && !types.is_nil(part) {
+            count += 1
+            if first.is_none() { first = .Some(Box.new(child.errors[0].clone())) }
+        }
+        types.drop_log(child.log)
+    }
+    if !union {
+        if !found && suppressed { u.state.log.concat(mut types, fallback) }
+        types.drop_log(fallback)
+    }
+    if complex { return unify_error(mut u, .UnificationTooComplex) }
+    if found { return }
+    if !union && suppressed {
+        u.state.failure = true
+        return
+    }
+    let example = (count == 1 || heuristic) && first.is_some()
+    let reason = if !union { "none of the intersection parts are compatible" }
+        else if example { "None of the union options are compatible. For example:" }
+        else { "none of the union options are compatible" }
+    if !example { first = .None }
+    if u.state.normalize && union {
+        let save = unify_child(mut u, mut types)
+        unify_normal(mut u, mut types, sub, super, reason, move first)
+        let child = unify_restore(mut u, move save)
+        unify_join(mut u, mut types, child, !child.failure)
+        if child.failure {
+            u.state.failure = true
+            if !child.errors.is_empty() && (!suppressed || child.errors[0].data is .NormalizationTooComplex) {
+                u.state.errors.push(child.errors[0].clone())
+            }
+        }
+    } else if u.state.normalize { unify_normal(mut u, mut types, sub, super, reason, move first) }
+    else if suppressed { u.state.failure = true }
+    else { unify_mismatch(mut u, sub, super, reason, move first) }
+}
+
+priv fn unify_normal(mut u: Unifier, mut types: TypeStore, sub: TypeId, super: TypeId, reason: str, move error: Option<Box<TypeError>>) {
+    let .Some(a) = u.normalizer.normalize(mut types, sub) ?? .None else { return unify_error(mut u, .NormalizationTooComplex) }
+    defer { u.normalizer.release(a) }
+    let .Some(b) = u.normalizer.normalize(mut types, super) ?? .None else { return unify_error(mut u, .NormalizationTooComplex) }
+    defer { u.normalizer.release(b) }
+    // Keep a stable snapshot of each normal form across recursive calls to
+    // the normalizer. The recursive checks can evict its cache entries.
+    let left = u.normalizer.normal(a).to_owned()
+    let right = u.normalizer.normal(b).to_owned()
+    if !unify_normal_parts(mut u, mut types, left, right) { unify_mismatch(mut u, sub, super, reason, move error) }
+}
+
+priv fn unify_normal_parts(mut u: Unifier, mut types: TypeStore, a: NormalizedType, b: NormalizedType) -> bool {
+    if b.tops == ANY_TYPE { return true }
+    if a.tops == ANY_TYPE || (a.has_errors() && !b.has_errors()) {
+        u.state.failure = true
+        return true
+    }
+    if b.tops == UNKNOWN_TYPE { return true }
+    if a.tops == UNKNOWN_TYPE { return false }
+    if a.has_booleans() && b.booleans != BOOLEAN_TYPE && a.booleans != b.booleans { return false }
+    if a.has_nils() && !b.has_nils() || a.has_numbers() && !b.has_numbers() { return false }
+    if !a.strings.is_subtype(b.strings, types.names) { return false }
+    // Upstream compares the thread part against superNorm.errors.
+    if a.has_threads() && !(types.get(b.errors) is .Primitive(_)) { return false }
+    for x in a.extern_types.parts {
+        let .Extern(cls) = types.get(x.ty) else { return false }
+        let matched = false
+        for y in b.extern_types.parts {
+            let .Extern(base) = types.get(y.ty) else { continue }
+            if !types.is_subclass(cls, base) { continue }
+            matched = true
+            for neg in y.negations.items() {
+                if types.get(neg) is .Extern(e) && types.is_subclass(cls, e) {
+                    matched = false
+                    break
+                }
+            }
+            if matched { break }
+        }
+        if !matched { return false }
+    }
+    for x in a.tables.items() {
+        let matched = false
+        for y in b.tables.items() {
+            if types.is_prim(y, .Table) {
+                matched = true
+                break
+            }
+            let save = unify_child(mut u, mut types)
+            u.try_unify(mut types, x, y)
+            let child = unify_restore(mut u, move save)
+            matched = child.errors.is_empty()
+            unify_join(mut u, mut types, child, matched)
+            if matched { break }
+            if unify_complex(child.errors) {
+                unify_error(mut u, .UnificationTooComplex)
+                return true
+            }
+        }
+        if !matched { return false }
+    }
+    if a.has_functions() {
+        if !b.has_functions() { return false }
+        for y in b.functions.parts.items() {
+            let .Function(f) = types.get(y) else { return false }
+            let args = types.functions[f.raw].arg_types
+            let ret = types.functions[f.raw].ret_types
+            let save = unify_child(mut u, mut types)
+            let target = unify_overloaded(mut u, mut types, a.functions, args)
+            unify_packs(mut u, mut types, target, ret, false)
+            let child = unify_restore(mut u, move save)
+            unify_join(mut u, mut types, child, child.errors.is_empty())
+            if unify_complex(child.errors) {
+                unify_error(mut u, .UnificationTooComplex)
+                return true
+            }
+            if !child.errors.is_empty() { return false }
+        }
+    }
+    for x in a.tyvars.slots {
+        if !x.present { continue }
+        if b.tyvars.find(x.ty) is .Some(i) {
+            if !unify_normal_parts(mut u, mut types, x.inter, b.tyvars.slots[i].inter) { return false }
+        } else if !unify_normal_parts(mut u, mut types, x.inter, b) { return false }
+        if !u.state.errors.is_empty() { break }
+    }
+    true
+}
+
+priv fn unify_overloaded(mut u: Unifier, mut types: TypeStore, overloads: NormalizedFunctionType, args: TypePackId) -> TypePackId {
+    let result: Option<TypePackId> = .None
+    let first: Option<TypePackId> = .None
+    for ty in overloads.parts.items() {
+        let .Function(f) = types.get(ty) else { continue }
+        if !types.functions[f.raw].generics.is_empty() || !types.functions[f.raw].generic_packs.is_empty() { continue }
+        let params = types.functions[f.raw].arg_types
+        let returns = types.functions[f.raw].ret_types
+        if first.is_none() { first = .Some(returns) }
+        let save = unify_child(mut u, mut types)
+        unify_packs(mut u, mut types, args, params, false)
+        let child = unify_restore(mut u, move save)
+        unify_join(mut u, mut types, child, child.errors.is_empty())
+        if unify_complex(child.errors) {
+            unify_error(mut u, .UnificationTooComplex)
+            return args
+        }
+        if !child.errors.is_empty() { continue }
+        if result is .Some(prev) {
+            let outer = unify_child(mut u, mut types)
+            unify_packs(mut u, mut types, prev, returns, false)
+            let check = unify_restore(mut u, move outer)
+            unify_join(mut u, mut types, check, check.errors.is_empty())
+            if !check.errors.is_empty() {
+                let both = u.normalizer.intersection_of_type_packs(mut types, prev, returns) ?? .None
+                if both.is_some() { result = both }
+            }
+        } else { result = .Some(returns) }
+    }
+    if result is .Some(tp) { return tp }
+    unify_error(mut u, .GenericError(b"No matching overload."))
+    first ?? ERROR_TYPE_PACK
+}

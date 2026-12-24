@@ -1,0 +1,277 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+pub fn Unifier.try_unify_pack(mut u: Unifier, mut types: TypeStore, sub: TypePackId, super: TypePackId, call: bool) {
+    u.normalizer.counters.iteration_count = 0
+    unify_packs(mut u, mut types, sub, super, call)
+}
+
+pub fn Unifier.can_unify_pack(mut u: Unifier, mut types: TypeStore, sub: TypePackId, super: TypePackId, call: bool) -> Vec<TypeError> {
+    let parent = unify_child(mut u, mut types)
+    unify_packs(mut u, mut types, sub, super, call)
+    let child = unify_restore(mut u, move parent)
+    types.drop_log(child.log)
+    child.errors
+}
+
+priv fn unify_bind_pack(mut u: Unifier, mut types: TypeStore, free: TypePackId, target: TypePackId, widen: bool) {
+    if !unify_has_depth(mut u, 1) { return }
+    let log = u.state.log
+    let current = target
+    let seen: Set<TypePackId> = []
+    while seen.insert(current) {
+        if current == free {
+            unify_error(mut u, .OccursCheckFailed)
+            log.replace_pack(mut types, free, .Bound(ERROR_TYPE_PACK))
+            return
+        }
+        let .Pack(p) = types.get_pack(current) else { break }
+        let .Some(tail) = types.packs[p.raw].tail else { break }
+        current = log.follow_pack(types, tail)
+    }
+    let tp = if widen { widen_pack(mut types, u.normalizer.arena, target) } else { target }
+    log.replace_pack(mut types, free, .Bound(tp))
+}
+
+priv fn unify_packs(mut u: Unifier, mut types: TypeStore, a: TypePackId, b: TypePackId, call: bool) {
+    if !unify_enter(mut u) { return }
+    defer { u.normalizer.counters.recursion_count -= 1 }
+    let log = u.state.log
+    let sub = log.follow_pack(types, a)
+    let super = log.follow_pack(types, b)
+    if sub == super || log.have_seen(types, .Pack(super), .Pack(sub)) { return }
+    let l = log.get_pack(types, sub)
+    let r = log.get_pack(types, super)
+    if l is .Blocked(_) { u.state.blocked_packs.push(sub) }
+    if r is .Blocked(_) { u.state.blocked_packs.push(super) }
+    if r is .Free(_) { unify_bind_pack(mut u, mut types, super, sub, true) }
+    else if l is .Free(_) { unify_bind_pack(mut u, mut types, sub, super, false) }
+    else if r is .Error(_) { unify_any_graph(mut u, mut types, .Pack(sub), ERROR_TYPE, super) }
+    else if l is .Error(_) { unify_any_graph(mut u, mut types, .Pack(super), ERROR_TYPE, sub) }
+    else if r is .Variadic(_) { unify_variadics(mut u, mut types, sub, super, false, 0) }
+    else if l is .Variadic(_) { unify_variadics(mut u, mut types, super, sub, true, 0) }
+    else if l is .Pack(p) && r is .Pack(q) { unify_ropes(mut u, mut types, sub, super, p, q, call) }
+    else { unify_error(mut u, .TypePackMismatch { wanted_tp: sub, given_tp: super }) }
+}
+
+/// Unlike a read-only TypePackIterator, WeirdIter holds its position at
+/// the end of a head when growing a free tail.
+@derive(Copy)
+priv struct WeirdIter {
+    tp: TypePackId
+    pack: Option<PackId>
+    scope: ScopeId
+    index: u64 = 0
+    growing: bool = false
+}
+
+priv fn WeirdIter.current(it: WeirdIter, types: TypeStore) -> Option<TypeId> {
+    let p = it.pack?
+    types.packs[p.raw].head.get_cloned(it.index)
+}
+
+priv fn WeirdIter.advance(mut it: WeirdIter, types: TypeStore, log: LogId) {
+    let .Some(p) = it.pack else { return }
+    if it.index < types.packs[p.raw].head.len() { it.index += 1 }
+    if it.growing || it.index < types.packs[p.raw].head.len() { return }
+    if types.packs[p.raw].tail is .Some(t) {
+        it.tp = log.follow_pack(types, t)
+        it.pack = if log.get_pack(types, it.tp) is .Pack(q) { .Some(q) } else { .None }
+        it.index = 0
+    }
+}
+
+priv fn WeirdIter.grow(mut it: WeirdIter, mut types: TypeStore, log: LogId, arena: ArenaId) -> bool {
+    let .Free(f) = log.get_pack(types, it.tp) else { return false }
+    it.scope = types.free_packs[f.raw].scope ?? it.scope
+    let tp = types.add_type_pack(arena, [], .None)
+    log.replace_pack(mut types, it.tp, .Bound(tp))
+    it.tp = tp
+    it.pack = if types.get_pack(tp) is .Pack(p) { .Some(p) } else { .None }
+    it.index = 0
+    it.growing = true
+    true
+}
+
+priv fn WeirdIter.push_type(mut it: WeirdIter, mut types: TypeStore, log: LogId, arena: ArenaId) {
+    let ty = types.fresh_type(arena, .Some(it.scope), Polarity.UNKNOWN)
+    if log.queue_pack(mut types, it.tp) is .Pack(p) {
+        types.packs[p.raw].head.push(ty)
+        it.pack = .Some(p)
+    }
+}
+
+priv fn unify_free_tail(types: TypeStore, log: LogId, tail: Option<TypePackId>) -> bool {
+    tail is .Some(tp) && log.get_pack(types, log.follow_pack(types, tp)) is .Free(_)
+}
+
+priv fn unify_ropes(mut u: Unifier, mut types: TypeStore, sub: TypePackId, super: TypePackId, p: PackId, q: PackId, call: bool) {
+    let log = u.state.log
+    let arena = u.normalizer.arena
+    let (left, lt) = types.flatten_in(log, sub)
+    let (right, rt) = types.flatten_in(log, super)
+    // Two free tails of unequal length could keep growing one another.
+    let stop = left.len() != right.len() && unify_free_tail(types, log, lt) && unify_free_tail(types, log, rt)
+    let l = WeirdIter { tp: sub, pack: .Some(p), scope: u.scope }
+    let r = WeirdIter { tp: super, pack: .Some(q), scope: u.scope }
+    let empty = types.add_type_pack(arena, [], .None)
+    for i in 1..=u.options.pack_loop_limit.to_u64() {
+        if stop && i > 1 { return }
+        if r.current(types).is_some() && l.growing { l.push_type(mut types, log, arena) }
+        if l.current(types).is_some() && r.growing { r.push_type(mut types, log, arena) }
+        let a = l.current(types)
+        let b = r.current(types)
+        if a is .Some(x) && b is .Some(y) {
+            unify_pair(mut u, mut types, x, y)
+            if !u.state.errors.is_empty() && u.state.first_pack_error_pos.is_none() { u.state.first_pack_error_pos = .Some(i) }
+            l.advance(types, log)
+            r.advance(types, log)
+            continue
+        }
+        if a.is_none() && b.is_none() {
+            let x = types.packs[p.raw].tail
+            let y = types.packs[q.raw].tail
+            let free_x = unify_free_tail(types, log, x)
+            let free_y = unify_free_tail(types, log, y)
+            if free_x && free_y { unify_packs(mut u, mut types, x ?? empty, y ?? empty, false) }
+            else if free_y { unify_packs(mut u, mut types, empty, y ?? empty, false) }
+            else if free_x { unify_packs(mut u, mut types, empty, x ?? empty, false) }
+            else if x is .Some(tx) && y is .Some(ty) {
+                if log.get_pack(types, r.tp) is .Variadic(_) { unify_variadics(mut u, mut types, l.tp, r.tp, false, l.index) }
+                else if log.get_pack(types, l.tp) is .Variadic(_) { unify_variadics(mut u, mut types, r.tp, l.tp, true, r.index) }
+                else { unify_packs(mut u, mut types, tx, ty, false) }
+            }
+            return
+        }
+        if r.grow(mut types, log, arena) || l.grow(mut types, log, arena) { continue }
+        if b is .Some(y) && types.is_optional(y) {
+            r.advance(types, log)
+            continue
+        }
+        if a is .Some(x) && types.is_optional(x) {
+            l.advance(types, log)
+            continue
+        }
+        if log.get_pack(types, r.tp) is .Variadic(_) { return unify_variadics(mut u, mut types, l.tp, r.tp, false, l.index) }
+        if log.get_pack(types, l.tp) is .Variadic(_) { return unify_variadics(mut u, mut types, r.tp, l.tp, true, r.index) }
+        if !call && a.is_some() { return }
+        let reverse = u.state.context is .FunctionResult | .ExprListResult
+        unify_error(mut u, .CountMismatch {
+            expected: types.pack_size(if reverse { sub } else { super })
+            actual: types.pack_size(if reverse { super } else { sub }), context: u.state.context
+        })
+        while r.current(types) is .Some(y) {
+            unify_pair(mut u, mut types, y, ERROR_TYPE)
+            r.advance(types, log)
+        }
+        while l.current(types) is .Some(x) {
+            unify_pair(mut u, mut types, x, ERROR_TYPE)
+            l.advance(types, log)
+        }
+        return
+    }
+    unify_error(mut u, .InternalError(b"Detected possibly infinite TypePack growth"))
+}
+
+priv fn unify_variadics(mut u: Unifier, mut types: TypeStore, sub: TypePackId, super: TypePackId, reverse: bool, offset: u64) {
+    let log = u.state.log
+    let .Variadic(v) = log.get_pack(types, super) else { return }
+    let ty = types.follow(v.ty)
+    match log.get_pack(types, sub) {
+        .Variadic(w) => {
+            if reverse { unify_pair(mut u, mut types, ty, w.ty) }
+            else { unify_pair(mut u, mut types, w.ty, ty) }
+        }
+        .Pack(_) => {
+            let it = types.iterate_pack_in(log, sub)
+            for _ in 0..offset { let _ = it.next(types) }
+            while it.next(types) is .Some(x) {
+                if reverse { unify_pair(mut u, mut types, ty, x) }
+                else { unify_pair(mut u, mut types, x, ty) }
+            }
+            if it.tail() is .Some(t) {
+                let tail = types.follow_pack(t)
+                match types.get_pack(tail) {
+                    .Blocked(_) => u.state.blocked_packs.push(tail)
+                    .Free(_) => log.replace_pack(mut types, tail, .Bound(super))
+                    .Variadic(w) => unify_pair(mut u, mut types, w.ty, ty)
+                    .Generic(_) => unify_error(mut u, .GenericError(b"Cannot unify variadic and generic packs"))
+                    _ => ()
+                }
+            }
+        }
+        .Generic(_) if types.get(ty) is .Any => ()
+        _ => unify_error(mut u, .GenericError(b"Failed to unify variadic packs"))
+    }
+}
+
+priv fn unify_instantiate(mut u: Unifier, mut types: TypeStore, sub: TypeId, level: TypeLevel) -> TypeId {
+    let subst = Substitution.new(u.state.log, u.normalizer.arena)
+    subst.child_limit = u.options.tarjan_child_limit
+    let inst = Instantiation { level, scope: .Some(u.scope) }
+    if subst.substitute(mut types, mut inst, sub) is .Some(result) { return result }
+    unify_error(mut u, .UnificationTooComplex)
+    sub
+}
+
+priv fn old_unify_functions(mut u: Unifier, mut types: TypeStore, sub: TypeId, super: TypeId, original: FunctionId, g: FunctionId, call: bool) {
+    let log = u.state.log
+    let f = original
+    let instantiate = u.options.instantiate_in_subtyping &&
+        ((types.functions[g.raw].generics.is_empty() && !types.functions[f.raw].generics.is_empty()) ||
+        (types.functions[g.raw].generic_packs.is_empty() && !types.functions[f.raw].generic_packs.is_empty()))
+    if instantiate {
+        let level = types.scopes[u.scope.raw].level
+        let mono = unify_instantiate(mut u, mut types, sub, level)
+        if log.get(types, mono) is .Function(id) { f = id }
+    }
+    let n = std.num.min(types.functions[f.raw].generics.len(), types.functions[g.raw].generics.len())
+    let m = std.num.min(types.functions[f.raw].generic_packs.len(), types.functions[g.raw].generic_packs.len())
+    if !instantiate && types.functions[f.raw].generics.len() != types.functions[g.raw].generics.len() {
+        unify_mismatch(mut u, sub, super, "different number of generic type parameters", .None)
+    }
+    if types.functions[f.raw].generic_packs.len() != types.functions[g.raw].generic_packs.len() {
+        unify_mismatch(mut u, sub, super, "different number of generic type pack parameters", .None)
+    }
+    for i in 0..n {
+        let x = types.functions[f.raw].generics[i]
+        let y = types.functions[g.raw].generics[i]
+        log.push_seen(mut types, .Type(y), .Type(x))
+    }
+    for i in 0..m {
+        let x = types.functions[f.raw].generic_packs[i]
+        let y = types.functions[g.raw].generic_packs[i]
+        log.push_seen(mut types, .Pack(y), .Pack(x))
+    }
+    let fa = types.functions[f.raw].arg_types
+    let ga = types.functions[g.raw].arg_types
+    let fr = types.functions[f.raw].ret_types
+    let gr = types.functions[g.raw].ret_types
+    let context = u.state.context
+    if call {
+        u.state.context = .Arg
+        unify_packs(mut u, mut types, ga, fa, true)
+        u.state.context = .FunctionResult
+        unify_packs(mut u, mut types, fr, gr, false)
+    } else {
+        let save = unify_child(mut u, mut types)
+        unify_packs(mut u, mut types, ga, fa, false)
+        let arg_errors = u.state.errors.len()
+        let pos = u.state.first_pack_error_pos
+        u.state.context = .FunctionResult
+        unify_packs(mut u, mut types, fr, gr, false)
+        let child = unify_restore(mut u, move save)
+        if arg_errors > 0 {
+            let msg = if pos is .Some(k) { "Argument #$k type is not compatible." } else { "" }
+            unify_nested(mut u, child.errors[0..arg_errors], sub, super, msg)
+        } else if !child.errors.is_empty() {
+            let msg = if types.pack_size(gr) == 1 && types.is_finite_pack(gr) { "Return type is not compatible." }
+                else if child.first_pack_error_pos is .Some(k) { "Return #$k type is not compatible." }
+                else { "" }
+            unify_nested(mut u, child.errors, sub, super, msg)
+        }
+        unify_join(mut u, mut types, child, true)
+    }
+    u.state.context = context
+    for _ in 0..n + m { log.pop_seen(mut types) }
+}

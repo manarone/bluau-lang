@@ -1,0 +1,157 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn already_has_parens(c: Completion) -> bool {
+    let i: u64 = 0
+    while ac_expr(c, i) is .Some(expr) {
+        match c.tree.expr_kind(expr) {
+            .Global(_) | .Local { .. } | .IndexName { .. } | .IndexExpr { .. } => i += 1
+            .Call { func, .. } => return i != 0 && ac_expr(c, i - 1) == .Some(func)
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn ac_functions(t: TypeStore, ty: TypeId) -> Vec<FunctionId> {
+    let functions: Vec<FunctionId> = []
+    match t.followed(ty) {
+        .Function(f) => functions.push(f)
+        .Intersection(i) => for part in t.intersections[i.raw].parts {
+            if t.followed(part) is .Function(f) { functions.push(f) }
+        }
+        _ => ()
+    }
+    functions
+}
+
+priv fn ac_function_parens(c: Completion, t: TypeStore, id: FunctionId) -> ParenthesesRecommendation {
+    let arg_types = t.functions[id.raw].arg_types
+    let (args, tail) = t.flatten(arg_types)
+    if tail is .Some(tp) && t.is_variadic(tp) { return .CursorInside }
+    let implicit_self = ac_expr(c, 0) is .Some(e) && c.tree.expr_kind(e) is .IndexName { op: ':', .. }
+    if !args.is_empty() && !(implicit_self && args.len() == 1) { .CursorInside } else { .CursorAfter }
+}
+
+priv fn ac_parens(c: Completion, t: TypeStore, ty: TypeId, correct: TypeCorrectKind) -> ParenthesesRecommendation {
+    if correct == .Correct { return .None }
+    match t.followed(ty) {
+        .Function(f) => if already_has_parens(c) { .None } else { ac_function_parens(c, t, f) }
+        .Intersection(i) => {
+            if already_has_parens(c) { return .None }
+            let most: ParenthesesRecommendation = .None
+            for part in t.intersections[i.raw].parts {
+                let .Function(f) = t.followed(part) else { return .None }
+                if most != .CursorInside { most = ac_function_parens(c, t, f) }
+            }
+            most
+        }
+        _ => .None
+    }
+}
+
+priv fn ac_callee(c: Completion, t: TypeStore, call: luau.ast.ExprId, func: luau.ast.ExprId) -> Option<FunctionId> {
+    let ty = c.m.types.ast_overload_resolved_types.lookup(call) ?? c.m.types.ast_types.lookup(func)?
+    if t.followed(ty) is .Function(f) { .Some(f) } else { .None }
+}
+
+priv fn ac_expected(c: Completion, t: TypeStore, pos: luau.ast.Position) -> Option<TypeId> {
+    let e = ac_expr(c, 0)?
+    if c.tree.expr_kind(e) is .Call { func, args, r#self, .. } &&
+        ((args.is_empty() && c.tree.arg_location(e).contains(pos)) || (!args.is_empty() && c.tree.expr_kind(c.tree.list(args)[0]) is .Error { .. })) {
+        let f = ac_callee(c, t, e, func)?
+        let (head, tail) = t.flatten(t.functions[f.raw].arg_types)
+        let i: u64 = if r#self { 1 } else { 0 }
+        if i < head.len() { return .Some(head[i]) }
+        if i == head.len() && tail is .Some(tp) && t.is_variadic(tp) { return t.first_of_pack(tp, true) }
+        return .None
+    }
+    c.m.types.ast_expected_types.lookup(e)
+}
+
+/// What the candidates of one request share.
+///
+/// Many of them have the same type or return the same one, so an answer is kept. Otherwise each test starts from nothing,
+/// like upstream's: what an earlier one left behind would count towards its limits.
+priv struct Matcher {
+    runtime: TypeFunctionRuntime
+    answers: Map<(TypeId, TypeId), bool> = Map.new()
+}
+
+priv fn ac_matches(c: Completion, mut t: TypeStore, mut r: Matcher, sub: TypeId, super: TypeId) -> bool fails { InternalCompilerError } {
+    if !c.m.has_module_scope() { return false }
+    let pair = (t.follow(sub), t.follow(super))
+    if r.answers.lookup(pair) is .Some(known) { return known }
+    let answer = ac_test_match(c, mut t, mut r.runtime, sub, super)?
+    r.answers.insert(pair, answer)
+    answer
+}
+
+priv fn ac_test_match(c: Completion, mut t: TypeStore, mut r: TypeFunctionRuntime, sub: TypeId, super: TypeId) -> bool fails { InternalCompilerError } {
+    if !c.m.checked_in_new_solver {
+        // Normalization is too expensive on the autocomplete path. Keep
+        // speculative bindings in the unifier's temporary transaction.
+        let u = Unifier.new(c.arena, c.m.module_scope())
+        u.state.normalize = false
+        u.state.check_inhabited = false
+        return u.can_unify(mut t, sub, super).is_empty()
+    }
+    let n = Normalizer.new(c.arena, .New, false)
+    let s = Subtyping.new(c.arena)
+    s.explain = false
+    s.is_subtype(mut t, mut n, mut r, sub, super, c.m.module_scope())?.is_subtype
+}
+
+/// Whether a type fits what is expected at a position, which is `ac_expected`.
+priv fn ac_correct(c: Completion, mut t: TypeStore, mut r: Matcher, ty: TypeId, expected: Option<TypeId>) -> TypeCorrectKind fails { InternalCompilerError } {
+    let .Some(raw) = expected else { return .None }
+    let expected = t.follow(raw)
+    let id = t.follow(ty)
+    match t.get(id) {
+        .Function(f) => { if ac_returns(c, mut t, mut r, f, expected)? { return .CorrectFunctionResult } }
+        .Intersection(i) => for k in 0..t.intersections[i.raw].parts.len() {
+            if t.followed(t.intersections[i.raw].parts[k]) is .Function(f) && ac_returns(c, mut t, mut r, f, expected)? { return .CorrectFunctionResult }
+        }
+        _ => ()
+    }
+    if ac_matches(c, mut t, mut r, id, expected)? { .Correct } else { .None }
+}
+
+priv fn ac_returns(c: Completion, mut t: TypeStore, mut r: Matcher, f: FunctionId, expected: TypeId) -> bool fails { InternalCompilerError } {
+    let ret = t.first_of_pack(t.functions[f.raw].ret_types, true)
+    if ret is .Some(ty) { ac_matches(c, mut t, mut r, ty, expected)? } else { false }
+}
+
+priv fn ac_deprecated(t: TypeStore, ty: TypeId) -> bool {
+    match t.followed(ty) {
+        .Function(f) => t.functions[f.raw].is_deprecated_function
+        .Intersection(i) => {
+            for part in t.intersection_parts(i) {
+                let .Function(f) = t.followed(part) else { return false }
+                if !t.functions[f.raw].is_deprecated_function { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn ac_non_nil(t: TypeStore, ty: TypeId) -> Option<TypeId> {
+    let .Union(u) = t.followed(ty) else { return .Some(t.follow(ty)) }
+    let found: Option<TypeId> = .None
+    for part in t.union_options(u) {
+        if t.is_nil(part) { continue }
+        if found.is_some() { return .None }
+        found = .Some(t.follow(part))
+    }
+    found
+}
+
+priv fn ac_expected_function(c: Completion, t: TypeStore) -> bool {
+    let .Some(ty) = ac_expected(c, t, c.pos) else { return false }
+    if t.followed(ty) is .Intersection(i) {
+        for part in t.intersections[i.raw].parts { if !(t.followed(part) is .Function(_)) { return false } }
+        return true
+    }
+    ac_non_nil(t, ty) is .Some(id) && t.get(id) is .Function(_)
+}

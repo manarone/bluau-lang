@@ -1,0 +1,114 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn cg_global_named(tree: luau.ast.Ast, id: luau.ast.ExprId, spelling: str) -> bool {
+    tree.expr_kind(id) is .Global(n) && tree.names.bytes(n).eq(spelling)
+}
+
+pub fn match_set_metatable(tree: luau.ast.Ast, id: luau.ast.ExprId) -> bool {
+    tree.expr_kind(id) is .Call { func, args, .. } && args.len() == 2 && cg_global_named(tree, func, "setmetatable")
+}
+
+pub fn match_assert(tree: luau.ast.Ast, id: luau.ast.ExprId) -> bool {
+    let .Call { func, args, .. } = tree.expr_kind(id) else { return false }
+    let target = func
+    while tree.expr_kind(target) is .Group(inner) { target = inner }
+    !args.is_empty() && cg_global_named(tree, target, "assert")
+}
+
+pub fn match_table_freeze(tree: luau.ast.Ast, id: luau.ast.ExprId) -> bool {
+    tree.expr_kind(id) is .Call { func, args, .. } && !args.is_empty() && dfg_is_freeze(tree, func)
+}
+
+pub fn match_type_of(tree: luau.ast.Ast, id: luau.ast.ExprId) -> bool {
+    tree.expr_kind(id) is .Call { func, args, .. } && args.len() == 1 &&
+        (cg_global_named(tree, func, "type") || cg_global_named(tree, func, "typeof"))
+}
+
+@derive(Copy)
+priv struct GeneratorGuard { target: luau.ast.ExprId, constant: luau.ast.ExprId, is_typeof: bool }
+
+priv fn cg_guard(tree: luau.ast.Ast, a: luau.ast.ExprId, b: luau.ast.ExprId) -> Option<GeneratorGuard> {
+    let (left, right) = if tree.expr_kind(b) is .Call { .. } { (b, a) } else { (a, b) }
+    if !match_type_of(tree, left) || !(tree.expr_kind(right) is .ConstantString { .. }) { return .None }
+    let .Call { func, args, .. } = tree.expr_kind(left) else { return .None }
+    let args = tree.list(args)
+    .Some(GeneratorGuard { target: args[0], constant: right, is_typeof: cg_global_named(tree, func, "typeof") })
+}
+
+priv fn cg_discriminant(c: ConstraintGenerator, types: TypeStore, tree: luau.ast.Ast, guard: GeneratorGuard) -> TypeId {
+    let .ConstantString { value, .. } = tree.expr_kind(guard.constant) else { return NEVER_TYPE }
+    let value = tree.bytes(value)
+    if value.eq("nil") { return NIL_TYPE }
+    if value.eq("string") { return STRING_TYPE }
+    if value.eq("number") { return NUMBER_TYPE }
+    if value.eq("boolean") { return BOOLEAN_TYPE }
+    if value.eq("thread") { return THREAD_TYPE }
+    if value.eq("buffer") { return BUFFER_TYPE }
+    if value.eq("table") { return TABLE_TYPE }
+    if value.eq("function") { return FUNCTION_TYPE }
+    if value.eq("userdata") { return EXTERN_TYPE }
+    let .Some(name) = types.names.find(value) else { return NEVER_TYPE }
+    let .Some(f) = c.global_scope.lookup_type(types, name) else { return NEVER_TYPE }
+    let t = types.follow(f.ty)
+    if !guard.is_typeof { return if value.eq("vector") { t } else { NEVER_TYPE } }
+    if f.type_params.is_empty() && f.type_pack_params.is_empty() && types.get(t) is .Extern(id) &&
+        (types.externs[id.raw].parent == .Some(EXTERN_TYPE) || types.has_tag(t, TYPEOF_ROOT_TAG)) { return t }
+    NEVER_TYPE
+}
+
+priv fn cg_binary(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, loc: luau.ast.Location, op: luau.ast.BinaryOp, left: luau.ast.ExprId, right: luau.ast.ExprId, expected: Option<TypeId>) -> Inference fails { InternalCompilerError } {
+    if op is .And | .Or {
+        let relaxed: Option<TypeId> = .None
+        if expected is .Some(t) { relaxed = .Some(types.add_union(c.arena, [FALSY_TYPE, t])) }
+        let a = cg_check(mut c, mut types, tree, s, left, relaxed, false, true)?
+        let inner = cg_child(mut c, mut types, tree, s, .Expr(right))
+        let condition = if op is .And { a.refinement } else { c.refinement_arena.negation(a.refinement) }
+        cg_apply(mut c, mut types, tree, inner, tree.expr(right).loc, condition)?
+        let b = cg_check(mut c, mut types, tree, inner, right, expected, false, true)?
+        let refinement = if op is .And { c.refinement_arena.conjunction(a.refinement, b.refinement) }
+            else { c.refinement_arena.disjunction(a.refinement, b.refinement) }
+        let function = if op is .And { TypeFunction.And } else { TypeFunction.Or }
+        return Inference { ty: cg_instance(mut c, mut types, s, loc, function, [a.ty, b.ty]), refinement }
+    }
+    if op is .CompareEq | .CompareNe {
+        if cg_guard(tree, left, right) is .Some(guard) {
+            let _ = cg_expr(mut c, mut types, tree, s, left)?
+            let _ = cg_expr(mut c, mut types, tree, s, right)?
+            let key = c.dfg.get_refinement_key(guard.target)
+            let ty = cg_discriminant(c, types, tree, guard)
+            let refinement = c.refinement_arena.proposition(key, ty)
+            if op is .CompareNe { refinement = c.refinement_arena.negation(refinement) }
+            return Inference { ty: BOOLEAN_TYPE, refinement }
+        }
+        let a = cg_check(mut c, mut types, tree, s, left, .None, true, true)?.ty
+        let b = cg_check(mut c, mut types, tree, s, right, .None, true, true)?.ty
+        let x = c.refinement_arena.proposition(c.dfg.get_refinement_key(left), b)
+        let y = c.refinement_arena.proposition(c.dfg.get_refinement_key(right), a)
+        if op is .CompareNe {
+            x = c.refinement_arena.negation(x)
+            y = c.refinement_arena.negation(y)
+        }
+        return Inference { ty: BOOLEAN_TYPE, refinement: c.refinement_arena.equivalence(x, y) }
+    }
+    let old = c.in_conditional
+    c.in_conditional = false
+    defer { c.in_conditional = old }
+    let a = cg_expr(mut c, mut types, tree, s, left)?.ty
+    let b = cg_expr(mut c, mut types, tree, s, right)?.ty
+    let function = match op {
+        .Add => TypeFunction.Add
+        .Sub => TypeFunction.Sub
+        .Mul => TypeFunction.Mul
+        .Div => TypeFunction.Div
+        .FloorDiv => TypeFunction.Idiv
+        .Mod => TypeFunction.Mod
+        .Pow => TypeFunction.Pow
+        .Concat => TypeFunction.Concat
+        _ => {
+            let _ = cg_add(mut c, s, loc, .Equality(EqualityConstraint { result_type: a, assignment_type: b }))
+            return Inference { ty: BOOLEAN_TYPE }
+        }
+    }
+    Inference { ty: cg_instance(mut c, mut types, s, loc, function, [a, b]) }
+}

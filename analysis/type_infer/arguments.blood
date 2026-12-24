@@ -1,0 +1,164 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn ti_argument(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, sub: TypeId, super: TypeId) {
+    if c.options.instantiate_in_subtyping || !types.maybe_generic(sub) {
+        c.unifier.try_unify(mut types, sub, super)
+    } else if !types.maybe_generic(super) && types.is_generic(sub) {
+        let loc = c.unifier.state.location
+        let actual = ti_instantiate(mut c, mut types, s, sub, loc, NO_LOG)
+        c.unifier.try_unify(mut types, actual, super)
+    } else {
+        let parent = unify_child(mut c.unifier, mut types)
+        c.unifier.try_unify(mut types, sub, super)
+        let child = unify_restore(mut c.unifier, move parent)
+        if child.errors.is_empty() {
+            unify_join(mut c.unifier, mut types, child, true)
+            return
+        }
+        let loc = c.unifier.state.location
+        let actual = ti_instantiate(mut c, mut types, s, sub, loc, child.log)
+        unify_join(mut c.unifier, mut types, child, actual == sub)
+        if actual == sub {
+            for e in move child.errors { c.unifier.state.errors.push(move e) }
+        } else { c.unifier.try_unify(mut types, actual, super) }
+    }
+}
+
+priv fn ti_check_argument(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, sub: TypeId, super: TypeId, loc: luau.ast.Location) -> bool {
+    let save = ti_begin(mut c, mut types, s, loc)
+    ti_argument(mut c, mut types, s, sub, super)
+    let errors = c.unifier.finish(mut types, true)
+    let _ = ti_end(mut c, move save)
+    let ok = errors.is_empty()
+    ti_report(mut c, move errors)
+    ok
+}
+
+/// Unifies what comes after the arguments with what comes after the parameters. If only one of them has a tail, and it is
+/// free, that is an empty pack.
+priv fn ti_argument_tails(mut c: TypeChecker, mut types: TypeStore, arg_tail: Option<TypePackId>, param_tail: Option<TypePackId>) {
+    let log = c.unifier.state.log
+    let empty = types.make_pack([], .None)
+    if arg_tail is .Some(a) {
+        if log.get_pack(types, log.follow_pack(types, a)) is .Free(_) {
+            if param_tail is .Some(t) { c.unifier.try_unify_pack(mut types, t, a, false) }
+            else { log.replace_pack(mut types, a, empty) }
+        } else if param_tail is .Some(t) { c.unifier.try_unify_pack(mut types, a, t, false) }
+    } else if param_tail is .Some(t) && log.get_pack(types, log.follow_pack(types, t)) is .Free(_) { log.replace_pack(mut types, t, empty) }
+}
+
+priv fn ti_arguments(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, name: luau.ast.ExprId, pack: TypePackId, params: TypePackId, locations: [luau.ast.Location]) {
+    let log = c.unifier.state.log
+    // A callback can bind the parameter tail while checking the first
+    // argument (e.g. pcall). Advance through the log after each unification.
+    let args = types.iterate_pack_in(log, pack)
+    let want = types.iterate_pack_in(log, params)
+    let i: u64 = 0
+    while !args.at_end() && !want.at_end() {
+        if i < locations.len() { c.unifier.state.location = locations[i] }
+        let a = args.peek(types) ?? ERROR_TYPE
+        let b = want.peek(types) ?? ERROR_TYPE
+        ti_argument(mut c, mut types, s, a, b)
+        let _ = args.next(types)
+        let _ = want.next(types)
+        i += 1
+    }
+    if i < locations.len() { c.unifier.state.location = locations[i] }
+    if args.at_end() && want.at_end() { return ti_argument_tails(mut c, mut types, args.tail(), want.tail()) }
+    if args.at_end() {
+        if args.tail() is .Some(tail) {
+            match log.get_pack(types, tail) {
+                .Error(_) => {
+                    while want.next(types) is .Some(ty) { c.unifier.try_unify(mut types, ANY_TYPE, ty) }
+                    return
+                }
+                .Variadic(v) => {
+                    let count: u32 = 0
+                    while want.peek(types) is .Some(ty) {
+                        c.unifier.try_unify(mut types, v.ty, ty)
+                        let _ = want.next(types)
+                        count += 1
+                        if count > c.options.pack_loop_limit { return ti_too_many_args(mut c) }
+                    }
+                    return
+                }
+                .Free(_) => {
+                    if ti_rest_arguments(mut c, mut types, want) is .Some(rest) { c.unifier.try_unify_pack(mut types, tail, rest, false) }
+                    return
+                }
+                _ => ()
+            }
+        }
+        while want.next(types) is .Some(param) {
+            let ty = log.follow(types, param)
+            if types.is_optional(ty) || log.get(types, ty) is .Error(_) { continue }
+            let (expected, maximum) = types.get_parameter_extents(log, params, false)
+            let (_, tail) = types.flatten_in(log, params)
+            let is_variadic = tail is .Some(t) && types.is_variadic(t)
+            let function = function_name_of_expr(tree, name) ?? []
+            c.unifier.state.errors.push(TypeError { location: tree.expr(name).loc,
+                data: .CountMismatch { expected, maximum, actual: i, is_variadic, function } })
+            c.unifier.state.failure = true
+            return
+        }
+        // the parameters that are left are optional, and then there can be a tail
+        return ti_argument_tails(mut c, mut types, args.tail(), want.tail())
+    }
+    let count: u32 = 0
+    if want.tail() is .Some(t) {
+        let tail = log.follow_pack(types, t)
+        match log.get_pack(types, tail) {
+            .Error(_) => return
+            .Variadic(v) => {
+                while args.peek(types) is .Some(ty) {
+                    if i < locations.len() { c.unifier.state.location = locations[i] }
+                    c.unifier.try_unify(mut types, ty, v.ty)
+                    let _ = args.next(types)
+                    i += 1
+                    count += 1
+                    if count > c.options.pack_loop_limit { return ti_too_many_args(mut c) }
+                }
+                return
+            }
+            .Free(_) => {
+                if ti_rest_arguments(mut c, mut types, args) is .Some(rest) { c.unifier.try_unify_pack(mut types, rest, tail, false) }
+                return
+            }
+            _ => ()
+        }
+    } else {
+        // This recovery deliberately survives a failed overload.
+        let at = c.unifier.state.location
+        while args.peek(types) is .Some(ty) {
+            ti_unify(mut c, mut types, s, ERROR_TYPE, ty, at)
+            let _ = args.next(types)
+            count += 1
+            if count > c.options.pack_loop_limit { return ti_too_many_args(mut c) }
+        }
+    }
+    let location = c.unifier.state.location
+    if !locations.is_empty() { location.end = locations[locations.len() - 1].end }
+    let function = function_name_of_expr(tree, name) ?? []
+    let (expected, maximum) = types.get_parameter_extents(log, params, false)
+    c.unifier.state.errors.push(TypeError { location, data: .CountMismatch { expected, maximum, actual: types.pack_size(pack), function } })
+    c.unifier.state.failure = true
+}
+
+priv fn ti_too_many_args(mut c: TypeChecker) {
+    unify_error(mut c.unifier, .CodeTooComplex)
+    ti_error(mut c, c.unifier.state.location, .CodeTooComplex)
+}
+
+priv fn ti_rest_arguments(mut c: TypeChecker, mut types: TypeStore, start: TypePackIterator) -> Option<TypePackId> {
+    let it = start
+    let rest: Vec<TypeId> = []
+    while it.next(types) is .Some(ty) {
+        rest.push(ty)
+        if rest.len() > c.options.pack_loop_limit.to_u64() {
+            ti_too_many_args(mut c)
+            return .None
+        }
+    }
+    .Some(types.add_type_pack(c.arena, move rest, it.tail()))
+}

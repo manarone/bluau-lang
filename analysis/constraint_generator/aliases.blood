@@ -1,0 +1,242 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn cg_type_binding(mut types: TypeStore, s: ScopeId, name: Name, move f: TypeFun, exported: bool) {
+    if exported { types.scopes[s.raw].exported_type_bindings.insert(name, move f) }
+    else { types.scopes[s.raw].private_type_bindings.insert(name, move f) }
+}
+
+/// Predeclare before resolving bodies so mutually recursive aliases and
+/// type functions can see one another.
+priv fn cg_prototype(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, body: [luau.ast.StatId]) fails { InternalCompilerError } {
+    let locations: Map<Name, luau.ast.Location> = Map.new()
+    let classes: Map<Name, luau.ast.StatId> = Map.new()
+    let functions: Vec<luau.ast.StatId> = []
+    for id in body {
+        let loc = tree.stat(id).loc
+        let n = match tree.stat_kind(id) {
+            .TypeAlias { name, .. } | .DeclareExternType { name, .. } => name
+            .TypeFunction { name, .. } => {
+                functions.push(id)
+                name
+            }
+            .Class { local_name, expr_name, .. } => cg_class_name(tree, local_name, expr_name)
+            _ => continue
+        }
+        let name = types.name_of(tree, n)
+        if tree.stat_kind(id) is .TypeAlias { .. } {
+            if types.scopes[c.global_scope.raw].builtin_type_names.contains(name) {
+                cg_report(mut c, loc, .DuplicateTypeDefinition { name })
+                continue
+            }
+            if tree.names.bytes(n).eq("typeof") { continue }
+        }
+        if tree.names.bytes(n).eq(luau.ast.PARSE_NAME_ERROR) && !(tree.stat_kind(id) is .TypeFunction { .. }) { continue }
+        if locations.lookup(name) is .Some(prev) {
+            cg_report(mut c, loc, .DuplicateTypeDefinition { name, previous_location: .Some(prev) })
+            if tree.stat_kind(id) is .Class { .. } && classes.lookup(name) is .Some(first) {
+                let _ = c.duplicate_classes.insert(first)
+                let _ = c.duplicate_classes.insert(id)
+            }
+            continue
+        }
+        locations.insert(name, loc)
+        match tree.stat_kind(id) {
+            .TypeAlias { generics, generic_packs, exported, .. } => {
+                let inner = cg_child(mut c, mut types, tree, s, .Stat(id))
+                let f = TypeFun { ty: cg_blocked(mut types, c.arena), definition_location: .Some(loc) }
+                // Defaults must resolve before their own parameters are in scope.
+                cg_generic_defs(mut c, mut types, tree, inner, tree.list(generics), tree.list(generic_packs), true, mut f)
+                cg_type_binding(mut types, s, name, move f, exported)
+                c.ast_type_alias_defining_scopes.insert(id, inner)
+            }
+            .DeclareExternType { .. } => {
+                let _ = cg_child(mut c, mut types, tree, s, .Stat(id))
+                let ty = cg_blocked(mut types, c.arena)
+                types.scopes[s.raw].exported_type_bindings.insert(name, TypeFun { ty, definition_location: .Some(loc) })
+            }
+            .Class { decl_modifier, .. } => {
+                classes.insert(name, id)
+                let ty = cg_blocked(mut types, c.arena)
+                cg_type_binding(mut types, s, name, TypeFun { ty, definition_location: .Some(loc) }, decl_modifier is .Export)
+            }
+            .TypeFunction { body: expr, exported, has_errors, .. } => {
+                let .Function(fid) = tree.expr_kind(expr) else { fail cg_ice(c, loc, "Expected type function body") }
+                let f = TypeFun { ty: NO_TYPE, definition_location: .Some(loc) }
+                let args: Vec<TypeId> = []
+                for i in 0..tree.function(fid).args.len() {
+                    let param = types.names.intern("T$i")
+                    let ty = types.add_type(c.arena, types.make_named_generic(.None, param, Polarity.UNKNOWN))
+                    args.push(ty)
+                    f.type_params.push(GenericTypeDefinition { ty })
+                }
+                if !has_errors { cg_register_type_function(mut c, id, loc) }
+                let user = UserFuncId { raw: types.user_funcs.len().to_u32() }
+                types.user_funcs.push(UserDefinedFunctionData { owner: c.module_id, definition: id })
+                f.ty = types.add_type(c.arena, types.make_instance(TypeFunctionInstanceType {
+                    function: .User, type_arguments: move args, user_func_name: .Some(name), user_func_data: .Some(user)
+                }))
+                cg_type_binding(mut types, s, name, move f, exported)
+            }
+            _ => ()
+        }
+    }
+    if !functions.is_empty() { cg_environments(mut c, mut types, tree, s, functions) }
+}
+
+priv fn cg_alias(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.StatId) fails { InternalCompilerError } {
+    let .TypeAlias { name: n, name_location, generics, generic_packs, ty: value, exported } = tree.stat_kind(id) else { return }
+    let generic_packs = tree.list(generic_packs)
+    let generics = tree.list(generics)
+    if tree.names.bytes(n).eq(luau.ast.PARSE_NAME_ERROR) { return }
+    let loc = tree.stat(id).loc
+    let name = types.name_of(tree, n)
+    if tree.names.bytes(n).eq("typeof") {
+        cg_report(mut c, loc, .ReservedIdentifier(name))
+        return
+    }
+    types.scopes[s.raw].type_alias_locations.insert(name, loc)
+    types.scopes[s.raw].type_alias_name_locations.insert(name, name_location)
+    let .Some(inner) = c.ast_type_alias_defining_scopes.lookup(id) else { return }
+    let binding = if exported { types.scopes[s.raw].exported_type_bindings.lookup(name) } else { types.scopes[s.raw].private_type_bindings.lookup(name) }
+    let .Some(f) = binding else { return }
+    for i in 0..generics.len() {
+        let g = tree.generic_type(generics[i])
+        let param = f.type_params[i]
+        if param.default_value is .Some(t) && g.default_value is .Some(v) {
+            let resolved = cg_annotation(mut c, mut types, tree, inner, v)?
+            types.bind(t, resolved)
+        }
+        let key = types.name_of(tree, g.name)
+        types.scopes[inner.raw].private_type_bindings.insert(key, TypeFun { ty: param.ty })
+    }
+    for i in 0..generic_packs.len() {
+        let g = tree.generic_type_pack(generic_packs[i])
+        let param = f.type_pack_params[i]
+        if param.default_value is .Some(p) && g.default_value is .Some(v) {
+            c.polarity = Polarity.POSITIVE
+            let resolved = cg_resolve_pack(mut c, mut types, tree, inner, v, false, false)?
+            types.bind_pack(p, resolved)
+        }
+        let key = types.name_of(tree, g.name)
+        types.scopes[inner.raw].private_type_pack_bindings.insert(key, param.tp)
+    }
+    let ty = cg_annotation(mut c, mut types, tree, inner, value)?
+    if types.occurs_in_type(f.ty, ty) {
+        types.bind(f.ty, ANY_TYPE)
+        cg_report(mut c, name_location, .OccursCheckFailed)
+    } else { types.bind(f.ty, ty) }
+    let (params, packs) = cg_generics(mut c, mut types, tree, inner, generics, generic_packs, true)
+    let _ = cg_add(mut c, s, tree.ty(value).loc, .Name(NameConstraint {
+        named_type: ty, name, type_parameters: move params, type_pack_parameters: move packs
+    }))
+}
+
+priv fn cg_user_func(types: TypeStore, ty: TypeId) -> Option<UserFuncId> {
+    let .TypeFunctionInstance(i) = types.get(ty) else { return .None }
+    types.instances[i.raw].user_func_data
+}
+
+priv fn cg_environments(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, functions: [luau.ast.StatId]) {
+    let env = types.new_child_scope(c.type_function_root, 0)
+    let created: Vec<UserFuncId> = []
+    let referenced: Map<luau.ast.StatId, UserFuncId> = Map.new()
+    for id in functions {
+        let .TypeFunction { name: n, .. } = tree.stat_kind(id) else { continue }
+        let sym = types.symbol_of_global(tree, n)
+        let type_id = cg_blocked(mut types, c.arena)
+        types.scopes[env.raw].bindings.insert(sym, Binding { type_id, location: tree.stat(id).loc })
+        c.ast_type_function_environment_scopes.insert(id, env)
+        let user: Option<UserFuncId> = .None
+        if types.scopes[s.raw].private_type_bindings.get_view(sym.name) is .Some(f) { user = cg_user_func(types, f.ty) }
+        if user.is_none() && types.scopes[s.raw].exported_type_bindings.get_view(sym.name) is .Some(f) { user = cg_user_func(types, f.ty) }
+        let .Some(u) = user else { continue }
+        created.push(u)
+        let names: Set<Name> = Set.new()
+        tree.visit(.Stat(id)) { node =>
+            if node is .Expr(e) && tree.expr_kind(e) is .Global(g) { let _ = names.insert(types.name_of(tree, g)) }
+            !(node is .Type(_) | .TypePack(_))
+        }
+        let cursor = Option.Some(s)
+        let level: u64 = 0
+        while cursor is .Some(scope) && scope != c.global_scope {
+            for i in 0..types.scopes[scope.raw].private_type_bindings.len() {
+                let name = types.scopes[scope.raw].private_type_bindings.keys_view()[i]
+                let f = types.scopes[scope.raw].private_type_bindings.values_view()[i].clone()
+                cg_environment_entry(mut c, mut types, tree, u, env, name, move f, level, names, mut referenced)
+            }
+            for i in 0..types.scopes[scope.raw].exported_type_bindings.len() {
+                let name = types.scopes[scope.raw].exported_type_bindings.keys_view()[i]
+                let f = types.scopes[scope.raw].exported_type_bindings.values_view()[i].clone()
+                cg_environment_entry(mut c, mut types, tree, u, env, name, move f, level, names, mut referenced)
+            }
+            level += 1
+            cursor = scope.parent(types)
+        }
+    }
+    for id in functions {
+        tree.visit(.Stat(id)) { node =>
+            if node is .Expr(e) && tree.expr_kind(e) is .Global(n) {
+                let sym = types.symbol_of_global(tree, n)
+                if env.lookup(types, sym) is .Some(t) && c.dfg.get_def_optional(e) is .Some(def) {
+                    types.scopes[env.raw].lvalue_types.insert(def, t)
+                }
+            }
+            !(node is .Type(_) | .TypePack(_))
+        }
+    }
+    // Bring aliases used by other functions into the caller's environment.
+    for u in created {
+        for i in 0..types.user_funcs[u.raw].environment_function.len() {
+            let (id, depth) = types.user_funcs[u.raw].environment_function.values_view()[i]
+            let .Some(target) = referenced.lookup(id) else { continue }
+            for j in 0..types.user_funcs[target.raw].environment_alias.len() {
+                let name = types.user_funcs[target.raw].environment_alias.keys_view()[j]
+                let (alias, level) = types.user_funcs[target.raw].environment_alias.values_view()[j]
+                if !types.user_funcs[u.raw].environment_alias.contains(name) {
+                    types.user_funcs[u.raw].environment_alias.insert(name, (alias, level + depth))
+                }
+            }
+        }
+    }
+}
+
+priv fn cg_environment_entry(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, u: UserFuncId, env: ScopeId,
+    name: Name, move f: TypeFun, level: u64, names: Set<Name>, mut referenced: Map<luau.ast.StatId, UserFuncId>) {
+    let ty = types.follow(f.ty)
+    if cg_user_func(types, ty) is .Some(target) {
+        if types.user_funcs[u.raw].environment_function.contains(name) { return }
+        let def = types.user_funcs[target.raw].definition
+        types.user_funcs[u.raw].environment_function.insert(name, (def, level))
+        referenced.insert(def, target)
+        if c.ast_type_function_environment_scopes.lookup(def) is .Some(scope) &&
+            scope.linear_search_for_binding(types, name, false) is .Some(pair) {
+            types.scopes[env.raw].bindings.insert(Symbol.global(name), Binding { type_id: pair.1.type_id, location: tree.stat(def).loc })
+        }
+    } else if !(types.get(ty) is .TypeFunctionInstance(_)) && names.contains(name) && !types.user_funcs[u.raw].environment_alias.contains(name) {
+        let alias = TypeFunId { raw: types.type_funs.len().to_u32() }
+        c.module.type_function_aliases.push(alias)
+        let location = f.definition_location ?? luau.ast.Location {}
+        types.type_funs.push(move f)
+        types.user_funcs[u.raw].environment_alias.insert(name, (alias, level))
+        types.scopes[env.raw].bindings.insert(Symbol.global(name), Binding { type_id: ANY_TYPE, location })
+    }
+}
+
+priv fn cg_type_function(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.StatId, n: luau.ast.Name, body: luau.ast.ExprId, name_location: luau.ast.Location) fails { InternalCompilerError } {
+    let loc = tree.stat(id).loc
+    let sym = types.symbol_of_global(tree, n)
+    if tree.names.bytes(n).eq("typeof") { cg_report(mut c, loc, .ReservedIdentifier(sym.name)) }
+    let .Some(env) = c.ast_type_function_environment_scopes.lookup(id) else { fail cg_ice(c, loc, "Missing type function environment") }
+    let start = c.graph.constraints.len()
+    let sig = cg_signature(mut c, mut types, tree, env, body, .None, .None, .None)?
+    types.scopes[s.raw].children.push(sig.signature_scope)
+    c.interior.push(InteriorFreeTypes {})
+    cg_body(mut c, mut types, tree, sig, body)?
+    let result = cg_blocked(mut types, c.arena)
+    cg_generalize(mut c, mut types, sig, loc, result, start)
+    cg_finish_interior(mut c, mut types, sig.signature_scope)
+    let .Some(existing) = env.lookup(types, sym) else { fail cg_ice(c, name_location, "checkAliases did not populate type function name") }
+    let t = types.follow(existing)
+    if types.get(t) is .Blocked(b) && b.owner.is_none() { types.bind(t, result) }
+}

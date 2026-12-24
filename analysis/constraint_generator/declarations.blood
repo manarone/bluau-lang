@@ -1,0 +1,137 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn cg_declare(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.StatId, n: luau.ast.Name, type_id: TypeId) fails { InternalCompilerError } {
+    let location = tree.stat(id).loc
+    let sym = types.symbol_of_global(tree, n)
+    c.module.declared_globals.insert(sym.name, type_id)
+    types.scopes[s.raw].bindings.insert(sym, Binding { type_id, location })
+    let .Some(def) = c.dfg.declared_defs.lookup(id) else { fail cg_ice(c, location, "Missing declaration definition") }
+    types.scopes[c.root_scope.raw].lvalue_types.insert(def, type_id)
+    cg_update(c, mut types, tree, c.root_scope, def, type_id)
+}
+
+priv fn cg_declare_function(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.StatId) fails { InternalCompilerError } {
+    let .DeclareFunction(function) = tree.stat_kind(id) else { return }
+    let luau.ast.DeclaredFunction { attributes, name, name_location, generics, generic_packs, params, param_names,
+        vararg, vararg_location, ret_types } = tree.declared_function(function)
+    let (gens, packs) = cg_generics(mut c, mut types, tree, s, tree.list(generics), tree.list(generic_packs), false)
+    let inner = if gens.is_empty() && packs.is_empty() { s } else { cg_child(mut c, mut types, tree, s, .Stat(id)) }
+    c.polarity = Polarity.NEGATIVE
+    let args = cg_resolve_list(mut c, mut types, tree, inner, params, false, false)?
+    c.polarity = Polarity.POSITIVE
+    let returns = cg_resolve_pack(mut c, mut types, tree, inner, ret_types, false, false)?
+    let def = FunctionDefinition {
+        definition_module_name: .Some(c.module_name), definition_location: tree.stat(id).loc,
+        original_name_location: name_location, vararg_location: if vararg { .Some(vararg_location) } else { .None }
+    }
+    let f = FunctionType { arg_types: args, ret_types: returns, generics: move gens, generic_packs: move packs, definition: .Some(def) }
+    cg_attributes(mut types, tree, mut f, tree.list(attributes))
+    for a in tree.list(param_names) { f.arg_names.push(.Some(FunctionArgument { name: types.name_of(tree, a.name), location: a.loc })) }
+    let ty = types.add_function(c.arena, move f)
+    cg_declare(mut c, mut types, tree, s, id, name, ty)?
+}
+
+priv fn cg_class_metamethod(types: TypeStore, name: Name) -> bool {
+    let names: [str; 16] = ["__call", "__concat", "__unm", "__add", "__sub", "__mul", "__div", "__mod",
+        "__pow", "__tostring", "__eq", "__lt", "__le", "__iter", "__len", "__idiv"]
+    for key in names { if types.names.bytes(name).eq(key) { return true } }
+    false
+}
+
+priv fn cg_extern(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.StatId) fails { InternalCompilerError } {
+    let .DeclareExternType { name: n, super_name, props, indexer } = tree.stat_kind(id) else { return }
+    let name = types.name_of(tree, n)
+    let loc = tree.stat(id).loc
+    let .Some(f) = types.scopes[s.raw].exported_type_bindings.get_view(name) else { return }
+    let placeholder = f.ty
+    let parent = EXTERN_TYPE
+    if super_name is .Some(sn) {
+        let base = types.name_of(tree, sn)
+        let .Some(super) = s.lookup_type(types, base) else {
+            cg_report(mut c, loc, .UnknownSymbol { name: base, context: .Type })
+            return
+        }
+        parent = types.follow(super.ty)
+        if !(types.get(parent) is .Extern(_)) {
+            let message = "Cannot use non-class type '${types.names.text(base)}' as a superclass of class '${types.names.text(name)}'"
+            cg_report(mut c, loc, .GenericError(std.bytes.of_str(message)))
+            types.bind(placeholder, ERROR_TYPE)
+            return
+        }
+    }
+    let ty = types.add_extern(c.arena, ExternType { name, parent: .Some(parent),
+        definition_module_name: c.module_name, definition_location: .Some(loc) })
+    let meta = types.add_table(c.arena, TableType { state: .Sealed, scope: .Some(s), level: types.scopes[s.raw].level })
+    let .Extern(e) = types.get(ty) else { fail cg_ice(c, loc, "Expected extern type") }
+    let .Table(m) = types.get(meta) else { fail cg_ice(c, loc, "Expected metatable") }
+    types.externs[e.raw].metatable = .Some(meta)
+    types.bind(placeholder, ty)
+    if tree.indexer(indexer) is .Some(i) && !cg_limit(mut c, i.loc) {
+        let index_type = cg_resolve_type(mut c, mut types, tree, s, i.index_type, false, false, Polarity.MIXED)?
+        let index_result_type = cg_resolve_type(mut c, mut types, tree, s, i.result_type, false, false, Polarity.MIXED)?
+        types.externs[e.raw].indexer = .Some(TableIndexer { index_type, index_result_type })
+    }
+    for p in tree.list(props) {
+        let key = types.name_of(tree, p.name)
+        let prop_ty = cg_resolve_type(mut c, mut types, tree, s, p.ty, false, false, Polarity.MIXED)?
+        let metamethod = cg_class_metamethod(types, key) || key == META_INDEX || key == META_NEWINDEX ||
+            key == META_METATABLE || types.names.bytes(key).eq("__mode")
+        if p.is_method && types.get(prop_ty) is .Function(fid) {
+            let self_name = types.names.intern("self")
+            let tail = types.functions[fid.raw].arg_types
+            let args = types.add_type_pack(c.arena, [ty], .Some(tail))
+            types.functions[fid.raw].arg_names.insert_copy(0, .Some(FunctionArgument { name: self_name })) ?? ()
+            types.functions[fid.raw].arg_types = args
+            types.functions[fid.raw].has_self = true
+            types.functions[fid.raw].definition = .Some(FunctionDefinition { definition_module_name: .Some(c.module_name),
+                definition_location: p.loc, original_name_location: p.name_location })
+        }
+        let old = if metamethod { types.tables[m.raw].props.get(types.names, key) }
+            else { types.externs[e.raw].props.get(types.names, key) }
+        let prop = if old is .Some(previous) {
+            cg_overload_property(mut c, mut types, loc, key, previous, prop_ty, p.access)
+        } else {
+            let property = match p.access {
+                .Read => Property.readonly(prop_ty)
+                .Write => Property.writeonly(prop_ty)
+                .ReadWrite => Property.rw(prop_ty)
+            }
+            property.location = .Some(p.loc)
+            property
+        }
+        if metamethod { types.tables[m.raw].props.insert(types.names, key, prop) }
+        else { types.externs[e.raw].props.insert(types.names, key, prop) }
+    }
+}
+
+priv fn cg_overload(mut types: TypeStore, arena: ArenaId, old: TypeId, ty: TypeId) -> Option<TypeId> {
+    if types.get(old) is .Intersection(i) {
+        let parts = types.intersections[i.raw].parts.clone()
+        parts.push(ty)
+        return .Some(types.add_intersection(arena, move parts))
+    }
+    if types.get(old) is .Function(_) { return .Some(types.add_intersection(arena, [old, ty])) }
+    .None
+}
+
+priv fn cg_overload_property(mut c: ConstraintGenerator, mut types: TypeStore, loc: luau.ast.Location, name: Name, old: Property, ty: TypeId, access: luau.ast.TableAccess) -> Property {
+    let prop = old
+    if old.read_ty is .Some(t) {
+        if cg_overload(mut types, c.arena, t, ty) is .Some(merged) { prop.read_ty = .Some(merged) }
+        else if access is .Write && old.write_ty.is_none() { prop.write_ty = .Some(ty) }
+        else {
+            let msg = "Cannot overload read type of non-function extern type member '${types.names.text(name)}'"
+            cg_report(mut c, loc, .GenericError(std.bytes.of_str(msg)))
+        }
+    }
+    if old.write_ty is .Some(t) {
+        if cg_overload(mut types, c.arena, t, ty) is .Some(merged) { prop.write_ty = .Some(merged) }
+        else if access is .Read && prop.read_ty.is_none() { prop.read_ty = .Some(ty) }
+        else {
+            let msg = "Cannot overload write type of non-function extern type member '${types.names.text(name)}'"
+            cg_report(mut c, loc, .GenericError(std.bytes.of_str(msg)))
+        }
+    }
+    prop
+}

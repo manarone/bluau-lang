@@ -1,0 +1,240 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// The heap snapshot in lgcdebug.cpp, as JSON that upstream's `tools/heapstat.py`, `heapgraph.py` and
+/// `heapsnapshot.py` read. Objects are named by the address that scripts see for them.
+namespace luau.vm
+
+/// Bytes that would need an escape are replaced, as upstream does in strings.
+priv fn push_json_text(mut out: std.bytes.Bytes, s: [u8]) {
+    for c in s { out.push_byte(if c >= 32 && c < 128 && c != '\\' && c != '"' { c } else { '?' }) }
+}
+
+priv fn push_json_string(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    push_json_text(mut out, s)
+    out.push_byte('"')
+}
+
+priv fn push_ref(mut out: std.bytes.Bytes, id: GcRef) {
+    out.push_str("\"0x")
+    out.push_hex(id.address(), 16, .Lower)
+    out.push_byte('"')
+}
+
+/// `,"name":` and an object, or null if there is none.
+priv fn push_ref_field(mut out: std.bytes.Bytes, name: str, tag: u32, raw: u32) {
+    out.push_str(",\"$name\":")
+    if raw == NONE { out.push_str("null") } else { push_ref(mut out, heap_id(tag, raw)) }
+}
+
+/// The collectable ones among `values`, separated by commas.
+priv fn push_refs(mut out: std.bytes.Bytes, values: [Value]) {
+    let first = true
+    for v in values {
+        if !v.is_collectable() { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        push_ref(mut out, heap_value(v))
+    }
+}
+
+priv fn push_refs_field(mut out: std.bytes.Bytes, name: str, values: [Value]) {
+    out.push_str(",\"$name\":[")
+    push_refs(mut out, values)
+    out.push_byte(']')
+}
+
+priv fn push_source(mut out: std.bytes.Bytes, vm: Vm, source: StrId, line: i32) {
+    if source.is_none() { return }
+    out.push_str(",\"source\":")
+    push_json_string(mut out, vm.str_bytes(source))
+    out.push_str(",\"line\":$line")
+}
+
+priv fn push_table(mut out: std.bytes.Bytes, t: Table) {
+    if !t.node.is_empty() {
+        out.push_str(",\"pairs\":[")
+        let first = true
+        for n in t.node {
+            if n.val.is_nil() || !(n.key().is_collectable() || n.val.is_collectable()) { continue }
+            if !first { out.push_byte(',') }
+            first = false
+            if n.key().is_collectable() { push_ref(mut out, heap_value(n.key())) } else { out.push_str("null") }
+            out.push_byte(',')
+            if n.val.is_collectable() { push_ref(mut out, heap_value(n.val)) } else { out.push_str("null") }
+        }
+        out.push_byte(']')
+    }
+    if !t.array.is_empty() { push_refs_field(mut out, "array", t.array) }
+    if !t.metatable.is_none() { push_ref_field(mut out, "metatable", LUA_TTABLE, t.metatable.raw) }
+}
+
+priv fn push_closure(mut out: std.bytes.Bytes, vm: Vm, cl: Closure) {
+    push_ref_field(mut out, "env", LUA_TTABLE, cl.env.raw)
+    let name = if cl.is_c { cl.debugname } else { vm.heap.protos[cl.p.raw].debugname }
+    if !name.is_none() {
+        out.push_str(",\"name\":")
+        push_json_string(mut out, vm.str_bytes(name))
+    }
+    if !cl.is_c { push_ref_field(mut out, "proto", LUA_TPROTO, cl.p.raw) }
+    if !cl.upvals.is_empty() { push_refs_field(mut out, "upvalues", cl.upvals) }
+}
+
+/// What the stack slot `at` is, for the frame `ci` it belongs to: the function of the frame, a local variable or null.
+priv fn push_slot_name(mut out: std.bytes.Bytes, vm: Vm, th: Thread, ci: CallInfo, at: u64) {
+    if at == ci.func.to_u64() {
+        out.push_str("\"frame:")
+        let cl = vm.heap.closures[th.stack[at].bits]
+        if cl.is_c {
+            if cl.debugname.is_none() { out.push_str("[C]") } else { push_json_text(mut out, vm.str_bytes(cl.debugname)) }
+        } else {
+            let p = vm.heap.protos[cl.p.raw]
+            if !p.source.is_none() { push_json_text(mut out, vm.str_bytes(p.source)) }
+            out.push_str(":${p.linedefined}:")
+            if !p.debugname.is_none() { push_json_text(mut out, vm.str_bytes(p.debugname)) }
+        }
+        out.push_byte('"')
+        return
+    }
+    if ci.is_lua() && at >= ci.base.to_u64() {
+        let p = vm.heap.protos[ci.p.raw]
+        let reg = at - ci.base.to_u64()
+        let pc = if ci.savedpc == 0 { 0 } else { ci.savedpc - 1 }
+        for local in p.locvars {
+            if local.reg.to_u64() == reg && pc >= local.startpc && pc < local.endpc && !local.varname.is_none() {
+                push_json_string(mut out, vm.str_bytes(local.varname))
+                return
+            }
+        }
+    }
+    out.push_str("null")
+}
+
+priv fn push_thread(mut out: std.bytes.Bytes, vm: Vm, th: Thread) {
+    push_ref_field(mut out, "env", LUA_TTABLE, th.gt.raw)
+    if !th.finalizers.is_none() { push_ref_field(mut out, "finalizers", LUA_TTABLE, th.finalizers.raw) }
+    let p = thread_proto(th)
+    if !p.is_none() { push_source(mut out, vm, vm.heap.protos[p.raw].source, vm.heap.protos[p.raw].linedefined) }
+    if th.top == 0 { return }
+    push_refs_field(mut out, "stack", th.stack[0..th.top])
+    out.push_str(",\"stacknames\":[")
+    let first = true
+    let ci: u64 = 0
+    for at in 0..th.top {
+        if !th.stack[at].is_collectable() { continue }
+        while ci < th.ci && at >= th.base_ci[ci + 1].func.to_u64() { ci += 1 }
+        if !first { out.push_byte(',') }
+        first = false
+        push_slot_name(mut out, vm, th, th.base_ci[ci], at)
+    }
+    out.push_byte(']')
+}
+
+priv fn push_proto(mut out: std.bytes.Bytes, vm: Vm, p: Proto) {
+    push_source(mut out, vm, p.source, if p.abslineinfo.is_empty() { 0 } else { p.abslineinfo[0] })
+    if !p.k.is_empty() { push_refs_field(mut out, "constants", p.k) }
+    if !p.p.is_empty() {
+        out.push_str(",\"protos\":[")
+        let first = true
+        for sub in p.p {
+            if sub.is_none() { continue }
+            if !first { out.push_byte(',') }
+            first = false
+            push_ref(mut out, heap_id(LUA_TPROTO, sub.raw))
+        }
+        out.push_byte(']')
+    }
+}
+
+priv fn push_class(mut out: std.bytes.Bytes, vm: Vm, c: Class) {
+    // Upstream forgets the quotes around the name, which makes a snapshot with classes invalid.
+    out.push_str(",\"name\":")
+    push_json_string(mut out, vm.str_bytes(c.name))
+    push_ref_field(mut out, "super", LUA_TCLASS, c.super.raw)
+    out.push_str(",\"membernames\":[")
+    let first = true
+    for name in c.offsettomember {
+        if name.is_none() { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        push_ref(mut out, heap_id(LUA_TSTRING, name.raw))
+    }
+    out.push_byte(']')
+    push_refs_field(mut out, "staticmembers", c.staticmembers)
+    push_ref_field(mut out, "metatable", LUA_TTABLE, c.metatable.raw)
+    push_ref_field(mut out, "instancemetatable", LUA_TTABLE, c.instancemetatable.raw)
+    push_ref_field(mut out, "memberstooffset", LUA_TTABLE, c.memberstooffset.raw)
+}
+
+priv fn dump_type_name(tag: u32) -> str {
+    match tag {
+        LUA_TSTRING => "string"
+        LUA_TTABLE => "table"
+        LUA_TFUNCTION => "function"
+        LUA_TUSERDATA => "userdata"
+        LUA_TTHREAD => "thread"
+        LUA_TBUFFER => "buffer"
+        LUA_TCLASS => "class"
+        LUA_TOBJECT => "object"
+        LUA_TPROTO => "proto"
+        _ => "upvalue"
+    }
+}
+
+priv fn Vm.dump_object(vm: Vm, id: GcRef, cat: u8, size: u64, mut out: std.bytes.Bytes) {
+    let h = vm.heap
+    let i = id.raw
+    push_ref(mut out, id)
+    out.push_str(":{\"type\":\"${dump_type_name(id.tag)}\",\"cat\":$cat,\"size\":$size")
+    match id.tag {
+        LUA_TSTRING => {
+            out.push_str(",\"data\":")
+            push_json_string(mut out, h.strings[i].bytes())
+        }
+        LUA_TTABLE => push_table(mut out, h.tables[i])
+        LUA_TFUNCTION => push_closure(mut out, vm, h.closures[i])
+        LUA_TUSERDATA => {
+            out.push_str(",\"tag\":${h.udata[i].tag}")
+            if !h.udata[i].metatable.is_none() { push_ref_field(mut out, "metatable", LUA_TTABLE, h.udata[i].metatable.raw) }
+        }
+        LUA_TTHREAD => push_thread(mut out, vm, vm.thread(ThreadId { raw: i }))
+        LUA_TCLASS => push_class(mut out, vm, h.classes[i])
+        LUA_TOBJECT => {
+            push_ref_field(mut out, "class", LUA_TCLASS, h.objects[i].class.raw)
+            push_refs_field(mut out, "members", h.objects[i].members)
+        }
+        LUA_TPROTO => push_proto(mut out, vm, h.protos[i])
+        LUA_TUPVAL => {
+            out.push_str(if h.upvals[i].open { ",\"open\":true" } else { ",\"open\":false" })
+            let v = vm.upval_value(UpvalId { raw: i })
+            if v.is_collectable() { push_ref_field(mut out, "object", v.tag, v.bits.to_u32()) }
+        }
+        _ => {}
+    }
+    out.push_str("},\n")
+}
+
+/// Appends a snapshot of the heap as JSON: `lua_memorydump`. Run a full collection first to leave out garbage.
+/// `category_name` can name the memory categories; an empty name leaves it out. Bytecode that waits to be loaded isn't
+/// an object upstream, so only `stats` counts it.
+pub fn Vm.memory_dump(vm: Vm, mut out: std.bytes.Bytes, category_name: u8 -> str) {
+    out.push_str("{\"objects\":{\n")
+    visit_objects(vm) { id, cat, size => if id.tag != HEAP_LAZY_CHUNK { vm.dump_object(id, cat, size, mut out) } }
+    out.push_str("\"0\":{\"type\":\"userdata\",\"cat\":0,\"size\":0}\n") // to avoid issues with trailing ,
+    out.push_str("},\"roots\":{\n\"mainthread\":")
+    push_ref(mut out, heap_id(LUA_TTHREAD, vm.mainthread.raw))
+    push_ref_field(mut out, "registry", LUA_TTABLE, vm.registry.raw)
+    out.push_str("},\"stats\":{\n\"size\":${vm.heap.totalbytes},\n\"categories\":{\n")
+    for i in 0..vm.heap.memcatbytes.len() {
+        let bytes = vm.heap.category_bytes(i)
+        if bytes == 0 { continue }
+        out.push_str("\"$i\":{")
+        let name = category_name(i.to_u8())
+        if !name.is_empty() {
+            out.push_str("\"name\":")
+            push_json_string(mut out, name)
+            out.push_str(", ")
+        }
+        out.push_str("\"size\":$bytes},\n")
+    }
+    out.push_str("\"none\":{}\n}\n}}\n") // to avoid issues with trailing ,
+}

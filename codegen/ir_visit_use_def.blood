@@ -1,0 +1,201 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+/// Receives the VM registers that an instruction reads and writes. `f` is passed along for visitors that change it.
+pub trait VmRegVisitor {
+    fn def_reg(mut v: Self, mut f: IrFunction, op: IrOp, offset: u32 = 0) -> ()
+    fn use_reg(mut v: Self, mut f: IrFunction, op: IrOp, offset: u32 = 0) -> ()
+    fn maybe_def(mut v: Self, mut f: IrFunction, op: IrOp) -> ()
+    fn maybe_use(mut v: Self, mut f: IrFunction, op: IrOp) -> ()
+    /// `count` is -1 for a variadic sequence
+    fn def_range(mut v: Self, mut f: IrFunction, start: i32, count: i32) -> ()
+    fn use_range(mut v: Self, mut f: IrFunction, start: i32, count: i32) -> ()
+    fn use_varargs(mut v: Self, mut f: IrFunction, start: u8) -> ()
+    fn capture(mut v: Self, mut f: IrFunction, reg: i32) -> ()
+}
+
+pub fn visit_vm_reg_defs_uses<V: VmRegVisitor>(mut visitor: V, mut f: IrFunction, inst: IrInst) {
+    // For correct analysis, all instruction uses must be handled before handling the definitions
+    match inst.cmd {
+        .LOAD_TAG | .LOAD_POINTER | .LOAD_DOUBLE | .LOAD_INT | .LOAD_FLOAT | .LOAD_TVALUE => {
+            visitor.maybe_use(mut f, inst.ops[0]) // Argument can also be a VmConst
+        }
+        .STORE_TAG | .STORE_EXTRA | .STORE_POINTER | .STORE_DOUBLE | .STORE_INT | .STORE_VECTOR |
+        .STORE_TVALUE | .STORE_SPLIT_TVALUE => {
+            visitor.maybe_def(mut f, inst.ops[0]) // Argument can also be a pointer value
+        }
+        .CMP_ANY => {
+            visitor.use_reg(mut f, inst.ops[0])
+            visitor.use_reg(mut f, inst.ops[1])
+        }
+        .CMP_TAG => visitor.maybe_use(mut f, inst.ops[0])
+        .JUMP_IF_TRUTHY | .JUMP_IF_FALSY => visitor.use_reg(mut f, inst.ops[0])
+        .JUMP_EQ_TAG => visitor.maybe_use(mut f, inst.ops[0])
+        .DO_ARITH => {
+            visitor.maybe_use(mut f, inst.ops[1]) // Argument can also be a VmConst
+            visitor.maybe_use(mut f, inst.ops[2]) // Argument can also be a VmConst
+            visitor.def_reg(mut f, inst.ops[0])
+        }
+        .GET_TABLE => {
+            visitor.use_reg(mut f, inst.ops[1])
+            visitor.maybe_use(mut f, inst.ops[2]) // Argument can also be a VmConst
+            visitor.def_reg(mut f, inst.ops[0])
+        }
+        .SET_TABLE => {
+            visitor.use_reg(mut f, inst.ops[0])
+            visitor.use_reg(mut f, inst.ops[1])
+            visitor.maybe_use(mut f, inst.ops[2]) // Argument can also be a VmConst
+        }
+        .DO_LEN | .CONSTRUCT => {
+            visitor.use_reg(mut f, inst.ops[1])
+            visitor.def_reg(mut f, inst.ops[0])
+        }
+        .GET_CACHED_IMPORT => visitor.def_reg(mut f, inst.ops[0])
+        .CONCAT => {
+            visitor.use_range(mut f, vm_reg_op(inst.ops[0]), f.uint_op(inst.ops[1]).to_i32())
+            visitor.def_range(mut f, vm_reg_op(inst.ops[0]), f.uint_op(inst.ops[1]).to_i32())
+        }
+        .GET_UPVALUE => {}
+        .SET_UPVALUE => {}
+        .INTERRUPT => {}
+        .UPDATE_COUNTERS => {
+            let operands = [c.operand for c in f.counter_sets[f.uint_op(inst.ops[0])].counters]
+            for op in operands { visitor.use_reg(mut f, op) }
+        }
+        .BARRIER_OBJ | .BARRIER_TABLE_FORWARD => visitor.maybe_use(mut f, inst.ops[1])
+        .CLOSE_UPVALS => {
+            // Closing an upvalue should be counted as a register use (it copies the fresh register value)
+            // But we lack the required information about the specific set of registers that are affected
+            // Because we don't plan to optimize captured registers atm, we skip full dataflow analysis for them right now
+        }
+        .CAPTURE => {
+            visitor.maybe_use(mut f, inst.ops[0])
+            if f.uint_op(inst.ops[1]) == 1 { visitor.capture(mut f, vm_reg_op(inst.ops[0])) }
+        }
+        .SETLIST => {
+            visitor.use_reg(mut f, inst.ops[1])
+            visitor.use_range(mut f, vm_reg_op(inst.ops[2]), f.int_op(inst.ops[3]))
+        }
+        .CALL => {
+            visitor.use_reg(mut f, inst.ops[0])
+            visitor.use_range(mut f, vm_reg_op(inst.ops[0]) + 1, f.int_op(inst.ops[1]))
+            visitor.def_range(mut f, vm_reg_op(inst.ops[0]), f.int_op(inst.ops[2]))
+        }
+        .RETURN => visitor.use_range(mut f, vm_reg_op(inst.ops[0]), f.int_op(inst.ops[1]))
+        .FASTCALL => {
+            visitor.use_reg(mut f, inst.ops[2])
+            visitor.def_range(mut f, vm_reg_op(inst.ops[1]), f.int_op(inst.ops[3]))
+        }
+        .INVOKE_FASTCALL => {
+            let count = f.int_op(inst.ops[5])
+            if count == -1 { visitor.use_varargs(mut f, vm_reg_op(inst.ops[2]).to_u8()) }
+            // Only LOP_FASTCALL3 lowering is allowed to have third optional argument
+            else if count >= 3 && inst.ops[4].kind == .Undef {
+                assert inst.ops[3].kind == .VmReg && vm_reg_op(inst.ops[3]) == vm_reg_op(inst.ops[2]) + 1
+                visitor.use_range(mut f, vm_reg_op(inst.ops[2]), count)
+            } else {
+                if count >= 1 { visitor.use_reg(mut f, inst.ops[2]) }
+                if count >= 2 { visitor.maybe_use(mut f, inst.ops[3]) } // Argument can also be a VmConst
+                if count >= 3 { visitor.maybe_use(mut f, inst.ops[4]) } // Argument can also be a VmConst
+            }
+
+            // While ADJUST_STACK_TO_REG would semantically define the result range, we need to define it immediately
+            visitor.def_range(mut f, vm_reg_op(inst.ops[1]), f.int_op(inst.ops[6]))
+        }
+        .INVOKE_FASTPCALL => {
+            // For a call, 'result start' register is also the register where the target function is
+            // For fast protected calls, function is setup by the instruction itself
+            visitor.use_range(mut f, vm_reg_op(inst.ops[0]) + 1, f.int_op(inst.ops[2]))
+            visitor.def_range(mut f, vm_reg_op(inst.ops[0]), f.int_op(inst.ops[3]))
+        }
+        .INVOKE_NAMECALL => {
+            // Instruction combines NAMECALL (use(C); def(B, 2)) and CALL (use(B), use(B+1, D), def(B, E)) set into a single use followed by def
+            visitor.use_reg(mut f, inst.ops[2])
+            let ra = vm_reg_op(inst.ops[1])
+            let params = f.int_op(inst.ops[3])
+            let results = f.int_op(inst.ops[4])
+            visitor.use_range(mut f, ra + 2, if params == -1 { -1 } else { params - 1 })
+            visitor.def_range(mut f, ra, if results == -1 { -1 } else { std.num.max(results, 2) })
+        }
+        .FORGLOOP => {
+            // First register is not used by instruction, we check that it's still 'nil' with CHECK_TAG
+            visitor.use_reg(mut f, inst.ops[0], 1)
+            visitor.use_reg(mut f, inst.ops[0], 2)
+            visitor.def_reg(mut f, inst.ops[0], 2)
+            visitor.def_range(mut f, vm_reg_op(inst.ops[0]) + 3, f.int_op(inst.ops[1]))
+        }
+        .FORGLOOP_FALLBACK => {
+            visitor.use_range(mut f, vm_reg_op(inst.ops[0]), 3)
+            visitor.def_reg(mut f, inst.ops[0], 2)
+            visitor.def_range(mut f, vm_reg_op(inst.ops[0]) + 3, f.int_op(inst.ops[1]) & 255) // ignore most significant bit
+        }
+        .FORGPREP_XNEXT_FALLBACK => visitor.use_reg(mut f, inst.ops[1])
+        .FALLBACK_GETGLOBAL => visitor.def_reg(mut f, inst.ops[1])
+        .FALLBACK_SETGLOBAL => visitor.use_reg(mut f, inst.ops[1])
+        .FALLBACK_GETTABLEKS => {
+            visitor.use_reg(mut f, inst.ops[2])
+            visitor.def_reg(mut f, inst.ops[1])
+        }
+        .FALLBACK_SETTABLEKS => {
+            visitor.use_reg(mut f, inst.ops[1])
+            visitor.use_reg(mut f, inst.ops[2])
+        }
+        .FALLBACK_NAMECALL => {
+            visitor.use_reg(mut f, inst.ops[2])
+            visitor.def_range(mut f, vm_reg_op(inst.ops[1]), 2)
+        }
+        .FALLBACK_PREPVARARGS => {
+            // No effect on explicitly referenced registers
+        }
+        .FALLBACK_GETVARARGS => visitor.def_range(mut f, vm_reg_op(inst.ops[1]), f.int_op(inst.ops[2]))
+        .FALLBACK_DUPCLOSURE => visitor.def_reg(mut f, inst.ops[1])
+        .FALLBACK_FORGPREP => {
+            // This instruction doesn't always redefine Rn, Rn+1, Rn+2, so we have to mark it as implicit use
+            visitor.use_range(mut f, vm_reg_op(inst.ops[1]), 3)
+            visitor.def_range(mut f, vm_reg_op(inst.ops[1]), 3)
+        }
+        .ADJUST_STACK_TO_REG => visitor.def_range(mut f, vm_reg_op(inst.ops[0]), -1)
+        .ADJUST_STACK_TO_TOP => {
+            // While this can be considered to be a vararg consumer, it is already handled in fastcall instructions
+        }
+        .GET_TYPEOF => visitor.use_reg(mut f, inst.ops[0])
+        .FINDUPVAL => visitor.use_reg(mut f, inst.ops[0])
+        .MARK_USED => visitor.use_range(mut f, vm_reg_op(inst.ops[0]), f.int_op(inst.ops[1]))
+        .MARK_DEAD => {
+            // Does not affect VM def/use info
+        }
+        .CHECK_TAG | .FLOOR_NUM | .CEIL_NUM | .ROUND_NUM | .SQRT_NUM | .ABS_NUM => {
+            visitor.maybe_use(mut f, inst.ops[0])
+        }
+        .CHECK_TRUTHY | .ADD_NUM | .SUB_NUM | .MUL_NUM | .DIV_NUM | .IDIV_NUM | .MOD_NUM | .MIN_NUM |
+        .MAX_NUM | .CHECK_CMP_NUM | .JUMP_CMP_NUM => {
+            visitor.maybe_use(mut f, inst.ops[0])
+            visitor.maybe_use(mut f, inst.ops[1])
+        }
+        .CALL_ATOMIC_GC | .CALL_ATOMIC_GC_GATED | .CALL_ATOMIC_NOGC_VEC => visitor.def_reg(mut f, inst.ops[2])
+        .FALLBACK_NEWCLASS => {
+            visitor.maybe_use(mut f, inst.ops[2])
+            visitor.def_reg(mut f, inst.ops[1])
+        }
+        .FALLBACK_NEWCLASSMEMBER | .FALLBACK_SETPRIVATEFIELD => {
+            visitor.use_reg(mut f, inst.ops[1])
+            visitor.use_reg(mut f, inst.ops[2])
+        }
+        .FALLBACK_GETPRIVATEFIELD => {
+            visitor.use_reg(mut f, inst.ops[2])
+            if f.uint_op(inst.ops[3]) & 1 != 0 { visitor.def_range(mut f, vm_reg_op(inst.ops[1]), 2) }
+            else { visitor.def_reg(mut f, inst.ops[1]) }
+        }
+        _ => {
+            // All instructions which reference registers have to be handled explicitly
+            for op in inst.ops { assert op.kind != .VmReg }
+        }
+    }
+}
+
+pub fn visit_vm_reg_defs_uses_in_block<V: VmRegVisitor>(mut visitor: V, mut f: IrFunction, block_idx: u32) {
+    for inst_idx in f.blocks[block_idx].start..=f.blocks[block_idx].finish {
+        if !can_visit_registers(f.instructions[inst_idx].cmd) { continue }
+        visit_vm_reg_defs_uses(mut visitor, mut f, f.instructions[inst_idx])
+    }
+}

@@ -1,0 +1,166 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+// The VM stores a pool id in each userdata. The execution owns the checker store for
+// the duration of a protected call, including calls back into the reducer for aliases.
+priv struct TypeExecution {
+    types: TypeStore
+    runtime: TypeFunctionRuntime
+    ctx: TypeFunctionContext
+    messages: Vec<Vec<u8>> = []
+    timed_out: bool = false
+}
+
+@derive(Copy)
+priv struct RuntimeBudget {
+    instructions: u64 = 0
+    memory: u64 = 0
+    finish_time: Option<f64> = .None
+    timed_out: bool = false
+    steps: u64 = 0
+    exceeded: bool = false
+}
+
+priv fn rt_print(mut vm: luau.vm.Vm) -> Vec<u8> needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    let message = std.bytes.Bytes.new()
+    for i in 0..vm.get_top().to_u64() {
+        // May itself call __tostring, so this runs outside the state borrow.
+        let text = vm.to_display_string(i.to_i32() + 1)?
+        if i != 0 { message.push_str("\t") }
+        message.push_bytes(vm.str_bytes(text))
+        vm.pop(1)
+    }
+    message.into_vec()
+}
+
+priv fn rt_checker_method(mut vm: luau.vm.Vm, mut e: TypeExecution, op: RuntimeOp) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    if op == .IsSubtypeOf { rt_arity(mut vm, "type.issubtypeof", 2, "2 arguments")? }
+    let x = rt_check(mut vm, 1)?
+    let y = if op == .IsSubtypeOf { rt_check(mut vm, 2)? } else { x }
+    let ty = rt_deserialize(mut e.types, e.ctx, e.runtime.pool, x) catch { _ => fail vm.error("failed to deserialize the self type") }
+    if op == .ToString {
+        let text = e.types.to_string(ty) catch { InternalCompilerError { message, .. } => fail vm.error(message) }
+        vm.push_string_from(move text)?
+    } else {
+        let other = rt_deserialize(mut e.types, e.ctx, e.runtime.pool, y) catch { _ => fail vm.error("failed to deserialize the argument type") }
+        let n = Normalizer.new(e.ctx.arena, .New, false)
+        let s = Subtyping.new(e.ctx.arena)
+        s.limits = e.ctx.limits
+        let result = s.is_subtype(mut e.types, mut n, mut e.runtime, ty, other, e.ctx.scope) catch {
+            InternalCompilerError { message, .. } => fail vm.error(message)
+        }
+        vm.push_boolean(result.is_subtype)?
+    }
+    1
+}
+
+// Reading a constructor argument can invoke __index. Release the execution back to
+// the host while Luau runs, including when a nested call raises an error.
+priv fn rt_lookup(mut vm: luau.vm.Vm, mut e: TypeExecution, state: std.sync.Mutex<Option<TypeExecution>>, idx: i32, field: Option<str>)
+    needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    if vm.heap.tables[vm.table_at(idx).raw].metatable == luau.vm.NO_TABLE {
+        if field is .Some(k) { let _ = vm.get_field(idx, k)? } else { let _ = vm.get_table(idx)? }
+        return
+    }
+    let ctx = e.ctx
+    let pending = Option.Some(std.mem.replace(mut e, TypeExecution { types: TypeStore { names: NameTable.new() }, runtime: TypeFunctionRuntime {}, ctx }))
+    state.with { mut slot => std.mem.swap(mut slot, mut pending) }
+    let result = if field is .Some(k) { try vm.get_field(idx, k) } else { try vm.get_table(idx) }
+    state.with { mut slot => std.mem.swap(mut slot, mut pending) }
+    let .Some(restored) = pending else { fail vm.error("missing type function state") }
+    e = move restored
+    let _ = result?
+}
+
+priv fn rt_call(mut vm: luau.vm.Vm, mut e: TypeExecution, state: std.sync.Mutex<Option<TypeExecution>>, op: RuntimeOp, name: str) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    match op {
+        .Alias => rt_alias(mut vm, mut e)?
+        .IsSubtypeOf | .ToString => rt_checker_method(mut vm, mut e, op)?
+        .NewFunction | .Parameters | .Returns | .Generics | .SetParameters | .SetReturns | .SetGenerics =>
+            rt_function_method(mut vm, mut e, state, op, name)?
+        .NewTable => rt_new_table(mut vm, mut e, state)?
+        .SetProperty | .SetReadProperty | .SetWriteProperty | .ReadProperty | .WriteProperty =>
+            rt_property_method(mut vm, mut e.runtime.pool, e.types.names, op, name)?
+        .SetIndexer | .SetReadIndexer | .SetWriteIndexer | .SetMetatable => rt_set_table(mut vm, mut e.runtime.pool, op, name)?
+        .ReadParent | .WriteParent | .Properties | .Indexer | .ReadIndexer | .WriteIndexer | .Metatable =>
+            rt_get_table(mut vm, mut e.runtime.pool, op, name)?
+        _ => rt_basic(mut vm, mut e.runtime.pool, mut e.types.names, op, name)?
+    }
+}
+
+priv layer TypeHost(state: std.sync.Mutex<Option<TypeExecution>>, budget: std.sync.Mutex<RuntimeBudget>): luau.vm.Host {
+    fn call(mut vm: luau.vm.Vm, id: u32) -> i32 fails { luau.vm.LuaError } {
+        provide { TypeHost(state, budget) } {
+            let (op, name) = RT_FUNCTIONS[id - luau.vm.HOST_FUNCTION]
+            if op == .Unsupported { fail vm.error("this function is not supported in type functions") }
+            let message = if op == .Print { rt_print(mut vm)? } else { [] }
+            let .Some(e) = state.with { mut value => std.mem.replace(mut value, .None) } else { fail vm.error("recursive type library call") }
+            let result: Result<i32, luau.vm.LuaError> = if op == .Print {
+                e.messages.push(move message)
+                .Ok(0i32)
+            } else { try rt_call(mut vm, mut e, state, op, name) }
+            let restored: Option<TypeExecution> = .Some(move e)
+            state.with { mut slot => std.mem.swap(mut slot, mut restored) }
+            result?
+        }
+    }
+
+    fn debugstep(mut vm: luau.vm.Vm, line: i32) fails { luau.vm.LuaError } {
+        let exceeded = budget.with { mut b =>
+            b.steps += 1
+            if b.instructions != 0 && b.steps > b.instructions { b.exceeded = true }
+            b.exceeded
+        }
+        if exceeded { fail vm.run_error("type function instruction limit exceeded") }
+    }
+
+    fn interrupt(mut vm: luau.vm.Vm, gc: i32) fails { luau.vm.LuaError } {
+        let bytes = vm.heap.totalbytes
+        let (exceeded, memory) = budget.with { mut b =>
+            if b.memory != 0 && bytes > b.memory { b.exceeded = true }
+            if b.finish_time is .Some(deadline) && std.perf.now_ns().to_f64() / 1_000_000_000.0 > deadline {
+                b.timed_out = true
+                b.exceeded = true
+            }
+            (b.exceeded, b.memory)
+        }
+        // Do not wait for another safe point before rejecting a single allocation
+        // (e.g. table.create) larger than the remaining heap budget.
+        if memory != 0 && !exceeded { vm.heap.alloc_limit = memory.saturating_sub(bytes) }
+        if gc < 0 && exceeded { fail vm.run_error("not enough memory") }
+    }
+}
+
+priv fn rt_pcall(mut vm: luau.vm.Vm, mut e: TypeExecution, nargs: i32) -> u8 fails { luau.vm.LuaError } {
+    let instructions = e.runtime.instruction_limit
+    let memory = e.runtime.memory_limit
+    if memory != 0 {
+        if memory <= vm.heap.totalbytes { fail vm.run_error("not enough memory") }
+        vm.heap.alloc_limit = memory - vm.heap.totalbytes
+    }
+    let budget = std.sync.Mutex.new(RuntimeBudget { instructions, memory, finish_time: e.ctx.limits.finish_time })
+    let ctx = e.ctx
+    let state = std.sync.Mutex.new(Option.Some(std.mem.replace(mut e, TypeExecution {
+        types: TypeStore { names: NameTable.new() }, runtime: TypeFunctionRuntime {}, ctx
+    })))
+    vm.hooks.interrupt = memory != 0 || ctx.limits.finish_time.is_some()
+    vm.hooks.debugstep = instructions != 0
+    vm.cur.singlestep = vm.hooks.debugstep
+    let result = try rt_protected(mut vm, state, budget, nargs)
+    vm.heap.alloc_limit = std.u64.MAX
+    vm.hooks.interrupt = false
+    vm.hooks.debugstep = false
+    let restored = std.sync.Mutex.into_inner(move state)
+    let limits = std.sync.Mutex.into_inner(move budget)
+    if restored is .Some(x) { e = move x }
+    if limits.timed_out { e.timed_out = true; return luau.vm.LUA_ERRRUN }
+    if limits.exceeded {
+        if limits.instructions != 0 && limits.steps > limits.instructions { fail vm.run_error("type function instruction limit exceeded") }
+        fail vm.run_error("not enough memory")
+    }
+    result?
+}
+
+priv fn rt_protected(mut vm: luau.vm.Vm, state: std.sync.Mutex<Option<TypeExecution>>, budget: std.sync.Mutex<RuntimeBudget>, nargs: i32) -> u8 fails { luau.vm.LuaError } {
+    provide { TypeHost(state, budget) } { vm.pcall(nargs, 1, 0)? }
+}

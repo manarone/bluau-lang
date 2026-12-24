@@ -1,0 +1,144 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.require_vm
+
+priv fn caller(mut vm: luau.vm.Vm) -> str needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    // Skip native frames such as pcall.
+    let level: i32 = 1
+    while vm.get_info(level, "s")? is .Some(ar) {
+        if ar.what != "C" { return std.text.from_utf8_lossy(ar.source) }
+        level += 1
+    }
+    fail vm.error("require is not supported in this context")
+}
+
+/// Reserve this range of Host function ids when installing the library.
+pub const FN_REQUIRE: u32 = luau.vm.HOST_FUNCTION + 4096
+pub const FN_PROXY: u32 = FN_REQUIRE + 1
+pub const FN_REGISTER: u32 = FN_REQUIRE + 2
+pub const FN_CLEAR_ENTRY: u32 = FN_REQUIRE + 3
+pub const FN_CLEAR_CACHE: u32 = FN_REQUIRE + 4
+priv const FN_CYCLIC_INDEX: u32 = FN_REQUIRE + 5
+priv const FN_CYCLIC_NEWINDEX: u32 = FN_REQUIRE + 6
+pub const CONT_REQUIRE: u32 = FN_REQUIRE
+
+pub fn push_require(mut vm: luau.vm.Vm) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    vm.push_cclosure(FN_REQUIRE, "require", 0, CONT_REQUIRE)?
+    1
+}
+
+pub fn open_require(mut vm: luau.vm.Vm) needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    push_require(mut vm)?
+    vm.set_global("require")?
+}
+
+pub fn push_proxy_require(mut vm: luau.vm.Vm) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    vm.push_cclosure(FN_PROXY, "proxyrequire", 0, CONT_REQUIRE)?
+    1
+}
+
+priv fn argument(mut vm: luau.vm.Vm, idx: i32) -> str needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    std.text.from_utf8_lossy(luau.vm.cstr(vm.str_bytes(vm.check_string(idx)?)))
+}
+
+/// Consume the path and result on the stack. Registrations survive cache clears.
+pub fn register_module(mut vm: luau.vm.Vm) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    if vm.get_top() != 2 { fail vm.error("expected 2 arguments: aliased require path and desired result") }
+    let path = argument(mut vm, 1)?
+    if !path.starts_with("@") { fail vm.arg_error(1, "path must begin with '@'") }
+    set_registry_field(mut vm, REGISTERED_KEY, path.ascii_lower_str())?
+    vm.pop(1)
+    0
+}
+
+pub fn clear_cache_entry(mut vm: luau.vm.Vm) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    let key = argument(mut vm, 1)?
+    vm.push_nil()?
+    set_registry_field(mut vm, MODULES_KEY, key)?
+    0
+}
+
+pub fn clear_cache(mut vm: luau.vm.Vm) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    vm.new_table()?
+    vm.set_field(luau.vm.LUA_REGISTRYINDEX, MODULES_KEY)?
+    0
+}
+
+// The four pinned arguments are path, cache key, chunk name and load name.
+priv const PINNED: i32 = 4
+
+/// Invoke from Host.resume_call for CONT_REQUIRE. Resume with zero or one value.
+pub fn require_cont(mut vm: luau.vm.Vm) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    let count = vm.get_top() - PINNED
+    if count < 0 { fail vm.error("stack cannot be modified when require yields") }
+    let key = argument(mut vm, 2)?
+    if count > 1 { fail vm.error("module must return a single value") }
+    if count == 0 { return 0 }
+    push_registry_field(mut vm, PROVIDED_KEY, key)?
+    let provided = vm.to_boolean(-1)
+    vm.pop(1)
+    vm.push_nil()?
+    set_registry_field(mut vm, PROVIDED_KEY, key)?
+    if provided {
+        // Importers in a cycle already have this identity.
+        push_registry_field(mut vm, MODULES_KEY, key)?
+        populate_placeholder(mut vm, -1, PINNED + 1)?
+        vm.replace(PINNED + 1)
+    } else {
+        vm.push_value(-1)?
+        set_registry_field(mut vm, MODULES_KEY, key)?
+    }
+    1
+}
+
+priv fn resolution_error(mut vm: luau.vm.Vm, message: str) -> luau.vm.LuaError needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    vm.push_string(message)?
+    luau.vm.LuaError { status: luau.vm.LUA_ERRRUN }
+}
+
+/// Dispatch library ids from Host.call. The loader may push one result or return
+/// -1 without changing the stack to yield and finish through require_cont.
+pub fn call(mut vm: luau.vm.Vm, id: u32, load: (mut luau.vm.Vm, str, luau.require.ResolvedModule) -> i32 fails E)
+    -> i32 needs { luau.vm.Host, luau.require.Navigation, luau.config.ConfigEvaluator } fails { luau.vm.LuaError, E }
+{
+    if id == FN_REGISTER { return register_module(mut vm)? }
+    if id == FN_CLEAR_ENTRY { return clear_cache_entry(mut vm)? }
+    if id == FN_CLEAR_CACHE { return clear_cache(mut vm)? }
+    if id == FN_CYCLIC_INDEX || id == FN_CYCLIC_NEWINDEX { fail cyclic_access_error(mut vm, id == FN_CYCLIC_NEWINDEX) }
+    if id != FN_REQUIRE && id != FN_PROXY { fail vm.run_error("unknown host function") }
+    let requirer = if id == FN_PROXY { argument(mut vm, 2)? } else { caller(mut vm)? }
+    vm.set_top(1)?
+    let path = argument(mut vm, 1)?
+    push_registry_field(mut vm, REGISTERED_KEY, path.ascii_lower_str())?
+    if !vm.at(-1).is_nil() { return 1 }
+    vm.pop(1)
+    let key = luau.require.resolve_path(requirer, path) catch {
+        luau.require.RequireError { message } => fail resolution_error(mut vm, message)?
+    }
+    match lookup_cache(mut vm, key)? {
+        .Placeholder => {
+            vm.push_boolean(true)?
+            set_registry_field(mut vm, PROVIDED_KEY, key)?
+            return 1
+        }
+        .Value => return 1
+        .Miss => {}
+    }
+    let module = luau.require.resolve_module(key) catch {
+        luau.require.RequireError { message } => fail resolution_error(mut vm, message)?
+    }
+    vm.push_string(key)?
+    vm.push_string(module.chunkname)?
+    vm.push_string(module.loadname)?
+    if load(mut vm, path, module)? == -1 {
+        if vm.get_top() != PINNED { fail vm.error("stack cannot be modified when require yields") }
+        return vm.yield_results(0)?
+    }
+    require_cont(mut vm)?
+}
+
+/// Use with navigators that never return a Luau configuration file.
+pub layer NoConfig: luau.config.ConfigEvaluator {
+    fn evaluate(source: [u8], bytecode: bool) -> luau.config.ConfigTable fails { luau.config.ConfigError } {
+        fail luau.config.ConfigError { message: "no Luau configuration evaluator" }
+    }
+}

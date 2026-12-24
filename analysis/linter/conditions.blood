@@ -1,0 +1,189 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn similar_list(tree: luau.ast.Ast, a: [luau.ast.ExprId], b: [luau.ast.ExprId]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !similar(tree, a[i], b[i]) { return false } }
+    true
+}
+
+priv fn similar_text(tree: luau.ast.Ast, a: [luau.ast.Text], b: [luau.ast.Text]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !tree.bytes(a[i]).eq(tree.bytes(b[i])) { return false } }
+    true
+}
+
+priv fn similar(tree: luau.ast.Ast, a: luau.ast.ExprId, b: luau.ast.ExprId) -> bool {
+    let rhs = tree.expr_kind(b)
+    match tree.expr_kind(a) {
+        .Group(e) => rhs is .Group(r) && similar(tree, e, r)
+        .ConstantNil => rhs is .ConstantNil
+        .ConstantBool(v) => rhs is .ConstantBool(w) && v == w
+        .ConstantNumber { value, .. } => rhs is .ConstantNumber { value: w, .. } && value == w
+        .ConstantString { value, .. } => rhs is .ConstantString { value: w, .. } && tree.bytes(value).eq(tree.bytes(w))
+        .Local { local, .. } => rhs is .Local { local: l, .. } && local == l
+        .Global(n) => rhs is .Global(m) && n == m
+        .Varargs => rhs is .Varargs
+        .IndexName { expr, index, .. } => rhs is .IndexName { expr: r, index: n, .. } && index == n && similar(tree, expr, r)
+        .IndexExpr { expr, index } => rhs is .IndexExpr { expr: r, index: n } && similar(tree, expr, r) && similar(tree, index, n)
+        .Unary { op, expr } => rhs is .Unary { op: o, expr: r } && op == o && similar(tree, expr, r)
+        .Binary { op, left, right } => rhs is .Binary { op: o, left: x, right: y } && op == o &&
+            similar(tree, left, x) && similar(tree, right, y)
+        .TypeAssertion { expr, .. } => rhs is .TypeAssertion { expr: r, .. } && expr == r
+        .Call { func, args, r#self, .. } => rhs is .Call { func: f, args: xs, r#self: method, .. } && r#self == method &&
+            similar(tree, func, f) && similar_list(tree, tree.list(args), tree.list(xs))
+        .Table(items) => {
+            let items = tree.list(items)
+            let .Table(other) = rhs else { return false }
+            let other = tree.list(other)
+            if items.len() != other.len() { return false }
+            for i in 0..items.len() {
+                let l = items[i]
+                let r = other[i]
+                if l.kind != r.kind || l.key.is_some() != r.key.is_some() { return false }
+                if l.key is .Some(k) && r.key is .Some(m) && !similar(tree, k, m) { return false }
+                if !similar(tree, l.value, r.value) { return false }
+            }
+            true
+        }
+        .IfElse { condition, true_expr, false_expr, .. } => rhs is .IfElse { condition: cond, true_expr: x, false_expr: y, .. } &&
+            similar(tree, condition, cond) && similar(tree, true_expr, x) && similar(tree, false_expr, y)
+        .InterpString { strings, expressions } => rhs is .InterpString { strings: s, expressions: xs } &&
+            similar_text(tree, tree.list(strings), tree.list(s)) && similar_list(tree, tree.list(expressions), tree.list(xs))
+        .Instantiate { expr, .. } => rhs is .Instantiate { expr: r, .. } && similar(tree, expr, r)
+        .Function(_) | .Error { .. } => false
+    }
+}
+
+priv fn lint_duplicates(mut c: LintContext, tree: luau.ast.Ast, conditions: [luau.ast.ExprId]) {
+    for i in 0..conditions.len() {
+        // Limit comparisons to the previous five conditions.
+        for j in i.saturating_sub(5)..i {
+            if similar(tree, conditions[j], conditions[i]) {
+                let loc = tree.expr(conditions[i]).loc
+                let earlier = tree.expr(conditions[j]).loc.begin
+                let position = if loc.begin.line == earlier.line { "column ${earlier.column + 1}" } else { "line ${earlier.line + 1}" }
+                lint_warn(mut c, .DuplicateCondition, loc, "Condition has already been checked on $position")
+                break
+            }
+        }
+    }
+}
+
+priv fn lint_op_chain(tree: luau.ast.Ast, id: luau.ast.ExprId, op: luau.ast.BinaryOp, mut out: Vec<luau.ast.ExprId>) {
+    match tree.expr_kind(id) {
+        .Binary { op: o, left, right } if o == op => {
+            lint_op_chain(tree, left, op, mut out)
+            lint_op_chain(tree, right, op, mut out)
+        }
+        .Group(e) => lint_op_chain(tree, e, op, mut out)
+        _ => out.push(id)
+    }
+}
+
+/// LintDuplicateCondition for `if` with all of its `elseif`.
+priv fn lint_if_chain(mut l: Linter, tree: luau.ast.Ast, id: luau.ast.StatId) {
+    let conditions: Vec<luau.ast.ExprId> = []
+    let head = id
+    while tree.stat_kind(head) is .If { condition, condition_local, elsebody, .. } {
+        // Most have one condition, which needs no list.
+        if head == id && !(elsebody is .Some(s) && tree.stat_kind(s) is .If { .. }) { return }
+        if condition_local.is_none() { conditions.push(condition) }
+        let .Some(next) = elsebody else { break }
+        head = next
+    }
+    lint_duplicates(mut l.c, tree, conditions)
+}
+
+/// The same for the expression.
+priv fn lint_if_else_chain(mut l: Linter, tree: luau.ast.Ast, id: luau.ast.ExprId) {
+    let conditions: Vec<luau.ast.ExprId> = []
+    let head = id
+    while tree.expr_kind(head) is .IfElse { condition, condition_local, false_expr, .. } {
+        if head == id && !(tree.expr_kind(false_expr) is .IfElse { .. }) { return }
+        if condition_local.is_none() { conditions.push(condition) }
+        head = false_expr
+    }
+    lint_duplicates(mut l.c, tree, conditions)
+}
+
+/// The same for the operands of `and` and `or`. It doesn't look into them any further.
+priv fn lint_operator_chain(mut l: Linter, tree: luau.ast.Ast, id: luau.ast.ExprId, op: luau.ast.BinaryOp, left: luau.ast.ExprId) {
+    // Allow the two-term idiom "a and a or b".
+    if op == .Or && tree.expr_kind(left) is .Binary { op: .And, left: x, right: y } &&
+        !(tree.expr_kind(x) is .Binary { op: .And, .. }) && !(tree.expr_kind(y) is .Binary { op: .And, .. }) {
+        l.chained_expr = left.raw
+        return
+    }
+    let conditions: Vec<luau.ast.ExprId> = []
+    lint_op_chain(tree, id, op, mut conditions)
+    lint_duplicates(mut l.c, tree, conditions)
+    l.skips_conditions = true
+}
+
+priv fn lint_unknown_type(mut c: LintContext, tree: luau.ast.Ast, env: LintEnvironment, a: luau.ast.ExprId, b: luau.ast.ExprId) {
+    let swap = !(tree.expr_kind(b) is .ConstantString { .. })
+    if swap && !(tree.expr_kind(a) is .ConstantString { .. }) { return }
+    let call = if swap { b } else { a }
+    let arg = tree.expr(if swap { a } else { b })
+    let .Call { func, .. } = tree.expr_kind(call) else { return }
+    let .ConstantString { value, .. } = arg.kind else { return }
+    let typeof = lint_global_named(tree, func, "typeof")
+    if !typeof && !lint_global_named(tree, func, "type") { return }
+    let name = std.text.from_utf8_lossy(tree.bytes(value))
+    if name is "nil" | "boolean" | "userdata" | "number" | "string" | "table" | "function" | "thread" | "buffer" | "vector" { return }
+    if !env.types.contains(name) { lint_warn_quoting(mut c, .UnknownType, arg.loc, "Unknown type '", tree.bytes(value), "'") }
+    else if !typeof { lint_warn(mut c, .UnknownType, arg.loc, "Unknown type '$name' (expected primitive type)") }
+}
+
+priv fn lint_comparison(op: luau.ast.BinaryOp) -> bool {
+    op is .CompareEq | .CompareNe | .CompareLt | .CompareGt | .CompareLe | .CompareGe
+}
+
+priv fn lint_binary(mut c: LintContext, tree: luau.ast.Ast, env: LintEnvironment, loc: luau.ast.Location,
+    op: luau.ast.BinaryOp, left: luau.ast.ExprId, right: luau.ast.ExprId) {
+    if op == .Or {
+        let .Binary { op: .And, right: y, .. } = tree.expr_kind(left) else { return }
+        let alt = match tree.expr_kind(y) {
+            .ConstantNil => "nil"
+            .ConstantBool(false) => "false"
+            _ => return
+        }
+        lint_warn(mut c, .MisleadingAndOr, loc,
+            "The and-or expression always evaluates to the second alternative because the first alternative is $alt; consider using if-then-else expression instead")
+    }
+    if !lint_comparison(op) { return }
+    let eq = op is .CompareEq | .CompareNe
+    if eq { lint_unknown_type(mut c, tree, env, left, right) }
+    if tree.expr_kind(left) is .Unary { op: .Not, .. } && !(tree.expr_kind(right) is .Unary { op: .Not, .. }) {
+        let sign = op.spelling()
+        let other = if op == .CompareEq { "~=" } else { "==" }
+        let suggest = if eq { "consider using X $other Y, or " } else { "" }
+        lint_warn(mut c, .ComparisonPrecedence, loc, "not X $sign Y is equivalent to (not X) $sign Y; ${suggest}add parentheses to silence")
+    } else if tree.expr_kind(left) is .Binary { op: inner, .. } && lint_comparison(inner) {
+        let sign = op.spelling()
+        let first = inner.spelling()
+        let tail = if eq || inner is .CompareEq | .CompareNe { "add parentheses to silence" } else { "did you mean X $first Y and Y $sign Z?" }
+        lint_warn(mut c, .ComparisonPrecedence, loc, "X $first Y $sign Z is equivalent to (X $first Y) $sign Z; $tail")
+    }
+}
+
+/// LintIntegerParsing
+priv fn lint_number_literal(mut c: LintContext, loc: luau.ast.Location, parsed: luau.ast.ConstantNumberParseResult) {
+    let message = match parsed {
+        .Imprecise => "Number literal exceeded available precision and was truncated to closest representable number"
+        .BinOverflow => "Binary number literal exceeded available precision and was truncated to 2^64"
+        .HexOverflow => "Hexadecimal number literal exceeded available precision and was truncated to 2^64"
+        _ => return
+    }
+    lint_warn(mut c, .IntegerParsing, loc, message)
+}
+
+/// LintRedundantNativeAttribute
+priv fn lint_native_attribute(mut c: LintContext, tree: luau.ast.Ast, attributes: [luau.ast.AttrId]) {
+    for id in attributes {
+        if tree.attr(id).ty == .Native {
+            lint_warn(mut c, .RedundantNativeAttribute, tree.attr(id).loc, "native attribute on a function is redundant in a native module; consider removing it")
+        }
+    }
+}

@@ -1,0 +1,503 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// There are essentially two reasons why we might consider an overload
+/// to be unsuitable:
+///
+/// First, subtyping might fail.  This also includes cases where we
+/// cannot find a generic substitution scheme that results in a
+/// callable function.
+///
+/// Second, subtyping might succeed, but it might result in the
+/// presence of an unreducible type function.  (eg add<string, string>)
+///
+/// TODO: Subtyping should probably also be the thing that checks for
+/// unreducible type functions.  This would be nice because it would
+/// mean that overload resolution would not have to talk about type
+/// functions at all.
+pub enum IncompatibilityReason { Reasonings(SubtypingReasonings), Errors(Vec<TypeError>) }
+
+pub struct IncompatibleOverload { pub ty: TypeId, pub reason: IncompatibilityReason }
+
+/// Struct representing "selecting" an overload from `OverloadResolver.resolve_overload`. Upstream also has constraints
+/// here, but never any.
+@derive(Copy)
+pub struct SelectedOverload {
+    /// An unambiguous overload, if one can be selected. This is _not_ necessarily
+    /// an overload that is valid for the argument pack provided. For example:
+    ///
+    ///  local f: ((string) -> "one") & ((string, string) -> "two")
+    ///
+    ///  -- We will select `(string) -> "one"` here based on arity. Type checking
+    ///  -- will later inform us that `42` is not a string, but that's ok.
+    ///  f(42)
+    pub overload: Option<TypeId>
+    /// Whether we should potentially defer selecting an overload, such as in:
+    ///
+    ///  local f: ((string) -> string) & ((number) -> number)
+    ///  local function g(x)
+    ///      -- There *may* be another constraint on `x` later that allows us to
+    ///      -- unambiguously select an overload.
+    ///      f(x)
+    ///  end
+    pub should_retry: bool = false
+}
+
+pub struct OverloadResolution {
+    /// Overloads that will work
+    pub ok: Vec<TypeId> = []
+    /// "Overloads" that aren't callable.
+    pub non_functions: Vec<TypeId> = []
+    /// Overloads that could match, but require that other constraints also be satisfied.
+    pub potential_overloads: Vec<TypeId> = []
+    /// Overloads that have the correct arity, but do not work.
+    pub incompatible_overloads: Vec<IncompatibleOverload> = []
+    /// Overloads that will never work specifically because of an arity mismatch.
+    pub arity_mismatches: Vec<TypeId> = []
+    /// If a particular overload is a __call metamethod, then type inference
+    /// needs to know so that it can prepend the self argument to the argument
+    /// list when it infers. Look them up with `contains_raw`.
+    pub metamethods: TypeIds = TypeIds {}
+}
+
+/// Try to determine an unambiguous overload. See `SelectedOverload` for
+/// documentation.
+pub fn OverloadResolution.get_unambiguous_overload(r: OverloadResolution) -> SelectedOverload {
+    // FIXME CLI-180645: We should try to infer a union of return
+    // types here so that we get better autocomplete / type
+    // inference for the rest of the function.
+    if r.ok.len() > 1 { return SelectedOverload { overload: .None } }
+
+    // This is a first case of "ambiguous" overloads: we have at least
+    // one overload that matches without constraints, and one that matches
+    // with extra constraints.
+    //
+    // This is the one spot where we return `true`, which callers may use
+    // to determine whether they should emit an error or try again later.
+    let is_ambiguous = r.potential_overloads.len() + r.ok.len() > 1
+    // Unambiguously: there is exactly one overload that matches
+    // without dispatching any more constraints.
+    if !r.ok.is_empty() { return SelectedOverload { overload: .Some(r.ok[0]), should_retry: is_ambiguous } }
+    // Unambiguously: there are _no_ overloads that match without
+    // dispatching constraints, but there's exactly one that does
+    // match without dispatching constraints.
+    if !r.potential_overloads.is_empty() { return SelectedOverload { overload: .Some(r.potential_overloads[0]), should_retry: is_ambiguous } }
+
+    // In this case, no overloads are valid. Let's try to pick the one that
+    // will cause us to report the most legible errors.
+    //
+    // There's exactly one incompatible overload, but it has
+    // the right arity, so just use that. We'll fail type checking
+    // but that's ok.
+    if r.incompatible_overloads.len() == 1 { return SelectedOverload { overload: .Some(r.incompatible_overloads[0].ty) } }
+
+    // FIXME: CLI-180645: if `incompatible_overloads` is non-empty, return a
+    // union of all its type packs to the user to use as the inferred return
+    // type.
+    //
+    // FIXME CLI-180638: If we have exactly one function, but there is an
+    // arity mismatch, then use that and move on.
+    //
+    // This is the final case:
+    // - There are _no_ overloads whose arguments are clean supertypes, nor
+    //   could be supertypes if constraints are dispatched.
+    // - There are no overloads that have the right arity but known
+    //   incompatible arguments.
+    // - There are either no, or more than one, overloads that just have an
+    //   arity mismatch.
+    // The best we can do here is unify against the error type and move on.
+    SelectedOverload { overload: .None }
+}
+
+/// Tests the overloads of a function for one call. It has a `Subtyping` of its own, whose arena and limits it uses.
+pub struct OverloadResolver {
+    pub scope: ScopeId
+    pub call_location: luau.ast.Location
+    pub subtyping: Subtyping
+}
+
+pub fn OverloadResolver.new(arena: ArenaId, scope: ScopeId, limits: TypeCheckLimits, call_location: luau.ast.Location) -> OverloadResolver {
+    let subtyping = Subtyping.new(arena)
+    subtyping.limits = limits
+    OverloadResolver { scope, call_location, subtyping: move subtyping }
+}
+
+/// Given a (potentially overloaded) function and a set of arguments, test each overload.
+pub fn OverloadResolver.resolve_overload<R: TypeFunctionSolver>(
+    mut o: OverloadResolver, mut types: TypeStore, mut n: Normalizer, mut r: R, function: TypeId, args_pack: TypePackId,
+    fn_location: luau.ast.Location
+) -> OverloadResolution fails { InternalCompilerError } {
+    let result = OverloadResolution {}
+    let ty = types.follow(function)
+    if types.get(ty) is .Intersection(i) {
+        for part in types.intersection_parts(i) { check_function_or_union(mut o, mut types, mut n, mut r, mut result, part, args_pack, fn_location)? }
+    } else {
+        check_function_or_union(mut o, mut types, mut n, mut r, mut result, ty, args_pack, fn_location)?
+    }
+    result
+}
+
+/// `testFunctionOrUnion`: `function` is followed.
+priv fn check_function_or_union<R: TypeFunctionSolver>(
+    mut o: OverloadResolver, mut types: TypeStore, mut n: Normalizer, mut r: R, mut result: OverloadResolution, function: TypeId,
+    args_pack: TypePackId, fn_location: luau.ast.Location
+) fails { InternalCompilerError } {
+    let .Union(u) = types.get(function) else { return check_function_or_call_metamethod(mut o, mut types, mut n, mut r, mut result, function, args_pack, fn_location)? }
+
+    // A union of functions is a valid overload iff every type within it is a valid overload.
+    let inner = OverloadResolution {}
+    let options = types.union_options(u)
+    for option in options { check_function_or_call_metamethod(mut o, mut types, mut n, mut r, mut inner, option, args_pack, fn_location)? }
+
+    if options.len() == inner.ok.len() {
+        result.ok.push(function)
+    } else if options.len() == inner.ok.len() + inner.potential_overloads.len() {
+        result.potential_overloads.push(function)
+    } else {
+        // FIXME CLI-234745: We should probably report something better here, but it's
+        // important for type checking that we include this.
+        let error = TypeError { location: fn_location, data: .CannotCallNonFunction(function) }
+        result.incompatible_overloads.push(IncompatibleOverload { ty: function, reason: .Errors([move error]) })
+    }
+}
+
+/// `testFunctionOrCallMetamethod`. If a particular overload is a table
+/// with a __call metamethod, unwrap that and test it.
+///
+/// Note: The __call metamethod can itself be overloaded, but it cannot be a
+/// table that overloads __call.  It must be an actual function.
+///
+/// TODO: It would be nice to report a good type error in this case.
+priv fn check_function_or_call_metamethod<R: TypeFunctionSolver>(
+    mut o: OverloadResolver, mut types: TypeStore, mut n: Normalizer, mut r: R, mut result: OverloadResolution, start: TypeId,
+    start_args: TypePackId, fn_location: luau.ast.Location
+) fails { InternalCompilerError } {
+    let function = types.follow(start)
+    let args_pack = start_args
+    let dummy_errors: Vec<TypeError> = []
+    if types.find_metatable_entry(mut dummy_errors, function, META_CALL, o.call_location) is .Some(metamethod) {
+        // Calling a metamethod forwards `function` as self.
+        args_pack = types.add_type_pack(o.subtyping.arena, [function], .Some(args_pack))
+        function = types.follow(metamethod)
+
+        // Handle an overloaded __call metamethod.
+        if types.get(function) is .Intersection(i) {
+            for part in types.intersection_parts(i) {
+                let _ = result.metamethods.insert_raw(part)
+                if types.get(part) is .Function(f) && !is_arity_compatible(types, args_pack, types.functions[f.raw].arg_types) {
+                    result.arity_mismatches.push(part)
+                } else {
+                    check_function(mut o, mut types, mut n, mut r, mut result, part, args_pack, fn_location)?
+                }
+            }
+            return
+        }
+        let _ = result.metamethods.insert_raw(function)
+    }
+    // Handle non-metamethods and metamethods which aren't overloaded.
+    check_function(mut o, mut types, mut n, mut r, mut result, function, args_pack, fn_location)?
+}
+
+/// `testFunction`: test a single function type against an argument list.  Reduces type functions
+/// and does a proper arity check. `function` is followed.
+priv fn check_function<R: TypeFunctionSolver>(
+    mut o: OverloadResolver, mut types: TypeStore, mut n: Normalizer, mut r: R, mut result: OverloadResolution, function: TypeId,
+    args_pack: TypePackId, fn_location: luau.ast.Location
+) fails { InternalCompilerError } {
+    let ty = types.get(function)
+    // TODO: This seems like the wrong spot to do this check.
+    if ty is .Free(_) | .Blocked(_) | .PendingExpansion(_) || ty is .TypeFunctionInstance(t) && types.instances[t.raw].state == .Unsolved {
+        result.potential_overloads.push(function)
+        return
+    }
+    let .Function(f) = ty else {
+        result.non_functions.push(function)
+        return
+    }
+    let arg_types = types.functions[f.raw].arg_types
+    if !is_arity_compatible(types, args_pack, arg_types) {
+        result.arity_mismatches.push(function)
+        return
+    }
+
+    let reduction = r.reduce_type_functions(mut types, mut n, mut o.subtyping, function, o.call_location, o.scope)?
+    if !reduction.errors.is_empty() {
+        result.incompatible_overloads.push(IncompatibleOverload { ty: function, reason: .Errors(reduction.errors) })
+        return
+    }
+
+    let prospective = types.add_function(o.subtyping.arena, FunctionType { arg_types: args_pack, ret_types: ANY_TYPE_PACK })
+    let answer = o.subtyping.is_subtype(mut types, mut n, mut r, function, prospective, o.scope)?
+
+    // Frustratingly, subtyping does not know about error suppression, so this
+    // subtype test will probably fail due to the mismatched return types. Here,
+    // we'll prune any SubtypingReasons that have anything to do with the return
+    // type.
+    //
+    // TODO: I'd like to adjust the subtype test to only run across the argument
+    // types so that the return pack doesn't get in the way, but that causes the
+    // resultant TypePaths to change, so it's not a trivial thing to do.
+    ignore_reasoning_for_return_type(types.names, mut answer)
+
+    // Important!  Subtyping doesn't know anything about
+    // optional arguments.  If the only reason subtyping
+    // failed is because optional arguments were not provided,
+    // then this overload is actually okay.
+    let has_no_mismatch = answer.generic_bounds_mismatches.is_empty()
+    if answer.is_subtype || has_no_mismatch && are_unsatisfied_arguments_optional(types, answer.reasoning, args_pack, arg_types) {
+        if answer.assuming_constraints { result.potential_overloads.push(function) } else { result.ok.push(function) }
+        return
+    }
+    if has_no_mismatch {
+        let reasoning = std.mem.replace(mut answer.reasoning, SubtypingReasonings {})
+        result.incompatible_overloads.push(IncompatibleOverload { ty: function, reason: .Reasonings(move reasoning) })
+        return
+    }
+    let errors: Vec<TypeError> = []
+    for mismatch in answer.generic_bounds_mismatches { errors.push(TypeError { location: fn_location, data: .GenericBoundsMismatch(mismatch.clone()) }) }
+    result.incompatible_overloads.push(IncompatibleOverload { ty: function, reason: .Errors(move errors) })
+}
+
+priv fn is_about_returns(path: TypePath) -> bool { !path.components.is_empty() && path.components[0] is .Pack(.Returns) }
+
+priv fn ignore_reasoning_for_return_type(names: NameTable, mut answer: SubtypingResult) {
+    let kept = SubtypingReasonings {}
+    for i in 0..answer.reasoning.len() {
+        let r = answer.reasoning.at(i)
+        if !is_about_returns(r.sub_path) || !is_about_returns(r.super_path) { kept.insert(names, r.to_owned()) }
+    }
+    answer.reasoning = move kept
+    // If the return type mismatch was the only reason for the subtype failure,
+    // then we actually consider this a successful match.
+    if answer.reasoning.is_empty() && answer.generic_bounds_mismatches.is_empty() && answer.errors.is_empty() { answer.is_subtype = true }
+}
+
+priv fn is_just_arguments(path: TypePath) -> bool { path.components.len() == 1 && path.components[0] is .Pack(.Arguments) }
+
+priv fn are_unsatisfied_arguments_optional(types: TypeStore, reasonings: SubtypingReasonings, arg_pack: TypePackId, func_arg_pack: TypePackId) -> bool {
+    // If the two argument lists are incompatible solely because of the argument
+    // counts, the reasonings will simply point at the argument lists
+    // themselves. If the reasonings point into a pack, it's because that
+    // specific argument has an incompatible type.
+    if reasonings.len() != 1 || !is_just_arguments(reasonings.at(0).sub_path) || !is_just_arguments(reasonings.at(0).super_path) { return false }
+    let (args, _) = types.flatten(arg_pack)
+    let (params, _) = types.flatten(func_arg_pack)
+    if args.len() >= params.len() { return false }
+    for i in args.len()..params.len() { if !types.is_optional(params[i]) { return false } }
+    true
+}
+
+/// Checks if the candidate args are arity-compatible with the desired parameters.
+/// Used during overload selection to do arity-based filtering of overloads.
+/// We do not accept nil in place of a generic unless that generic is explicitly optional.
+priv fn is_arity_compatible(types: TypeStore, candidate: TypePackId, desired: TypePackId) -> bool {
+    let (args, args_tail) = types.flatten(candidate)
+    let (params, params_tail) = types.flatten(desired)
+    // Insufficiently many parameters were passed
+    //
+    // A tail can fill in remaining values.
+    // If the candidate is shorter than desired and has no tail, it can only match if the extra desired args are all optional
+    if args.len() < params.len() && args_tail.is_none() {
+        for i in args.len()..params.len() { if !types.is_optional_type(params[i]) { return false } }
+    }
+    // Too many parameters were passed
+    //
+    // If the function being called accepts a variadic or generic tail, then the arities match.
+    //
+    // There aren't any other failure conditions; we don't care if we pass more args than needed
+    args.len() <= params.len() || params_tail.is_some()
+}
+
+// Errors
+
+priv fn is_path_on_argument_list(path: TypePath) -> bool {
+    if path.components.is_empty() { return false }
+    if path.components[0] is .Pack(field) && field != .Arguments { return false }
+    for i in 1..path.components.len() {
+        if !(path.components[i] is .PackSlice(_) | .GenericPackMapping(_) | .Pack(.Tail)) { return false }
+    }
+    true
+}
+
+/// Figuring out which argument a particular path points at can be kind of tricky
+/// due to generic pack substitutions.
+priv fn get_argument_index(types: TypeStore, path: TypePath, function: TypeId) -> Option<u64> {
+    if path.components.is_empty() { return .None }
+    if path.components[0] is .Pack(field) && field != .Arguments { return .None }
+    let .Function(f) = types.get(function) else { return .None }
+    let result: u64 = 0
+    let current = types.functions[f.raw].arg_types
+    for i in 1..path.components.len() {
+        match path.components[i] {
+            .Index(index) => return .Some(result + index.index)
+            .GenericPackMapping(tp) => current = tp
+            .PackSlice(start) => result += start
+            .Pack(.Tail) => {
+                // If the path component points at the tail of the pack, we need to
+                // advance the count by the length of the current pack.
+                //
+                // Subtyping flattens out chains of concrete packs when it generates
+                // these TypePaths, so we need to do the same here.
+                let (head, tail) = types.flatten(current)
+                result += head.len()
+                current = tail?
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// When subtyping fails against a union or intersection argument, it decomposes
+/// that type and produces a path that descends into the specific member that
+/// failed (e.g. it reports the `nil` of `number?`). For an argument-level error
+/// we want to report the type the caller actually passed, so we drop everything
+/// from the first union/intersection decomposition onward.
+priv fn truncate_path_at_union_or_intersection(components: [PathComponent]) -> TypePath {
+    let result = TypePath {}
+    for c in components {
+        if c is .Index(i) && i.kind != .Pack { break }
+        result.components.push(c)
+    }
+    result
+}
+
+/// Where a call is, for `report_errors`.
+pub struct CallSite {
+    /// Of the function, or of the whole call
+    pub fn_location: luau.ast.Location
+    pub module_name: Name = EMPTY_NAME
+    /// The locations of the argument expressions
+    pub arguments: Vec<luau.ast.Location> = []
+}
+
+/// The error at this location in the module of the call.
+priv fn CallSite.error(site: CallSite, location: luau.ast.Location, move data: TypeErrorData) -> TypeError {
+    TypeError { location, module_name: site.module_name, data: move data }
+}
+
+/// Turns a reason why an overload doesn't fit into errors.
+pub fn OverloadResolver.report_errors(
+    o: OverloadResolver, mut types: TypeStore, mut n: Normalizer, mut errors: Vec<TypeError>, function: TypeId, site: CallSite,
+    arg_pack: TypePackId, reason: SubtypingReasoning
+) fails { InternalCompilerError } {
+    let arena = o.subtyping.arena
+    let prospective = types.add_function(arena, FunctionType { arg_types: arg_pack, ret_types: ANY_TYPE_PACK })
+    let argument_index = get_argument_index(types, reason.sub_path, function)
+    // A variadic parameter has no index of its own, so the sub_path stops at the tail. The
+    // argument that failed against it is the one the super_path names.
+    if argument_index.is_none() { argument_index = get_argument_index(types, reason.super_path, prospective) }
+
+    let arg_location = site.fn_location
+    if !site.arguments.is_empty() {
+        // If any arguments were passed at all, use the location of the last one.
+        // TODO: I think we can get the location of the close paren of the whole
+        // function call.  That would be much better.
+        arg_location = site.arguments[site.arguments.len() - 1]
+        // If the Nth argument directly corresponds to a term in the AST, use its location.
+        if argument_index is .Some(i) && i < site.arguments.len() { arg_location = site.arguments[i] }
+    }
+
+    let failed_sub_pack = types.traverse_for_pack(arena, .Type(prospective), reason.super_path)
+    let failed_super_pack = types.traverse_for_pack(arena, .Type(function), reason.sub_path)
+
+    if failed_super_pack is .Some(super) && types.get_pack(super) is .Generic(_) {
+        return report_pack_mismatch(mut types, mut n, mut errors, site, arg_location, super, failed_sub_pack ?? EMPTY_TYPE_PACK)?
+    }
+
+    // If the mismatch is on the argument list itself, then the wrong number of parameters were passed.
+    if is_path_on_argument_list(reason.sub_path) {
+        // If insufficiently many parameters are passed, we expect an empty
+        // sub_path.
+        //
+        // If too many parameters are passed, we expect a slice sub_path which
+        // points to the start of the unsatisfied arguments, and a super_path
+        // which points at the tail of the parameter list.
+        //
+        // Sometimes, the super_path includes generic substitutions.  We need to
+        // take this into account when computing the expected parameter count.
+        let .Some(super) = failed_super_pack else {
+            errors.push(site.error(site.fn_location, .InternalError(std.bytes.of_str("Malformed SubtypingReasoning"))))
+            return
+        }
+        let required = types.traverse_for_flattened_pack(arena, function, reason.sub_path)
+        let required_mapped_args = types.add_type_pack(arena, required.head.clone(), required.tail)
+        let (params, _) = types.flatten(required_mapped_args)
+        let (args, args_tail) = types.flatten(arg_pack)
+        let (_, max_params) = types.get_parameter_extents(NO_LOG, required_mapped_args, false)
+
+        let suppression = n.should_suppress_pack_errors(mut types, arg_pack)?
+        if suppression == .DoNotSuppress { suppression = n.should_suppress_pack_errors(mut types, required_mapped_args)? }
+        if suppression == .Suppress { return }
+        if suppression == .NormalizationFailed {
+            errors.push(site.error(site.fn_location, .NormalizationTooComplex))
+            return
+        }
+
+        if args_tail is .Some(tail) && types.is_variadic(tail) {
+            // Not actually a count mismatch!  This can happen if the
+            // required parameters are a generic pack that has not been
+            // satisfied.
+            return report_pack_mismatch(mut types, mut n, mut errors, site, arg_location, super, failed_sub_pack ?? EMPTY_TYPE_PACK)?
+        }
+        errors.push(site.error(site.fn_location, .CountMismatch { expected: params.len(), maximum: max_params, actual: args.len() }))
+        return
+    }
+
+    if argument_index.is_some() {
+        // The first path component should always be PackField.Arguments
+        let super_path_tail = if reason.super_path.is_empty() { TypePath {} } else { truncate_path_at_union_or_intersection(reason.super_path.components.view_of()[1..]) }
+        let sub_path = truncate_path_at_union_or_intersection(reason.sub_path.components)
+        let (failed_sub, _) = types.traverse_path(arena, .Pack(arg_pack), super_path_tail)
+        let (failed_super, _) = types.traverse_path(arena, .Type(function), sub_path)
+        match (failed_super, failed_sub) {
+            (.Some(.Type(wanted)), .Some(.Type(given))) => report_type_mismatch(mut types, mut n, mut errors, site, arg_location, wanted, given, reason)?
+            (.Some(.Pack(wanted)), .Some(.Pack(given))) => report_pack_mismatch(mut types, mut n, mut errors, site, arg_location, wanted, given)?
+            _ => ()
+        }
+        return
+    }
+
+    let .Some(sub) = failed_sub_pack else { return }
+    let .Some(super) = failed_super_pack else {
+        if types.get_pack(sub) is .Generic(_) { errors.push(site.error(arg_location, .TypePackMismatch { wanted_tp: sub, given_tp: EMPTY_TYPE_PACK })) }
+        return
+    }
+    // If a bug in type inference occurs, we may have a mismatch in the return packs.
+    // This happens when inference incorrectly leaves the result type of a function free.
+    // If this happens, we don't want to explode, so we'll use the function's location.
+    let location = if site.arguments.is_empty() { site.fn_location } else { site.arguments[site.arguments.len() - 1] }
+    if n.should_suppress_pack_errors(mut types, sub)?.or_else(n.should_suppress_pack_errors(mut types, super)?) == .Suppress { return }
+    match reason.variance {
+        .Covariant | .Invariant => errors.push(site.error(location, .TypePackMismatch { wanted_tp: sub, given_tp: super }))
+        .Contravariant => errors.push(site.error(location, .TypePackMismatch { wanted_tp: super, given_tp: sub }))
+        .Invalid => ()
+    }
+}
+
+/// `maybeEmplaceError` for types
+priv fn report_type_mismatch(
+    mut types: TypeStore, mut n: Normalizer, mut errors: Vec<TypeError>, site: CallSite, location: luau.ast.Location, wanted_type: TypeId,
+    given_type: TypeId, reason: SubtypingReasoning
+) fails { InternalCompilerError } {
+    let suppression = n.should_suppress_errors(mut types, wanted_type)?.or_else(n.should_suppress_errors(mut types, given_type)?)
+    if suppression == .Suppress { return }
+    // This goes on, since we couldn't prove this was error-suppressing
+    if suppression == .NormalizationFailed { errors.push(site.error(location, .NormalizationTooComplex)) }
+    // TODO extract location from the SubtypingResult path and arguments
+    let context: MismatchContext = if reason.variance == .Invariant { .Invariant } else { .Covariant }
+    let explanation: Vec<u8> = if reason.is_property_modifier_violation { explain_property_modifier_violation(types.names, reason.sub_path) } else { [] }
+    errors.push(site.error(location, .TypeMismatch { wanted_type, given_type, reason: move explanation, context }))
+}
+
+/// `maybeEmplaceError` for packs
+priv fn report_pack_mismatch(
+    mut types: TypeStore, mut n: Normalizer, mut errors: Vec<TypeError>, site: CallSite, location: luau.ast.Location, wanted_tp: TypePackId,
+    given_tp: TypePackId
+) fails { InternalCompilerError } {
+    match n.should_suppress_pack_errors(mut types, wanted_tp)?.or_else(n.should_suppress_pack_errors(mut types, given_tp)?) {
+        .Suppress => ()
+        .NormalizationFailed => errors.push(site.error(location, .NormalizationTooComplex))
+        .DoNotSuppress => errors.push(site.error(location, .TypePackMismatch { wanted_tp, given_tp }))
+    }
+}

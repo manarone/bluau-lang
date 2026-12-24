@@ -1,0 +1,152 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn ac_string_singleton(c: Completion, t: TypeStore, ty: TypeId, quote: bool, mut entries: Map<str, AutocompleteEntry>) {
+    if ac_expr(c, 0) is .Some(e) {
+        let node: view luau.ast.ExprNode = c.tree.expr(e)
+        if c.pos == node.loc.begin || c.pos == node.loc.end {
+            if node.kind is .InterpString { .. } { return }
+            if node.kind is .ConstantString { quote_style, .. } && quote_style.is_quoted() { return }
+        }
+    }
+    let stack: Vec<TypeId> = [ty]
+    let seen: Set<TypeId> = Set.new()
+    while (try stack.pop()).ok() is .Some(raw) {
+        let id = t.follow(raw)
+        if !seen.insert(id) { continue }
+        let parts: Vec<TypeId> = match t.get(id) {
+            .Intersection(i) => {
+                let next = t.intersections[i.raw].parts.clone()
+                next.reverse()
+                stack.append_move(move next)
+                continue
+            }
+            .Union(u) => t.union_options(u)
+            _ => [id]
+        }
+        for part in parts {
+            let .Singleton(.String(s)) = t.get(part) else { continue }
+            let value = std.text.from_utf8_lossy(escape(t.names.bytes(s)))
+            let key = if quote { "\"$value\"" } else { value.clone() }
+            if !entries.contains(key) { entries.insert(key, AutocompleteEntry { kind: .String, ty: .Some(id), type_correct: .Correct }) }
+        }
+    }
+}
+
+priv fn ac_method_owner(c: Completion, t: TypeStore, func: luau.ast.ExprId) -> Option<ExternId> {
+    let base = match c.tree.expr_kind(func) {
+        .IndexName { expr, .. } | .IndexExpr { expr, .. } => expr
+        _ => return .None
+    }
+    let id = ac_non_nil(t, c.m.types.ast_types.lookup(base)?)?
+    if t.get(id) is .Extern(e) { .Some(e) } else { .None }
+}
+
+priv fn ac_require_suggestions(name: str, contents: Option<str>) -> Option<Map<str, AutocompleteEntry>> needs { FileResolver } {
+    let out: Map<str, AutocompleteEntry> = Map.new()
+    for suggestion in get_require_suggestions(name, contents)? {
+        out.insert(suggestion.label.clone(), AutocompleteEntry { kind: .RequirePath, insert_text: .Some(suggestion.full_path.clone()), tags: suggestion.tags.clone() })
+    }
+    .Some(move out)
+}
+
+priv fn ac_string_params(c: Completion, t: TypeStore) -> Option<Map<str, AutocompleteEntry>> needs { FileResolver, StringCompletionCallback } {
+    let e = ac_expr(c, 0)?
+    let node: view luau.ast.ExprNode = c.tree.expr(e)
+    if !(node.kind is .Error { .. }) && (c.pos == node.loc.begin || c.pos == node.loc.end) { return .None }
+    let contents: Option<str> = match node.kind {
+        .ConstantString { value, .. } => .Some(std.text.from_utf8_lossy(c.tree.bytes(value)))
+        .InterpString { expressions, strings } if expressions.is_empty() => .Some(std.text.from_utf8_lossy(c.tree.bytes(c.tree.list(strings)[0])))
+        .Error { .. } => .None
+        _ => return .None
+    }
+    let call = ac_expr(c, 1)?
+    let .Call { func, args, .. } = c.tree.expr_kind(call) else { return .None }
+    let args = c.tree.list(args)
+    if args.len() > 1 && !c.tree.expr(args[0]).loc.contains(c.pos) { return .None }
+    let ty = c.m.types.ast_types.lookup(func)?
+    for f in ac_functions(t, ty) {
+        for tag in t.tag_list(t.functions[f.raw].tags) {
+            let name = t.names.text(tag)
+            if name == REQUIRE_TAG_NAME {
+                if ac_require_suggestions(t.names.text(c.m.name), contents) is .Some(suggestions) { return .Some(move suggestions) }
+                break
+            }
+            if StringCompletionCallback.complete(t, name, ac_method_owner(c, t, func), contents) is .Some(reply) { return .Some(move reply) }
+        }
+    }
+    .None
+}
+
+priv fn ac_string(c: Completion, mut t: TypeStore, mut r: Matcher, e: luau.ast.ExprId, mut entries: Map<str, AutocompleteEntry>) -> bool fails { InternalCompilerError } {
+    match c.tree.expr_kind(e) {
+        .ConstantString { .. } => ()
+        .InterpString { expressions, .. } => {
+            if !expressions.is_empty() {
+                for expr in c.tree.list(expressions) { if c.tree.expr(expr).loc.contains_closed(c.pos) { return false } }
+                return true
+            }
+        }
+        _ => return false
+    }
+    if ac_expr(c, 1) is .Some(parent) {
+        match c.tree.expr_kind(parent) {
+            .IndexExpr { expr, .. } => {
+                if c.m.types.ast_types.lookup(expr) is .Some(ty) { ac_props(c, mut t, mut r, ty, .Point, mut entries)? }
+            }
+            .Binary { op, left, right } if op is .CompareEq | .CompareNe => {
+                if c.m.types.ast_types.lookup(if e == left { right } else { left }) is .Some(ty) { ac_string_singleton(c, t, ty, false, mut entries) }
+            }
+            _ => ()
+        }
+    }
+    if c.m.types.ast_expected_types.lookup(e) is .Some(ty) { ac_string_singleton(c, t, ty, false, mut entries) }
+    true
+}
+
+priv fn ac_arg_list(c: Completion, t: TypeStore, func: FunctionType) -> str {
+    let out = ""
+    let (args, tail) = t.flatten(func.arg_types)
+    for i in 0..args.len() {
+        if i > 0 { out.push(", ") }
+        if i < func.arg_names.len() && func.arg_names[i] is .Some(arg) { out.push(t.names.text(arg.name)) }
+        else { out.push("a$i") }
+        if ac_type_name(c, t, .Type(args[i]), true) is .Some(name) { out.push(": $name") }
+    }
+    if tail is .Some(tp) && (t.is_variadic(tp) || t.followed_pack(tp) is .Free(_)) {
+        if !args.is_empty() { out.push(", ") }
+        out.push("...")
+        if t.followed_pack(tp) is .Variadic(v) && ac_type_name(c, t, .Type(v.ty), true) is .Some(name) { out.push(": $name") }
+    }
+    out
+}
+
+priv fn ac_anonymous(c: Completion, t: TypeStore, func: FunctionType) -> str {
+    let out = "function(${ac_arg_list(c, t, func)})"
+    let (returns, tail) = t.flatten(func.ret_types)
+    let n = returns.len()
+    if tail.is_some() { n += 1 }
+    if n != 0 && ac_type_name(c, t, .Pack(func.ret_types), true) is .Some(name) {
+        if n == 1 { out.push(": $name") } else { out.push(": ($name)") }
+    }
+    out.push("  end")
+    out
+}
+
+priv fn ac_autofilled(c: Completion, t: TypeStore, node: luau.ast.ExprId) -> Option<AutocompleteEntry> {
+    let call = if c.tree.expr_kind(node) is .Call { .. } { node } else { ac_expr(c, 1)? }
+    let .Call { func, args, r#self, .. } = c.tree.expr_kind(call) else { return .None }
+    let args = c.tree.list(args)
+    if !c.tree.expr(call).loc.contains_closed(c.pos) || c.tree.expr(func).loc.contains_closed(c.pos) { return .None }
+    let f = ac_callee(c, t, call, func)?
+    let index: u64 = 0
+    for i in 0..args.len() { if c.tree.expr(args[i]).loc.contains_closed(c.pos) { index = i; break } }
+    if r#self { index += 1 }
+    let (head, _) = t.flatten(t.functions[f.raw].arg_types)
+    let ty = head.get_cloned(index)?
+    let .Function(id) = t.get(ac_non_nil(t, ty)?) else { return .None }
+    if c.scope.is_none() { return .None }
+    let params = c.tree.expr_kind(node) is .Function(fn_id) && c.tree.function(fn_id).arg_location.is_some()
+    let text = if params { ac_arg_list(c, t, t.functions[id.raw]) } else { ac_anonymous(c, t, t.functions[id.raw]) }
+    .Some(AutocompleteEntry { kind: .GeneratedFunction, ty: .Some(ty), type_correct: .Correct, insert_text: .Some(text) })
+}

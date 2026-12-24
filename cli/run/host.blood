@@ -1,0 +1,263 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.cli.run
+
+priv const FN_LOADSTRING: u32 = luau.vm.HOST_FUNCTION
+priv const FN_COLLECTGARBAGE: u32 = luau.vm.HOST_FUNCTION + 1
+priv layer CliHost(options: Options, log: Mutex<Recording>): luau.vm.Host needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    fn call(mut vm: luau.vm.Vm, id: u32) -> i32 fails { luau.vm.LuaError } {
+        provide { CliHost(options, log) } { run_function(mut vm, id, options, log)? }
+    }
+    fn interrupt(mut vm: luau.vm.Vm, gc: i32) fails { luau.vm.LuaError } {
+        if options.profile == 0 { return }
+        provide { CliHost(options, log) } { sample(mut vm, gc, options, log)? }
+    }
+    fn write_output(s: [u8]) { std.sys.Stdio.write_out(s) ?? {} }
+    fn wall_time() -> i64 { wall_seconds() }
+    fn time_zone() -> luau.vm.kernel.TimeZone { local_zone() }
+}
+
+/// The same, with machine code.
+priv layer NativeHost(options: Options, log: Mutex<Recording>, promotion: Mutex<luau.native.Promotion>): luau.vm.Host needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, luau.native.Engine } {
+    fn call(mut vm: luau.vm.Vm, id: u32) -> i32 fails { luau.vm.LuaError } {
+        provide { NativeHost(options, log, promotion) } { run_function(mut vm, id, options, log)? }
+    }
+    fn interrupt(mut vm: luau.vm.Vm, gc: i32) fails { luau.vm.LuaError } {
+        if options.profile == 0 { return }
+        provide { NativeHost(options, log, promotion) } { sample(mut vm, gc, options, log)? }
+    }
+    fn write_output(s: [u8]) { std.sys.Stdio.write_out(s) ?? {} }
+    fn wall_time() -> i64 { wall_seconds() }
+    fn time_zone() -> luau.vm.kernel.TimeZone { local_zone() }
+    fn has_machine_code() -> bool { true }
+    fn enter_machine_code(mut vm: luau.vm.Vm, mut frame: luau.vm.MachineFrame) -> u32 { luau.native.Engine.enter(mut vm, mut frame) }
+    fn prepare_function(mut vm: luau.vm.Vm, closure: luau.vm.ClosureId) {
+        if options.codegen != .On { return }
+        provide { luau.codegen.HostIrHooks.Plain } { compile_now(mut vm, closure, options, log) }
+    }
+    fn examine_function(mut vm: luau.vm.Vm, id: luau.vm.ProtoId) { promotion.with { state => luau.native.examine(mut state, mut vm, id) } }
+    fn commit_functions(mut vm: luau.vm.Vm) { provide { NativeHost(options, log, promotion), luau.codegen.HostIrHooks.Plain } { commit_functions(mut vm, options, log, promotion) } }
+}
+
+priv fn native_options(options: Options) -> luau.codegen.CompilationOptions {
+    luau.codegen.CompilationOptions {
+        flags: if options.codegen_cold { luau.codegen.CODEGEN_COLD_FUNCTIONS } else { 0 }
+        record_counters: options.counters
+        runtime_feedback: true
+    }
+}
+
+/// Compiles the functions that ran a lot or recorded something new, and says so with `--dump-promotion`.
+priv fn commit_functions(mut vm: luau.vm.Vm, options: Options, log: Mutex<Recording>, promotion: Mutex<luau.native.Promotion>)
+    needs { luau.vm.Host, luau.native.Engine, luau.codegen.HostIrHooks, std.sys.Stdio, std.sys.Fs }
+{
+    let state = promotion.with { state => std.mem.replace(mut state, luau.native.Promotion.new()) }
+    let start = std.perf.now_ns()
+    let outcome = luau.native.commit(mut state, mut vm, native_options(options))
+    if options.codegen_perf { if outcome is .Some(o) { map_for_perf(vm, o.ranges, log) } }
+    if options.dump_promotion && !state.log.is_empty() {
+        let text: str = ""
+        for line in std.mem.take(mut state.log) { text.push("[codegen] $line\n") }
+        if outcome is .Some(o) {
+            text.push("[codegen] status ${o.result.text()}, ${o.failures.len()} proto(s) failed\n")
+            for failure in o.failures {
+                text.push("[codegen] function '${std.text.from_utf8_lossy(failure.debugname)}':${failure.line} failed: ${failure.result.text()}\n")
+            }
+            let ms = (std.perf.now_ns() - start).to_f64() / 1e6
+            text.push("[codegen] bytecode ${o.bytecode_bytes} bytes, native ${o.native_code_bytes} + ${o.native_data_bytes} bytes, meta ${o.bytecode_bytes} bytes\n")
+            text.push("[codegen] ${o.functions_total} function(s) total, ${o.functions_compiled} compiled, ${o.functions_compiled} bound in ${std.text.fmt_f64_fixed(ms, 3)}ms\n")
+        }
+        vm.flush_output()
+        std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? {}
+    }
+    promotion.with { slot => slot = move state }
+}
+
+priv fn compile_now(mut vm: luau.vm.Vm, closure: luau.vm.ClosureId, options: Options, log: Mutex<Recording>)
+    needs { luau.native.Engine, luau.codegen.HostIrHooks, std.sys.Fs }
+{
+    let outcome = luau.native.compile(mut vm, closure, native_options(options))
+    if options.codegen_perf { map_for_perf(vm, outcome.ranges, log) }
+}
+
+/// Adds to the file where `perf` looks for the names of code without a file.
+priv fn map_for_perf(vm: luau.vm.Vm, ranges: [luau.native.CodeRange], log: Mutex<Recording>) needs { std.sys.Fs } {
+    let text = std.text.Builder.new()
+    for r in ranges {
+        let name: str = "<luau helpers>"
+        if r.proto != luau.vm.NONE {
+            let p: view luau.vm.Proto = vm.heap.protos[r.proto]
+            let source = std.text.from_utf8_lossy(vm.str_bytes(p.source))
+            let file: str = if source.starts_with("=") || source.starts_with("@") { source[1..].clone() } else { "[string]" }
+            name = "<luau> $file:${p.linedefined} ${if p.debugname.is_none() { "" } else { std.text.from_utf8_lossy(vm.str_bytes(p.debugname)) }}"
+        }
+        text.push_hex(r.address, 16, .Lower)
+        text.push_str(" ")
+        text.push_hex(r.bytes, 8, .Lower)
+        text.push_str(" $name\n")
+    }
+    let all = log.with { r =>
+        r.perf_map.push(text.to_str())
+        r.perf_map.clone()
+    }
+    // std.os.current_pid is refused here, see docs/blood-issues.md
+    let stat = std.sys.Fs.read("/proc/self/stat") ?? return
+    let pid = std.text.from_utf8_lossy(stat).split(" ")[0]
+    std.sys.Fs.write("/tmp/perf-$pid.map", std.bytes.of_str(all)) ?? {}
+}
+
+/// What a VM needs to compile functions while it runs.
+priv fn new_promotion(options: Options) -> luau.native.Promotion {
+    luau.native.Promotion.new(if options.codegen == .Lazy { .All } else { .Recompile }, options.dump_promotion)
+}
+
+priv fn run_function(mut vm: luau.vm.Vm, id: u32, options: Options, log: Mutex<Recording>) -> i32 needs { luau.vm.Host, std.sys.Fs } fails { luau.vm.LuaError } {
+    if id == FN_LOADSTRING { return load_string(mut vm, options)? }
+    if id == FN_COLLECTGARBAGE { return collect_garbage(mut vm)? }
+    // a configuration file on the way may print
+    vm.flush_output()
+    provide { luau.cli.common.FileNavigation(true), VmConfig } {
+        luau.require_vm.call(mut vm, id) { mut state, _, module =>
+            load_module(mut state, module, options, log)?
+            1
+        }?
+    }
+}
+
+priv fn load_string(mut vm: luau.vm.Vm, options: Options) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    let source = vm.str_bytes(vm.check_string(1)?).to_vec()
+    let chunkname = source.clone()
+    if vm.opt_string(2)? is .Some(name) { chunkname = vm.str_bytes(name).to_vec() }
+    vm.set_safeenv(luau.vm.LUA_GLOBALSINDEX, false)
+    let bytecode = compile(source, options)
+    if vm.load(chunkname, bytecode, 0)? { return 1 }
+    vm.push_nil()?
+    vm.insert(-2) // put before error message
+    2 // return nil plus error message
+}
+
+priv fn collect_garbage(mut vm: luau.vm.Vm) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    let option: [u8] = if vm.opt_string(1)? is .Some(s) { luau.vm.cstr(vm.str_bytes(s)) } else { "collect" }
+    if std.bytes.eq(option, b"collect") {
+        vm.gc(luau.vm.LUA_GCCOLLECT, 0)
+        return 0
+    }
+    if std.bytes.eq(option, b"count") {
+        let n = vm.gc(luau.vm.LUA_GCCOUNT, 0)
+        vm.push_integer(n)?
+        return 1
+    }
+    fail vm.error("collectgarbage must be called with 'count' or 'collect'")
+}
+
+/// The seconds since 1970.
+pub fn wall_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
+
+/// The time zone that the system's clock shows.
+pub fn local_zone() -> luau.vm.kernel.TimeZone needs { std.sys.Env, std.sys.Fs } {
+    let name = std.sys.Env.var("TZ")
+    let file = try { std.sys.Fs.read(luau.vm.kernel.zone_path(name))? } catch { std.sys.IoError { .. } => return luau.vm.kernel.TimeZone.load(name, .None) }
+    luau.vm.kernel.TimeZone.load(name, .Some(file))
+}
+
+/// Opens the libraries and freezes them: `setupState`.
+priv fn setup_state(mut vm: luau.vm.Vm, classes: bool = false) needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    vm.open_libs()?
+    if classes { vm.open_lib("class", luau.vm.FN_OPEN_CLASS)? }
+    vm.push_value(luau.vm.LUA_GLOBALSINDEX)?
+    let functions: [luau.vm.LibFn; 2] = [
+        luau.vm.LibFn { name: "loadstring", f: FN_LOADSTRING }, luau.vm.LibFn { name: "collectgarbage", f: FN_COLLECTGARBAGE },
+    ]
+    vm.register("", functions)?
+    vm.pop(1)
+    luau.require_vm.open_require(mut vm)?
+    vm.sandbox()?
+}
+
+/// Runs a chunk in a thread of its own: `runFile`. Returns whether it worked.
+priv fn run_chunk(mut vm: luau.vm.Vm, chunkname: str, bytecode: [u8], args: [str], options: Options, log: Mutex<Recording>, interactive: bool) -> bool needs { luau.vm.Host, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Signals } fails { luau.vm.LuaError } {
+    // module needs to run in a new thread, isolated from the rest
+    let co = vm.new_thread()?
+    let main = vm.enter_thread(co)
+    // new thread needs to have the globals sandboxed
+    vm.sandbox_thread()?
+    let status = luau.vm.LUA_ERRSYNTAX
+    if vm.load(chunkname, bytecode, 0)? {
+        luau.vm.Host.prepare_function(mut vm, vm.at(-1).as_closure())
+        track(mut vm, options, log)?
+        vm.ensure_stack(args.len())?
+        for a in args { vm.push_string(a)? }
+        let _ = vm.enter_thread(main)
+        status = vm.resume(co, false, args.len())
+        let _ = vm.enter_thread(co)
+    }
+    vm.flush_output()
+    if status != luau.vm.LUA_OK {
+        std.sys.Stdio.write_err_bytes(runtime_error(mut vm, status, "stacktrace")?) ?? {}
+    }
+    if interactive { run_repl(mut vm, options)? }
+    let _ = vm.enter_thread(main)
+    vm.pop(1)
+    status == luau.vm.LUA_OK
+}
+
+priv fn runtime_error(mut vm: luau.vm.Vm, status: u8, label: str) -> Vec<u8> needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    let error: Vec<u8> = []
+    if status == luau.vm.LUA_YIELD {
+        error.push_str("thread yielded unexpectedly")
+    } else if vm.to_string(-1) is .Some(s) {
+        luau.vm.push_cstr(mut error, vm.str_bytes(s))
+    }
+    error.push_str("\n$label:\n")
+    error.append_copy(vm.debug_trace()?)
+    error
+}
+
+/// Entry for the bytecode runner. Keep exactly the script globals used by luau.
+pub fn run_bytecode(chunkname: str, bytecode: [u8], args: [str], stress: luau.vm.Stress) -> bool
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Tty, std.sys.Signals }
+    fails { luau.vm.LuaError }
+{
+    let options = Options {}
+    let log = Mutex.new(Recording {})
+    defer Mutex.into_inner(move log)
+    start_host(options, log, chunkname, bytecode, args, stress)?
+}
+
+/// The same with every function as machine code. With `shuffle`, the memory of the VM moves at every request of machine code.
+pub fn run_bytecode_natively(chunkname: str, bytecode: [u8], args: [str], stress: luau.vm.Stress, shuffle: luau.vm.Shuffle) -> bool
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Tty, std.sys.Signals, luau.native.Engine }
+    fails { luau.vm.LuaError }
+{
+    let options = Options { codegen: .On, codegen_cold: true }
+    let log = Mutex.new(Recording {})
+    defer Mutex.into_inner(move log)
+    let promotion = Mutex.new(new_promotion(options))
+    defer Mutex.into_inner(move promotion)
+    start_native_host(options, log, promotion, chunkname, bytecode, args, stress, shuffle)?
+}
+
+priv fn start_native_host(options: Options, log: Mutex<Recording>, promotion: Mutex<luau.native.Promotion>, chunkname: str, bytecode: [u8], args: [str], stress: luau.vm.Stress, shuffle: luau.vm.Shuffle) -> bool
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Tty, std.sys.Signals, luau.native.Engine } fails { luau.vm.LuaError }
+{
+    provide { NativeHost(options, log, promotion) } {
+        let vm = luau.vm.Vm.new()
+        assert luau.native.create(mut vm)
+        vm.set_stress(stress)
+        vm.heap.shuffle = shuffle
+        setup_state(mut vm)?
+        let ok = run_chunk(mut vm, chunkname, bytecode, args, options, log, false)?
+        luau.native.close(mut vm)
+        ok
+    }
+}
+
+priv fn start_host(options: Options, log: Mutex<Recording>, chunkname: str, bytecode: [u8], args: [str], stress: luau.vm.Stress) -> bool
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Tty, std.sys.Signals } fails { luau.vm.LuaError }
+{
+    provide { CliHost(options, log) } {
+        let vm = luau.vm.Vm.new()
+        vm.set_stress(stress)
+        setup_state(mut vm)?
+        run_chunk(mut vm, chunkname, bytecode, args, options, log, false)?
+    }
+}

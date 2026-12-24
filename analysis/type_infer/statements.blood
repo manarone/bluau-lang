@@ -1,0 +1,189 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+@derive(Copy, Eq) priv enum OldFlow { None, Returns, Throws, Breaks, Continues }
+
+priv fn ti_block(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.StatId) -> OldFlow needs { TypeCheckInterrupt } {
+    if c.unifier.recursion_exceeded { return .None }
+    let .Block { body, .. } = tree.stat_kind(id) else { return .None }
+    let loc = tree.stat(id).loc
+    if c.options.check_recursion_limit > 0 && c.check_depth + 1 >= c.options.check_recursion_limit {
+        ti_error(mut c, loc, .CodeTooComplex)
+        return .None
+    }
+    c.check_depth += 1
+    defer { c.check_depth -= 1 }
+    let sorted = toposort(tree, tree.list(body), mut c.calls)
+    let sub: i32 = 0
+    for stat in sorted {
+        if tree.stat_kind(stat) is .TypeAlias { .. } {
+            ti_alias_prototype(mut c, mut types, tree, s, stat, sub)
+            sub += 1
+        } else if tree.stat_kind(stat) is .DeclareExternType { .. } {
+            ti_extern_prototype(mut c, mut types, tree, s, stat)
+        }
+    }
+    // A call can use all earlier functions, so finish those bodies first.
+    let pending: Vec<OldFunction> = []
+    let flow = OldFlow.None
+    for stat in sorted {
+        if c.module.timeout || c.module.cancelled { return .None }
+        if c.unifier.recursion_exceeded { break }
+        if c.calls.contains_function_call_or_return(tree, stat) {
+            for fun in pending {
+                ti_check_body(mut c, mut types, tree, s, fun)
+                if c.unifier.recursion_exceeded { break }
+            }
+            if c.unifier.recursion_exceeded { break }
+            pending.clear()
+        } else if ti_prototype(mut c, mut types, tree, s, stat, sub) is .Some(fun) {
+            pending.push(fun)
+            sub += 1
+            continue
+        }
+        let result = ti_stat(mut c, mut types, tree, s, stat)
+        if flow == .None { flow = result }
+    }
+    for fun in pending {
+        if c.unifier.recursion_exceeded { break }
+        ti_check_body(mut c, mut types, tree, s, fun)
+    }
+    if c.unifier.recursion_exceeded {
+        c.unifier.recursion_exceeded = false
+        ti_error(mut c, loc, .CodeTooComplex)
+        return .None
+    }
+    for stat in sorted {
+        if tree.stat_kind(stat) is .TypeAlias { name: n, exported, .. } {
+            let name = types.name_of(tree, n)
+            if c.duplicate_aliases.contains((exported, name)) { continue }
+            if ti_alias_binding(types, s, name) is .Some(tf) && types.followed(tf.ty) is .Free(_) {
+                types.set(types.follow(tf.ty), .Bound(ANY_TYPE))
+                ti_error(mut c, tree.stat(stat).loc, .OccursCheckFailed)
+            }
+        }
+    }
+    flow
+}
+
+priv fn ti_stat(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.StatId) -> OldFlow needs { TypeCheckInterrupt } {
+    if TypeCheckInterrupt.poll(c.limits) is .Some(reason) {
+        c.module.timeout = reason is .TimeLimit
+        c.module.cancelled = reason is .UserCancel
+        return .None
+    }
+    let loc = tree.stat(id).loc
+    match tree.stat_kind(id) {
+        .Block { .. } => {
+            let child = ti_child(mut c, mut types, s, loc)
+            let flow = ti_block(mut c, mut types, tree, child, id)
+            s.inherit_refinements(mut types, child)
+            return flow
+        }
+        .If { condition, condition_local, thenbody, elsebody, .. } => {
+            let (preds, yes) = ti_condition(mut c, mut types, tree, s, condition, condition_local, tree.stat(thenbody).loc)
+            let no = ti_child(mut c, mut types, s, if elsebody is .Some(e) { tree.stat(e).loc } else { loc })
+            ti_refine(mut c, mut types, no, preds, false)
+            let a = ti_stat(mut c, mut types, tree, yes, thenbody)
+            let b = if elsebody is .Some(e) { ti_stat(mut c, mut types, tree, no, e) } else { OldFlow.None }
+            if a != .None && b == .None { s.inherit_refinements(mut types, no) }
+            else if a == .None && b != .None { s.inherit_refinements(mut types, yes) }
+            if a == b { return a }
+            if (a is .Returns | .Throws) && (b is .Returns | .Throws) { return .Returns }
+        }
+        .While { condition, condition_local, body, .. } => {
+            let (_, child) = ti_condition(mut c, mut types, tree, s, condition, condition_local, tree.stat(body).loc)
+            let _ = ti_stat(mut c, mut types, tree, child, body)
+        }
+        .Repeat { condition, body, .. } => {
+            let child = ti_child(mut c, mut types, s, loc)
+            let _ = ti_block(mut c, mut types, tree, child, body)
+            let _ = ti_expr(mut c, mut types, tree, child, condition)
+        }
+        .Break => return .Breaks
+        .Continue => return .Continues
+        .Return(list) => {
+            ti_return(mut c, mut types, tree, s, loc, tree.list(list))
+            return .Returns
+        }
+        .Expr(expr) => {
+            let _ = ti_expr_pack(mut c, mut types, tree, s, expr)
+            if does_call_error(tree, expr) { return .Throws }
+        }
+        .Local { vars, values, .. } => ti_local(mut c, mut types, tree, s, loc, tree.list(vars), tree.list(values))
+        .For { var, r#from, to, step, body, .. } => ti_for(mut c, mut types, tree, s, loc, var, r#from, to, step, body)
+        .ForIn { vars, values, body, .. } => return ti_for_in(mut c, mut types, tree, s, loc, tree.list(vars), tree.list(values), body)
+        .Assign { vars, values } => ti_assign(mut c, mut types, tree, s, loc, tree.list(vars), tree.list(values))
+        .CompoundAssign { op, var, value } => {
+            let lhs = ti_expr(mut c, mut types, tree, s, var).ty
+            let rhs = ti_expr(mut c, mut types, tree, s, value).ty
+            let result = ti_op(mut c, mut types, tree, s, loc, op, var, value, lhs, rhs, [])
+            ti_unify(mut c, mut types, s, result, lhs, loc)
+        }
+        .TypeAlias { .. } => ti_alias(mut c, mut types, tree, s, id)
+        .TypeFunction { .. } => ti_message(mut c, loc, "This syntax is not supported")
+        .DeclareGlobal { name, ty, .. } => {
+            let value = ti_type(mut c, mut types, tree, s, ty)
+            let key = types.name_of(tree, name)
+            ti_declare(mut c, mut types, key, value, loc)
+        }
+        .DeclareFunction { .. } => ti_declare_function(mut c, mut types, tree, s, id)
+        .DeclareExternType { .. } => ti_extern(mut c, mut types, tree, s, id)
+        .Error { expressions, statements, .. } => {
+            let old = c.module.errors.len()
+            for stat in tree.list(statements) { let _ = ti_stat(mut c, mut types, tree, s, stat) }
+            for expr in tree.list(expressions) { let _ = ti_expr(mut c, mut types, tree, s, expr) }
+            c.module.errors.truncate(old)
+        }
+        .Class { .. } => ti_message(mut c, loc, "class keyword is illegal here")
+        .TryCatch { .. } => ti_message(mut c, loc, "This syntax is not supported")
+        .Function { .. } | .LocalFunction { .. } => ()
+    }
+    .None
+}
+
+@derive(Copy) priv struct OldDemoter {}
+
+impl Substitutor for OldDemoter {
+    fn is_dirty(mut v: Self, sub: Substitution, types: TypeStore, ty: TypeId) -> bool { types.get(ty) is .Free(_) }
+    fn is_pack_dirty(mut v: Self, sub: Substitution, types: TypeStore, tp: TypePackId) -> bool { types.get_pack(tp) is .Free(_) }
+    fn ignore_children(v: Self, sub: Substitution, types: TypeStore, ty: TypeId) -> bool { types.get(ty) is .Extern(_) }
+    fn clean(mut v: Self, mut sub: Substitution, mut types: TypeStore, ty: TypeId) -> TypeId {
+        let level = types.get_level(ty) ?? TypeLevel {}
+        level.level += 5000
+        types.fresh_type_at(sub.arena, .None, level)
+    }
+    fn clean_pack(mut v: Self, mut sub: Substitution, mut types: TypeStore, tp: TypePackId) -> TypePackId {
+        let level = types.get_pack_level(tp) ?? TypeLevel {}
+        level.level += 5000
+        ti_free_pack(mut types, sub.arena, level)
+    }
+}
+
+priv fn ti_demote(mut types: TypeStore, arena: ArenaId, mut expected: Vec<Option<TypeId>>) {
+    let sub = Substitution.new(NO_LOG, arena)
+    let demoter = OldDemoter {}
+    for entry in mut expected {
+        if entry is .Some(ty) { entry = sub.substitute(mut types, mut demoter, ty) }
+    }
+}
+
+priv fn ti_return(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, loc: luau.ast.Location, list: [luau.ast.ExprId]) needs { TypeCheckInterrupt } {
+    let expected: Vec<Option<TypeId>> = []
+    let (head, tail) = types.flatten(types.scopes[s.raw].return_type)
+    for i in 0..list.len() {
+        if i < head.len() { expected.push(.Some(head[i])) }
+        else if tail is .Some(t) && types.followed_pack(t) is .Variadic(v) { expected.push(.Some(v.ty)) }
+    }
+    ti_demote(mut types, c.arena, mut expected)
+    let result = ti_list(mut c, mut types, tree, s, loc, list, expected, false, []).ty
+    let target = types.scopes[s.raw].return_type
+    if c.nonstrict && types.follow_pack(target) == types.follow_pack(types.scopes[c.root_scope.raw].return_type) {
+        let save = ti_begin(mut c, mut types, s, loc)
+        c.unifier.try_unify_pack(mut types, result, target, false)
+        let ok = c.unifier.state.errors.is_empty()
+        let _ = c.unifier.finish(mut types, ok)
+        let _ = ti_end(mut c, move save)
+        if !ok { types.scopes[c.root_scope.raw].return_type = types.add_type_pack(c.arena, [ANY_TYPE], .None) }
+    } else { ti_unify_pack(mut c, mut types, s, result, target, loc, .Return) }
+}

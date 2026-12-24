@@ -1,0 +1,739 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// What can depend on something else, or be depended on: upstream's `ConstraintVertex` and `BlockedConstraintId`.
+@derive(Copy, Eq, Hash)
+pub enum ConstraintVertex {
+    Type(TypeId)
+    Pack(TypePackId)
+    Constraint(ConstraintId)
+}
+
+/// The same in 32 bits: the id, and what it is in the lowest two bits.
+@derive(Copy, Eq) priv struct Vertex { raw: u32 }
+
+@inline priv fn type_vertex(ty: TypeId) -> Vertex { Vertex { raw: ty.raw << 2 } }
+@inline priv fn pack_vertex(tp: TypePackId) -> Vertex { Vertex { raw: tp.raw << 2 | 1 } }
+@inline priv fn constraint_vertex(c: ConstraintId) -> Vertex { Vertex { raw: c.raw << 2 | 2 } }
+
+@inline
+priv fn Vertex.expand(v: Vertex) -> ConstraintVertex {
+    let id = v.raw >> 2
+    match v.raw & 3 {
+        0 => .Type(TypeId { raw: id })
+        1 => .Pack(TypePackId { raw: id })
+        _ => .Constraint(ConstraintId { raw: id })
+    }
+}
+
+/// 64 constraints with consecutive ids as bits. `index` is the first of these ids divided by 64.
+@derive(Copy) priv struct ConstraintWord { index: u32, bits: u64 }
+
+/// The same for a type or a pack, which can be in two lists of a constraint.
+@derive(Copy)
+priv struct LinkWord {
+    index: u32
+    /// The constraints that the type waits for, because they could still change it.
+    waits: u64 = 0
+    /// The constraints that have the type among their dependents.
+    listed: u64 = 0
+}
+
+/// What the graph knows about one type or pack.
+///
+/// It is mostly about copying the constraints that one type waits for to another, which nearly always has them all
+/// already. That is why these are sorted words of bits.
+priv struct TypeLinks {
+    words: Vec<LinkWord> = []
+    /// How many constraints it waits for.
+    count: u64 = 0
+    /// Whether it was taken off the dependents of a constraint. Its entry is still there, and counts again when `listed`
+    /// gets that bit back.
+    was_unlisted: bool = false
+    /// The constraints that wait for this type or pack.
+    waiting: Vec<ConstraintId> = []
+}
+
+/// What a constraint waits for.
+priv struct Blockers {
+    constraints: Vec<ConstraintWord> = []
+    /// Types and packs
+    others: Vec<Vertex> = []
+    /// How many of all kinds
+    count: u64 = 0
+}
+
+/// What waits for a constraint.
+priv struct Dependents {
+    /// In the order in which they were added, which decides the order of generalization. A type or a pack only counts if its
+    /// links say that it's `listed`.
+    order: Vec<Vertex> = []
+    /// Whether the constraint is solved. It stays in this list, but nothing waits for it any more.
+    is_solved: bool = false
+}
+
+/// Where the word with this index is among sorted ones, or would be.
+priv fn link_position(words: Vec<LinkWord>, index: u32) -> u64 {
+    let n = words.len()
+    if n == 0 || words[n - 1].index < index { return n }
+    // Constraints that belong together were made together, so there are often no gaps.
+    let low: u64 = 0
+    let high = n - 1
+    if index >= words[0].index {
+        let guess = (index - words[0].index).to_u64()
+        if guess < n && words[guess].index == index { return guess }
+        high = std.num.min(high, guess)
+    }
+    while low < high {
+        let middle = (low + high) / 2
+        if words[middle].index < index { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The same for what a constraint waits for.
+priv fn blocker_position(words: Vec<ConstraintWord>, index: u32) -> u64 {
+    let n = words.len()
+    if n == 0 || words[n - 1].index < index { return n }
+    let low: u64 = 0
+    let high = n - 1
+    if index >= words[0].index {
+        let guess = (index - words[0].index).to_u64()
+        if guess < n && words[guess].index == index { return guess }
+        high = std.num.min(high, guess)
+    }
+    while low < high {
+        let middle = (low + high) / 2
+        if words[middle].index < index { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+@inline priv fn bit_of(c: ConstraintId) -> u64 { 1u64 << (c.raw & 63).to_u64() }
+@inline priv fn word_of(c: ConstraintId) -> ConstraintWord { ConstraintWord { index: c.raw >> 6, bits: bit_of(c) } }
+
+/// Inserting at a position that `link_position` or `blocker_position` gave can't fail.
+priv fn insert_word<T: std.Copy>(mut words: Vec<T>, i: u64, move word: T) { let _ = (try words.insert_copy(i, move word)).ok() }
+
+/// Adds these constraints, and answers which of them are new.
+priv fn Blockers.insert(mut b: Blockers, added: ConstraintWord) -> u64 {
+    let i = blocker_position(b.constraints, added.index)
+    let new = added.bits
+    if i == b.constraints.len() || b.constraints[i].index != added.index {
+        insert_word(mut b.constraints, i, added)
+    } else {
+        new = added.bits & ~b.constraints[i].bits
+        b.constraints[i].bits |= new
+    }
+    b.count += new.popcount()
+    new
+}
+
+priv fn Blockers.remove(mut b: Blockers, c: ConstraintId) {
+    let i = blocker_position(b.constraints, c.raw >> 6)
+    if i == b.constraints.len() || b.constraints[i].index != c.raw >> 6 || b.constraints[i].bits & bit_of(c) == 0 { return }
+    b.constraints[i].bits &= ~bit_of(c)
+    b.count -= 1
+}
+
+priv fn Blockers.remove_other(mut b: Blockers, v: Vertex) {
+    for i in 0..b.others.len() {
+        if b.others[i] == v {
+            b.others[i] = b.others[b.others.len() - 1]
+            b.others.truncate(b.others.len() - 1)
+            b.count -= 1
+            return
+        }
+    }
+}
+
+/// Adds a vertex to what depends on a constraint, unless `maybe_there` is set and it is.
+@inline
+priv fn list_dependent(mut dependents: Vec<Dependents>, c: u32, v: Vertex, maybe_there: bool) {
+    if maybe_there && dependents[c].order.contains(v) { return }
+    dependents[c].order.push(v)
+}
+
+/// Lists the vertex with each of 64 constraints that has its bit set.
+priv fn list_with_each(mut dependents: Vec<Dependents>, index: u32, start: u64, v: Vertex, maybe_there: bool) {
+    let bits = start
+    while bits != 0 {
+        list_dependent(mut dependents, index * 64 + bits.trailing_zeros().to_u32(), v, maybe_there)
+        bits &= bits - 1
+    }
+}
+
+/// Makes the vertex wait for all these constraints, and lists it with each of them.
+priv fn TypeLinks.add_all(mut links: TypeLinks, mut dependents: Vec<Dependents>, v: Vertex, added: [ConstraintWord]) {
+    let missing: u64 = 0
+    let i: u64 = 0
+    for a in added {
+        while i < links.words.len() && links.words[i].index < a.index { i += 1 }
+        if i == links.words.len() || links.words[i].index != a.index {
+            missing += 1
+            continue
+        }
+        let word = links.words[i]
+        let new = a.bits & ~word.waits
+        let unlisted = a.bits & ~word.listed
+        if new | unlisted == 0 { continue }
+        links.words[i].waits |= new
+        links.words[i].listed |= unlisted
+        links.count += new.popcount()
+        list_with_each(mut dependents, a.index, unlisted, v, links.was_unlisted)
+    }
+    if missing == 0 { return }
+
+    // Make room for the words that weren't there, from the back.
+    let from = links.words.len()
+    for k in 0..missing { links.words.push(LinkWord { index: 0 }) }
+    let to = links.words.len()
+    let next = added.len()
+    while next > 0 {
+        let a = added[next - 1]
+        if from > 0 && links.words[from - 1].index >= a.index {
+            if links.words[from - 1].index == a.index { next -= 1 }
+            from -= 1
+            to -= 1
+            links.words[to] = links.words[from]
+            continue
+        }
+        next -= 1
+        to -= 1
+        links.words[to] = LinkWord { index: a.index, waits: a.bits, listed: a.bits }
+        links.count += a.bits.popcount()
+        list_with_each(mut dependents, a.index, a.bits, v, links.was_unlisted)
+    }
+}
+
+/// A map from the ids of types or packs to small numbers, in pages of 256: the ids of a module are close together, but
+/// their first can be anything. What isn't there has the number zero.
+priv struct IdPages {
+    /// Which page has these ids. The first page is all zeros, and stands for those that aren't there.
+    pages: Vec<u32> = []
+    slots: Vec<u32> = []
+}
+
+@inline
+priv fn IdPages.get(m: IdPages, id: u32) -> u32 {
+    let page = (id >> 8).to_u64()
+    if page < m.pages.len() { m.slots[m.pages[page] << 8 | id & 255] } else { 0 }
+}
+
+priv fn IdPages.set(mut m: IdPages, id: u32, value: u32) {
+    let page = (id >> 8).to_u64()
+    if m.slots.is_empty() { m.slots = Vec.filled(256, 0) }
+    if m.pages.len() <= page { m.pages.reserve(page + 1 - m.pages.len()) }
+    while m.pages.len() <= page { m.pages.push(0) }
+    if m.pages[page] == 0 {
+        m.pages[page] = (m.slots.len() >> 8).to_u32()
+        for i in 0..256 { m.slots.push(0) }
+    }
+    m.slots[m.pages[page] << 8 | id & 255] = value
+}
+
+/// The constraints that aren't solved yet, in the order in which the solver goes through them.
+///
+/// Upstream has a vector, and in each pass it asks every constraint whether it still waits for something. Here the graph
+/// notes when that changes, so the solver finds the same constraints without looking at the others.
+priv struct ConstraintQueue {
+    order: Vec<ConstraintId> = []
+    /// Where a constraint is in `order`, or `std.u32.MAX`.
+    positions: Vec<u32> = []
+    /// Bits by position
+    unsolved: Vec<u64> = []
+    /// Those of them that wait for nothing
+    ready: Vec<u64> = []
+    unsolved_count: u64 = 0
+}
+
+priv fn ConstraintQueue.set_ready(mut q: ConstraintQueue, c: ConstraintId, is_ready: bool) {
+    if c.raw.to_u64() >= q.positions.len() || q.positions[c.raw] == std.u32.MAX { return }
+    let position = q.positions[c.raw].to_u64()
+    let bit = 1u64 << (position & 63)
+    if is_ready { q.ready[position >> 6] |= bit & q.unsolved[position >> 6] } else { q.ready[position >> 6] &= ~bit }
+}
+
+/// Represents an (aspirationally) acyclic graph of constraints, types, and
+/// type packs. Edges in the graph represent dependencies. For example, a
+/// GeneralizationConstraint depends on all of the constraints of the
+/// function it is generalizing, and the blocked type representing the
+/// generalized function depends on said GeneralizationConstraint.
+///
+/// We need to consider six (P(3, 2)) scenarios, though many overlap:
+/// - If constraint A depends on constraint B, we must dispatch B before A.
+/// - If constraint A depends on a type or type pack, we must wait for those
+///   types to be "unblocked." This could be via generalization, a blocked
+///   type being replaced by another type, or a type function being solved.
+/// - If a type or type pack depends on a constraint, then at present it must
+///   be a free type. Blocked types (and similar types such as type functions
+///   and pending expansion types) are not represented in the graph in this way.
+/// - Types should never depend on other types or type packs.
+///
+/// For now, ConstraintGraph is not responsible for determining which constraint
+/// to dispatch next. But it keeps the queue of those that wait for nothing.
+///
+/// It also owns the constraints, which upstream keeps in the graph, in the `ConstraintSet` and in the solver. Modules
+/// of a require cycle share one graph, so a `ConstraintId` is unique among them.
+///
+/// Upstream has two hash maps, from each vertex to a list of its dependencies and to one of its reverse dependencies. Both
+/// lists are sets in insertion order, but only the order of a constraint's reverse dependencies matters.
+pub struct ConstraintGraph {
+    /// Every constraint: a `ConstraintId` is an index into it.
+    pub nodes: Vec<Constraint> = []
+    /// Constraints that go straight to the solver, in order. The others are deferred, or made by the solver.
+    pub constraints: Vec<ConstraintId> = []
+    /// The set of all free types introduced during constraint generation.
+    pub free_types: TypeIds = TypeIds {}
+    /// Map a function's signature scope back to its signature type.
+    pub scope_to_function: Map<ScopeId, TypeId> = Map.new()
+
+    /// By constraint
+    priv blockers: Vec<Blockers> = []
+    priv dependents: Vec<Dependents> = []
+    /// The links of a type or pack are where these say. The first belong to nothing.
+    priv type_slots: IdPages = IdPages {}
+    priv pack_slots: IdPages = IdPages {}
+    priv links: Vec<TypeLinks> = []
+    priv queue: ConstraintQueue = ConstraintQueue {}
+    /// Only memory to use again
+    priv finder: MutableTypeFinder = MutableTypeFinder {}
+    priv copied: Vec<ConstraintWord> = []
+}
+
+pub fn ConstraintGraph.new() -> ConstraintGraph { ConstraintGraph {} }
+
+/// Adds a constraint, and queues it for the solver unless it is deferred.
+pub fn ConstraintGraph.insert(mut graph: ConstraintGraph, move node: Constraint, deferred: bool) -> ConstraintId {
+    let id = ConstraintId { raw: graph.nodes.len().to_u32() }
+    graph.nodes.push(move node)
+    graph.blockers.push(Blockers {})
+    graph.dependents.push(Dependents {})
+    if !deferred { graph.constraints.push(id) }
+    id
+}
+
+/// Where the links of a type or a pack are. Zero if there are none.
+@inline
+priv fn links_of(graph: ConstraintGraph, v: Vertex) -> u32 {
+    if v.raw & 3 == 0 { graph.type_slots.get(v.raw >> 2) } else { graph.pack_slots.get(v.raw >> 2) }
+}
+
+priv fn find_or_make_links(mut graph: ConstraintGraph, v: Vertex) -> u32 {
+    let found = links_of(graph, v)
+    if found != 0 { return found }
+    if graph.links.is_empty() { graph.links.push(TypeLinks {}) }
+    let new = graph.links.len().to_u32()
+    graph.links.push(TypeLinks {})
+    if v.raw & 3 == 0 { graph.type_slots.set(v.raw >> 2, new) } else { graph.pack_slots.set(v.raw >> 2, new) }
+    new
+}
+
+/// Makes a type or a pack wait for the constraint, and lists it with that. Answers whether it didn't wait for it yet.
+priv fn link_to_constraint(mut graph: ConstraintGraph, c: ConstraintId, v: Vertex) -> bool {
+    let links = find_or_make_links(mut graph, v)
+    let before = graph.links[links].count
+    let added: [ConstraintWord; 1] = [word_of(c)]
+    graph.links[links].add_all(mut graph.dependents, v, added)
+    graph.links[links].count > before
+}
+
+/// Call it after a constraint has lost something it waited for.
+@inline
+priv fn wake_if_ready(mut graph: ConstraintGraph, target: ConstraintId) {
+    if graph.blockers[target.raw].count == 0 { graph.queue.set_ready(target, true) }
+}
+
+/// Makes a constraint wait for a type or pack, and answers whether it didn't already.
+priv fn wait_for(mut graph: ConstraintGraph, v: Vertex, target: ConstraintId) -> bool {
+    if graph.blockers[target.raw].others.contains(v) { return false }
+    graph.blockers[target.raw].others.push(v)
+    graph.blockers[target.raw].count += 1
+    graph.queue.set_ready(target, false)
+    let links = find_or_make_links(mut graph, v)
+    graph.links[links].waiting.push(target)
+    true
+}
+
+/// Add `dependency` as a blocker for `target`.
+///
+/// Returns whether this is a fresh relationship (were we already tracking it).
+pub fn ConstraintGraph.add_dependency(mut graph: ConstraintGraph, dependency: ConstraintVertex, target: ConstraintVertex) -> bool {
+    match (dependency, target) {
+        (.Constraint(d), .Constraint(t)) => graph.add_dependency_of(d, t)
+        (.Constraint(d), .Type(ty)) => link_to_constraint(mut graph, d, type_vertex(ty))
+        (.Constraint(d), .Pack(tp)) => link_to_constraint(mut graph, d, pack_vertex(tp))
+        (.Type(ty), .Constraint(t)) => wait_for(mut graph, type_vertex(ty), t)
+        (.Pack(tp), .Constraint(t)) => wait_for(mut graph, pack_vertex(tp), t)
+        _ => {
+            let types_never_depend_on_types = false
+            assert types_never_depend_on_types
+            false
+        }
+    }
+}
+
+/// The same for two constraints: `dependency` must be dispatched before `target`.
+pub fn ConstraintGraph.add_dependency_of(mut graph: ConstraintGraph, dependency: ConstraintId, target: ConstraintId) -> bool {
+    if graph.blockers[target.raw].insert(word_of(dependency)) == 0 { return false }
+    graph.queue.set_ready(target, false)
+    // A solved constraint keeps its dependents, though they don't wait for it.
+    list_dependent(mut graph.dependents, dependency.raw, constraint_vertex(target), graph.dependents[dependency.raw].is_solved)
+    true
+}
+
+/// The same for all from `constraints[start]` to `constraints[end - 1]`, while no constraint is solved yet: `target` must
+/// be dispatched after them.
+pub fn ConstraintGraph.add_dependencies_of(mut graph: ConstraintGraph, start: u64, end: u64, target: ConstraintId) {
+    let i = start
+    while i < end {
+        let word = word_of(graph.constraints[i])
+        i += 1
+        while i < end && graph.constraints[i].raw >> 6 == word.index {
+            word.bits |= bit_of(graph.constraints[i])
+            i += 1
+        }
+        let new = graph.blockers[target.raw].insert(word)
+        list_with_each(mut graph.dependents, word.index, new, constraint_vertex(target), false)
+    }
+    if graph.blockers[target.raw].count > 0 { graph.queue.set_ready(target, false) }
+}
+
+/// Return whether the vertex has any unsolved dependencies.
+pub fn ConstraintGraph.has_unsolved_dependencies(graph: ConstraintGraph, vertex: ConstraintVertex) -> bool {
+    match vertex {
+        .Type(ty) => {
+            let links = graph.type_slots.get(ty.raw)
+            links != 0 && graph.links[links].count > 0
+        }
+        .Pack(tp) => {
+            let links = graph.pack_slots.get(tp.raw)
+            links != 0 && graph.links[links].count > 0
+        }
+        .Constraint(c) => graph.blockers[c.raw].count > 0
+    }
+}
+
+/// What `vertex` still waits for: constraints in the order they were made, and then types and packs.
+pub fn ConstraintGraph.dependencies_of(graph: ConstraintGraph, vertex: ConstraintVertex) -> Vec<ConstraintVertex> {
+    let words: Vec<ConstraintWord> = []
+    let result: Vec<ConstraintVertex> = []
+    match vertex {
+        .Type(ty) => copy_waits(graph, links_of(graph, type_vertex(ty)), mut words)
+        .Pack(tp) => copy_waits(graph, links_of(graph, pack_vertex(tp)), mut words)
+        .Constraint(c) => words.append_copy(graph.blockers[c.raw].constraints)
+    }
+    for word in words {
+        for bit in 0..64u32 {
+            if word.bits >> bit.to_u64() & 1 != 0 { result.push(.Constraint(ConstraintId { raw: word.index * 64 + bit })) }
+        }
+    }
+    if vertex is .Constraint(c) { for v in graph.blockers[c.raw].others { result.push(v.expand()) } }
+    result
+}
+
+priv fn copy_waits(graph: ConstraintGraph, links: u32, mut words: Vec<ConstraintWord>) {
+    if links == 0 { return }
+    for word in graph.links[links].words { if word.waits != 0 { words.push(ConstraintWord { index: word.index, bits: word.waits }) } }
+}
+
+/// Let's say we have nodes A, B, C, and D (where => means "depends on")
+///
+///  A, B, C => D
+///
+/// As part of dispatching D, we need to mint E. This function sets us up such that:
+///
+///  A, B, C => E
+pub fn ConstraintGraph.inherit_blocks(mut graph: ConstraintGraph, existing: ConstraintId, new: ConstraintId) {
+    for i in 0..graph.dependents[existing.raw].order.len() {
+        let v = graph.dependents[existing.raw].order[i]
+        if v.expand() is .Constraint(target) {
+            let _ = graph.add_dependency_of(new, target)
+        } else if is_listed(graph, v, existing) {
+            let _ = link_to_constraint(mut graph, new, v)
+        }
+    }
+}
+
+/// Whether a type or pack among the dependents of the constraint counts.
+priv fn is_listed(graph: ConstraintGraph, v: Vertex, c: ConstraintId) -> bool {
+    let links = links_of(graph, v)
+    if links == 0 { return false }
+    let i = link_position(graph.links[links].words, c.raw >> 6)
+    i < graph.links[links].words.len() && graph.links[links].words[i].index == c.raw >> 6 && graph.links[links].words[i].listed & bit_of(c) != 0
+}
+
+// The queue
+
+/// Queues a constraint for the solver, after all others.
+pub fn ConstraintGraph.enqueue(mut graph: ConstraintGraph, c: ConstraintId) {
+    let position = graph.queue.order.len()
+    graph.queue.order.push(c)
+    if position & 63 == 0 {
+        graph.queue.unsolved.push(0)
+        graph.queue.ready.push(0)
+    }
+    while graph.queue.positions.len() <= c.raw.to_u64() { graph.queue.positions.push(std.u32.MAX) }
+    graph.queue.positions[c.raw] = position.to_u32()
+    graph.queue.unsolved[position >> 6] |= 1u64 << (position & 63)
+    graph.queue.unsolved_count += 1
+    if graph.blockers[c.raw].count == 0 { graph.queue.set_ready(c, true) }
+}
+
+/// The first unsolved constraint in the queue at or after this position, and where it is. It skips those that wait for
+/// something, unless `blocked_too` is set.
+pub fn ConstraintGraph.next_unsolved(graph: ConstraintGraph, from: u64, blocked_too: bool) -> Option<(u64, ConstraintId)> {
+    let position = if blocked_too { next_bit(graph.queue.unsolved, from)? } else { next_bit(graph.queue.ready, from)? }
+    .Some((position, graph.queue.order[position]))
+}
+
+priv fn next_bit(words: Vec<u64>, start: u64) -> Option<u64> {
+    let i = start >> 6
+    if i >= words.len() { return .None }
+    let bits = words[i] & (std.u64.MAX << (start & 63))
+    while bits == 0 {
+        i += 1
+        if i == words.len() { return .None }
+        bits = words[i]
+    }
+    .Some(i * 64 + bits.trailing_zeros())
+}
+
+/// Takes the constraint at this position out of the queue. The others keep their positions.
+pub fn ConstraintGraph.dequeue(mut graph: ConstraintGraph, position: u64) {
+    graph.queue.unsolved[position >> 6] &= ~(1u64 << (position & 63))
+    graph.queue.ready[position >> 6] &= ~(1u64 << (position & 63))
+    graph.queue.unsolved_count -= 1
+}
+
+pub fn ConstraintGraph.unsolved_count(graph: ConstraintGraph) -> u64 { graph.queue.unsolved_count }
+
+/// Randomize the order in which to dispatch constraints. For a queue from which nothing was taken yet.
+@overflow(wrap)
+pub fn ConstraintGraph.shuffle_queue(mut graph: ConstraintGraph, seed: u32) {
+    let order = std.mem.replace(mut graph.queue, ConstraintQueue {}).order
+    if order.is_empty() { return }
+    let rng = seed
+    let i = order.len() - 1
+    while i > 0 {
+        // Fisher-Yates shuffle
+        order.swap(i, rng.to_u64() % (i + 1))
+        // LCG RNG, constants from Numerical Recipes
+        // This may occasionally result in skewed shuffles due to distribution properties, but this is a debugging tool so it should be good enough
+        rng = rng * 1664525 + 1013904223
+        i -= 1
+    }
+    for c in order { graph.enqueue(c) }
+}
+
+/// Makes the types and packs that a constraint could change wait for it.
+pub fn ConstraintGraph.track_mutated_types(mut graph: ConstraintGraph, types: TypeStore, arena: ArenaId, c: ConstraintId) {
+    graph.finder.clear()
+    graph.nodes[c.raw].find_mutated_types(types, arena, mut graph.finder)
+    for i in 0..graph.finder.types.len() { let _ = link_to_constraint(mut graph, c, type_vertex(graph.finder.types[i])) }
+    for i in 0..graph.finder.packs.len() { let _ = link_to_constraint(mut graph, c, pack_vertex(graph.finder.packs[i])) }
+}
+
+/// The types and packs that a constraint could change, once it is dispatched.
+pub struct UnblockedTypes { pub types: TypeIds = TypeIds {}, pub packs: TypePackIds = TypePackIds {} }
+
+/// Unblock constraint `c`:
+///  1. Iterate over the reverse dependencies of `c` and remove `c` from their dep list.
+///  2. Collect all of the reverse dependencies of `c` that are types or type packs.
+///  3. Repair any bound types to ensure the constraint graph remains accurate.
+///  4. Return unblocked types and type packs.
+///
+/// This whole song and dance is to repair the constraint graph after we
+/// dispatch a constraint.
+///
+/// We are assuming that, after a constraint has been dispatched, some
+/// number of mutations have been made to the type graph. Importantly: if a
+/// type has been mutated, then it was previously a reverse dependency of
+/// `c`. If that is the case, then we can walk the reverse deps of `c` and
+/// try to find bound types, shift their references over to their bounds,
+/// and "repair" the dependency graph without having to track every single
+/// `bind` call.
+///
+/// This means that any change of a type outside this file is subject to drift,
+/// but it is safe as long as it occurs while the type being mutated is in
+/// the reverse dependency set of the constraint being dispatched.
+///
+/// We do this in two steps to ensure that `c` does not exist as a
+/// dependency of *any* type while repairing references. An alternative
+/// implementation would be to pass `c` to `repair_type_references` and know
+/// *not* to transfer it as a dependency.
+pub fn ConstraintGraph.unblock_constraint(mut graph: ConstraintGraph, types: TypeStore, c: ConstraintId) -> UnblockedTypes {
+    let result = UnblockedTypes {}
+    graph.dependents[c.raw].is_solved = true
+
+    // The reverse dependencies of this constraint should contain all of the types
+    // and type packs that this constraint may mutate, either as a free type or
+    // as a blocked type.
+    for i in 0..graph.dependents[c.raw].order.len() {
+        let v = graph.dependents[c.raw].order[i]
+        match v.expand() {
+            .Constraint(target) => {
+                graph.blockers[target.raw].remove(c)
+                wake_if_ready(mut graph, target)
+            }
+            .Type(ty) => if stop_waiting(mut graph, v, c) { result.types.insert(types, ty) }
+            .Pack(tp) => if stop_waiting(mut graph, v, c) { result.packs.insert(tp) }
+        }
+    }
+
+    for ty in result.types.items() {
+        // Upstream repairs the references of the type first. But this set follows what it is given, so there are none.
+        //
+        // Consider the following code:
+        //
+        //  -- Annotated with a free type for reading ease.
+        //  local function f(g: 'func)
+        //      local _ = g(42)
+        //      local n: number? = g(67)
+        //  end
+        //
+        // When resolving the first function call to `g`, we'll infer that
+        // `'func <: (number) -> ('ret...)`: we know `g` takes a number but
+        // we don't know what `g` returns. However, we end up introducing
+        // a layer of indirection between `'ret...` and the *second* call
+        // to `g`, which may also mutate `'ret...`.
+        let .Free(f) = types.get(ty) else { continue }
+        // We do not want to _delete_ the original vertex.
+        let bounds: [TypeOrPack; 2] = [.Type(types.frees[f.raw].lower_bound), .Type(types.frees[f.raw].upper_bound)]
+        copy_to_reachable_types(mut graph, types, types.arena_of(ty), type_vertex(ty), bounds)
+    }
+    for tp in result.packs.items() { repair_pack_references(mut graph, types, tp) }
+    result
+}
+
+/// Takes the constraint from what a type or a pack among its dependents waits for. Answers whether that one counts.
+priv fn stop_waiting(mut graph: ConstraintGraph, v: Vertex, c: ConstraintId) -> bool {
+    let links = links_of(graph, v)
+    let index = c.raw >> 6
+    let i = link_position(graph.links[links].words, index)
+    if i == graph.links[links].words.len() { return false }
+    let word = graph.links[links].words[i]
+    if word.index != index || word.listed & bit_of(c) == 0 { return false }
+    if word.waits & bit_of(c) != 0 {
+        graph.links[links].words[i].waits = word.waits & ~bit_of(c)
+        graph.links[links].count -= 1
+    }
+    true
+}
+
+/// Unblock a type.
+/// 1. If it is now a bound type, walk the chain of bound types and
+///    repair references to said type in the graph (see: `repair_type_references`).
+/// 2. After references have been repaired, walk the reverse dependencies of
+///    what it is bound to, remove that from each dependency list, and then clear
+///    the reverse dependency list.
+pub fn ConstraintGraph.unblock_type(mut graph: ConstraintGraph, types: TypeStore, ty: TypeId) {
+    repair_type_references(mut graph, types, ty)
+    release_waiting(mut graph, type_vertex(types.follow(ty)))
+}
+
+/// The same for a type pack.
+pub fn ConstraintGraph.unblock_pack(mut graph: ConstraintGraph, types: TypeStore, tp: TypePackId) {
+    repair_pack_references(mut graph, types, tp)
+    release_waiting(mut graph, pack_vertex(types.follow_pack(tp)))
+}
+
+/// `copyDependenciesToReachableTypes`: makes the mutable types and packs that can be reached from `targets` wait for all
+/// that `source` waits for.
+priv fn copy_to_reachable_types(mut graph: ConstraintGraph, types: TypeStore, arena: ArenaId, source: Vertex, targets: [TypeOrPack]) {
+    let from = links_of(graph, source)
+    if from == 0 || graph.links[from].count == 0 { return }
+    graph.finder.clear()
+    for target in targets { graph.finder.search(types, arena, target) }
+    if graph.finder.types.is_empty() && graph.finder.packs.is_empty() { return }
+
+    graph.copied.clear()
+    for word in graph.links[from].words {
+        if word.waits != 0 { graph.copied.push(ConstraintWord { index: word.index, bits: word.waits }) }
+    }
+    for i in 0..graph.finder.types.len() { copy_waits_to(mut graph, type_vertex(graph.finder.types[i])) }
+    for i in 0..graph.finder.packs.len() { copy_waits_to(mut graph, pack_vertex(graph.finder.packs[i])) }
+}
+
+priv fn copy_waits_to(mut graph: ConstraintGraph, v: Vertex) {
+    let links = find_or_make_links(mut graph, v)
+    graph.links[links].add_all(mut graph.dependents, v, graph.copied)
+}
+
+/// `clearReverseDependenciesOf`: nothing waits for this type or pack any more.
+priv fn release_waiting(mut graph: ConstraintGraph, v: Vertex) {
+    let links = links_of(graph, v)
+    if links == 0 { return }
+    for i in 0..graph.links[links].waiting.len() {
+        let target = graph.links[links].waiting[i]
+        graph.blockers[target.raw].remove_other(v)
+        wake_if_ready(mut graph, target)
+    }
+    graph.links[links].waiting.clear()
+}
+
+/// Find all of the reference counted types that are reachable from `target`
+/// and shift the dependencies (and reverse dependencies) of source over
+/// without rebinding source to target.
+pub fn ConstraintGraph.copy_dependencies_of(mut graph: ConstraintGraph, types: TypeStore, source: TypeId, target: TypeId) {
+    copy_to_reachable_types(mut graph, types, types.arena_of(source), type_vertex(source), [.Type(target)])
+}
+
+/// NOTE: You probably do not want to call this function directly.
+///
+/// This attempts to find all the reachable mutable types from `target` and
+/// shift all references from the type `source` to `target`. You probably
+/// intend to use `copy_dependencies_of`, the non-destructive version.
+pub fn ConstraintGraph.shift_type_references(mut graph: ConstraintGraph, types: TypeStore, source: TypeId, target: TypeId) {
+    if source != target { shift_references(mut graph, types, types.arena_of(source), type_vertex(source), .Type(target)) }
+}
+
+priv fn shift_references(mut graph: ConstraintGraph, types: TypeStore, arena: ArenaId, source: Vertex, target: TypeOrPack) {
+    let links = links_of(graph, source)
+    if links == 0 { return }
+    if graph.links[links].count > 0 {
+        // Take it off the dependents of what it waits for. It goes on waiting for them itself, as upstream has it.
+        graph.links[links].was_unlisted = true
+        for i in 0..graph.links[links].words.len() {
+            let word = graph.links[links].words[i]
+            graph.links[links].words[i].listed = word.listed & ~word.waits
+        }
+        copy_to_reachable_types(mut graph, types, arena, source, [target])
+    }
+    // Types in the constraint graph are always dynamically discovered, so
+    // when we shift a reference over, we'll remove it from the dependencies
+    // of our reverse dependencies and then delete the edge from the graph.
+    release_waiting(mut graph, source)
+}
+
+/// We need to handle arbitrary cases of types being rebound in the type
+/// graph.
+///
+/// If `start` is not bound, exit immediately. Otherwise, traverse the bound
+/// type chain from it to its root and, for each type in the chain
+/// that is not the root, shift the references *to* the root type.
+///
+/// This ensures:
+///  1. Any constraint that may mutate the type will now signal that it
+///     mutates the root
+///  2. Any constraint waiting on the type will be unblocked.
+priv fn repair_type_references(mut graph: ConstraintGraph, types: TypeStore, start: TypeId) {
+    let root = types.follow(start)
+    let ty = start
+    while ty != root {
+        graph.shift_type_references(types, ty, root)
+        // Upstream only goes on through a `BoundType`, but `boundTo` of a table belongs to the old solver.
+        ty = types.nodes[ty.raw].bound_to
+    }
+}
+
+/// `follow_pack` also goes through packs that have only a tail, but upstream stops at the first of those.
+priv fn repair_pack_references(mut graph: ConstraintGraph, types: TypeStore, start: TypePackId) {
+    let root = types.follow_pack(start)
+    let tp = start
+    while tp != root {
+        shift_references(mut graph, types, types.arena_of_pack(tp), pack_vertex(tp), .Pack(root))
+        let .Bound(next) = types.get_pack(tp) else { return }
+        tp = next
+    }
+}

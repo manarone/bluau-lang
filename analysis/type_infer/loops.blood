@@ -1,0 +1,107 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn ti_for(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, loc: luau.ast.Location, var: luau.ast.LocalId, start: luau.ast.ExprId, end: luau.ast.ExprId, step: Option<luau.ast.ExprId>, body: luau.ast.StatId) needs { TypeCheckInterrupt } {
+    let child = ti_child(mut c, mut types, s, loc)
+    if tree.local(var).annotation is .Some(a) {
+        let annotation = ti_type(mut c, mut types, tree, s, a)
+        ti_unify(mut c, mut types, s, NUMBER_TYPE, annotation, loc)
+    }
+    let sym = types.symbol_of_local(tree, var)
+    types.scopes[child.raw].bindings.insert(sym, Binding { type_id: NUMBER_TYPE, location: tree.local(var).loc })
+    for expr in [Option.Some(start), .Some(end), step] {
+        if expr is .Some(id) {
+            let ty = ti_expr(mut c, mut types, tree, child, id).ty
+            ti_unify(mut c, mut types, s, ty, NUMBER_TYPE, tree.expr(id).loc)
+        }
+    }
+    let _ = ti_stat(mut c, mut types, tree, child, body)
+}
+
+priv fn ti_for_in(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, loc: luau.ast.Location, vars: [luau.ast.LocalId], values: [luau.ast.ExprId], body: luau.ast.StatId) -> OldFlow needs { TypeCheckInterrupt } {
+    let child = ti_child(mut c, mut types, s, loc)
+    let bindings: Vec<TypeId> = []
+    for v in vars {
+        let ty = if tree.local(v).annotation is .Some(a) { ti_type(mut c, mut types, tree, s, a) } else if c.nonstrict { ANY_TYPE } else { ti_fresh(c, mut types, child) }
+        let sym = types.symbol_of_local(tree, v)
+        types.scopes[child.raw].bindings.insert(sym, Binding { type_id: ty, location: tree.local(v).loc })
+        bindings.push(ty)
+    }
+    if values.is_empty() { return .None }
+    let first = values[0]
+    let at = tree.expr(first).loc
+    let call = NO_TYPE_PACK
+    let iter = if values.len() == 1 && tree.expr_kind(first) is .Call { .. } {
+        let tp = ti_expr_pack(mut c, mut types, tree, s, first).ty
+        call = types.follow_pack(tp)
+        if types.get_pack(call) is .Free(_) {
+            let ty = ti_fresh(c, mut types, s)
+            let rest = ti_fresh_pack(c, mut types, s)
+            let pack = types.add_type_pack(c.arena, [ty], .Some(rest))
+            ti_unify_pack(mut c, mut types, s, call, pack, loc, .Arg)
+            ty
+        } else if !(types.get_pack(call) is .Error(_)) && types.first_of_pack(call, true) is .Some(ty) {
+            ti_instantiate(mut c, mut types, s, ty, at, NO_LOG)
+        } else {
+            for ty in bindings { ti_unify(mut c, mut types, s, ERROR_TYPE, ty, loc) }
+            return ti_stat(mut c, mut types, tree, child, body)
+        }
+    } else {
+        let ty = ti_expr(mut c, mut types, tree, s, first).ty
+        ti_instantiate(mut c, mut types, s, ty, at, NO_LOG)
+    }
+    iter = ti_strip(mut c, mut types, iter, at)
+    if ti_meta(mut c, types, iter, META_ITER, at, true).is_some() {
+        for ty in bindings { ti_unify(mut c, mut types, s, ANY_TYPE, ty, loc) }
+        return ti_stat(mut c, mut types, tree, child, body)
+    }
+    if types.get(iter) is .Table(t) {
+        for i in 0..bindings.len() {
+            let ty = if types.tables[t.raw].indexer is .Some(idx) {
+                if i == 0 { idx.index_type } else if i == 1 { idx.index_result_type } else { NIL_TYPE }
+            } else { UNKNOWN_TYPE }
+            ti_unify(mut c, mut types, s, ty, bindings[i], loc)
+        }
+        return ti_stat(mut c, mut types, tree, child, body)
+    }
+    let .Function(f) = types.get(iter) else {
+        let var_ty = if types.get(iter) is .Any { ANY_TYPE } else { ERROR_TYPE }
+        for ty in bindings { ti_unify(mut c, mut types, s, var_ty, ty, loc) }
+        if !(types.get(iter) is .Error(_) | .Any | .Free(_) | .Never) { ti_error(mut c, at, .CannotCallNonFunction(iter)) }
+        return ti_stat(mut c, mut types, tree, child, body)
+    }
+    let returns = types.functions[f.raw].ret_types
+    if values.len() == 1 {
+        let args: Vec<TypeId> = []
+        let tail: Option<TypePackId> = .None
+        if call != NO_TYPE_PACK {
+            let (head, rest) = types.flatten(call)
+            if !head.is_empty() {
+                for i in 1..head.len() { args.push(head[i]) }
+                tail = rest
+            }
+        }
+        let params = types.functions[f.raw].arg_types
+        let pack = types.add_type_pack(c.arena, move args, tail)
+        let save = ti_begin(mut c, mut types, child, at)
+        ti_arguments(mut c, mut types, tree, child, first, pack, params, [])
+        let errors = c.unifier.finish(mut types, true)
+        let _ = ti_end(mut c, move save)
+        ti_report(mut c, move errors)
+    } else {
+        let call_loc = luau.ast.Location.join(at, tree.expr(values[values.len() - 1]).loc)
+        returns = ti_call_expr(mut c, mut types, tree, s, .None, first, values[1..], false, [], call_loc, luau.ast.Location {}).ty
+        if types.contains_never(returns) { returns = UNINHABITABLE_TYPE_PACK }
+    }
+    if types.first_of_pack(returns, true) is .Some(key) && !bindings.is_empty() {
+        let value = types.strip_nil(c.arena, key)
+        if types.is_nil(value) { value = key } // an optional nil stays one
+        ti_unify(mut c, mut types, s, value, bindings[0], loc)
+        bindings[0] = key
+    }
+    let rest = ti_fresh_pack(c, mut types, s)
+    let pack = types.add_type_pack(c.arena, move bindings, .Some(rest))
+    ti_unify_pack(mut c, mut types, s, returns, pack, loc, .Arg)
+    let _ = ti_stat(mut c, mut types, tree, child, body)
+    .None
+}

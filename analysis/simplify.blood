@@ -1,0 +1,949 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv const SIMPLIFICATION_COMPLEXITY_LIMIT: u64 = 8
+
+/// `blocked_types` has each type once, in the order found.
+pub struct SimplifyResult { pub result: TypeId, pub blocked_types: Vec<TypeId> = [] }
+
+/// The state of one call from outside. When it fails, it is gone, so a failure doesn't restore the depth.
+priv struct TypeSimplifier {
+    arena: ArenaId
+    blocked_types: TypeIds = TypeIds {}
+    recursion_depth: u32 = 0
+    // Memory that intersect_from_parts uses again.
+    source: TypeIds = TypeIds {}
+    dest: TypeIds = TypeIds {}
+}
+
+pub fn TypeStore.simplify_intersection(mut types: TypeStore, arena: ArenaId, left: TypeId, right: TypeId) -> SimplifyResult fails { InternalCompilerError } {
+    let s = TypeSimplifier { arena }
+    let result = simplifier_intersect(mut s, mut types, left, right)?
+    SimplifyResult { result, blocked_types: s.blocked_types.take() }
+}
+
+/// `simplifyIntersection(builtinTypes, arena, TypeIds parts)`
+pub fn TypeStore.simplify_intersection_of(mut types: TypeStore, arena: ArenaId, parts: TypeIds) -> SimplifyResult {
+    let s = TypeSimplifier { arena }
+    let result = intersect_from_parts(mut s, mut types, parts)
+    SimplifyResult { result, blocked_types: s.blocked_types.take() }
+}
+
+pub fn TypeStore.simplify_union(mut types: TypeStore, arena: ArenaId, left: TypeId, right: TypeId) -> SimplifyResult fails { InternalCompilerError } {
+    let s = TypeSimplifier { arena }
+    let result = simplifier_union(mut s, mut types, left, right)?
+    SimplifyResult { result, blocked_types: s.blocked_types.take() }
+}
+
+pub fn TypeStore.simplify_with_union_of_negation(mut types: TypeStore, arena: ArenaId, target: TypeId, to_be_negated: TypeId) -> SimplifyResult fails { InternalCompilerError } {
+    let s = TypeSimplifier { arena }
+    let negation = make_negation(mut types, arena, types.follow(to_be_negated))
+    let result = simplifier_union(mut s, mut types, target, negation)?
+    SimplifyResult { result, blocked_types: s.blocked_types.take() }
+}
+
+/// Intersects a type with a simple one, or answers nothing if neither is simple or this can't tell.
+///
+/// There are some types that are "simple", and thus easy to intersect against:
+/// - The "truthy" (`~(false?)`) and "falsy" (`false?`) types are simple.
+/// - Primitive types, singleton types, and extern types are simple
+/// - Table types are simple if they have no indexer, and have a single property
+///   who's read and write types are also simple.
+/// - Cyclic types are never simple.
+pub fn TypeStore.intersect_with_simple_discriminant(mut types: TypeStore, arena: ArenaId, target: TypeId, discriminant: TypeId) -> Option<TypeId> {
+    let seen = TypeIds {}
+    if !is_simple_discriminant(types, discriminant, mut seen) {
+        seen.clear()
+        if !is_simple_discriminant(types, target, mut seen) { return .None }
+        seen.clear()
+        return intersect_simple(mut types, arena, discriminant, target, mut seen)
+    }
+    seen.clear()
+    intersect_simple(mut types, arena, target, discriminant, mut seen)
+}
+
+// The simplifier
+
+/// `RecursionLimiter`
+priv fn TypeSimplifier.enter(mut s: TypeSimplifier, system: str, limit: u32) fails { InternalCompilerError } {
+    s.recursion_depth += 1
+    if s.recursion_depth > limit { fail InternalCompilerError.recursion_limit(system) }
+}
+
+priv fn make_negation(mut types: TypeStore, arena: ArenaId, ty: TypeId) -> TypeId {
+    if ty == TRUTHY_TYPE { return FALSY_TYPE }
+    if ty == FALSY_TYPE { return TRUTHY_TYPE }
+    if types.get(ty) is .Negation(t) { return types.follow(t) }
+    types.add_type(arena, .Negation(ty))
+}
+
+/// Builds the intersection of `source` and `candidate` in `dest`, and answers whether it can be inhabited.
+priv fn intersect_one_with_intersection(mut types: TypeStore, arena: ArenaId, source: TypeIds, mut dest: TypeIds, candidate: TypeId) -> bool {
+    if dest.contains(types, candidate) { return true }
+
+    let candidate_ty = types.get(candidate)
+    if candidate_ty is .Intersection(i) {
+        for part in types.intersection_parts(i) {
+            if !intersect_one_with_intersection(mut types, arena, source, mut dest, part) { return false }
+        }
+        return true
+    }
+
+    if source.is_empty() {
+        dest.insert(types, candidate)
+        return true
+    }
+
+    let is_open = is_open_type(candidate_ty)
+    let is_extreme = candidate_ty is .Any | .Unknown | .Never
+    let has_candidate = false
+    for ty in source.items() {
+        // All examples are presented in `candidate & ty` format.
+        //
+        // A type variable doesn't simplify with anything but `any`, `unknown` and `never`. Large intersections are mostly
+        // such pairs.
+        let t = types.get(ty)
+        if ty != candidate && ((is_open && !(t is .Any | .Unknown | .Never)) || (is_open_type(t) && !is_extreme && !(candidate_ty is .Bound(_)))) {
+            if !has_candidate { dest.insert(types, candidate) }
+            has_candidate = true
+            let _ = dest.insert_raw(ty)
+            continue
+        }
+        match types.relate(candidate, ty) {
+            // If the candidate and a member of the intersection are
+            // disjoint, then the entire intersection is uninhabited, for
+            // example:
+            //
+            //  boolean & string
+            .Disjoint => return false
+            // If the candidate is a _subset_ of the member of the
+            // intersection, then replace this entry if we don't already
+            // have the candidate in the set, e.g.:
+            //
+            //  true & boolean
+            .Subset => dest.insert(types, candidate)
+            // If the candidate and a member of the intersection are
+            // coincident, or the incoming part is a superset, then do
+            // nothing, e.g.:
+            //
+            //  boolean & true
+            //  boolean & boolean
+            .Coincident | .Superset => dest.insert(types, ty)
+            // If the candidate and a member of the intersection may
+            // intersect, then attempt to replace the member with
+            // a simpler type, e.g.:
+            //
+            //  boolean & ~(false?)
+            .Intersects => {
+                let simplified: Option<TypeId> = .None
+                if is_open || is_open_type(t) {
+                    simplified = basic_intersect(mut types, arena, candidate, ty)
+                } else {
+                    simplified = intersect_overlapping(mut types, arena, types.follow(candidate), ty)
+                }
+                if simplified is .Some(simplified) {
+                    dest.insert(types, simplified)
+                } else {
+                    if !has_candidate { dest.insert(types, candidate) }
+                    has_candidate = true
+                    dest.insert(types, ty)
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn intersect_from_parts(mut s: TypeSimplifier, mut types: TypeStore, parts: TypeIds) -> TypeId {
+    if parts.is_empty() { return UNKNOWN_TYPE }
+    if parts.len() == 1 { return parts.front() }
+
+    s.source.clear()
+    s.dest.clear()
+    for part in parts.items() {
+        // We use the candidate, part, to construct a new intersection by
+        // intersecting every element in source against part, and then
+        // inserting it into dest.
+        if !intersect_one_with_intersection(mut types, s.arena, s.source, mut s.dest, part) { return NEVER_TYPE }
+
+        // At this point, source will contain some intersection, and dest will contain
+        // the intersection we want to retain for the next iteration.
+
+        // We swap the two, so that we can use `source` as the basis for the next iteration.
+        std.mem.swap(mut s.source, mut s.dest)
+        s.dest.clear()
+    }
+    types.intersection_of(s.arena, s.source.items())
+}
+
+priv fn intersect_union_with_type(mut s: TypeSimplifier, mut types: TypeStore, left: TypeId, left_union: UnionId, right: TypeId) -> TypeId fails { InternalCompilerError } {
+    if types.unions[left_union.raw].options.len() > SIMPLIFICATION_COMPLEXITY_LIMIT { return types.intersection_of(s.arena, [left, right]) }
+
+    let changed = false
+    let ub = UnionBuilder {}
+    for part in types.union_options(left_union) {
+        let simplified = simplifier_intersect(mut s, mut types, right, part)?
+        if simplified != part { changed = true }
+        if types.get(simplified) is .Never {
+            changed = true
+            continue
+        }
+        ub.add(types, simplified)
+
+        // Initial combination size check could not predict nested union iteration
+        if ub.len() > SIMPLIFICATION_COMPLEXITY_LIMIT { return types.intersection_of(s.arena, [left, right]) }
+    }
+    if changed { ub.build(mut types, s.arena) } else { left }
+}
+
+priv fn intersect_unions(mut s: TypeSimplifier, mut types: TypeStore, left: TypeId, left_union: UnionId, right: TypeId, right_union: UnionId) -> TypeId fails { InternalCompilerError } {
+    // Combinatorial blowup moment!!
+
+    // combination size
+    let option_size = types.unions[left_union.raw].options.len() * types.unions[right_union.raw].options.len()
+    if option_size > SIMPLIFICATION_COMPLEXITY_LIMIT { return types.add_intersection(s.arena, [left, right]) }
+
+    let ub = UnionBuilder {}
+    let right_options = types.union_options(right_union)
+    for left_part in types.union_options(left_union) {
+        for right_part in right_options {
+            let simplified = simplifier_intersect(mut s, mut types, left_part, right_part)?
+            ub.add(types, simplified)
+
+            // Initial combination size check could not predict nested union iteration
+            if ub.len() > SIMPLIFICATION_COMPLEXITY_LIMIT { return types.intersection_of(s.arena, [left, right]) }
+        }
+    }
+    ub.build(mut types, s.arena)
+}
+
+/// `negated` is the union that the left type is a negation of.
+priv fn intersect_negated_union(mut s: TypeSimplifier, mut types: TypeStore, negated: UnionId, right: TypeId) -> TypeId {
+    // ~(A | B) & C
+    // (~A & C) & (~B & C)
+    let changed = false
+    let new_parts = TypeIds {}
+    for part in types.union_options(negated) {
+        match types.relate(part, right) {
+            // If A is disjoint from B, then ~A & B is just B.
+            //
+            // ~(false?) & true
+            // (~false & true) & (~nil & true)
+            // true & true
+            .Disjoint => new_parts.insert(types, right)
+            // If A is coincident with or a superset of B, then ~A & B is never.
+            //
+            // ~(false?) & false
+            // (~false & false) & (~nil & false)
+            // never & false
+            //
+            // ~(boolean | nil) & true
+            // (~boolean & true) & (~boolean & nil)
+            // never & nil
+            .Coincident | .Superset => return NEVER_TYPE
+            // If A is a subset of B, then ~A & B is a bit more complicated.  We need to think harder.
+            //
+            // ~(false?) & boolean
+            // (~false & boolean) & (~nil & boolean)
+            // true & boolean
+            .Subset | .Intersects => {
+                let negation = make_negation(mut types, s.arena, part)
+                let simplified = intersect_type_with_negation(mut s, mut types, negation, right)
+                if simplified != right { changed = true }
+                if types.get(simplified) is .Never { changed = true } else { new_parts.insert(types, simplified) }
+            }
+        }
+    }
+    if changed { intersect_from_parts(mut s, mut types, new_parts) } else { right }
+}
+
+priv fn basic_intersect_with_truthy(mut types: TypeStore, arena: ArenaId, start: TypeId) -> Option<TypeId> {
+    let target = types.follow(start)
+    if types.is_approximately_truthy_type(target) { return .Some(target) }
+    if types.is_approximately_falsy_type(target) { return .Some(NEVER_TYPE) }
+    match types.get(target) {
+        .Unknown => .Some(TRUTHY_TYPE)
+        // any = *error-type* | unknown, so truthy & any = *error-type* | truthy
+        .Any => .Some(types.add_union(arena, [TRUTHY_TYPE, ERROR_TYPE]))
+        .Never | .Error(_) => .Some(target)
+        .Function(_) | .Table(_) | .Metatable(_) | .Extern(_) => .Some(target)
+        .Primitive(p) => match p.kind {
+            .Nil => .Some(NEVER_TYPE)
+            .Boolean => .Some(TRUE_TYPE)
+            _ => .Some(target)
+        }
+        .Singleton(x) => .Some(if x == SingletonType.Bool(false) { NEVER_TYPE } else { target })
+        _ => .None
+    }
+}
+
+priv fn basic_intersect_with_falsy(mut types: TypeStore, arena: ArenaId, start: TypeId) -> Option<TypeId> {
+    let target = types.follow(start)
+    if types.is_approximately_truthy_type(target) { return .Some(NEVER_TYPE) }
+    if types.is_approximately_falsy_type(target) { return .Some(target) }
+    match types.get(target) {
+        .Never | .Error(_) => .Some(target)
+        // any = *error-type* | unknown, so falsy & any = *error-type* | falsy
+        .Any => .Some(types.add_union(arena, [FALSY_TYPE, ERROR_TYPE]))
+        .Unknown => .Some(FALSY_TYPE)
+        .Function(_) | .Table(_) | .Metatable(_) | .Extern(_) => .Some(NEVER_TYPE)
+        .Primitive(p) => match p.kind {
+            .Nil => .Some(NIL_TYPE)
+            .Boolean => .Some(FALSE_TYPE)
+            _ => .Some(NEVER_TYPE)
+        }
+        .Singleton(x) => .Some(if x == SingletonType.Bool(false) { FALSE_TYPE } else { NEVER_TYPE })
+        _ => .None
+    }
+}
+
+/// `left` must be a negation.
+priv fn intersect_type_with_negation(mut s: TypeSimplifier, mut types: TypeStore, left: TypeId, right: TypeId) -> TypeId {
+    let .Negation(inner) = types.get(left) else { return right }
+    let negated = types.follow(inner)
+    if negated == right { return NEVER_TYPE }
+
+    if types.get(negated) is .Union(u) {
+        // ~(A | B) & C
+        // (~A & C) & (~B & C)
+        let changed = false
+        let new_parts = TypeIds {}
+        for part in types.union_options(u) {
+            match types.relate(part, right) {
+                // ~(false?) & nil
+                // (~false & nil) & (~nil & nil)
+                // nil & never
+                //
+                // ~(boolean | string) & true
+                // (~boolean & true) & (~boolean & string)
+                // never & string
+                .Coincident | .Superset => return NEVER_TYPE
+                // ~nil & boolean
+                .Disjoint => new_parts.insert(types, right)
+                // ~false & boolean
+                .Subset | .Intersects => {
+                    // FIXME: The make_negation here is pretty unfortunate.
+                    // Memoizing this will probably be important.
+                    changed = true
+                    new_parts.insert(types, right)
+                    let negation = make_negation(mut types, s.arena, part)
+                    new_parts.insert(types, negation)
+                }
+            }
+        }
+        return if changed { intersect_from_parts(mut s, mut types, new_parts) } else { right }
+    }
+
+    if types.get(right) is .Union(right_union) {
+        // ~A & (B | C)
+        let changed = false
+        let new_parts: Vec<TypeId> = []
+        for part in types.union_options(right_union) {
+            match types.relate(negated, part) {
+                .Coincident | .Superset => changed = true
+                .Disjoint => insert_by_age(types, mut new_parts, part)
+                .Subset | .Intersects => {
+                    changed = true
+                    let both = types.add_intersection(s.arena, [left, part])
+                    insert_by_age(types, mut new_parts, both)
+                }
+            }
+        }
+        if !changed { return right }
+        if new_parts.is_empty() { return NEVER_TYPE }
+        if new_parts.len() == 1 { return new_parts[0] }
+        return types.add_union(s.arena, move new_parts)
+    }
+
+    if types.get(right) is .Primitive(p) && p.kind == .Boolean && types.get(negated) is .Singleton(x) {
+        return match x {
+            .Bool(true) => FALSE_TYPE
+            .Bool(false) => TRUE_TYPE
+            // boolean & ~"hello"
+            .String(_) => BOOLEAN_TYPE
+        }
+    }
+
+    match types.relate(negated, right) {
+        // ~boolean & string
+        .Disjoint => right
+        // ~string & string
+        // ~string & "hello"
+        .Coincident | .Superset => NEVER_TYPE
+        // ~string & unknown
+        // ~"hello" & string
+        // ~("hello" | boolean) & string
+        .Subset | .Intersects => types.add_intersection(s.arena, [left, right])
+    }
+}
+
+/// Upstream has a `std::set<TypeId>` here, which sorts by address. Types made later usually have the higher address, so
+/// this sorts by age.
+priv fn insert_by_age(types: TypeStore, mut list: Vec<TypeId>, ty: TypeId) {
+    let i = list.len()
+    while i > 0 && !(types.cmp_age(list[i - 1], ty) is .Less) {
+        if list[i - 1] == ty { return }
+        i -= 1
+    }
+    list.insert_copy(i, ty) ?? ()
+}
+
+/// Both must be negations.
+priv fn intersect_negations(mut s: TypeSimplifier, mut types: TypeStore, left: TypeId, right: TypeId) -> TypeId {
+    let .Negation(l) = types.get(left) else { return right }
+    if types.followed(l) is .Union(u) { return intersect_negated_union(mut s, mut types, u, right) }
+    let .Negation(r) = types.get(right) else { return left }
+    if types.followed(r) is .Union(u) { return intersect_negated_union(mut s, mut types, u, left) }
+
+    match types.relate(l, r) {
+        // ~true & ~true
+        .Coincident => left
+        // ~true & ~boolean
+        .Subset => right
+        // ~boolean & ~true
+        .Superset => left
+        // ~boolean & ~string
+        .Intersects | .Disjoint => types.add_intersection(s.arena, [left, right])
+    }
+}
+
+priv fn intersect_intersection_with_type(mut s: TypeSimplifier, mut types: TypeStore, left: TypeId, left_intersection: IntersectionId, right: TypeId) -> TypeId {
+    if types.intersections[left_intersection.raw].parts.len() > SIMPLIFICATION_COMPLEXITY_LIMIT { return types.intersection_of(s.arena, [left, right]) }
+
+    let changed = false
+    let new_parts = TypeIds {}
+    for part in types.intersection_parts(left_intersection) {
+        match types.relate(part, right) {
+            .Disjoint => return NEVER_TYPE
+            .Coincident | .Subset => new_parts.insert(types, part)
+            .Superset => {
+                new_parts.insert(types, right)
+                changed = true
+            }
+            .Intersects => {
+                new_parts.insert(types, part)
+                new_parts.insert(types, right)
+                changed = true
+            }
+        }
+    }
+
+    // It is sometimes the case that an intersection operation will result in
+    // clipping a free type from the result.
+    //
+    // eg (number & 'a) & string --> never
+    //
+    // We want to only report the free types that are part of the result.
+    for part in new_parts.items() {
+        if is_type_variable(types.get(part)) { let _ = s.blocked_types.insert_raw(part) }
+    }
+    if changed { intersect_from_parts(mut s, mut types, new_parts) } else { left }
+}
+
+priv fn is_boolean_primitive(ty: Type) -> bool { ty is .Primitive(p) && p.kind == .Boolean }
+
+/// `boolean & other`, if other is a boolean singleton or the negation of one.
+priv fn intersect_boolean(types: TypeStore, other: TypeId) -> Option<TypeId> {
+    match types.get(other) {
+        .Singleton(.Bool(_)) => .Some(other)
+        .Negation(t) => match types.followed(t) {
+            .Singleton(.Bool(value)) => .Some(if value { FALSE_TYPE } else { TRUE_TYPE })
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// Attempt to intersect the two types.  Does not recurse.  Does not handle
+/// unions, intersections, or negations.
+priv fn basic_intersect(mut types: TypeStore, arena: ArenaId, start_left: TypeId, start_right: TypeId) -> Option<TypeId> {
+    let left = types.follow(start_left)
+    let right = types.follow(start_right)
+    let lt = types.get(left)
+    let rt = types.get(right)
+
+    if lt is .Any && rt is .Error(_) { return .Some(right) }
+    if rt is .Any && lt is .Error(_) { return .Some(left) }
+    if lt is .Any { return .Some(types.add_union(arena, [right, ERROR_TYPE])) }
+    if rt is .Any { return .Some(types.add_union(arena, [left, ERROR_TYPE])) }
+    if lt is .Unknown { return .Some(right) }
+    if rt is .Unknown { return .Some(left) }
+    if lt is .Never { return .Some(left) }
+    if rt is .Never { return .Some(right) }
+
+    if lt is .Table(a) && rt is .Table(b) { return basic_intersect_tables(mut types, arena, left, a, right, b) }
+    let simplified = intersect_overlapping(mut types, arena, left, right)
+    if simplified.is_some() { return simplified }
+
+    match types.relate(left, right) {
+        .Coincident => .Some(left)
+        .Disjoint => .Some(NEVER_TYPE)
+        .Subset => .Some(left)
+        .Superset => .Some(right)
+        .Intersects => .None
+    }
+}
+
+/// `basic_intersect` for followed types that are known to intersect, or if this answers nothing, up to where it relates
+/// them.
+priv fn intersect_overlapping(mut types: TypeStore, arena: ArenaId, left: TypeId, right: TypeId) -> Option<TypeId> {
+    let lt = types.get(left)
+    let rt = types.get(right)
+    if is_boolean_primitive(lt) {
+        if intersect_boolean(types, right) is .Some(ty) { return .Some(ty) }
+    } else if is_boolean_primitive(rt) {
+        if intersect_boolean(types, left) is .Some(ty) { return .Some(ty) }
+    }
+
+    if lt is .Table(a) && rt is .Table(b) { return basic_intersect_tables(mut types, arena, left, a, right, b) }
+
+    if types.is_approximately_truthy_type(left) && basic_intersect_with_truthy(mut types, arena, right) is .Some(ty) { return .Some(ty) }
+    if types.is_approximately_truthy_type(right) && basic_intersect_with_truthy(mut types, arena, left) is .Some(ty) { return .Some(ty) }
+    if types.is_approximately_falsy_type(left) && basic_intersect_with_falsy(mut types, arena, right) is .Some(ty) { return .Some(ty) }
+    if types.is_approximately_falsy_type(right) && basic_intersect_with_falsy(mut types, arena, left) is .Some(ty) { return .Some(ty) }
+    .None
+}
+
+priv fn is_single_sealed(types: TypeStore, t: TableId) -> bool { types.tables[t.raw].props.len() == 1 && types.tables[t.raw].state == .Sealed }
+
+priv fn basic_intersect_tables(mut types: TypeStore, arena: ArenaId, left: TypeId, lt: TableId, right: TypeId, rt: TableId) -> Option<TypeId> {
+    if is_single_sealed(types, lt) {
+        let only: view Prop = types.tables[lt.raw].props.entries[0]
+        if types.tables[rt.raw].props.find(types.names, only.name) is .Some(i) {
+            let right_prop: view Property = types.tables[rt.raw].props.entries[i].prop
+            if only.prop.read_ty is .Some(left_read) && right_prop.read_ty is .Some(right_read) {
+                // One scenario we want to avoid is improperly relating:
+                //
+                //  { A: T1 } & { read A: T2, B: U, C: V }
+                //
+                // ... so the below block only fires when the RHS table's A is
+                // shared. However, if both properties have a read component and
+                // the read components are disjoint, then we can claim that
+                // the entire table is uninhabited.
+                let r = types.relate(left_read, right_read)
+                if r is .Disjoint { return .Some(NEVER_TYPE) }
+
+                let left_prop_is_refinable = only.prop.is_shared() || only.prop.is_read_only()
+                if left_prop_is_refinable && right_prop.is_shared() {
+                    if r is .Superset | .Coincident { return .Some(right) }
+                    if r is .Subset {
+                        // If T <: U, L = { x: T, ... }, R = { read x: U, ... }
+                        //
+                        // Then L & R == L
+                        //
+                        // This also holds if L is exact.
+                        let right_is_simple = types.tables[rt.raw].props.len() == 1 && types.tables[rt.raw].indexer.is_none()
+                        if right_is_simple && only.prop.is_shared() { return .Some(left) }
+                    }
+                }
+            }
+            return .None
+        }
+    } else if is_single_sealed(types, rt) {
+        return basic_intersect_tables(mut types, arena, right, rt, left, lt)
+    }
+
+    // If two tables have disjoint properties and indexers, we can combine them.
+    if types.tables[lt.raw].indexer.is_some() || types.tables[rt.raw].indexer.is_some() { return .None }
+    if types.tables[lt.raw].state != .Sealed || types.tables[rt.raw].state != .Sealed { return .None }
+    if types.tables[rt.raw].props.is_empty() { return .Some(left) }
+    let props = Props {}
+    if !merge_disjoint_props(types.names, types.tables[lt.raw].props.entries, types.tables[rt.raw].props.entries, mut props) { return .None }
+    .Some(types.add_table(arena, TableType { state: .Sealed, scope: types.tables[lt.raw].scope, props: move props }))
+}
+
+/// Answers false if there is a property that both have.
+priv fn merge_disjoint_props(names: NameTable, a: [Prop], b: [Prop], mut out: Props) -> bool {
+    // Comparing ids finds most shared properties before anything is allocated or compared by its bytes.
+    if a.len() * b.len() <= 64 { for x in a { for y in b { if x.name == y.name { return false } } } }
+    out.entries.reserve(a.len() + b.len())
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < a.len() && k < b.len() {
+        match names.cmp(a[i].name, b[k].name) {
+            .Equal => return false
+            .Less => {
+                out.entries.push(a[i])
+                i += 1
+            }
+            .Greater => {
+                out.entries.push(b[k])
+                k += 1
+            }
+        }
+    }
+    while i < a.len() {
+        out.entries.push(a[i])
+        i += 1
+    }
+    while k < b.len() {
+        out.entries.push(b[k])
+        k += 1
+    }
+    true
+}
+
+priv fn simplifier_intersect(mut s: TypeSimplifier, mut types: TypeStore, left: TypeId, right: TypeId) -> TypeId fails { InternalCompilerError } {
+    s.enter("TypeSimplifier::intersect", 15)?
+    let l = simplifier_simplify(mut s, mut types, left)?
+    let r = simplifier_simplify(mut s, mut types, right)?
+    let result = intersect_simplified(mut s, mut types, l, r)?
+    s.recursion_depth -= 1
+    result
+}
+
+priv fn intersect_simplified(mut s: TypeSimplifier, mut types: TypeStore, left: TypeId, right: TypeId) -> TypeId fails { InternalCompilerError } {
+    if left == right { return left }
+    let lt = types.get(left)
+    let rt = types.get(right)
+
+    if lt is .Any && rt is .Error(_) { return right }
+    if rt is .Any && lt is .Error(_) { return left }
+    if lt is .Unknown && !(rt is .Error(_)) { return right }
+    if rt is .Unknown && !(lt is .Error(_)) { return left }
+    if lt is .Any && rt is .Union(_) { return simplifier_union(mut s, mut types, ERROR_TYPE, right)? }
+    if lt is .Union(_) && rt is .Any { return simplifier_union(mut s, mut types, ERROR_TYPE, left)? }
+    if lt is .Any { return types.add_union(s.arena, [right, ERROR_TYPE]) }
+    if rt is .Any { return types.add_union(s.arena, [left, ERROR_TYPE]) }
+    if lt is .Unknown { return right }
+    if rt is .Unknown { return left }
+    if lt is .Never { return left }
+    if rt is .Never { return right }
+
+    if lt is .Free(f) {
+        if types.relate(types.frees[f.raw].upper_bound, right) is .Subset | .Coincident { return left }
+    } else if rt is .Free(f) {
+        if types.relate(left, types.frees[f.raw].upper_bound) is .Superset | .Coincident { return right }
+    }
+
+    if is_type_variable(lt) || is_type_variable(rt) {
+        let _ = s.blocked_types.insert_raw(if is_type_variable(lt) { left } else { right })
+        return types.intersection_of(s.arena, [left, right])
+    }
+
+    if lt is .Union(a) {
+        if rt is .Union(b) { return intersect_unions(mut s, mut types, left, a, right, b)? }
+        return intersect_union_with_type(mut s, mut types, left, a, right)?
+    }
+    if rt is .Union(b) { return intersect_union_with_type(mut s, mut types, right, b, left)? }
+
+    if lt is .Intersection(a) { return intersect_intersection_with_type(mut s, mut types, left, a, right) }
+    if rt is .Intersection(b) { return intersect_intersection_with_type(mut s, mut types, right, b, left) }
+
+    if lt is .Negation(_) {
+        return if rt is .Negation(_) {
+            intersect_negations(mut s, mut types, left, right)
+        } else {
+            intersect_type_with_negation(mut s, mut types, left, right)
+        }
+    }
+    if rt is .Negation(_) { return intersect_type_with_negation(mut s, mut types, right, left) }
+
+    basic_intersect(mut types, s.arena, left, right) ?? types.add_intersection(s.arena, [left, right])
+}
+
+priv fn simplifier_union(mut s: TypeSimplifier, mut types: TypeStore, left: TypeId, right: TypeId) -> TypeId fails { InternalCompilerError } {
+    s.enter("TypeSimplifier::union", 15)?
+    let l = simplifier_simplify(mut s, mut types, left)?
+    let r = simplifier_simplify(mut s, mut types, right)?
+    let result = union_simplified(mut s, mut types, l, r)?
+    s.recursion_depth -= 1
+    result
+}
+
+priv fn union_simplified(mut s: TypeSimplifier, mut types: TypeStore, left: TypeId, right: TypeId) -> TypeId fails { InternalCompilerError } {
+    let lt = types.get(left)
+    let rt = types.get(right)
+    if lt is .Never { return right }
+    if rt is .Never { return left }
+
+    if lt is .Union(u) {
+        let changed = false
+        let ub = UnionBuilder {}
+        for part in types.union_options(u) {
+            if types.get(part) is .Never {
+                changed = true
+                continue
+            }
+            match types.relate(part, right) {
+                .Coincident | .Superset => return left
+                .Subset => {
+                    ub.add(types, right)
+                    changed = true
+                }
+                .Disjoint | .Intersects => {
+                    ub.add(types, part)
+                    ub.add(types, right)
+                    changed = true
+                }
+            }
+        }
+        if !changed { return left }
+        // If the left-side is changed but has no parts, then the left-side union is uninhabited.
+        if ub.len() == 0 { return right }
+        return ub.build(mut types, s.arena)
+    }
+    if rt is .Union(_) { return simplifier_union(mut s, mut types, right, left)? }
+
+    match types.relate(left, right) {
+        .Coincident | .Superset => return left
+        .Subset => return right
+        _ => ()
+    }
+
+    if lt is .Singleton(.Bool(a)) && rt is .Singleton(.Bool(b)) && a != b { return BOOLEAN_TYPE }
+
+    if lt is .Table(a) && rt is .Table(b) && types.tables[a.raw].props.len() == 1 && types.tables[b.raw].props.len() == 1 {
+        let left_only = types.tables[a.raw].props.entries[0]
+        let right_only = types.tables[b.raw].props.entries[0]
+        // Consider:
+        //
+        //  { prop: number? } | { prop: string? }
+        //
+        // Even though these two tables share a property, we cannot
+        // simplify this type any further, otherwise we can, say,
+        // launder a `{ prop: number? }` into a `{ prop: string? }`
+        // and then write a string to it.
+        //
+        // We also elect to not simplify unsealed tables.
+        let sealed = types.tables[a.raw].state == .Sealed && types.tables[b.raw].state == .Sealed
+        if left_only.name == right_only.name && sealed && left_only.prop.is_read_only() && right_only.prop.is_read_only() {
+            if left_only.prop.read_ty is .Some(left_read) && right_only.prop.read_ty is .Some(right_read) {
+                // At this point, we have two read-only singleton tables, e.g.:
+                //
+                //  { read prop: number? } | { read prop: string? }
+                //
+                // We can relate these two properties and produce a simplified
+                // version, with some special cases.
+                match types.relate(left_read, right_read) {
+                    // The left property is a superset (or coincident) of the
+                    // right, for example:
+                    //
+                    //  { read prop: number? } | { read prop: number }
+                    //
+                    .Coincident | .Superset => return left
+                    // The left property is a subset of the right, for example:
+                    //
+                    //  { read prop: nil } | { read prop: false? }
+                    //
+                    .Subset => return right
+                    // If we are disjoint *or* there's some overlap, then
+                    // we can create a new read-only singleton table with
+                    // a single property.
+                    //
+                    // We probably could do something quicker here for disjoint,
+                    // given that the union should just mint a new union type
+                    // anyhow.
+                    .Disjoint | .Intersects => {
+                        let read = simplifier_union(mut s, mut types, left_read, right_read)?
+                        let result = TableType { state: .Sealed }
+                        result.props.insert(types.names, left_only.name, Property.readonly(read))
+                        return types.add_table(s.arena, move result)
+                    }
+                }
+            }
+        }
+    }
+
+    types.add_union(s.arena, [left, right])
+}
+
+/// `simplify(ty)`
+priv fn simplifier_simplify(mut s: TypeSimplifier, mut types: TypeStore, start: TypeId) -> TypeId fails { InternalCompilerError } {
+    let ty = types.follow(start)
+    // Anything else is already as simple as this makes it, so this spares most calls the set.
+    if !(types.get(ty) is .Negation(_) | .Table(_)) {
+        s.enter("TypeSimplifier::simplify", 60)?
+        s.recursion_depth -= 1
+        return ty
+    }
+    let seen = TypeIds {}
+    simplify_seen(mut s, mut types, ty, mut seen)?
+}
+
+priv fn simplify_seen(mut s: TypeSimplifier, mut types: TypeStore, start: TypeId, mut seen: TypeIds) -> TypeId fails { InternalCompilerError } {
+    s.enter("TypeSimplifier::simplify", 60)?
+    let result = simplify_followed(mut s, mut types, types.follow(start), mut seen)?
+    s.recursion_depth -= 1
+    result
+}
+
+priv fn simplify_followed(mut s: TypeSimplifier, mut types: TypeStore, ty: TypeId, mut seen: TypeIds) -> TypeId fails { InternalCompilerError } {
+    if !seen.insert_raw(ty) { return ty }
+    match types.get(ty) {
+        .Negation(t) => match types.followed(t) {
+            .Any => types.add_union(s.arena, [NEVER_TYPE, ERROR_TYPE])
+            .Unknown => NEVER_TYPE
+            .Never => UNKNOWN_TYPE
+            .Negation(inner) => simplify_seen(mut s, mut types, inner, mut seen)?
+            _ => ty
+        }
+        // Promote {x: never} to never
+        .Table(t) => {
+            if types.tables[t.raw].props.len() != 1 { return ty }
+            let .Some(read) = types.tables[t.raw].props.entries[0].prop.read_ty else { return ty }
+            let prop_ty = simplify_seen(mut s, mut types, read, mut seen)?
+            if types.get(prop_ty) is .Never { NEVER_TYPE } else { ty }
+        }
+        _ => ty
+    }
+}
+
+// Simple discriminants
+
+priv fn is_simple_discriminant(types: TypeStore, start: TypeId, mut seen: TypeIds) -> bool {
+    let ty = types.follow(start)
+    // If we *ever* see a recursive type, bail right away, clearly that is
+    // not simple.
+    if !seen.insert_raw(ty) { return false }
+    match types.get(ty) {
+        // NOTE: We could probably support `{}` as a simple discriminant.
+        .Table(t) => {
+            if types.tables[t.raw].props.len() != 1 || types.tables[t.raw].indexer.is_some() { return false }
+            let prop = types.tables[t.raw].props.entries[0].prop
+            if prop.read_ty is .Some(read) && !is_simple_discriminant(types, read, mut seen) { return false }
+            if prop.write_ty is .Some(write) { is_simple_discriminant(types, write, mut seen) } else { true }
+        }
+        .Negation(t) => is_simple_discriminant(types, t, mut seen)
+        .Primitive(_) | .Singleton(_) | .Extern(_) => true
+        _ => types.is_approximately_falsy_type(ty)
+    }
+}
+
+priv fn intersect_one(types: TypeStore, target: TypeId, discriminant: TypeId) -> Option<TypeId> {
+    match types.relate(target, discriminant) {
+        // No A is a B or vice versa
+        .Disjoint => .Some(NEVER_TYPE)
+        // Every A is in B
+        .Subset | .Coincident => .Some(target)
+        // Every B is in A
+        .Superset => .Some(discriminant)
+        // Some As are in B and some Bs are in A.  ex (number | string) <-> (string | boolean).
+        .Intersects => .None
+    }
+}
+
+priv fn subtract_one(types: TypeStore, start: TypeId, start_discriminant: TypeId) -> Option<TypeId> {
+    let target = types.follow(start)
+    let discriminant = types.follow(start_discriminant)
+    if types.get(discriminant) is .Negation(t) { return intersect_one(types, target, t) }
+    match types.relate(target, discriminant) {
+        // A v B is empty => A - B is equivalent to A
+        .Disjoint => .Some(target)
+        // A v B is A => A - B is empty
+        // A == B so A - B = {}
+        .Subset | .Coincident => .Some(NEVER_TYPE)
+        .Superset | .Intersects => .None
+    }
+}
+
+/// We're trying to follow the following rules for both read and write types:
+/// * If the type is present on both properties, intersect it, and return
+///   nothing if we fail.
+/// * If the type only exists on one property or the other, take that.
+priv fn intersect_property(mut types: TypeStore, arena: ArenaId, target: Property, discriminant: Property, mut seen: TypeIds) -> Option<Property> {
+    let prop = Property { deprecated: target.deprecated || discriminant.deprecated, read_ty: target.read_ty, write_ty: target.write_ty }
+    if discriminant.read_ty is .Some(read) {
+        prop.read_ty = if target.read_ty is .Some(ty) { .Some(intersect_simple(mut types, arena, ty, read, mut seen)?) } else { .Some(read) }
+    }
+    if discriminant.write_ty is .Some(write) {
+        prop.write_ty = if target.write_ty is .Some(ty) { .Some(intersect_simple(mut types, arena, ty, write, mut seen)?) } else { .Some(write) }
+    }
+    .Some(prop)
+}
+
+priv fn is_followed_never(types: TypeStore, ty: Option<TypeId>) -> bool { if ty is .Some(t) { types.followed(t) is .Never } else { false } }
+
+/// `TypeSimplifier::intersectWithSimpleDiscriminant`: `start_discriminant` must be simple.
+priv fn intersect_simple(mut types: TypeStore, arena: ArenaId, start: TypeId, start_discriminant: TypeId, mut seen: TypeIds) -> Option<TypeId> {
+    if seen.contains_raw(start) { return .None }
+    let target = types.follow(start)
+    let discriminant = types.follow(start_discriminant)
+
+    match types.get(target) {
+        .Union(u) => {
+            let _ = seen.insert_raw(target)
+            let options = TypeIds {}
+            for option in types.union_options(u) {
+                let result = intersect_simple(mut types, arena, option, discriminant, mut seen)?
+                match types.get(result) {
+                    .Unknown => return .Some(UNKNOWN_TYPE)
+                    .Never => ()
+                    _ => options.insert(types, result)
+                }
+            }
+            if options.is_empty() { return .Some(NEVER_TYPE) }
+            if options.len() == 1 { return .Some(options.front()) }
+            return .Some(types.add_union(arena, options.take()))
+        }
+        .Intersection(i) => {
+            let _ = seen.insert_raw(target)
+            let parts = TypeIds {}
+            for part in types.intersection_parts(i) {
+                let result = intersect_simple(mut types, arena, part, discriminant, mut seen)?
+                match types.get(result) {
+                    .Never => return .Some(NEVER_TYPE)
+                    .Unknown => ()
+                    .Intersection(sub) => {
+                        // Upstream adds the whole intersection for each part of it, rather than the part.
+                        for p in types.intersection_parts(sub) {
+                            if types.get(p) is .Never { return .Some(NEVER_TYPE) }
+                            parts.insert(types, result)
+                        }
+                    }
+                    _ => parts.insert(types, result)
+                }
+            }
+            if parts.is_empty() { return .Some(UNKNOWN_TYPE) }
+            if parts.len() == 1 { return .Some(parts.front()) }
+            return .Some(types.add_intersection(arena, parts.take()))
+        }
+        .Table(t) => {
+            // At this point, we may be doing something like:
+            //
+            //  { ... } & ~nil
+            //
+            // Which can be handled via fallthrough.
+            if types.get(discriminant) is .Table(d) { return intersect_simple_table(mut types, arena, target, t, d, mut seen) }
+        }
+        // FIXME: We could probably return to this.
+        .Free(_) | .Generic(_) | .Blocked(_) | .PendingExpansion(_) | .TypeFunctionInstance(_) => return .None
+        _ => ()
+    }
+
+    if types.is_approximately_truthy_type(discriminant) { return basic_intersect_with_truthy(mut types, arena, target) }
+    if types.is_approximately_truthy_type(target) { return basic_intersect_with_truthy(mut types, arena, discriminant) }
+    if types.is_approximately_falsy_type(discriminant) { return basic_intersect_with_falsy(mut types, arena, target) }
+    if types.is_approximately_falsy_type(target) { return basic_intersect_with_falsy(mut types, arena, discriminant) }
+
+    match types.get(target) {
+        .Any => return .Some(types.add_union(arena, [ERROR_TYPE, discriminant]))
+        .Error(_) => return .Some(ERROR_TYPE)
+        _ => ()
+    }
+    if types.get(discriminant) is .Negation(t) { return subtract_one(types, target, t) }
+    intersect_one(types, target, discriminant)
+}
+
+/// The precondition of `intersect_simple` is that `discriminant` is
+/// simple, so if it's a table it *must* be a sealed table with
+/// a single property and no indexer.
+priv fn intersect_simple_table(mut types: TypeStore, arena: ArenaId, target: TypeId, table: TableId, discriminant: TableId, mut seen: TypeIds) -> Option<TypeId> {
+    let only = types.tables[discriminant.raw].props.entries[0]
+    let prop = only.prop
+    if types.tables[table.raw].props.get(types.names, only.name) is .Some(ours) {
+        prop = intersect_property(mut types, arena, ours, only.prop, mut seen)?
+        if is_followed_never(types, prop.read_ty) || is_followed_never(types, prop.write_ty) { return .Some(NEVER_TYPE) }
+
+        // If the property we get back is pointer identical to the
+        // original property, return the underlying property as an
+        // optimization.
+        if ours.read_ty == prop.read_ty && ours.write_ty == prop.write_ty { return .Some(target) }
+    }
+    // Upstream uses shallowClone, which clears out the scope, and puts that back.
+    let copy = types.copy_type(types.get(target))
+    let result = types.add_type(arena, copy)
+    types.nodes[result.raw].documentation_symbol = types.nodes[target.raw].documentation_symbol
+    if copy is .Table(t) { types.tables[t.raw].props.insert(types.names, only.name, prop) }
+    .Some(result)
+}

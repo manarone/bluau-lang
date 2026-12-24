@@ -1,0 +1,464 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.compiler
+
+// String constants, including generated strings, share an intern table, and a vector is an index into
+// Analysis.vectors, so that there can be a constant for each expression. Table ids are private to a single folding
+// pass and never reach code generation.
+@derive(Copy)
+priv enum Constant {
+    Unknown
+    Nil
+    Boolean(bool)
+    Number(f64)
+    String(luau.ast.Name)
+    Vector(u32)
+    Table(u32)
+}
+
+@derive(Copy)
+priv enum Change { Expr(luau.ast.ExprId, Constant), Local(luau.ast.LocalId, Constant) }
+
+priv fn undo_changes(mut p: Analysis, offset: u64) {
+    while p.changes.len() > offset {
+        let i = p.changes.len() - 1
+        match p.changes[i] {
+            .Expr(x, old) => p.constants[x.raw] = old
+            .Local(v, old) => p.locals[v.raw] = old
+        }
+        p.changes.truncate(i)
+    }
+}
+
+priv fn truthful(k: Constant) -> bool { !(k is .Nil | .Boolean(false) | .Unknown) }
+priv fn falsy(k: Constant) -> bool { k is .Nil | .Boolean(false) }
+priv fn known(k: Constant) -> bool { !(k is .Unknown | .Table(_)) }
+
+priv fn always_terminates(p: Analysis, a: luau.ast.Ast, s: luau.ast.StatId) -> bool {
+    match a.stat_kind(s) {
+        .Return(_) | .Break | .Continue => true
+        .Block { body, .. } => {
+            for child in a.list(body) { if always_terminates(p, a, child) { return true } }
+            false
+        }
+        .If { condition, thenbody, elsebody, .. } => {
+            let k = p.constants[condition.raw]
+            if truthful(k) { return always_terminates(p, a, thenbody) }
+            if elsebody is .Some(other) {
+                return (falsy(k) || always_terminates(p, a, thenbody)) && always_terminates(p, a, other)
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+// A table that no other code can reach keeps the constants it was built with.
+priv fn build_table_constant_map(mut p: Analysis, a: luau.ast.Ast) {
+    for v in mut p.variables {
+        if !v.written && !v.escapes && v.init is .Some(x) && a.expr_kind(unwrap_expr(a, x)) is .Table(_) { v.constant_table = true }
+    }
+}
+
+priv fn add_vector(mut vectors: Vec<[f64; 4]>, v: [f64; 4]) -> Constant {
+    vectors.push(v)
+    .Vector(vectors.len().to_u32() - 1)
+}
+
+priv fn fold_unary(mut p: Analysis, op: luau.ast.UnaryOp, k: Constant) -> Constant {
+    match op {
+        .Not if !(k is .Unknown) => .Boolean(!truthful(k))
+        .Minus => match k {
+            .Number(n) => .Number(-n)
+            .Vector(i) => {
+                let v = p.vectors[i]
+                add_vector(mut p.vectors, [-v[0], -v[1], -v[2], -v[3]])
+            }
+            _ => .Unknown
+        }
+        .Len => if k is .String(s) { .Number(p.strings.bytes(s).len().to_f64()) } else { .Unknown }
+        _ => .Unknown
+    }
+}
+
+priv fn vector_constant(mut vectors: Vec<[f64; 4]>, v: [f64; 4], double: bool) -> Constant {
+    if double { return add_vector(mut vectors, v) }
+    let r: [f64; 4] = [0.0; 4]
+    for i in 0..4 { r[i] = v[i].to_f32().to_f64() }
+    add_vector(mut vectors, r)
+}
+
+@inline(never)
+priv fn fold_vector(mut vectors: Vec<[f64; 4]>, op: luau.ast.BinaryOp, l: Constant, r: Constant, double: bool) -> Constant {
+    let x: [f64; 4] = match l { .Vector(i) => vectors[i], .Number(n) => [n; 4], _ => return .Unknown }
+    let y: [f64; 4] = match r { .Vector(i) => vectors[i], .Number(n) => [n; 4], _ => return .Unknown }
+    if op is .Add | .Sub && (l is .Number(_) || r is .Number(_)) { return .Unknown }
+    let result: [f64; 4] = [0.0; 4]
+    for i in 0..4 {
+        if double {
+            result[i] = match op {
+                .Add => x[i] + y[i]
+                .Sub => x[i] - y[i]
+                .Mul => x[i] * y[i]
+                .Div => x[i] / y[i]
+                .FloorDiv => (x[i] / y[i]).floor()
+                _ => return .Unknown
+            }
+        } else {
+            let a = x[i].to_f32()
+            let b = y[i].to_f32()
+            let c = match op {
+                .Add => a + b
+                .Sub => a - b
+                .Mul => a * b
+                .Div => a / b
+                .FloorDiv => (a / b).floor()
+                _ => return .Unknown
+            }
+            result[i] = c.to_f64()
+        }
+    }
+    if result[3] != 0.0 && !(l is .Vector(_) && x[3] != 0.0) && !(r is .Vector(_) && y[3] != 0.0) { return .Unknown }
+    add_vector(mut vectors, result)
+}
+
+priv fn fold_binary(mut p: Analysis, op: luau.ast.BinaryOp, l: Constant, r: Constant) -> Constant {
+    if l is .Unknown { return .Unknown }
+    if op is .And { return if truthful(l) { r } else { l } }
+    if op is .Or { return if truthful(l) { l } else { r } }
+    if r is .Unknown { return .Unknown }
+    if op is .CompareEq | .CompareNe {
+        let equal = match l {
+            .Nil => r is .Nil
+            .Boolean(b) => r is .Boolean(c) && b == c
+            .Number(n) => r is .Number(m) && n == m
+            .String(s) => r is .String(t) && s == t
+            .Table(i) => r is .Table(j) && i == j
+            .Vector(i) => {
+                let x = p.vectors[i]
+                if r is .Vector(j) {
+                    let y = p.vectors[j]
+                    let same = x[0] == y[0] && x[1] == y[1] && x[2] == y[2]
+                    // The runtime may only see xyz, so a difference in w alone is inconclusive.
+                    if same && x[3] != y[3] { return .Unknown }
+                    same
+                } else { false }
+            }
+            _ => false
+        }
+        return .Boolean(equal == (op is .CompareEq))
+    }
+    if op is .Concat && l is .String(s) && r is .String(t) {
+        let x = p.strings.bytes(s)
+        let y = p.strings.bytes(t)
+        if x.len() + y.len() > 4096 { return .Unknown }
+        if x.is_empty() { return r }
+        if y.is_empty() { return l }
+        let tmp = std.bytes.Bytes.with_capacity(x.len() + y.len())
+        tmp.push_bytes(x)
+        tmp.push_bytes(y)
+        return .String(p.strings.intern(tmp))
+    }
+    if l is .Vector(_) || r is .Vector(_) { return fold_vector(mut p.vectors, op, l, r, p.options.vector_precision == 1) }
+    let .Number(x) = l else { return .Unknown }
+    let .Number(y) = r else { return .Unknown }
+    match op {
+        .Add => .Number(x + y)
+        .Sub => .Number(x - y)
+        .Mul => .Number(x * y)
+        .Div => .Number(x / y)
+        .FloorDiv => .Number((x / y).floor())
+        .Mod => .Number(x - (x / y).floor() * y)
+        .Pow => .Number(luau.libm.pow(x, y))
+        .CompareLt => .Boolean(x < y)
+        .CompareLe => .Boolean(x <= y)
+        .CompareGt => .Boolean(x > y)
+        .CompareGe => .Boolean(x >= y)
+        _ => .Unknown
+    }
+}
+
+priv struct Fold {
+    save: bool
+    // Each constant table is a range of `fields`, sorted by name if it is longer than SHORT_TABLE.
+    tables: Vec<(u32, u32)> = []
+    fields: Vec<(luau.ast.Name, Constant)> = []
+    // The fields of the tables around the current expression.
+    open_fields: Vec<(luau.ast.Name, Constant)> = []
+    table_locals: Map<luau.ast.LocalId, Constant> = Map.new()
+    args: Vec<Constant> = []
+}
+
+priv const SHORT_TABLE: u64 = 8
+
+priv fn table_field(f: Fold, table: u32, name: luau.ast.Name) -> Constant {
+    let range = f.tables[table]
+    let fields = f.fields[range.0..range.1]
+    if fields.len() <= SHORT_TABLE {
+        for field in fields { if field.0 == name { return field.1 } }
+        return .Unknown
+    }
+    let low: u64 = 0
+    let high = fields.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if fields[mid].0.raw < name.raw { low = mid + 1 } else { high = mid }
+    }
+    if low < fields.len() && fields[low].0 == name { fields[low].1 } else { .Unknown }
+}
+
+// Move the fields from `first` on into a new table, unless one is there twice.
+priv fn add_table(mut f: Fold, first: u64) -> Constant {
+    let n = f.open_fields.len() - first
+    let start = f.fields.len().to_u32()
+    for i in first..f.open_fields.len() { f.fields.push(f.open_fields[i]) }
+    let fields = f.fields.slice_mut(start.to_u64(), start.to_u64() + n)
+    if n > SHORT_TABLE { fields.sort_by { x, y => x.0.raw.cmp(y.0.raw) } }
+    let twice = false
+    for i in 1..std.num.max(n, 1) {
+        if n > SHORT_TABLE { twice = twice || fields[i].0 == fields[i - 1].0 }
+        else { for j in 0..i { twice = twice || fields[i].0 == fields[j].0 } }
+    }
+    if twice {
+        f.fields.truncate(start.to_u64())
+        return .Unknown
+    }
+    f.tables.push((start, start + n.to_u32()))
+    .Table(f.tables.len().to_u32() - 1)
+}
+
+priv fn library_value(mut p: Analysis, a: luau.ast.Ast, object: luau.ast.Name, index: luau.ast.Name) -> Constant {
+    let lib = a.names.bytes(object)
+    let key = a.names.bytes(index)
+    if lib.eq("math") {
+        let k = fold_builtin_math(key)
+        if known(k) { return k }
+    }
+    for m in p.options.known_members {
+        if lib.eq(m.library) && key.eq(m.member) {
+            let double = p.options.vector_precision == 1
+            return match m.value {
+                .Nil => .Nil
+                .Boolean(b) => .Boolean(b)
+                .Number(n) => .Number(n)
+                .String(s) => .String(p.strings.intern(s))
+                .Vectorf(x, y, z, w) => add_vector(mut p.vectors, [x.to_f64(), y.to_f64(), z.to_f64(), w.to_f64()])
+                .Vectord(x, y, z, w) => vector_constant(mut p.vectors, [x, y, z, w], double)
+                .Unknown => .Unknown
+            }
+        }
+    }
+    .Unknown
+}
+
+priv fn analyze(mut p: Analysis, mut f: Fold, a: luau.ast.Ast, x: luau.ast.ExprId) -> Constant {
+    let k = analyze_expr(mut p, mut f, a, x)
+    let old = p.constants[x.raw]
+    if known(k) || known(old) {
+        if f.save { p.changes.push(.Expr(x, old)) }
+        p.constants[x.raw] = if known(k) { k } else { .Unknown }
+    }
+    k
+}
+
+priv fn analyze_expr(mut p: Analysis, mut f: Fold, a: luau.ast.Ast, x: luau.ast.ExprId) -> Constant {
+    match a.expr_kind(x) {
+        .Group(expr) | .TypeAssertion { expr, .. } | .Instantiate { expr, .. } => analyze(mut p, mut f, a, expr)
+        .ConstantNil => .Nil
+        .ConstantBool(v) => .Boolean(v)
+        .ConstantNumber { value, .. } => .Number(value)
+        .ConstantString { value, .. } => .String(p.strings.intern(a.bytes(value)))
+        .Local { local, .. } => {
+            let k = p.locals[local.raw]
+            if known(k) { k } else if p.variables[local.raw].constant_table { f.table_locals.get(local) ?? .Unknown } else { .Unknown }
+        }
+        .Call { func, args, .. } => fold_call(mut p, mut f, a, x, func, a.list(args))
+        .IndexName { expr, index, .. } => fold_named_index(mut p, mut f, a, expr, index)
+        .IndexExpr { expr, index } => fold_index(mut p, mut f, a, expr, index)
+        .Function(id) => {
+            fold_stat(mut p, mut f, a, a.function(id).body)
+            .Unknown
+        }
+        .Table(items) => fold_table(mut p, mut f, a, a.list(items))
+        .Unary { expr, op } => {
+            let k = analyze(mut p, mut f, a, expr)
+            fold_unary(mut p, op, k)
+        }
+        .Binary { op, left, right } => {
+            let l = analyze(mut p, mut f, a, left)
+            let r = analyze(mut p, mut f, a, right)
+            fold_binary(mut p, op, l, r)
+        }
+        .IfElse { condition, true_expr, false_expr, .. } => fold_conditional(mut p, mut f, a, condition, true_expr, false_expr)
+        .InterpString { strings, expressions } => fold_interpolation(mut p, mut f, a, a.list(strings), a.list(expressions))
+        _ => .Unknown
+    }
+}
+
+@inline(never)
+priv fn fold_call(mut p: Analysis, mut f: Fold, a: luau.ast.Ast, x: luau.ast.ExprId, func: luau.ast.ExprId, args: [luau.ast.ExprId]) -> Constant {
+    let _ = analyze(mut p, mut f, a, func)
+    let id = p.builtins[x.raw].to_u32()
+    let offset = f.args.len()
+    let fold = p.fold_builtins && id != luau.bytecode.LBF_NONE
+    for arg in args {
+        let k = analyze(mut p, mut f, a, arg)
+        if !known(k) { fold = false }
+        if fold { f.args.push(k) }
+    }
+    let k: Constant = if fold {
+        fold_builtin(mut p.strings, mut p.vectors, id, f.args.view_of()[offset..], p.options.vector_precision == 1)
+    } else { .Unknown }
+    f.args.truncate(offset)
+    k
+}
+
+@inline(never)
+priv fn fold_named_index(mut p: Analysis, mut f: Fold, a: luau.ast.Ast, expr: luau.ast.ExprId, index: luau.ast.Name) -> Constant {
+    let value = analyze(mut p, mut f, a, expr)
+    if value is .Table(i) {
+        return table_field(f, i, p.strings.get(a.names.bytes(index)))
+    }
+    if value is .Vector(i) {
+        let v = p.vectors[i]
+        let key = a.names.bytes(index)
+        if key.len() == 1 {
+            match key[0] {
+                'x' | 'X' => return .Number(v[0])
+                'y' | 'Y' => return .Number(v[1])
+                'z' | 'Z' => return .Number(v[2])
+                _ => ()
+            }
+        }
+    }
+    if p.fold_library_k && a.expr_kind(expr) is .Global(name) {
+        return library_value(mut p, a, name, index)
+    }
+    .Unknown
+}
+
+@inline(never)
+priv fn fold_index(mut p: Analysis, mut f: Fold, a: luau.ast.Ast, expr: luau.ast.ExprId, index: luau.ast.ExprId) -> Constant {
+    let key = analyze(mut p, mut f, a, index)
+    let t = analyze(mut p, mut f, a, expr)
+    if t is .Table(i) && key is .String(name) && !p.strings.bytes(name).is_empty() {
+        return table_field(f, i, name)
+    }
+    .Unknown
+}
+
+@inline(never)
+priv fn fold_table(mut p: Analysis, mut f: Fold, a: luau.ast.Ast, items: [luau.ast.TableItem]) -> Constant {
+    let first = f.open_fields.len()
+    let constant = true
+    for item in items {
+        let k = analyze(mut p, mut f, a, item.value)
+        let key: Constant = if item.key is .Some(x) { analyze(mut p, mut f, a, x) } else { .Unknown }
+        if constant && key is .String(name) && known(k) && !p.strings.bytes(name).is_empty() { f.open_fields.push((name, k)) }
+        else { constant = false }
+    }
+    let k: Constant = if constant { add_table(mut f, first) } else { .Unknown }
+    f.open_fields.truncate(first)
+    k
+}
+
+@inline(never)
+priv fn fold_conditional(mut p: Analysis, mut f: Fold, a: luau.ast.Ast, condition: luau.ast.ExprId, true_expr: luau.ast.ExprId, false_expr: luau.ast.ExprId) -> Constant {
+    let cond = analyze(mut p, mut f, a, condition)
+    let t = analyze(mut p, mut f, a, true_expr)
+    let e = analyze(mut p, mut f, a, false_expr)
+    if cond is .Unknown { .Unknown } else if truthful(cond) { t } else { e }
+}
+
+@inline(never)
+priv fn fold_interpolation(mut p: Analysis, mut f: Fold, a: luau.ast.Ast, strings: [luau.ast.Text], expressions: [luau.ast.ExprId]) -> Constant {
+    let ok = true
+    for e in expressions {
+        if !(analyze(mut p, mut f, a, e) is .String(_)) { ok = false }
+    }
+    if !ok { return .Unknown }
+    let tmp = std.bytes.Bytes.new()
+    for i in 0..strings.len() {
+        tmp.push_bytes(a.bytes(strings[i]))
+        if i < expressions.len() && p.constants[expressions[i].raw] is .String(s) {
+            tmp.push_bytes(p.strings.bytes(s))
+        }
+        if tmp.len() > 4096 { return .Unknown }
+    }
+    .String(p.strings.intern(tmp))
+}
+
+priv fn record_local(mut p: Analysis, mut f: Fold, v: luau.ast.LocalId, k: Constant) {
+    if p.variables[v.raw].written { return }
+    p.variables[v.raw].constant = known(k)
+    if k is .Table(_) && p.variables[v.raw].constant_table {
+        f.table_locals.insert(v, k)
+    } else {
+        if f.save { p.changes.push(.Local(v, p.locals[v.raw])) }
+        p.locals[v.raw] = if known(k) { k } else { .Unknown }
+    }
+}
+
+@inline(never)
+priv fn fold_local_values(mut p: Analysis, mut f: Fold, a: luau.ast.Ast, vars: [luau.ast.LocalId], values: [luau.ast.ExprId]) {
+    for i in 0..values.len() {
+        let k = analyze(mut p, mut f, a, values[i])
+        if i < vars.len() { record_local(mut p, mut f, vars[i], k) }
+    }
+    if values.len() < vars.len() && (values.is_empty() ||
+        !(a.expr_kind(values[values.len() - 1]) is .Call { .. } | .Varargs)) {
+        for i in values.len()..vars.len() { record_local(mut p, mut f, vars[i], .Nil) }
+    }
+}
+
+// An expression that belongs to a statement.
+priv fn fold_root(mut p: Analysis, mut f: Fold, a: luau.ast.Ast, x: luau.ast.ExprId) {
+    match a.expr_kind(x) {
+        // A function expression cannot be a constant.
+        .Function(id) => return fold_stat(mut p, mut f, a, a.function(id).body)
+        .IfElse { condition, condition_local: .Some(v), .. } => {
+            let k = analyze(mut p, mut f, a, condition)
+            record_local(mut p, mut f, v, k)
+        }
+        _ => ()
+    }
+    let _ = analyze(mut p, mut f, a, x)
+}
+
+priv fn fold_stat(mut p: Analysis, mut f: Fold, a: luau.ast.Ast, s: luau.ast.StatId) {
+    match a.stat_kind(s) {
+        .Block { body, .. } => { for child in a.list(body) { fold_stat(mut p, mut f, a, child) } }
+        .Local { vars, values, .. } => fold_local_values(mut p, mut f, a, a.list(vars), a.list(values))
+        .If { condition, condition_local, thenbody, elsebody, .. } => {
+            if condition_local is .Some(v) {
+                let k = analyze(mut p, mut f, a, condition)
+                record_local(mut p, mut f, v, k)
+            } else { fold_root(mut p, mut f, a, condition) }
+            fold_stat(mut p, mut f, a, thenbody)
+            if elsebody is .Some(e) { fold_stat(mut p, mut f, a, e) }
+        }
+        .Assign { vars, values } => {
+            for x in a.list(vars) { fold_root(mut p, mut f, a, x) }
+            for x in a.list(values) { fold_root(mut p, mut f, a, x) }
+        }
+        .Return(list) => { for x in a.list(list) { fold_root(mut p, mut f, a, x) } }
+        .Expr(x) => fold_root(mut p, mut f, a, x)
+        .Break | .Continue => ()
+        _ => fold_rare_stat(mut p, mut f, a, s)
+    }
+}
+
+// Apart, so that a nested block needs less stack.
+@inline(never)
+priv fn fold_rare_stat(mut p: Analysis, mut f: Fold, a: luau.ast.Ast, s: luau.ast.StatId) {
+    let children: Vec<luau.ast.NodeId> = []
+    a.children(.Stat(s), mut children)
+    for node in children {
+        if node is .Expr(x) { fold_root(mut p, mut f, a, x) }
+        if node is .Stat(child) { fold_stat(mut p, mut f, a, child) }
+    }
+}
+
+priv fn fold_constants(mut p: Analysis, a: luau.ast.Ast, root: luau.ast.StatId, save: bool) {
+    let f = Fold { save }
+    fold_stat(mut p, mut f, a, root)
+}

@@ -1,0 +1,147 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv struct GuessInstances {
+    instances: Vec<TypeId> = []
+    arguments: Set<TypeId> = Set.new()
+    cyclic: Set<TypeId> = Set.new()
+}
+
+impl TypeVisitor for GuessInstances {
+    fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit {
+        match types.get(ty) {
+            .Extern(_) => .Skip
+            .TypeFunctionInstance(i) => {
+                v.instances.push(ty)
+                for t in types.instances[i.raw].type_arguments { let _ = v.arguments.insert(types.follow(t)) }
+                .Children
+            }
+            _ => .Children
+        }
+    }
+
+    fn cycle(mut v: Self, types: TypeStore, ty: TypeId) {
+        if types.followed(ty) is .TypeFunctionInstance(_) { let _ = v.cyclic.insert(types.follow(ty)) }
+    }
+}
+
+pub fn TypeFunctionReductionGuesser.guess(g: TypeFunctionReductionGuesser, types: TypeStore, arg: TypeId) -> Option<TypeId> {
+    let ty = types.follow(arg)
+    if g.substitutable.lookup(ty) is .Some(t) {
+        ty = types.follow(t)
+        if !(types.get(ty) is .TypeFunctionInstance(_)) { return .Some(ty) }
+        if g.substitutable.contains(ty) { return .None }
+    }
+    let guess = types.follow(g.function_reduces_to.lookup(ty)?)
+    if types.get(guess) is .TypeFunctionInstance(_) { return .None }
+    .Some(guess)
+}
+
+pub fn TypeFunctionReductionGuesser.guess_pack(g: TypeFunctionReductionGuesser, mut types: TypeStore, tp: TypePackId) -> Option<TypePackId> {
+    let (head, tail) = types.flatten(tp)
+    let guesses: Vec<TypeId> = []
+    for arg in head { guesses.push(g.guess(types, arg)?) }
+    .Some(types.add_type_pack(g.arena, move guesses, tail))
+}
+
+pub fn TypeFunctionReductionGuesser.guess_for_function_expr(
+    mut g: TypeFunctionReductionGuesser, mut types: TypeStore, mut n: Normalizer,
+    tree: luau.ast.Ast, expr: luau.ast.FunctionId, ft: FunctionId, ret: TypeId
+) -> TypeFunctionReductionGuessResult fails { InternalCompilerError } {
+    let collector = GuessInstances {}
+    let walk = TypeWalk.once("InstanceCollector2", true)
+    types.traverse(mut walk, mut collector, .Type(ret))?
+    g.to_infer = move collector.instances
+    g.cyclic_instances = move collector.cyclic
+    // Upstream's allGenericsAppear starts true and is ORed with each check.
+    if types.functions[ft.raw].generics.len() == collector.arguments.len() {
+        return TypeFunctionReductionGuessResult { should_recommend_annotation: false }
+    }
+
+    while (try g.to_infer.pop()).ok() is .Some(t) {
+        let ty = types.follow(t)
+        if types.get(ty) is .TypeFunctionInstance(i) { infer_substitutions(mut g, mut types, mut n, ty, i)? }
+    }
+    let result = TypeFunctionReductionGuessResult { guessed_return_type: .Some(g.guess(types, ret) ?? UNKNOWN_TYPE) }
+    let (args, _) = types.flatten(types.functions[ft.raw].arg_types)
+    for i in 0..std.num.min(args.len(), tree.function(expr).args.len()) {
+        if g.guess(types, args[i]) is .Some(guess) {
+            let name = types.name_of(tree, tree.local(tree.list(tree.function(expr).args)[i]).name)
+            result.guessed_function_annotations.push((name, guess))
+        }
+    }
+    g.cyclic_instances.clear()
+    g.function_reduces_to.clear()
+    g.substitutable.clear()
+    result
+}
+
+priv fn infer_substitutions(mut g: TypeFunctionReductionGuesser, mut types: TypeStore, mut n: Normalizer, ty: TypeId, i: InstanceId) fails { InternalCompilerError } {
+    let result = infer_operands(g, mut types, mut n, i)?
+    let inferred = types.follow(result.function_result_inference)
+    if !g.function_reduces_to.contains(inferred) { g.function_reduces_to.insert(ty, inferred) }
+    for j in 0..std.num.min(types.instances[i.raw].type_arguments.len(), result.operand_inference.len()) {
+        let arg = types.follow(types.instances[i.raw].type_arguments[j])
+        let guess = types.follow(result.operand_inference[j])
+        match types.get(arg) {
+            .TypeFunctionInstance(_) => if !g.function_reduces_to.contains(arg) { g.function_reduces_to.insert(arg, guess) }
+            .Generic(_) => g.substitutable.insert(arg, guess)
+            _ => ()
+        }
+    }
+}
+
+priv fn guess_operand(g: TypeFunctionReductionGuesser, types: TypeStore, i: InstanceId, index: u64) -> TypeId {
+    let ty = types.follow(types.instances[i.raw].type_arguments[index])
+    match types.get(ty) {
+        .TypeFunctionInstance(_) => types.follow(g.function_reduces_to.lookup(ty) ?? ty)
+        .Generic(_) => types.follow(g.substitutable.lookup(ty) ?? ty)
+        _ => ty
+    }
+}
+
+priv fn guess_assignable(g: TypeFunctionReductionGuesser, types: TypeStore, ty: TypeId) -> bool {
+    types.get(ty) is .TypeFunctionInstance(_) | .Generic(_) || g.cyclic_instances.contains(ty)
+}
+
+priv fn inference(move operands: Vec<TypeId>, result: TypeId) -> TypeFunctionInferenceResult {
+    TypeFunctionInferenceResult { operand_inference: move operands, function_result_inference: result }
+}
+
+priv fn infer_operands(g: TypeFunctionReductionGuesser, mut types: TypeStore, mut n: Normalizer, i: InstanceId) -> TypeFunctionInferenceResult fails { InternalCompilerError } {
+    let op = types.instances[i.raw].function
+    match op {
+        .Add | .Sub | .Mul | .Div | .Idiv | .Pow | .Mod => inference([NUMBER_TYPE, NUMBER_TYPE], NUMBER_TYPE)
+        .Not | .Len | .Unm => {
+            let ty = guess_operand(g, types, i, 0)
+            if op is .Unm { return inference([if types.is_number(ty) { NUMBER_TYPE } else { UNKNOWN_TYPE }], NUMBER_TYPE) }
+            inference([ty], if op is .Len { NUMBER_TYPE } else { BOOLEAN_TYPE })
+        }
+        .Lt | .Le | .Eq | .Or | .And => {
+            let lhs = guess_operand(g, types, i, 0)
+            let rhs = guess_operand(g, types, i, 1)
+            let l = guess_assignable(g, types, lhs)
+            let r = guess_assignable(g, types, rhs)
+            if op is .Lt | .Le | .Eq {
+                let t = if l && !r { rhs } else if r && !l { lhs } else { NUMBER_TYPE }
+                return inference([t, t], BOOLEAN_TYPE)
+            }
+            // Upstream tests the left operand for both truthiness checks.
+            let truthy = if n.normalize(mut types, lhs)? is .Some(id) {
+                let val = n.normal(id).is_truthy(types)
+                n.release(id)
+                val
+            } else { false }
+            if l && r { return inference([UNKNOWN_TYPE, UNKNOWN_TYPE], BOOLEAN_TYPE) }
+            if op is .Or {
+                if l { return inference([UNKNOWN_TYPE, rhs], rhs) }
+                if r { return inference([lhs, UNKNOWN_TYPE], lhs) }
+                if truthy { return inference([lhs, rhs], lhs) }
+                return inference([UNKNOWN_TYPE, UNKNOWN_TYPE], BOOLEAN_TYPE)
+            }
+            if l || r { return inference([], if l { rhs } else { lhs }) }
+            inference([lhs, rhs], if truthy { rhs } else { lhs })
+        }
+        _ => inference([], UNKNOWN_TYPE)
+    }
+}

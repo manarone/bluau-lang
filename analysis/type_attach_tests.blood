@@ -1,0 +1,150 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// `decorateWithTypes`, but the types of locals are given by name, and every function returns `returns`.
+priv fn decorated(mut types: TypeStore, source: str, bindings: [(str, TypeId)], returns: TypePackId) -> str {
+    let parsed = luau.ast.parse(source, luau.ast.ParseOptions {})
+    let root = parsed.root ?? luau.ast.StatId { raw: 0 }
+    let module = a_module(mut types)
+    let scope = module.module_scope()
+    module.scopes[0].0 = parsed.ast.stat(root).loc
+    for i in 0..parsed.ast.locals.len() {
+        let sym = types.symbol_of_local(parsed.ast, luau.ast.LocalId { raw: i.to_u32() })
+        for b in bindings { if types.names.text(sym.name) == b.0 { types.scopes[scope.raw].bindings.insert(sym, Binding { type_id: b.1 }) } }
+    }
+    for f in parsed.ast.functions {
+        let inner = types.new_child_scope(scope, 0)
+        types.scopes[inner.raw].return_type = returns
+        module.scopes.push((parsed.ast.stat(f.body).loc, inner))
+    }
+    attach_type_data(mut types, mut parsed.ast, root, module)
+    std.text.from_utf8_lossy(luau.ast.pretty_print_with_types(parsed.ast, root, luau.ast.Cst {}))
+}
+
+/// The annotation for a type, as text.
+priv fn annotated(types: TypeStore, ty: TypeId, options: TypeRehydrationOptions) -> str {
+    let tree = luau.ast.Ast { names: luau.ast.NameTable.new() }
+    let id = types.rehydrate_annotation(mut tree, ty, options)
+    std.text.from_utf8_lossy(luau.ast.to_string(tree, .Type(id)))
+}
+
+test "attach_types" {
+    let types = TypeStore.new()
+    let t = a_table(mut types, .Sealed, [("a", NUMBER_TYPE), ("b", BOOLEAN_TYPE)])
+    let returns = a_pack(mut types, [NUMBER_TYPE])
+    assert decorated(mut types, "\n        local s='str'\n        local t={a=1,b=false}\n        local function fn()\n            return 10\n        end\n    ", [("s", STRING_TYPE), ("t", t)], returns)
+        == "\n        local s:string='str'\n        local t:{a:number,b:boolean}={a=1,b=false}\n        local function fn(): number\n            return 10\n        end\n    "
+}
+
+test "attach_type_negate" {
+    let types = TypeStore.new()
+    let ty = types.add_type(BUILTIN_ARENA, .Negation(FALSY_TYPE))
+    let returns = a_pack(mut types, [ty])
+    assert decorated(mut types, "local function foo(x: unknown)\n    local b = x\n    return b\nend", [("b", ty)], returns)
+        == "local function foo(x: unknown): negate<false?>\n    local b:negate<false?>=x\n    return b\nend"
+}
+
+test "types_should_not_be_considered_cyclic_if_they_are_not_recursive" {
+    let types = TypeStore.new()
+    let common = a_table(mut types, .Sealed, [("foo", STRING_TYPE)])
+    let t = a_table(mut types, .Sealed, [("x", common), ("y", common)])
+    assert decorated(mut types, "local t = {}", [("t", t)], EMPTY_TYPE_PACK) == "local t:{x:{foo:string},y:{foo:string}}={}"
+}
+
+test "loop variables get types, and what has a type keeps it" {
+    let types = TypeStore.new()
+    let source = "for i = 1, 2 do end\nfor k, v in t do end\nlocal a: any = 1\nlocal unknown = 1"
+    let text = decorated(mut types, source, [("i", NUMBER_TYPE), ("k", STRING_TYPE), ("v", NIL_TYPE), ("a", NUMBER_TYPE)], EMPTY_TYPE_PACK)
+    assert text.contains("i:number") && text.contains("k:string") && text.contains("v:nil") && text.contains("a: any")
+    assert text.contains("local unknown = 1")
+}
+
+test "a recursive table is a cycle" {
+    let types = TypeStore.new()
+    let ty = a_table(mut types, .Sealed, [])
+    let next = types.names.intern("next")
+    types.tables[table_of(types, ty)].props.insert(types.names, next, Property.rw(ty))
+    assert annotated(types, ty, TypeRehydrationOptions {}) == "{next:<Cycle>}"
+    let node = types.names.intern("Node")
+    types.tables[table_of(types, ty)].name = .Some(node)
+    assert annotated(types, ty, TypeRehydrationOptions {}) == "Node"
+    let options = TypeRehydrationOptions {}
+    let _ = options.banned_names.insert(node)
+    assert annotated(types, ty, options) == "{next:Node}"
+}
+
+test "a union that has itself as an option is a cycle" {
+    let types = TypeStore.new()
+    let u = types.add_union(BUILTIN_ARENA, [NUMBER_TYPE, STRING_TYPE])
+    let .Union(id) = types.get(u) else { assert false; return }
+    types.unions[id.raw].options.push(types.add_type(BUILTIN_ARENA, .Negation(u)))
+    assert annotated(types, u, TypeRehydrationOptions {}) == "number|string|negate<<Cycle>>"
+}
+
+test "a table that is its own type argument gets no annotation" {
+    let types = TypeStore.new()
+    let ty = a_table(mut types, .Sealed, [])
+    types.tables[table_of(types, ty)].name = .Some(types.names.intern("Node"))
+    types.tables[table_of(types, ty)].instantiated_type_params.push(ty)
+    assert decorated(mut types, "local a = f()\nlocal b = f()", [("a", ty), ("b", NUMBER_TYPE)], EMPTY_TYPE_PACK) == "local a = f()\nlocal b:number=f()"
+}
+
+test "a property with two types gets two entries" {
+    let types = TypeStore.new()
+    let ty = a_table(mut types, .Sealed, [("a", NIL_TYPE), ("z", NIL_TYPE)])
+    let a = types.names.intern("a")
+    types.tables[table_of(types, ty)].props.insert(types.names, a, Property.rw_split(NUMBER_TYPE, STRING_TYPE))
+    let tree = luau.ast.Ast { names: luau.ast.NameTable.new() }
+    let id = types.rehydrate_annotation(mut tree, ty, TypeRehydrationOptions {})
+    assert tree.type_kind(id) is .Table { props, .. } && props.len() == 3
+        && tree.list(props)[0].access is .Read && tree.list(props)[1].access is .Write && tree.list(props)[2].access is .ReadWrite
+}
+
+test "expanded extern types" {
+    let types = TypeStore.new()
+    let inner = types.add_extern(BUILTIN_ARENA, ExternType { name: types.names.intern("Part") })
+    let e = ExternType { name: types.names.intern("Model"), indexer: .Some(TableIndexer { index_type: STRING_TYPE, index_result_type: inner }) }
+    e.props.insert(types.names, types.names.intern("Primary"), Property.rw(inner))
+    let ty = types.add_extern(BUILTIN_ARENA, move e)
+    assert annotated(types, ty, TypeRehydrationOptions {}) == "Model"
+    assert annotated(types, ty, TypeRehydrationOptions { expand_extern_type_props: true }) == "{Primary:Part,[string]:Part}"
+}
+
+test "generics share their names within an annotation" {
+    let types = TypeStore.new()
+    let first = types.add_type(BUILTIN_ARENA, types.make_synthetic_generic(TypeLevel {}))
+    let named = a_generic(mut types, "Own")
+    let second = types.add_type(BUILTIN_ARENA, types.make_synthetic_generic(TypeLevel {}))
+    let f = a_function(mut types, [first, named, second], [second, first])
+    assert annotated(types, f, TypeRehydrationOptions {}) == "(T,Own,V)->(V,T)"
+}
+
+/// A type that is written out in full 2^`depth` times: each table has two fields of the one before.
+priv fn doubling(mut types: TypeStore, depth: u64) -> TypeId {
+    let ty = NUMBER_TYPE
+    for _ in 0..depth { ty = a_table(mut types, .Sealed, [("a", ty), ("b", ty)]) }
+    ty
+}
+
+test "an annotation that is too large is left out, and the others stay" {
+    let types = TypeStore.new()
+    let huge = doubling(mut types, 40)
+    let small = doubling(mut types, 2)
+    let returns = a_pack(mut types, [STRING_TYPE, huge])
+    let source = "local huge = f()\nlocal small = f()\nlocal function g() return huge end\nprint(huge, huge)"
+    assert decorated(mut types, source, [("huge", huge), ("small", small)], returns)
+        == "local huge = f()\nlocal small:{a:{a:number,b:number},b:{a:number,b:number}}=f()\nlocal function g() return huge end\nprint(huge, huge)"
+}
+
+test "small annotations stay when the file has used up its budget" {
+    let types = TypeStore.new()
+    let huge = doubling(mut types, 40)
+    let source = ""
+    let bindings: Vec<(str, TypeId)> = [("last", NUMBER_TYPE)]
+    for i in 0..8u32 {
+        source.push("local huge$i = 1\n")
+        bindings.push(("huge$i", huge))
+    }
+    source.push("local last = 1")
+    assert decorated(mut types, source, bindings, EMPTY_TYPE_PACK).ends_with("local huge7 = 1\nlocal last:number=1")
+}

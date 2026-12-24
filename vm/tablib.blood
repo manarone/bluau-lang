@@ -1,0 +1,597 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// The table library (upstream `ltablib.cpp`).
+namespace luau.vm
+
+fn Vm.tab_foreachi(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    vm.check_type(1, LUA_TTABLE)?
+    vm.check_type(2, LUA_TFUNCTION)?
+    let n = vm.obj_len(1)
+    for i in 1..n + 1 {
+        vm.push_value(2)? // function
+        vm.push_integer(i)? // 1st argument
+        vm.raw_geti(1, i)? // 2nd argument
+        vm.call(2, 1)?
+        if !vm.is_nil(-1) { return 1 }
+        vm.pop(1) // remove nil result
+    }
+    0
+}
+
+fn Vm.tab_foreach(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    vm.check_type(1, LUA_TTABLE)?
+    vm.check_type(2, LUA_TFUNCTION)?
+    vm.push_nil()? // first key
+    while vm.next(1)? {
+        vm.push_value(2)? // function
+        vm.push_value(-3)? // key
+        vm.push_value(-3)? // value
+        vm.call(2, 1)?
+        if !vm.is_nil(-1) { return 1 }
+        vm.pop(2) // remove value and result
+    }
+    0
+}
+
+fn Vm.tab_maxn(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let t = vm.check_table(1)?.raw
+    let max = 0.0
+    for i in 0..vm.heap.tables[t].array.len() { if !vm.heap.tables[t].array[i].is_nil() { max = (i + 1).to_f64() } }
+    for n in vm.heap.tables[t].node { if !n.val.is_nil() && n.ktag() == LUA_TNUMBER && n.key().as_num() > max { max = n.key().as_num() } }
+    vm.push_number(max)?
+    1
+}
+
+fn Vm.tab_getn(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    vm.check_type(1, LUA_TTABLE)?
+    let n = vm.obj_len(1)
+    vm.push_integer(n)?
+    1
+}
+
+fn Vm.should_sparse_move(vm: Vm, src: u32, dst: u32, n: i32) -> bool {
+    let srcelems = vm.heap.tables[src].array.len() + vm.heap.tables[src].size_node()
+    let dstelems = vm.heap.tables[dst].array.len() + vm.heap.tables[dst].size_node()
+    let maxelems = if srcelems > dstelems { srcelems } else { dstelems }
+    n > 32 && (n / 2).to_u64() > maxelems
+}
+
+/// The integer in [f, e] that a key on the stack is, if any.
+fn Vm.valid_int_key(vm: Vm, idx: i32, f: i32, e: i32) -> Option<i32> {
+    let v = vm.at(idx)
+    if !v.is_num() { return .None }
+    let n = v.as_num()
+    if !(n >= f.to_f64() && n <= e.to_f64()) || n.to_i32().to_f64() != n { return .None }
+    .Some(n.to_i32())
+}
+
+/// Moves elements `f..=e` of the table at `srct` to `t..` of the one at `dstt`.
+@overflow(wrap)
+fn Vm.move_elements(mut vm: Vm, srct: i32, dstt: i32, f: i32, e: i32, t: i32, sparsemove: bool) needs { Host } fails { LuaError } {
+    let src = vm.table_at(srct).raw
+    let dst = vm.table_at(dstt).raw
+    if vm.heap.tables[dst].is_readonly() { fail vm.readonly_error() }
+    let n = e - f + 1 // number of elements to move
+    let from = (f - 1).to_u32().to_u64()
+    let to = (t - 1).to_u32().to_u64()
+    let count = n.to_u32().to_u64()
+    if n > 0 && from + count <= vm.heap.tables[src].array.len() && to + count <= vm.heap.tables[dst].array.len() {
+        if src == dst {
+            vm.heap.tables[dst].array.copy_within(to, from, count)
+        } else {
+            for i in 0..count { vm.heap.tables[dst].array[to + i] = vm.heap.tables[src].array[from + i] }
+        }
+        vm.heap.barrier_fast(TableId { raw: dst })
+    } else if sparsemove {
+        let srcta = vm.abs_index(srct)
+        let dstta = vm.abs_index(dstt)
+        let te = t + (n - 1)
+        // temporary table to hold elements from source that are being moved
+        vm.new_table()?
+        // collect integer key elements that are being moved
+        let iter: i32 = 0
+        loop {
+            iter = vm.raw_iter(srcta, iter)?
+            if iter == -1 { break }
+            // either way pops value
+            if vm.valid_int_key(-2, f, e) is .Some(ikey) { vm.raw_seti(-3, ikey)? } else { vm.pop(1) }
+            vm.pop(1) // pop key
+        }
+        // clear the destination range
+        iter = 0
+        loop {
+            iter = vm.raw_iter(dstta, iter)?
+            if iter == -1 { break }
+            if vm.valid_int_key(-2, t, te) is .Some(ikey) {
+                vm.push_nil()?
+                vm.raw_seti(dstta, ikey)?
+            }
+            vm.pop(2)
+        }
+        // copy the elements from the temporary table to the destination table
+        iter = 0
+        loop {
+            iter = vm.raw_iter(-1, iter)?
+            if iter == -1 { break }
+            let ikey = vm.to_integer(-2) ?? 0
+            vm.raw_seti(dstta, ikey - f + t)?
+            vm.pop(1)
+        }
+        vm.pop(1)
+    } else if t > e || t <= f || dst != src {
+        for i in 0..n {
+            vm.raw_geti(srct, f + i)?
+            vm.raw_seti(dstt, t + i)?
+        }
+    } else {
+        let i = n - 1
+        while i >= 0 {
+            vm.raw_geti(srct, f + i)?
+            vm.raw_seti(dstt, t + i)?
+            i -= 1
+        }
+    }
+}
+
+fn Vm.tab_insert(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    vm.check_type(1, LUA_TTABLE)?
+    let n = vm.obj_len(1)
+    let pos: i32 = 0 // where to insert new element
+    match vm.get_top() {
+        // called with only 2 arguments: insert new element at the end
+        2 => { pos = n + 1 },
+        3 => {
+            pos = vm.check_integer(2)? // 2nd argument is the position
+            // move up elements if necessary
+            if 1 <= pos && pos <= n { vm.move_elements(1, 1, pos, n, pos + 1, false)? }
+        },
+        _ => fail vm.error("wrong number of arguments to 'insert'"),
+    }
+    vm.raw_seti(1, pos)? // t[pos] = v
+    0
+}
+
+fn Vm.tab_remove(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    vm.check_type(1, LUA_TTABLE)?
+    let n = vm.obj_len(1)
+    let pos = vm.opt_integer(2, n)?
+    if !(1 <= pos && pos <= n) { return 0 } // position is outside bounds? nothing to remove
+    vm.raw_geti(1, pos)? // result = t[pos]
+    vm.move_elements(1, 1, pos + 1, n, pos, false)?
+    vm.push_nil()?
+    vm.raw_seti(1, n)? // t[n] = nil
+    1
+}
+
+/// Copies elements (1[f], ..., 1[e]) into (tt[t], tt[t+1], ...). Whenever possible, copy in increasing order, which is better
+/// for rehashing. "possible" means destination after original range, or smaller than origin, or copying to another table.
+fn Vm.tab_move(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    vm.check_type(1, LUA_TTABLE)?
+    let f = vm.check_integer(2)?
+    let e = vm.check_integer(3)?
+    let t = vm.check_integer(4)?
+    let tt: i32 = if vm.is_none_or_nil(5) { 1 } else { 5 } // destination table
+    vm.check_type(tt, LUA_TTABLE)?
+    if e >= f {
+        // otherwise, nothing to move
+        vm.arg_check(f > 0 || e.to_i64() < 2147483647 + f.to_i64(), 3, "too many elements to move")?
+        let n = e - f + 1 // number of elements to move
+        vm.arg_check(t.to_i64() <= 2147483647 - n.to_i64() + 1, 4, "destination wrap around")?
+        let dst = vm.table_at(tt)
+        // also checked in move_elements, but this blocks resizes of r/o tables
+        if vm.heap.tables[dst.raw].is_readonly() { fail vm.readonly_error() }
+        let sparsemove = vm.should_sparse_move(vm.table_at(1).raw, dst.raw, n)
+        let size = vm.heap.tables[dst.raw].array.len().to_i64()
+        let last = t.to_i64() - 1 + n.to_i64()
+        // grow the destination table array
+        if t > 0 && t.to_i64() - 1 <= size && last > size { vm.table_resize_array(dst, last.to_u64())? }
+        vm.move_elements(1, tt, f, e, t, sparsemove)?
+    }
+    vm.push_value(tt)? // return destination table
+    1
+}
+
+fn Vm.add_field(mut vm: Vm, mut out: Vec<u8>, i: i32) needs { Host } fails { LuaError } {
+    let v = vm.heap.tables[vm.table_at(1).raw].get_num(i)
+    if v.is_str() {
+        out.push_bytes(vm.str_bytes(v.as_str()))
+    } else if v.is_num() {
+        push_num(mut out, v.as_num())
+    } else {
+        fail vm.error(cat5("invalid value (", vm.type_name_bytes(v), ") at index ", num_to_bytes(i.to_f64()), " in table for 'concat'"))
+    }
+    if out.len() > MAXSSIZE { fail vm.too_big_error("string too big", MAXSSIZE) }
+}
+
+fn Vm.tab_concat(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let sep: Vec<u8> = []
+    if vm.opt_string(2)? is .Some(s) { sep.push_bytes(vm.str_bytes(s)) }
+    vm.check_type(1, LUA_TTABLE)?
+    let i = vm.opt_integer(3, 1)?
+    let last = if vm.is_none_or_nil(4) { vm.obj_len(1) } else { vm.check_integer(4)? }
+    let out: Vec<u8> = []
+    while i < last {
+        vm.add_field(mut out, i)?
+        out.append_copy(sep)
+        i += 1
+    }
+    if i == last { vm.add_field(mut out, i)? } // add last value (if interval was not empty)
+    vm.push_string_from(move out)?
+    1
+}
+
+fn Vm.tab_pack(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let n = vm.cur.top - vm.cur.base // number of elements to pack
+    vm.check_gc()
+    let t = vm.table_new(n, 1)? // create result table
+    let base = vm.cur.base
+    let to: [Value] = vm.heap.tables[t.raw].array.slice_mut(0, n)
+    let from: [Value] = vm.cur.stack.view_of()[base..base + n]
+    for i in 0..n { to[i] = from[i] }
+    // t.n = number of elements
+    let name = vm.intern("n")
+    vm.table_set(t, Value.str(name), Value.num(n.to_f64()))?
+    vm.push(Value.table(t))?
+    1 // return table
+}
+
+@overflow(wrap)
+fn Vm.tab_unpack(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    vm.check_type(1, LUA_TTABLE)?
+    let t = vm.table_at(1).raw
+    let i = vm.opt_integer(2, 1)?
+    let e = if vm.is_none_or_nil(3) { vm.obj_len(1) } else { vm.check_integer(3)? }
+    if i > e { return 0 } // empty range
+    let n = (e - i).to_u32() // number of elements minus 1 (avoid overflows)
+    if n >= 2147483647 || !vm.check_stack((n + 1).to_i32()) { fail vm.error("too many results to unpack") }
+    let count = n.to_u64() + 1
+    let top = vm.cur.top
+    // fast-path: direct array-to-stack copy
+    if i == 1 && count <= vm.heap.tables[t].array.len() {
+        let copied = std.slice.copy_from(mut vm.cur.stack.slice_mut(top, top + count), vm.heap.tables[t].array.view_of()[..count])
+        assert copied == count
+    } else {
+        for j in 0..count { vm.cur.stack[top + j] = vm.heap.tables[t].get_num(i + j.to_i32()) }
+    }
+    vm.cur.top = top + count
+    count.to_i32()
+}
+
+/// Whether element `i` of the table comes before element `j`, by the function in the second argument if there is one.
+fn Vm.sort_less(mut vm: Vm, t: u32, i: u64, j: u64, pred: bool) -> bool needs { Host } fails { LuaError } {
+    let n = vm.heap.tables[t].array.len()
+    let l = vm.heap.tables[t].array[i]
+    let r = vm.heap.tables[t].array[j]
+    if !pred && l.is_num() && r.is_num() { return l.as_num() < r.as_num() }
+    let res = false
+    if pred {
+        let top = vm.cur.top
+        vm.cur.stack[top] = vm.cur.stack[vm.cur.base + 1]
+        vm.cur.stack[top + 1] = l
+        vm.cur.stack[top + 2] = r
+        vm.cur.top += 3 // safe because of LUA_MINSTACK guarantee
+        vm.call_at(top, 1)?
+        vm.cur.top -= 1 // maintain stack depth
+        res = !vm.cur.stack[vm.cur.top].is_false()
+    } else {
+        res = vm.val_less_than(l, r)?
+    }
+    // predicate call may resize the table, which is invalid
+    if vm.heap.tables[t].array.len() != n { fail vm.error("table modified during sorting") }
+    res
+}
+
+/// No barrier is required because both elements are in the array before and after the swap.
+@inline
+fn Vm.sort_swap(mut vm: Vm, t: u32, i: u64, j: u64) {
+    let v = vm.heap.tables[t].array[i]
+    vm.heap.tables[t].array[i] = vm.heap.tables[t].array[j]
+    vm.heap.tables[t].array[j] = v
+}
+
+fn Vm.sort_siftheap(mut vm: Vm, t: u32, l: u64, u: u64, pred: bool, start: u64) needs { Host } fails { LuaError } {
+    let root = start
+    let count = u - l + 1
+    // process all elements with two children
+    while root * 2 + 2 < count {
+        let left = root * 2 + 1
+        let right = root * 2 + 2
+        let next = root
+        if vm.sort_less(t, l + next, l + left, pred)? { next = left }
+        if vm.sort_less(t, l + next, l + right, pred)? { next = right }
+        if next == root { break }
+        vm.sort_swap(t, l + root, l + next)
+        root = next
+    }
+    // process last element if it has just one child
+    let lastleft = root * 2 + 1
+    if lastleft == count - 1 && vm.sort_less(t, l + root, l + lastleft, pred)? { vm.sort_swap(t, l + root, l + lastleft) }
+}
+
+fn Vm.sort_heap(mut vm: Vm, t: u32, l: u64, u: u64, pred: bool) needs { Host } fails { LuaError } {
+    let count = u - l + 1
+    let i = count / 2
+    while i > 0 {
+        i -= 1
+        vm.sort_siftheap(t, l, u, pred, i)?
+    }
+    i = count - 1
+    while i > 0 {
+        vm.sort_swap(t, l, l + i)
+        vm.sort_siftheap(t, l, l + i - 1, pred, 0)?
+        i -= 1
+    }
+}
+
+/// Sorts the range [first..end] (inclusive, 0-based).
+fn Vm.sort_rec(mut vm: Vm, t: u32, first: u64, end: u64, start: u64, pred: bool) needs { Host } fails { LuaError } {
+    let l = first
+    let u = end
+    let limit = start
+    while l < u {
+        // if the limit has been reached, quick sort is going over the permitted nlogn complexity, so we fall back to heap sort
+        if limit == 0 {
+            vm.sort_heap(t, l, u, pred)?
+            return
+        }
+        // sort elements a[l], a[(l+u)/2] and a[u]
+        // note: this simultaneously acts as a small sort and a median selector
+        if vm.sort_less(t, u, l, pred)? { vm.sort_swap(t, u, l) } // a[u] < a[l]?
+        if u - l == 1 { break } // only 2 elements
+        let m = l + ((u - l) >> 1) // midpoint
+        if vm.sort_less(t, m, l, pred)? {
+            vm.sort_swap(t, m, l) // a[m]<a[l]?
+        } else if vm.sort_less(t, u, m, pred)? {
+            vm.sort_swap(t, m, u) // a[u]<a[m]?
+        }
+        if u - l == 2 { break } // only 3 elements
+
+        // here l, m, u are ordered; m will become the new pivot
+        let p = u - 1
+        vm.sort_swap(t, m, u - 1) // pivot is now (and always) at u-1
+        // a[l] <= P == a[u-1] <= a[u], only need to sort from l+1 to u-2
+        let i = l
+        let j = u - 1
+        loop {
+            // invariant: a[l..i] <= P <= a[j..u]
+            // repeat ++i until a[i] >= P
+            loop {
+                i += 1
+                if !vm.sort_less(t, i, p, pred)? { break }
+                if i >= u { fail vm.error("invalid order function for sorting") }
+            }
+            // repeat --j until a[j] <= P
+            loop {
+                j -= 1
+                if !vm.sort_less(t, p, j, pred)? { break }
+                if j <= l { fail vm.error("invalid order function for sorting") }
+            }
+            if j < i { break }
+            vm.sort_swap(t, i, j)
+        }
+        // swap pivot a[p] with a[i], which is the new midpoint
+        vm.sort_swap(t, p, i)
+        // adjust limit to allow 1.5 log2N recursive steps
+        limit = (limit >> 1) + (limit >> 2)
+        // a[l..i-1] <= a[i] == P <= a[i+1..u]
+        // sort smaller half recursively; the larger half is sorted in the next loop iteration
+        if i - l < u - i {
+            if i > l { vm.sort_rec(t, l, i - 1, limit, pred)? }
+            l = i + 1
+        } else {
+            vm.sort_rec(t, i + 1, u, limit, pred)?
+            if i == 0 { break }
+            u = i - 1
+        }
+    }
+}
+
+// The same algorithm for an array that has only numbers or only strings, without an order function. Nothing can go wrong with a
+// comparison then and no script can run, so it works on the array itself. Both versions have to do the same comparisons: the
+// order that a bad comparison (of NaN) leaves behind is visible.
+
+/// Whether one number or string comes before another of the same type.
+@inline(always)
+fn plain_less(strings: Vec<Str>, a: Value, b: Value) -> bool {
+    if a.tag == LUA_TNUMBER { a.as_num() < b.as_num() } else { std.bytes.cmp(strings[a.bits].bytes(), strings[b.bits].bytes()) is .Less }
+}
+
+@inline(always)
+fn plain_swap(mut a: [Value], i: u64, j: u64) {
+    let v = a[i]
+    a[i] = a[j]
+    a[j] = v
+}
+
+fn plain_siftheap(mut a: [Value], strings: Vec<Str>, l: u64, u: u64, start: u64) {
+    let root = start
+    let count = u - l + 1
+    while root * 2 + 2 < count {
+        let left = root * 2 + 1
+        let right = root * 2 + 2
+        let next = root
+        if plain_less(strings, a[l + next], a[l + left]) { next = left }
+        if plain_less(strings, a[l + next], a[l + right]) { next = right }
+        if next == root { break }
+        plain_swap(mut a, l + root, l + next)
+        root = next
+    }
+    let lastleft = root * 2 + 1
+    if lastleft == count - 1 && plain_less(strings, a[l + root], a[l + lastleft]) { plain_swap(mut a, l + root, l + lastleft) }
+}
+
+fn plain_heapsort(mut a: [Value], strings: Vec<Str>, l: u64, u: u64) {
+    let count = u - l + 1
+    let i = count / 2
+    while i > 0 {
+        i -= 1
+        plain_siftheap(mut a, strings, l, u, i)
+    }
+    i = count - 1
+    while i > 0 {
+        plain_swap(mut a, l, l + i)
+        plain_siftheap(mut a, strings, l, l + i - 1, 0)
+        i -= 1
+    }
+}
+
+/// `sort_rec`. Returns false if the order isn't one.
+fn plain_sort(mut a: [Value], strings: Vec<Str>, first: u64, end: u64, start: u64) -> bool {
+    let l = first
+    let u = end
+    let limit = start
+    while l < u {
+        if limit == 0 {
+            plain_heapsort(mut a, strings, l, u)
+            return true
+        }
+        if plain_less(strings, a[u], a[l]) { plain_swap(mut a, u, l) }
+        if u - l == 1 { break }
+        let m = l + ((u - l) >> 1)
+        if plain_less(strings, a[m], a[l]) { plain_swap(mut a, m, l) } else if plain_less(strings, a[u], a[m]) { plain_swap(mut a, m, u) }
+        if u - l == 2 { break }
+        let p = u - 1
+        plain_swap(mut a, m, u - 1)
+        let i = l
+        let j = u - 1
+        loop {
+            loop {
+                i += 1
+                if !plain_less(strings, a[i], a[p]) { break }
+                if i >= u { return false }
+            }
+            loop {
+                j -= 1
+                if !plain_less(strings, a[p], a[j]) { break }
+                if j <= l { return false }
+            }
+            if j < i { break }
+            plain_swap(mut a, i, j)
+        }
+        plain_swap(mut a, p, i)
+        limit = (limit >> 1) + (limit >> 2)
+        if i - l < u - i {
+            if i > l { if !plain_sort(mut a, strings, l, i - 1, limit) { return false } }
+            l = i + 1
+        } else {
+            if !plain_sort(mut a, strings, i + 1, u, limit) { return false }
+            if i == 0 { break }
+            u = i - 1
+        }
+    }
+    true
+}
+
+/// Whether the first `n` elements are all numbers or all strings.
+fn is_plain_array(a: [Value], n: u64) -> bool {
+    let tag = a[0].tag
+    if tag != LUA_TNUMBER && tag != LUA_TSTRING { return false }
+    for i in 1..n { if a[i].tag != tag { return false } }
+    true
+}
+
+fn Vm.tab_sort(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    vm.check_type(1, LUA_TTABLE)?
+    let t = vm.table_at(1).raw
+    let n = vm.heap.tables[t].length()
+    if vm.heap.tables[t].is_readonly() { fail vm.readonly_error() }
+    // is there a 2nd argument?
+    let pred = !vm.is_none_or_nil(2)
+    if pred { vm.check_type(2, LUA_TFUNCTION)? }
+    vm.set_top(2)? // make sure there are two arguments
+    if n == 0 { return 0 }
+    if !pred && n <= vm.heap.tables[t].array.len() && is_plain_array(vm.heap.tables[t].array, n) {
+        if !plain_sort(mut vm.heap.tables[t].array, vm.heap.strings, 0, n - 1, n) { fail vm.error("invalid order function for sorting") }
+        return 0
+    }
+    vm.sort_rec(t, 0, n - 1, n, pred)?
+    0
+}
+
+fn Vm.tab_create(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let size = vm.check_integer(1)?
+    if size < 0 { fail vm.arg_error(1, "size out of range") }
+    let v = vm.at(2)
+    vm.create_table(size.to_u64(), 0)?
+    if !v.is_nil() && size > 0 { vm.heap.tables[vm.table_at(-1).raw].array = Vec.filled(size.to_u64(), v) }
+    1
+}
+
+fn Vm.tab_find(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let init: i32 = 1
+    let nargs = vm.get_top()
+    vm.check_type(1, LUA_TTABLE)?
+    if nargs < 2 { vm.check_any(2)? }
+    if nargs >= 3 && !vm.is_nil(3) { init = vm.check_integer(3)? }
+    if init < 1 { fail vm.arg_error(3, "index out of range") }
+    let t = vm.table_at(1).raw
+    if init.to_u64() > vm.heap.tables[t].array.len() && vm.heap.tables[t].node.len() == 0 {
+        vm.push_nil()?
+        return 1
+    }
+    let v = vm.at(2)
+    // Fast array search can only be performed when metamethod is absent/not used, as it can mutate table and relocate stack
+    if !v.is_collectable() || vm.tm_of(v, TM_EQ).is_nil() {
+        let index = vm.heap.tables[t].raw_find(init, v)
+        if index != 0 { vm.push_integer(index)? } else { vm.push_nil()? }
+        return 1
+    }
+    let i = init
+    while i > 0 {
+        let e = vm.heap.tables[t].get_num(i)
+        if e.is_nil() { break }
+        if v.tag == e.tag && vm.equal_val(v, e)? {
+            vm.push_integer(i)?
+            return 1
+        }
+        i = i.wrapping_add(1)
+    }
+    vm.push_nil()?
+    1
+}
+
+fn Vm.tab_clear(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    vm.check_type(1, LUA_TTABLE)?
+    vm.clear_table(1)?
+    0
+}
+
+fn Vm.tab_freeze(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    vm.check_type(1, LUA_TTABLE)?
+    vm.arg_check(!vm.get_readonly(1), 1, "table is already frozen")?
+    let protected = vm.get_metafield(1, "__metatable")?
+    vm.arg_check(!protected, 1, "table has a protected metatable")?
+    vm.set_readonly(1, true)
+    vm.push_value(1)?
+    1
+}
+
+fn Vm.tab_isfrozen(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    vm.check_type(1, LUA_TTABLE)?
+    vm.push_boolean(vm.get_readonly(1))?
+    1
+}
+
+fn Vm.tab_clone(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    vm.check_type(1, LUA_TTABLE)?
+    let protected = vm.get_metafield(1, "__metatable")?
+    vm.arg_check(!protected, 1, "table has a protected metatable")?
+    let t = vm.table_clone(vm.table_at(1))
+    vm.push(Value.table(t))?
+    1
+}
+
+fn Vm.open_table(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let functions: [LibFn; 17] = [
+        LibFn { name: "concat", f: FN_TAB_CONCAT }, LibFn { name: "foreach", f: FN_TAB_FOREACH }, LibFn { name: "foreachi", f: FN_TAB_FOREACHI },
+        LibFn { name: "getn", f: FN_TAB_GETN }, LibFn { name: "maxn", f: FN_TAB_MAXN }, LibFn { name: "insert", f: FN_TAB_INSERT },
+        LibFn { name: "remove", f: FN_TAB_REMOVE }, LibFn { name: "sort", f: FN_TAB_SORT }, LibFn { name: "pack", f: FN_TAB_PACK },
+        LibFn { name: "unpack", f: FN_TAB_UNPACK }, LibFn { name: "move", f: FN_TAB_MOVE }, LibFn { name: "create", f: FN_TAB_CREATE },
+        LibFn { name: "find", f: FN_TAB_FIND }, LibFn { name: "clear", f: FN_TAB_CLEAR }, LibFn { name: "freeze", f: FN_TAB_FREEZE },
+        LibFn { name: "isfrozen", f: FN_TAB_ISFROZEN }, LibFn { name: "clone", f: FN_TAB_CLONE },
+    ]
+    vm.register("table", functions)?
+    // Lua 5.1 compat
+    vm.push_cfunction(FN_TAB_UNPACK, "unpack")?
+    vm.set_global("unpack")?
+    1
+}

@@ -1,0 +1,490 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv const UNIFIER_RECURSION_LIMIT: u32 = 100
+/// `LuauTypeInferIterationLimit`
+pub const TYPE_INFER_ITERATION_LIMIT: u32 = 20000
+
+@derive(Copy, Eq) pub enum UnifyResult { Ok, OccursCheckFailed, TooComplex }
+
+/// `lhs & rhs`: the first of the two that isn't `Ok`.
+pub fn UnifyResult.and(lhs: UnifyResult, rhs: UnifyResult) -> UnifyResult { if lhs == .Ok { rhs } else { lhs } }
+
+/// Commits subtype relations to the type graph: `unify(sub, super)` makes the free types in both such that
+/// `sub <: super` holds.
+///
+/// Note that incoherent types can and will successfully be unified.  We stop
+/// when we *cannot know* how to relate the provided types, not when doing so
+/// would narrow something down to never or broaden it to unknown.
+///
+/// Presently, the only way unification can fail is if we attempt to bind one
+/// free TypePack to another and encounter an occurs check violation.
+pub struct Unifier2 {
+    pub arena: ArenaId
+    pub scope: ScopeId
+    /// The upper bounds that each free type was given.
+    pub expanded_free_types: Map<TypeId, Vec<TypeId>> = Map.new()
+    /// Mapping from generic types to free types to be used in instantiation, and from generic type packs to packs of
+    /// free types.
+    pub generics: Replacer = Replacer {}
+    /// Unification sometimes results in the creation of new free types.
+    /// We collect them here so that other systems can perform necessary
+    /// bookkeeping.
+    pub new_fresh_types: Vec<TypeId> = []
+    pub new_fresh_type_packs: Vec<TypePackId> = []
+    /// What can't be unified yet: `Subtype` and `PackSubtype` constraints.
+    pub incomplete_subtypes: Vec<ConstraintKind> = []
+    /// Type functions that the constraint solver knows to be uninhabited. They don't make a subtype incomplete. Empty
+    /// if not in a constraint solving context.
+    pub uninhabited_type_functions: Set<TypeOrPack> = Set.new()
+    priv seen_type_pairings: TypePairs = TypePairs {}
+    priv seen_type_pack_pairings: Set<(TypePackId, TypePackId)> = Set.new()
+    priv iteration_count: u32 = 0
+    priv recursion_count: u32 = 0
+}
+
+pub fn Unifier2.new(arena: ArenaId, scope: ScopeId) -> Unifier2 { Unifier2 { arena, scope } }
+
+pub fn Unifier2.unify(mut u: Unifier2, mut types: TypeStore, sub: TypeId, super: TypeId) -> UnifyResult fails { InternalCompilerError } {
+    u.iteration_count = 0
+    unify_types(mut u, mut types, sub, super)?
+}
+
+pub fn Unifier2.unify_packs(mut u: Unifier2, mut types: TypeStore, sub: TypePackId, super: TypePackId) -> UnifyResult fails { InternalCompilerError } {
+    u.iteration_count = 0
+    unify_type_packs(mut u, mut types, sub, super)?
+}
+
+priv fn is_optional_or_free(types: TypeStore, ty: TypeId) -> bool { types.is_optional(ty) || types.followed(ty) is .Free(_) }
+
+/// Whether every property that only one of two tables has could be missing. Anything else is compatible.
+priv fn are_compatible(types: TypeStore, left: TypeId, right: TypeId) -> bool {
+    let .Table(l) = types.followed(left) else { return true }
+    let .Table(r) = types.followed(right) else { return true }
+    has_compatible_props(types, l, r) && has_compatible_props(types, r, l)
+}
+
+priv fn has_compatible_props(types: TypeStore, left: TableId, right: TableId) -> bool {
+    // Two tables may be compatible even if their shapes aren't exactly the
+    // same if the extra property is optional, free (and therefore
+    // potentially optional), or if the right table has an indexer.  Or if
+    // the right table is free (and therefore potentially has an indexer or
+    // a compatible property)
+    if types.tables[right.raw].state == .Free || types.tables[right.raw].indexer.is_some() { return true }
+    for p in types.tables[left.raw].props.entries {
+        if types.tables[right.raw].props.contains(types.names, p.name) { continue }
+        // FIXME: Could this create an issue for write only / divergent properties?
+        if !p.prop.is_read_only() && !p.prop.is_shared() { return false }
+        if p.prop.read_ty is .Some(read) && !is_optional_or_free(types, read) { return false }
+    }
+    true
+}
+
+/// returns `true` if `ty` is irresolvable and should be added to `incomplete_subtypes`.
+priv fn is_irresolvable(types: TypeStore, ty: TypeId) -> bool {
+    match types.get(ty) {
+        .TypeFunctionInstance(t) => types.instances[t.raw].state == .Unsolved
+        .Blocked(_) => true
+        _ => false
+    }
+}
+
+/// returns `true` if `tp` is irresolvable and should be added to `incomplete_subtypes`.
+priv fn is_pack_irresolvable(types: TypeStore, tp: TypePackId) -> bool { types.get_pack(tp) is .Blocked(_) | .TypeFunctionInstance(_) }
+
+/// Counts a step. Answers false if there were too many, or if we are too deep. Else the caller takes one from the
+/// recursion count at the end.
+priv fn begin_unifying(mut u: Unifier2) -> bool {
+    if u.iteration_count >= TYPE_INFER_ITERATION_LIMIT { return false }
+    u.iteration_count += 1
+    if u.recursion_count >= UNIFIER_RECURSION_LIMIT { return false }
+    u.recursion_count += 1
+    true
+}
+
+/// `unify_(TypeId, TypeId)`
+priv fn unify_types(mut u: Unifier2, mut types: TypeStore, sub: TypeId, super: TypeId) -> UnifyResult fails { InternalCompilerError } {
+    if !begin_unifying(mut u) { return .TooComplex }
+    let result = unify_followed(mut u, mut types, types.follow(sub), types.follow(super))?
+    u.recursion_count -= 1
+    result
+}
+
+priv fn unify_followed(mut u: Unifier2, mut types: TypeStore, sub: TypeId, super: TypeId) -> UnifyResult fails { InternalCompilerError } {
+    if u.generics.replacements.get_cloned(sub) is .Some(ty) { return unify_types(mut u, mut types, ty, super)? }
+    if u.generics.replacements.get_cloned(super) is .Some(ty) { return unify_types(mut u, mut types, sub, ty)? }
+    if !u.seen_type_pairings.insert(sub, super) || sub == super { return .Ok }
+
+    let a = types.get(sub)
+    let b = types.get(super)
+    if (is_irresolvable(types, sub) || is_irresolvable(types, super)) && !(a is .Never) && !(b is .Unknown) {
+        let known = u.uninhabited_type_functions.contains(.Type(sub)) || u.uninhabited_type_functions.contains(.Type(super))
+        if !known { u.incomplete_subtypes.push(.Subtype(SubtypeConstraint { sub_type: sub, super_type: super })) }
+        return .Ok
+    }
+
+    if b is .Free(f) { add_lower_bound(mut u, mut types, f, sub)? }
+    if a is .Free(f) { return unify_free_with_type(mut u, mut types, sub, f, super)? }
+    if b is .Free(_) { return .Ok }
+
+    if a is .Function(f) && b is .Function(g) { return unify_functions(mut u, mut types, f, g)? }
+
+    // As per MLStruct, we probably want to prioritize
+    //
+    //  (A | B | C) <: T
+    //  T <: (D & E & F)
+    //
+    // ... as these are the two cases for which decomposition is
+    // always correct without backtracking.
+    if a is .Union(union) {
+        let result = UnifyResult.Ok
+        // if the occurs check fails for any option, it fails overall
+        for i in 0..types.unions[union.raw].options.len() {
+            let option = types.unions[union.raw].options[i]
+            if are_compatible(types, option, super) { result = result.and(unify_types(mut u, mut types, option, super)?) }
+        }
+        return result
+    }
+    if b is .Union(union) {
+        // T <: T | U1 | U2 | ... | Un is trivially true, so we don't gain any information by unifying
+        if types.union_options(union).contains(sub) { return .Ok }
+        let result = UnifyResult.Ok
+        // if the occurs check fails for any option, it fails overall
+        for i in 0..types.unions[union.raw].options.len() {
+            let option = types.unions[union.raw].options[i]
+            if are_compatible(types, sub, option) { result = result.and(unify_types(mut u, mut types, sub, option)?) }
+        }
+        return result
+    }
+
+    if a is .Intersection(i) && b is .Intersection(j) { return unify_intersections(mut u, mut types, i, j)? }
+    if a is .Intersection(i) {
+        // T & I1 & I2 & ... & In <: T is trivially true, so we don't gain any information by unifying
+        if types.intersection_parts(i).contains(super) { return .Ok }
+        let result = UnifyResult.Ok
+        // if the occurs check fails for any part, it fails overall
+        for k in 0..types.intersections[i.raw].parts.len() {
+            result = result.and(unify_types(mut u, mut types, types.intersections[i.raw].parts[k], super)?)
+        }
+        return result
+    }
+    if b is .Intersection(j) {
+        let result = UnifyResult.Ok
+        // if the occurs check fails for any part, it fails overall
+        for k in 0..types.intersections[j.raw].parts.len() {
+            result = result.and(unify_types(mut u, mut types, sub, types.intersections[j.raw].parts[k])?)
+        }
+        return result
+    }
+
+    // Upstream asks about functions, any, tables and metatables one after the other. This gives the same answers.
+    match (a, b) {
+        // If `never` or `any` is on one side, then we can propagate that inward.
+        (.Never, .Function(g)) => propagate_into_function(mut u, mut types, g, NEVER_TYPE_PACK, true)?
+        (.Function(f), .Never) => propagate_into_function(mut u, mut types, f, NEVER_TYPE_PACK, false)?
+        (.Any, .Function(g)) => propagate_into_function(mut u, mut types, g, ANY_TYPE_PACK, true)?
+        (.Function(f), .Any) => propagate_into_function(mut u, mut types, f, ANY_TYPE_PACK, false)?
+        (.Any, .Table(t)) => {
+            unify_any_with_table(mut u, mut types, t, true)?
+            .Ok
+        }
+        (.Table(t), .Any) => {
+            unify_any_with_table(mut u, mut types, t, false)?
+            .Ok
+        }
+        (.Table(t), .Table(w)) => unify_tables(mut u, mut types, t, w)?
+        (.Metatable(m), .Metatable(o)) => unify_metatable_parts(mut u, mut types, m, o)?
+        (.Metatable(m), .Any) => unify_metatable_parts(mut u, mut types, m, MetatableType { table: ANY_TYPE, metatable: ANY_TYPE })?
+        (.Any, .Metatable(o)) => unify_metatable_parts(mut u, mut types, MetatableType { table: ANY_TYPE, metatable: ANY_TYPE }, o)?
+        // if we only have one metatable, unify with the inner table
+        (.Metatable(m), _) => unify_types(mut u, mut types, m.table, super)?
+        (_, .Metatable(o)) => unify_types(mut u, mut types, sub, o.table)?
+        (.Negation(x), .Negation(y)) => unify_types(mut u, mut types, x, y)?
+        // The unification failed, but we're not doing type checking.
+        _ => .Ok
+    }
+}
+
+/// `free->lowerBound = mkUnion(free->lowerBound, instantiateWithBoundTypes(ty))`
+priv fn add_lower_bound(mut u: Unifier2, mut types: TypeStore, free: FreeId, ty: TypeId) fails { InternalCompilerError } {
+    let instantiated = instantiate_with_bound_types(mut u, mut types, ty)
+    let lower = types.follow(types.frees[free.raw].lower_bound)
+    let right = types.follow(instantiated)
+    types.frees[free.raw].lower_bound = types.simplify_union(u.arena, lower, right)?.result
+}
+
+priv fn instantiate_with_bound_types(mut u: Unifier2, mut types: TypeStore, ty: TypeId) -> TypeId {
+    // If there are no generics to replace,
+    // then we don't need to do any instantiation for `ty`, we can return it
+    // immediately.
+    if u.generics.replacements.is_empty() && u.generics.replacement_packs.is_empty() { return ty }
+    let s = Substitution.new(NO_LOG, u.arena)
+    s.substitute(mut types, mut u.generics, ty) ?? ty
+}
+
+priv fn instantiate_pack_with_bound_types(mut u: Unifier2, mut types: TypeStore, tp: TypePackId) -> TypePackId {
+    if u.generics.replacements.is_empty() && u.generics.replacement_packs.is_empty() { return tp }
+    let s = Substitution.new(NO_LOG, u.arena)
+    s.substitute_pack(mut types, mut u.generics, tp) ?? tp
+}
+
+/// If super is a function and sub already has a
+/// potentially-compatible function in its upper bound, we assume that
+/// the function is not overloaded and attempt to combine super into
+/// sub's existing function bound.
+priv fn unify_free_with_type(mut u: Unifier2, mut types: TypeStore, sub: TypeId, free: FreeId, super: TypeId) -> UnifyResult fails { InternalCompilerError } {
+    let upper_bound = types.follow(types.frees[free.raw].upper_bound)
+    if types.get(upper_bound) is .Function(_) { return unify_types(mut u, mut types, upper_bound, super)? }
+
+    match types.get(super) {
+        // When super is a union or intersection, propagate sub as a lower bound into any
+        // free-type members. Without this, `freeA <: 'T | nil` (or `freeA <: 'T & C`) never
+        // constrains 'T, because the FreeType path intercepts before structural dispatch.
+        // Members may be GenericTypes that map to FreeTypes via the generic substitutions.
+        .Union(union) => {
+            for i in 0..types.unions[union.raw].options.len() { propagate_to_free_member(mut u, mut types, sub, types.unions[union.raw].options[i])? }
+        }
+        .Intersection(j) => {
+            for i in 0..types.intersections[j.raw].parts.len() { propagate_to_free_member(mut u, mut types, sub, types.intersections[j.raw].parts[i])? }
+        }
+        .Function(g) => {
+            let (super_head, super_tail) = types.flatten(types.functions[g.raw].arg_types)
+            if super_tail.is_none() && types.get(upper_bound) is .Intersection(i) {
+                let result = UnifyResult.Ok
+                let found_one = false
+                for k in 0..types.intersections[i.raw].parts.len() {
+                    let part = types.intersections[i.raw].parts[k]
+                    let .Function(f) = types.followed(part) else { continue }
+                    let (sub_head, sub_tail) = types.flatten(types.functions[f.raw].arg_types)
+                    if sub_tail.is_none() && sub_head.len() == super_head.len() {
+                        found_one = true
+                        result = result.and(unify_types(mut u, mut types, part, super)?)
+                    }
+                }
+                if found_one { return result }
+            }
+        }
+        _ => ()
+    }
+
+    let new_super = instantiate_with_bound_types(mut u, mut types, super)
+    let upper = types.follow(types.frees[free.raw].upper_bound)
+    let right = types.follow(new_super)
+    types.frees[free.raw].upper_bound = types.simplify_intersection(u.arena, upper, right)?.result
+    if u.expanded_free_types.contains(sub) {
+        u.expanded_free_types.push_entry(sub, new_super)
+    } else {
+        u.expanded_free_types.insert(sub, [new_super])
+    }
+    .Ok
+}
+
+priv fn propagate_to_free_member(mut u: Unifier2, mut types: TypeStore, sub: TypeId, member: TypeId) fails { InternalCompilerError } {
+    let m = types.follow(member)
+    if u.generics.replacements.get_cloned(m) is .Some(to) { m = types.follow(to) }
+    if types.get(m) is .Free(f) { add_lower_bound(mut u, mut types, f, sub)? }
+}
+
+priv fn unify_functions(mut u: Unifier2, mut types: TypeStore, sub: FunctionId, super: FunctionId) -> UnifyResult fails { InternalCompilerError } {
+    let f = sub.raw
+    let g = super.raw
+    let types_differ = types.functions[g].generics.is_empty() && !types.functions[f].generics.is_empty()
+    let packs_differ = types.functions[g].generic_packs.is_empty() && !types.functions[f].generic_packs.is_empty()
+    if types_differ || packs_differ {
+        for i in 0..types.functions[f].generics.len() {
+            let generic = types.follow(types.functions[f].generics[i])
+            let .Generic(gen) = types.get(generic) else { continue }
+            let fresh = types.fresh_type(u.arena, .Some(u.scope), types.generics[gen.raw].polarity)
+            u.new_fresh_types.push(fresh)
+            u.generics.replacements.insert(generic, fresh)
+        }
+        for i in 0..types.functions[f].generic_packs.len() {
+            let generic = types.follow_pack(types.functions[f].generic_packs[i])
+            let .Generic(gen) = types.get_pack(generic) else { continue }
+            let fresh = types.fresh_type_pack(u.arena, .Some(u.scope), types.generic_packs[gen.raw].polarity)
+            u.new_fresh_type_packs.push(fresh)
+            u.generics.replacement_packs.insert(generic, fresh)
+        }
+    }
+    let sub_args = types.functions[f].arg_types
+    let super_args = types.functions[g].arg_types
+    let args = unify_type_packs(mut u, mut types, super_args, sub_args)?
+    let sub_rets = types.functions[f].ret_types
+    let super_rets = types.functions[g].ret_types
+    let rets = unify_type_packs(mut u, mut types, sub_rets, super_rets)?
+    args.and(rets)
+}
+
+/// Unifies `never` or `any` with a function, which is the supertype if `is_super`.
+priv fn propagate_into_function(mut u: Unifier2, mut types: TypeStore, f: FunctionId, tp: TypePackId, is_super: bool) -> UnifyResult fails { InternalCompilerError } {
+    let arg_types = types.functions[f.raw].arg_types
+    let ret_types = types.functions[f.raw].ret_types
+    let args = if is_super { unify_type_packs(mut u, mut types, arg_types, tp)? } else { unify_type_packs(mut u, mut types, tp, arg_types)? }
+    let rets = if is_super { unify_type_packs(mut u, mut types, tp, ret_types)? } else { unify_type_packs(mut u, mut types, ret_types, tp)? }
+    args.and(rets)
+}
+
+priv fn unify_intersections(mut u: Unifier2, mut types: TypeStore, sub: IntersectionId, super: IntersectionId) -> UnifyResult fails { InternalCompilerError } {
+    let sub_parts = types.intersection_parts(sub)
+    let super_parts = types.intersection_parts(super)
+    let result = UnifyResult.Ok
+    for a in sub_parts {
+        if super_parts.contains(a) { continue }
+        for b in super_parts { if !sub_parts.contains(b) { result = result.and(unify_types(mut u, mut types, a, b)?) } }
+    }
+    result
+}
+
+priv fn unify_tables(mut u: Unifier2, mut types: TypeStore, sub: TableId, super: TableId) -> UnifyResult fails { InternalCompilerError } {
+    let t = sub.raw
+    let w = super.raw
+    let result = UnifyResult.Ok
+
+    // It suffices to only check one direction of properties since we'll only ever have work to do during unification
+    // if the property is present in both table types.
+    for i in 0..types.tables[t].props.len() {
+        let sub_prop = types.tables[t].props.entries[i].prop
+        let .Some(super_prop) = types.tables[w].props.get(types.names, types.tables[t].props.entries[i].name) else { continue }
+        if sub_prop.read_ty is .Some(a) && super_prop.read_ty is .Some(b) { result = result.and(unify_types(mut u, mut types, a, b)?) }
+        if sub_prop.write_ty is .Some(a) && super_prop.write_ty is .Some(b) { result = result.and(unify_types(mut u, mut types, b, a)?) }
+    }
+
+    for i in 0..std.num.min(types.tables[t].instantiated_type_params.len(), types.tables[w].instantiated_type_params.len()) {
+        let a = types.tables[t].instantiated_type_params[i]
+        let b = types.tables[w].instantiated_type_params[i]
+        result = result.and(unify_types(mut u, mut types, a, b)?)
+    }
+    for i in 0..std.num.min(types.tables[t].instantiated_type_pack_params.len(), types.tables[w].instantiated_type_pack_params.len()) {
+        let a = types.tables[t].instantiated_type_pack_params[i]
+        let b = types.tables[w].instantiated_type_pack_params[i]
+        result = result.and(unify_type_packs(mut u, mut types, a, b)?)
+    }
+
+    let .Some(super_indexer) = types.tables[w].indexer else { return result }
+    if types.tables[t].indexer is .Some(sub_indexer) {
+        result = result.and(unify_types(mut u, mut types, sub_indexer.index_type, super_indexer.index_type)?)
+        result = result.and(unify_types(mut u, mut types, sub_indexer.index_result_type, super_indexer.index_result_type)?)
+        if !super_indexer.is_read_only && !sub_indexer.is_read_only {
+            // FIXME: We can probably do something more efficient here.
+            result = result.and(unify_types(mut u, mut types, super_indexer.index_type, sub_indexer.index_type)?)
+            result = result.and(unify_types(mut u, mut types, super_indexer.index_result_type, sub_indexer.index_result_type)?)
+        }
+    } else if types.tables[t].state == .Unsealed {
+        // Unsealed tables are always created from literal table expressions. We
+        // can't be completely certain whether such a table has an indexer just
+        // by the content of the expression itself, so we need to be a bit more
+        // flexible here.
+        //
+        // If we are trying to reconcile an unsealed table with a table that has
+        // an indexer, we therefore conclude that the unsealed table has the
+        // same indexer.
+        let index_type = instantiate_with_bound_types(mut u, mut types, super_indexer.index_type)
+        let index_result_type = instantiate_with_bound_types(mut u, mut types, super_indexer.index_result_type)
+        types.tables[t].indexer = .Some(TableIndexer { index_type, index_result_type, is_read_only: super_indexer.is_read_only })
+    }
+    result
+}
+
+/// Unifies `any` with what a table refers to. Upstream ignores what comes of it.
+priv fn unify_any_with_table(mut u: Unifier2, mut types: TypeStore, table: TableId, is_super: bool) fails { InternalCompilerError } {
+    for i in 0..types.tables[table.raw].props.len() {
+        let prop = types.tables[table.raw].props.entries[i].prop
+        if prop.read_ty is .Some(read) { unify_with_any(mut u, mut types, read, is_super)? }
+        if prop.write_ty is .Some(write) { unify_with_any(mut u, mut types, write, !is_super)? }
+    }
+    if types.tables[table.raw].indexer is .Some(indexer) {
+        unify_with_any(mut u, mut types, indexer.index_type, is_super)?
+        unify_with_any(mut u, mut types, indexer.index_result_type, is_super)?
+    }
+}
+
+priv fn unify_with_any(mut u: Unifier2, mut types: TypeStore, ty: TypeId, is_super: bool) fails { InternalCompilerError } {
+    let _ = if is_super { unify_types(mut u, mut types, ANY_TYPE, ty)? } else { unify_types(mut u, mut types, ty, ANY_TYPE)? }
+}
+
+priv fn unify_metatable_parts(mut u: Unifier2, mut types: TypeStore, sub: MetatableType, super: MetatableType) -> UnifyResult fails { InternalCompilerError } {
+    let result = unify_types(mut u, mut types, sub.metatable, super.metatable)?
+    if result != .Ok { return result }
+    unify_types(mut u, mut types, sub.table, super.table)?
+}
+
+// Packs
+
+/// `unify_(TypePackId, TypePackId)`
+priv fn unify_type_packs(mut u: Unifier2, mut types: TypeStore, sub: TypePackId, super: TypePackId) -> UnifyResult fails { InternalCompilerError } {
+    if !begin_unifying(mut u) { return .TooComplex }
+    let result = unify_followed_packs(mut u, mut types, types.follow_pack(sub), types.follow_pack(super))?
+    u.recursion_count -= 1
+    result
+}
+
+priv fn unify_followed_packs(mut u: Unifier2, mut types: TypeStore, sub: TypePackId, super: TypePackId) -> UnifyResult fails { InternalCompilerError } {
+    if !u.seen_type_pack_pairings.insert((sub, super)) || sub == super { return .Ok }
+
+    // FIXME: CLI-188000: If we are _directly_ given a free type, we must
+    // eagerly emplace it. Otherwise, later, we may generalize the underlying
+    // free types incorrectly.
+    if types.get_pack(sub) is .Free(_) { return bind_free_pack(mut u, mut types, sub, super) }
+    if types.get_pack(super) is .Free(_) { return bind_free_pack(mut u, mut types, super, sub) }
+
+    let sub_it = types.iterate_pack(sub)
+    let super_it = types.iterate_pack(super)
+    while sub_it.peek(types) is .Some(a) && super_it.peek(types) is .Some(b) {
+        let _ = unify_types(mut u, mut types, a, b)?
+        let _ = sub_it.next(types)
+        let _ = super_it.next(types)
+    }
+
+    // If we have hit the end of one OR the other iter, and if that ended
+    // iter points at a variadic pack, expand it out.  Note that, if both
+    // packs have variadic tails, we do not expand.
+    if sub_it.at_end() && !super_it.at_end() && variadic_tail(types, sub_it) is .Some(ty) {
+        while super_it.peek(types) is .Some(b) {
+            let _ = unify_types(mut u, mut types, ty, b)?
+            let _ = super_it.next(types)
+        }
+    }
+    if super_it.at_end() && !sub_it.at_end() && variadic_tail(types, super_it) is .Some(ty) {
+        while sub_it.peek(types) is .Some(a) {
+            let _ = unify_types(mut u, mut types, a, ty)?
+            let _ = sub_it.next(types)
+        }
+    }
+
+    if sub_it.at_end() && super_it.at_end() && sub_it.tail().is_none() && super_it.tail().is_none() { return .Ok }
+    // If the iterator points at the head of a type pack, this is that. If
+    // not, it allocates a fresh type pack starting at the position of the iterator.
+    let new_sub = if sub_it.at_end() { replace_tail(u, types, sub_it.tail()) } else { types.pack_from_iterator(u.arena, sub_it) }
+    let new_super = if super_it.at_end() { replace_tail(u, types, super_it.tail()) } else { types.pack_from_iterator(u.arena, super_it) }
+
+    // If either type pack is blocked, record a constraint so that the solver
+    // can get back to it later. Else unify.
+    if is_pack_irresolvable(types, new_sub) || is_pack_irresolvable(types, new_super) {
+        let known = u.uninhabited_type_functions.contains(.Pack(new_sub)) || u.uninhabited_type_functions.contains(.Pack(new_super))
+        if !known { u.incomplete_subtypes.push(.PackSubtype(PackSubtypeConstraint { sub_pack: new_sub, super_pack: new_super })) }
+        return .Ok
+    }
+    unify_type_packs(mut u, mut types, new_sub, new_super)?
+}
+
+priv fn bind_free_pack(mut u: Unifier2, mut types: TypeStore, target: TypePackId, bound_to: TypePackId) -> UnifyResult {
+    let to = instantiate_pack_with_bound_types(mut u, mut types, bound_to)
+    if types.occurs_in_pack(target, to) {
+        types.bind_pack(target, ERROR_TYPE_PACK)
+        return .OccursCheckFailed
+    }
+    types.bind_pack(target, to)
+    .Ok
+}
+
+/// The type of the variadic pack that a finished iterator ends with.
+priv fn variadic_tail(types: TypeStore, it: TypePackIterator) -> Option<TypeId> {
+    if types.followed_pack(it.tail()?) is .Variadic(v) { .Some(v.ty) } else { .None }
+}
+
+/// `maybeReplaceTail`
+priv fn replace_tail(u: Unifier2, types: TypeStore, tail: Option<TypePackId>) -> TypePackId {
+    let .Some(start) = tail else { return EMPTY_TYPE_PACK }
+    let tp = types.follow_pack(start)
+    if u.generics.replacement_packs.get_cloned(tp) is .Some(to) { types.follow_pack(to) } else { tp }
+}

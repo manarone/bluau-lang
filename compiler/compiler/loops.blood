@@ -1,0 +1,246 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.compiler
+
+priv fn enter_loop(mut c: Compiler, unrolled: bool) -> u64 {
+    let offset = c.stack.len()
+    c.loops.push(Loop { offset, continue_offset: offset, jumps: c.jumps.len() })
+    if !unrolled { c.has_loops = true }
+    offset
+}
+
+priv fn leave_loop(mut c: Compiler, loc: luau.ast.Location, cont: u32) fails { CompileAbort } {
+    let end = c.b.emit_label()
+    let index = c.loops.len() - 1
+    let offset = c.loops[index].jumps
+    for i in offset..c.jumps.len() {
+        let j = c.jumps[i]
+        if j.is_break { patch(mut c, loc, j.label, end)? }
+        else if cont != DEFAULT_PC { patch(mut c, loc, j.label, cont)? }
+    }
+    c.jumps.truncate(offset)
+    c.loops.truncate(index)
+}
+
+priv fn compile_while(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, cond: luau.ast.ExprId, var: Option<luau.ast.LocalId>, body: luau.ast.StatId) fails { CompileAbort } {
+    if falsy(c.p.constants[cond.raw]) { return }
+    let scope = c.top
+    let old = enter_loop(mut c, false)
+    let start = c.b.emit_label()
+    let exits: Vec<u32> = []
+    if var is .Some(v) {
+        let reg = bind_condition(mut c, a, loc, v, cond)?
+        exits.push(jump(mut c, luau.bytecode.LOP_JUMPIFNOT, reg))
+    } else { condition_value(mut c, a, cond, INVALID, mut exits, false)? }
+    let _ = compile_stat(mut c, a, body)?
+    if var.is_some() {
+        close_locals(mut c, old)
+        pop_locals(mut c, a, old)
+    }
+    line(mut c, a.expr(cond).loc)
+    // Every loop needs at least one interruptible instruction.
+    let back = jump(mut c, luau.bytecode.LOP_JUMPBACK, 0)
+    let end = c.b.emit_label()
+    patch(mut c, loc, back, start)?
+    patch_all(mut c, loc, exits, end)?
+    leave_loop(mut c, loc, back)?
+    c.top = scope
+}
+
+priv fn validate_continue(mut c: Compiler, a: luau.ast.Ast, cont: luau.ast.StatId, condition: luau.ast.ExprId, remaining: [luau.ast.StatId]) fails { CompileAbort } {
+    let skipped: Set<luau.ast.LocalId> = Set.new()
+    for s in remaining {
+        match a.stat_kind(s) {
+            .Local { vars, .. } => { for v in a.list(vars) { let _ = skipped.insert(v) } }
+            .LocalFunction { name, .. } => { let _ = skipped.insert(name) }
+            .Class { local_name: .Some(v), .. } => { let _ = skipped.insert(v) }
+            _ => ()
+        }
+    }
+    let undef = NO_LOCAL
+    a.visit(.Expr(condition)) { node =>
+        let descend = node is .Expr(_) | .Stat(_)
+        if node is .Expr(x) && undef == NO_LOCAL {
+            match a.expr_kind(x) {
+                .Local { local, upvalue: false } if skipped.contains(local) => undef = local
+                .Function(id) => {
+                    for v in c.functions[id.raw].upvals {
+                        if v != NO_LOCAL && v != c.export_table && a.local(v).function_depth + 1 == a.function(id).function_depth &&
+                            skipped.contains(v) {
+                            undef = v
+                            break
+                        }
+                    }
+                    descend = false
+                }
+                _ => ()
+            }
+        }
+        descend && undef == NO_LOCAL
+    }
+    if undef != NO_LOCAL {
+        let name = a.names.text(a.local(undef).name)
+        let n = a.stat(cont).loc.begin.line + 1
+        fail compile_error(mut c.error, a.expr(condition).loc,
+            "Local $name used in the repeat..until condition is undefined because continue statement on line $n jumps over it")
+    }
+}
+
+priv fn compile_repeat(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, cond: luau.ast.ExprId, block: luau.ast.StatId) fails { CompileAbort } {
+    let .Block { body, .. } = a.stat_kind(block) else { return }
+    let body = a.list(body)
+    let scope = c.top
+    let old = enter_loop(mut c, false)
+    let start = c.b.emit_label()
+    let index = c.loops.len() - 1
+    let limit: Option<u64> = .None
+    // The condition can access body locals. A continue may skip initialization
+    // of later locals, whose lifetime must end before the condition is evaluated.
+    let locals = BlockLocals { first: old, seen: old }
+    for i in 0..body.len() {
+        pop_stat_locals(mut c, a, block, body[i], mut locals)
+        let _ = compile_stat(mut c, a, body[i])?
+        if c.loops[index].first_continue is .Some(cont) {
+            if limit.is_none() {
+                validate_continue(mut c, a, cont, cond, body[i + 1..])?
+                limit = .Some(c.stack.len())
+            }
+        } else { c.loops[index].continue_offset = c.stack.len() }
+    }
+    if limit is .Some(n) {
+        line_end(mut c, a.stat(body[body.len() - 1]).loc)
+        close_locals(mut c, n)
+        pop_locals(mut c, a, n)
+    }
+    let cont = c.b.emit_label()
+    line(mut c, a.expr(cond).loc)
+    if truthful(c.p.constants[cond.raw]) { close_locals(mut c, old) }
+    else {
+        let skip: Vec<u32> = []
+        condition_value(mut c, a, cond, INVALID, mut skip, true)?
+        close_locals(mut c, old)
+        let back = jump(mut c, luau.bytecode.LOP_JUMPBACK, 0)
+        let exit_label = c.b.emit_label()
+        close_locals(mut c, old)
+        patch(mut c, loc, back, start)?
+        patch_all(mut c, loc, skip, exit_label)?
+    }
+    pop_locals(mut c, a, old)
+    leave_loop(mut c, loc, cont)?
+    c.top = scope
+}
+
+priv fn try_unroll(mut c: Compiler, a: luau.ast.Ast, s: luau.ast.StatId) -> bool fails { CompileAbort } {
+    let .For { var, r#from, to, step, body, .. } = a.stat_kind(s) else { return false }
+    let count = trip_count(c.p, r#from, to, step)
+    if count < 0 {
+        c.b.add_debug_remark("loop unroll failed: invalid iteration count")
+        return false
+    }
+    if count == 0 {
+        c.b.add_debug_remark("loop unroll succeeded: empty loop")
+        return true
+    }
+    if count > c.limits.unroll_threshold {
+        if c.b.needs_debug_remarks() { c.b.add_debug_remark("loop unroll failed: too many iterations ($count)") }
+        return false
+    }
+    if c.p.variables[var.raw].written {
+        c.b.add_debug_remark("loop unroll failed: mutable loop variable")
+        return false
+    }
+    let model = model_cost(mut c.costs, c.p, a, body, [var])
+    let cost = compute_cost(model, [true]) * count
+    let boost = profit((compute_cost(model, []) + 1) * count, cost)
+    if cost > c.limits.unroll_threshold * boost / 100 {
+        if c.b.needs_debug_remarks() {
+            c.b.add_debug_remark("loop unroll failed: too expensive (iterations $count, cost $cost, profit ${show_profit(boost)})")
+        }
+        return false
+    }
+    if c.b.needs_debug_remarks() {
+        c.b.add_debug_remark("loop unroll succeeded (iterations $count, cost $cost, profit ${show_profit(boost)})")
+    }
+    let .Number(lo) = c.p.constants[r#from.raw] else { return false }
+    let delta: f64 = if step is .Some(x) && c.p.constants[x.raw] is .Number(n) { n } else { 1.0 }
+    let _ = enter_loop(mut c, true)
+    let saved = c.p.changes.len()
+    for i in 0..count.to_u64() {
+        // Preserve signed zero on the first iteration.
+        c.p.locals[var.raw] = .Number(if i == 0 { lo } else { lo + i.to_f64() * delta })
+        fold_constants(mut c.p, a, s, true)
+        let offset = c.jumps.len()
+        let _ = compile_stat(mut c, a, body)?
+        let cont = c.b.emit_label()
+        for j in offset..c.jumps.len() {
+            let branch = c.jumps[j]
+            if !branch.is_break { patch(mut c, a.stat(s).loc, branch.label, cont)? }
+        }
+    }
+    leave_loop(mut c, a.stat(s).loc, DEFAULT_PC)?
+    c.p.locals[var.raw] = .Unknown
+    undo_changes(mut c.p, saved)
+    true
+}
+
+priv fn compile_for(mut c: Compiler, a: luau.ast.Ast, s: luau.ast.StatId) fails { CompileAbort } {
+    let .For { var, r#from, to, step, body, .. } = a.stat_kind(s) else { return }
+    let loc = a.stat(s).loc
+    if c.opt >= 2 && known(c.p.constants[r#from.raw]) && known(c.p.constants[to.raw]) &&
+        !(step is .Some(x) && !known(c.p.constants[x.raw])) && try_unroll(mut c, a, s)? { return }
+    let scope = c.top
+    let old = enter_loop(mut c, false)
+    let regs = alloc(mut c, loc, 3)?
+    let pc = c.b.get_debug_pc()
+    // A mutable loop variable must not alias the internal iteration index.
+    let reg = if c.p.variables[var.raw].written { alloc(mut c, loc, 1)? } else { regs + 2 }
+    compile_expr(mut c, a, r#from, regs + 2, true)?
+    compile_expr(mut c, a, to, regs, true)?
+    if step is .Some(x) { compile_expr(mut c, a, x, regs + 1, true)? }
+    else { c.b.emit_abc(luau.bytecode.LOP_LOADN, regs + 1, 1, 0) }
+    let prep = jump(mut c, luau.bytecode.LOP_FORNPREP, regs)
+    let start = c.b.emit_label()
+    if reg != regs + 2 { c.b.emit_abc(luau.bytecode.LOP_MOVE, reg, regs + 2, 0) }
+    push_local(mut c, a, var, reg, pc)?
+    let _ = compile_stat(mut c, a, body)?
+    close_locals(mut c, old)
+    pop_locals(mut c, a, old)
+    line(mut c, loc)
+    let back = jump(mut c, luau.bytecode.LOP_FORNLOOP, regs)
+    let end = c.b.emit_label()
+    patch(mut c, loc, prep, end)?
+    patch(mut c, loc, back, start)?
+    leave_loop(mut c, loc, back)?
+    c.top = scope
+}
+
+priv fn compile_for_in(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, vars: [luau.ast.LocalId], values: [luau.ast.ExprId], body: luau.ast.StatId) fails { CompileAbort } {
+    let scope = c.top
+    let old = enter_loop(mut c, false)
+    let regs = alloc(mut c, loc, 3)?
+    temp_list(mut c, a, values, regs, 3, true)?
+    let base = alloc(mut c, loc, std.num.max(vars.len().to_u32(), 2))?
+    let pc = c.b.get_debug_pc()
+    let op = luau.bytecode.LOP_FORGPREP
+    if c.opt >= 1 && vars.len() <= 2 {
+        if values.len() == 1 && a.expr_kind(values[0]) is .Call { func, .. } {
+            let b = get_builtin(c.p, a, func)
+            if is_global(b, a, "ipairs") { op = luau.bytecode.LOP_FORGPREP_INEXT }
+            else if is_global(b, a, "pairs") { op = luau.bytecode.LOP_FORGPREP_NEXT }
+        } else if values.len() == 2 && !c.getfenv && !c.setfenv {
+            if is_global(get_builtin(c.p, a, values[0]), a, "next") { op = luau.bytecode.LOP_FORGPREP_NEXT }
+        }
+    }
+    let prep = jump(mut c, op, regs)
+    let start = c.b.emit_label()
+    for i in 0..vars.len() { push_local(mut c, a, vars[i], base + i.to_u32(), pc)? }
+    let _ = compile_stat(mut c, a, body)?
+    close_locals(mut c, old)
+    pop_locals(mut c, a, old)
+    line(mut c, loc)
+    let back = jump(mut c, luau.bytecode.LOP_FORGLOOP, regs)
+    c.b.emit_aux((bit(op == luau.bytecode.LOP_FORGPREP_INEXT) << 31) | vars.len().to_u32())
+    patch(mut c, loc, prep, back)?
+    patch(mut c, loc, back, start)?
+    leave_loop(mut c, loc, back)?
+    c.top = scope
+}

@@ -1,0 +1,253 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn rt_test(
+    src: str, argument: TypeId, instruction_limit: u64 = 0, memory_limit: u64 = 0, allow_evaluation: bool = true,
+    finish_time: Option<f64> = .None
+) -> (str, Vec<str>, Vec<str>) fails { InternalCompilerError } {
+    let types = TypeStore.new()
+    let a = types.new_arena()
+    let ctx = TypeFunctionContext { arena: a, scope: types.new_root_scope(EMPTY_TYPE_PACK), limits: TypeCheckLimits { finish_time } }
+    let n = Normalizer.new(a, .New, false)
+    let s = Subtyping.new(a)
+    let rt = TypeFunctionRuntime { instruction_limit, memory_limit, allow_evaluation }
+    let tree = luau.ast.parse(src, luau.ast.ParseOptions {})
+    assert tree.errors.is_empty()
+    let owner = ModuleId { raw: 1 }
+    let errors = rt.register_module(mut types, owner, tree.ast)
+    assert errors.is_empty()
+    let data = UserDefinedFunctionData { owner, definition: luau.ast.StatId { raw: 0 } }
+    let name = EMPTY_NAME
+    for i in 0..tree.ast.stats.len() {
+        if tree.ast.stats[i].kind is .TypeFunction { name: key, .. } {
+            name = types.name_of(tree.ast, key)
+            data.definition = luau.ast.StatId { raw: i.to_u32() }
+            data.environment_function.insert(name, (data.definition, 0))
+        }
+    }
+
+    let alias = types.names.intern("Record")
+    let key = types.names.intern("x")
+    let generic = types.add_type(a, types.make_synthetic_generic(TypeLevel {}))
+    let t = TableType { state: .Sealed }
+    t.props.insert(types.names, key, Property.rw(generic))
+    let record = types.add_table(a, move t)
+    types.type_funs.push(TypeFun { ty: record, type_params: [GenericTypeDefinition { ty: generic }] })
+    types.type_funs.push(TypeFun { ty: EMPTY_TABLE_TYPE })
+    data.environment_alias.insert(alias, (TypeFunId { raw: 0 }, 0))
+    data.environment_alias.insert(types.names.intern("Empty"), (TypeFunId { raw: 1 }, 0))
+
+    let user = UserFuncId { raw: types.user_funcs.len().to_u32() }
+    types.user_funcs.push(move data)
+    let kind = types.make_instance(TypeFunctionInstanceType {
+        function: .User, type_arguments: [argument], user_func_name: .Some(name), user_func_data: .Some(user)
+    })
+    let ty = types.add_type(a, kind)
+    let r = rt.reduce_functions(mut types, mut n, mut s, ConstraintGraph {}, ctx, .Type(ty), false)?
+    let failures: Vec<str> = []
+    let messages: Vec<str> = []
+    for err in r.errors { failures.push(std.text.from_utf8_lossy(types.error_to_string(err)?)) }
+    for msg in r.messages { messages.push(std.text.from_utf8_lossy(types.error_to_string(msg)?)) }
+    (std.text.from_utf8_lossy(types.to_string(types.follow(ty))?), move failures, move messages)
+}
+
+test "run compiled type functions with type userdata and a helper" {
+    let (ty, errors, messages) = rt_test("""
+        type function helper(x)
+            return types.optional(x)
+        end
+        type function f(x)
+            print(x, x.tag, x:issubtypeof(types.number))
+            return helper(x)
+        end
+        """, NUMBER_TYPE)?
+    assert errors.is_empty() && messages.len() == 1
+    assert messages[0] == "number\tnumber\ttrue" && ty == "number?"
+}
+
+test "newfunction binds named generics by name and returns copies of the parameter list" {
+    let (ty, errors, _) = rt_test("""
+        type function f(x)
+            local a, p = types.generic("A"), types.generic("P", true)
+            local f = types.newfunction({head = {a}, tail = p}, {head = {types.generic("A")}}, {a, p})
+            local params = f:parameters()
+            assert(params.head[1] == a and params.tail:ispack() and params.tail:name() == "P")
+            assert(f == types.copy(f))
+            return f
+        end
+        """, NUMBER_TYPE)?
+    assert errors.is_empty() && ty == "<A, P...>(A, P...) -> A"
+}
+
+test "type functions can call generic aliases and mutate copies of aliases" {
+    let (ty, errors, _) = rt_test("""
+        type function f(x)
+            local t = types.copy(Empty)
+            local k = types.singleton("x")
+            t:setproperty(k, Record(x):readproperty(k))
+            return t:writeproperty(k)
+        end
+        """, STRING_TYPE)?
+    assert errors.is_empty() && ty == "string"
+    let (_, failures, _) = rt_test("type function f(x) Empty:setindexer(x, x) return Empty end", STRING_TYPE)?
+    assert failures.len() == 1
+    assert failures[0] == "'f' type function errored at runtime: f:1: type.setindexer: cannot be called to mutate a frozen type, use `types.copy` to make a copy"
+}
+
+test "type function diagnostics include the defining function and line, and retain previous prints" {
+    let (_, errors, messages) = rt_test("type function f(x) print(1)\n return x:value() end", NUMBER_TYPE)?
+    assert errors.len() == 1 && messages.len() == 1
+    assert messages[0] == "1"
+    assert errors[0] == "'f' type function errored at runtime: f:2: type.value: expected self to be a singleton, but got number instead"
+    let (_, non_type, _) = rt_test("type function f(x) return {} end", NUMBER_TYPE)?
+    assert non_type.len() == 1 && non_type[0] == "'f' type function: returned a non-type value"
+    let (_, unsupported, _) = rt_test("type function f(x) return getfenv() end", NUMBER_TYPE)?
+    assert unsupported.len() == 1 && unsupported[0] == "'f' type function errored at runtime: f:1: this function is not supported in type functions"
+}
+
+test "type function budgets and disabled evaluation" {
+    let (_, errors, _) = rt_test("type function f(x) for i=1,5000 do x=types.number end return x end", NUMBER_TYPE, 100)?
+    assert errors.len() == 1
+    let (_, mem, _) = rt_test("type function f(x) return types.singleton(string.rep('x', 1024)) end", NUMBER_TYPE, 0, 64)?
+    assert mem.len() == 1
+    let (_, disabled, messages) = rt_test("type function f(x) print(1) error('oops') end", NUMBER_TYPE, 0, 0, false)?
+    assert disabled.is_empty() && messages.is_empty()
+}
+
+test "the frontend can reuse a compiled type function from an earlier solve group" {
+    let tree = luau.ast.parse("""
+        export type function first(x)
+            return second(x)
+        end
+        type function second(x)
+            return types.optional(x)
+        end
+        """, luau.ast.ParseOptions {})
+    let .Some(root) = tree.root else { assert false; return }
+    let types = TypeStore.new()
+    let source = types.new_arena()
+    let scope = types.new_root_scope(EMPTY_TYPE_PACK)
+    let owner = ModuleId { raw: 12 }
+    let dfg = build_data_flow_graph(tree.ast, root, 0)
+    let c = ConstraintGenerator.new(mut types, source, owner, EMPTY_NAME, scope, scope, move dfg)
+    let runtime = TypeFunctionRuntime {}
+    c.registration_errors = runtime.register_module(mut types, owner, tree.ast)
+    c.run(mut types, tree.ast, root)?
+    assert c.registration_errors.is_empty()
+    let key = types.names.intern("first")
+    let arena = types.new_arena()
+    let n = Normalizer.new(arena, .New, false)
+    let s = Subtyping.new(arena)
+    let ctx = TypeFunctionContext { arena, scope }
+    let ty = types.add_type(arena, types.make_instance(TypeFunctionInstanceType {
+        function: .User, type_arguments: [NUMBER_TYPE], user_func_name: .Some(key), user_func_data: .Some(UserFuncId { raw: 0 })
+    }))
+    let r = runtime.reduce_functions(mut types, mut n, mut s, ConstraintGraph {}, ctx, .Type(ty), false)?
+    assert r.errors.is_empty() && std.text.from_utf8_lossy(types.to_string(types.follow(ty))?) == "number?"
+}
+
+test "type function constructors allow type library calls in a table's __index" {
+    let (ty, errors, _) = rt_test("""
+        type function f(x)
+            local k = types.singleton("value")
+            local property = setmetatable({}, { __index = function(_, field)
+                if field == "read" then return types.optional(x) end
+            end })
+            local t = types.newtable({[k] = property})
+            local args = setmetatable({}, { __index = function(_, field)
+                if field == "head" then return { t:readproperty(k) } end
+            end })
+            return types.newfunction(args):parameters().head[1]
+        end
+        """, NUMBER_TYPE)?
+    assert errors.is_empty() && ty == "number?"
+}
+
+test "deep type equality reports the upstream recursion limit without a source prefix" {
+    let (_, errors, _) = rt_test("""
+        type function f(x)
+            local a, b = x, x
+            for i = 1, 200 do
+                a = types.negationof(a)
+                b = types.negationof(b)
+            end
+            return types.singleton(a == b)
+        end
+        """, NUMBER_TYPE)?
+    assert errors.len() == 1 && errors[0] == "'f' type function errored at runtime: Internal recursion counter limit exceeded in areEqual"
+}
+
+test "type function interrupts honor the module deadline through pcall" {
+    let result = try rt_test("type function f(x) for i=1,500 do x=types.string end return x end", NUMBER_TYPE, 0, 0, true, .Some(0.0))
+    assert result is .Err(err) && err.kind is .TimeLimit
+}
+
+test "a failed alias binding is reported once and remains nil on the next call" {
+    let src = "type function f() assert(Bad == nil) return types.number end"
+    let tree = luau.ast.parse(src, luau.ast.ParseOptions {})
+    let types = TypeStore.new()
+    let arena = types.new_arena()
+    let ctx = TypeFunctionContext { arena, scope: types.new_root_scope(EMPTY_TYPE_PACK) }
+    let n = Normalizer.new(arena, .New, false)
+    let s = Subtyping.new(arena)
+    let owner = ModuleId { raw: 1 }
+    let runtime = TypeFunctionRuntime.new()
+    let errors = runtime.register_module(mut types, owner, tree.ast)
+    assert errors.is_empty()
+    let name = types.names.intern("f")
+    let .Some(root) = tree.root else { assert false; return }
+    let .Block { body, .. } = tree.ast.stat_kind(root) else { assert false; return }
+    let body = tree.ast.list(body)
+    let data = UserDefinedFunctionData { owner, definition: body[0] }
+    data.environment_function.insert(name, (data.definition, 0))
+    types.type_funs.push(TypeFun { ty: ERROR_TYPE })
+    data.environment_alias.insert(types.names.intern("Bad"), (TypeFunId { raw: 0 }, 0))
+    types.user_funcs.push(move data)
+    for attempt in 0..2 {
+        let ty = types.add_type(arena, types.make_instance(TypeFunctionInstanceType {
+            function: .User, user_func_name: .Some(name), user_func_data: .Some(UserFuncId { raw: 0 })
+        }))
+        let r = runtime.reduce_functions(mut types, mut n, mut s, ConstraintGraph {}, ctx, .Type(ty), false)?
+        if attempt == 0 {
+            assert r.errors.len() == 1
+            assert std.text.from_utf8_lossy(types.error_to_string(r.errors[0])?) == "Type functions do not currently support types of the form '*error-type*'"
+        } else { assert r.errors.is_empty() && types.follow(ty) == NUMBER_TYPE }
+    }
+}
+
+test "calls of type functions share a VM, but nothing that they made" {
+    let src = """
+        --!strict
+        type function wrap(t: type): type
+            return types.optional(t)
+        end
+        type Wrapped<T> = wrap<T>
+        type function f(t: type): type
+            local seen = types.newtable()
+            for k, v in t:properties() do seen:setproperty(k, Wrapped(v.read)) end
+            if t:readproperty(types.singleton("bad")) then error("bad") end
+            return seen
+        end
+        local a: f<{ x: number, y: string }> = 1
+        local b: f<{ bad: number }> = 2
+        local c: f<{ z: boolean }> = 3
+        return { a, b, c }
+        """
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", src.clone())
+    files.insert("game/B", src)
+    let f = frontend_fixture()?
+    for name in ["game/A", "game/B"] {
+        let errors = provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } { f.check(name, .None)?.errors }
+        let text = std.bytes.Bytes.new()
+        for e in errors { text.push_bytes(f.types.error_to_string(e)?); text.push_str("\n") }
+        let all = text.to_str() ?? ""
+        // Upstream reports the call that fails for the annotation and for the use in the last line.
+        assert errors.len() == 5
+        assert all.contains("'{ x: number?, y: string? }'") && all.contains("'{ z: boolean? }'") && all.contains(": bad")
+        // One for `f`, and one for the `wrap` that runs inside of it.
+        assert f.runtime.idle.len() == 2
+        assert rt_pool_size(f.runtime.pool).nodes == f.runtime.pool_kept.nodes
+        for session in f.runtime.idle { assert session.vm.get_top() == 0 && session.vm.cur_id.raw == session.vm.mainthread.raw }
+    }
+}

@@ -1,0 +1,475 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+/// A slot past all others, for values that found no room. The function can't be used then.
+const INVALID_SPILL: i8 = 64
+const NO_SPILL_SLOT: i8 = -1
+
+/// Where the result of an instruction is
+@derive(Copy)
+struct InstLocationA64 {
+    reg: RegisterA64 = NOREG_A64
+    /// Another instruction took over the register
+    reused: bool = false
+    /// The value is in a stack slot
+    spilled: bool = false
+    /// The value has to be loaded from its restore location again
+    needs_reload: bool = false
+}
+
+@derive(Copy)
+struct SpillA64 {
+    inst_idx: u32
+    origin: RegisterA64
+    /// NO_SPILL_SLOT for a value that can be restored from its restore location
+    slot: i8
+}
+
+/// Where a value that an exit sync block needs is at the guard which jumps there
+@derive(Copy)
+struct ExitSyncArgA64 {
+    inst_idx: u32
+    reg: RegisterA64 = NOREG_A64
+    slot: i8 = NO_SPILL_SLOT
+    original_reg: RegisterA64 = NOREG_A64
+    restore_location: ValueRestoreLocation = ValueRestoreLocation {}
+}
+
+/// The number of a register among those of both kinds: SIMD registers follow the 32 general purpose ones.
+@inline(always) priv fn RegisterA64.unit(reg: RegisterA64) -> u32 { reg.index().to_u32() + if reg.is_simd() { 32 } else { 0 } }
+
+@inline(always) priv fn RegisterA64.bit(reg: RegisterA64) -> u64 { 1u64 << reg.unit() }
+
+const GPRS_A64: u64 = 0xffff_ffff
+const SIMDS_A64: u64 = 0xffff_ffff << 32
+/// The registers that the allocator manages: x0-x17, and q0-q7 with q16-q31
+const ALLOCATED_REGS_A64: u64 = 0x0003_ffff | 0xffff_00ff << 32
+
+struct RegAllocStateA64 {
+    /// Location of the result of each instruction
+    locations: Vec<InstLocationA64> = []
+    curr_inst_idx: u32 = INVALID_INST_IDX
+    /// which registers are free, by unit
+    free: u64 = ALLOCATED_REGS_A64
+    /// which registers are allocated as temporary
+    temp: u64 = 0
+    /// which instruction is defining which register (for spilling); only valid if not free and not temp
+    defs: [u32; 64] = [INVALID_INST_IDX; 64]
+    spills: Vec<SpillA64> = []
+    /// which 8-byte slots are free
+    free_spill_slots: u64 = 0x3f_ffff
+    exit_sync_args: Map<u32, Vec<ExitSyncArgA64>> = Map.new()
+    alloc_action_count: u32 = 0
+    error: bool = false
+}
+
+/// `inst_count` is how many instructions the function has.
+fn RegAllocStateA64.new(inst_count: u64) -> RegAllocStateA64 { RegAllocStateA64 { locations: Vec.filled(inst_count, InstLocationA64 {}) } }
+
+/// qN registers use two consecutive slots
+priv fn spill_mask(kind: KindA64, slot: i8) -> u64 { if kind == .Q { 3u64 << slot.to_u64() } else { 1u64 << slot.to_u64() } }
+
+priv fn RegAllocStateA64.alloc_spill(mut regs: RegAllocStateA64, kind: KindA64) -> Option<i8> {
+    let search = regs.free_spill_slots
+    if kind == .Q {
+        // Make sure bit N is set only if bit N+1 is also set
+        search &= regs.free_spill_slots >> 1
+
+        // Prevent qN from allocating at stack/extra spill storage boundary (by reserving last stack slot)
+        search &= ~(1u64 << (SPILL_SLOTS_A64 - 1).to_u64())
+    }
+    if search == 0 { return .None }
+    let slot = search.trailing_zeros().to_i8()
+    regs.free_spill_slots &= ~spill_mask(kind, slot)
+    .Some(slot)
+}
+
+priv fn RegAllocStateA64.free_spill(mut regs: RegAllocStateA64, kind: KindA64, slot: i8) {
+    let mask = spill_mask(kind, slot)
+    assert regs.free_spill_slots & mask == 0
+    regs.free_spill_slots |= mask
+}
+
+/// The units of all registers of a kind.
+@inline(always)
+priv fn units_of(kind: KindA64) -> u64 {
+    assert kind != .None // Unexpected register kind
+    if kind == .X || kind == .W { GPRS_A64 } else { SIMDS_A64 }
+}
+
+priv fn get_reload_offset(kind: IrValueKind) -> i32 {
+    match kind {
+        .Tag => TVALUE_TT
+        .Int => TVALUE_VALUE
+        .Pointer => TVALUE_VALUE_GC
+        .Double => TVALUE_VALUE_N
+        .Tvalue => 0
+        _ => {
+            assert false // Invalid operand restore value kind
+            0
+        }
+    }
+}
+
+/// `dst = src + offset`, for offsets that may not fit into the instruction.
+fn emit_add_offset(mut build: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64, offset: i32) {
+    assert dst != src && offset >= 0
+    if offset <= MAX_IMMEDIATE_A64.to_i32() {
+        build.add_imm(dst, src, offset.to_u16())
+    } else {
+        build.mov_imm(dst, offset)
+        build.add(dst, dst, src)
+    }
+}
+
+/// Finds a free register, spilling the value with the furthest next use if there is none.
+@inline(always)
+priv fn IrLoweringA64.find_reg(mut l: IrLoweringA64, kind: KindA64, index: u32) -> Option<RegisterA64> {
+    l.regs.alloc_action_count += 1
+    let units = units_of(kind)
+    if l.regs.free & units == 0 && !l.spill_furthest_next_use(kind, index) { return .None }
+    .Some(RegisterA64.of(kind, ((63 - (l.regs.free & units).leading_zeros()) & 31).to_u8()))
+}
+
+/// Try to find and spill a register that is not used in the current instruction and has the furthest next use
+@inline(never)
+priv fn IrLoweringA64.spill_furthest_next_use(mut l: IrLoweringA64, kind: KindA64, index: u32) -> bool {
+    let target = l.find_furthest_next_use(kind)
+    if target == INVALID_INST_IDX {
+        l.regs.error = true
+        return false
+    }
+    l.spill_value(index, target, false)
+    assert l.regs.free & units_of(kind) != 0
+    true
+}
+
+fn IrLoweringA64.alloc_reg(mut l: IrLoweringA64, kind: KindA64, index: u32) -> RegisterA64 {
+    let .Some(reg) = l.find_reg(kind, index) else { return RegisterA64.of(kind, 0) }
+    l.regs.free &= ~reg.bit()
+    l.regs.defs[reg.unit()] = index
+    reg
+}
+
+/// Allocates a register that is free again after the current instruction.
+fn IrLoweringA64.alloc_temp(mut l: IrLoweringA64, kind: KindA64) -> RegisterA64 {
+    let .Some(reg) = l.find_reg(kind, l.regs.curr_inst_idx) else { return RegisterA64.of(kind, 0) }
+    l.regs.free &= ~reg.bit()
+    l.regs.temp |= reg.bit()
+    assert l.regs.defs[reg.unit()] == INVALID_INST_IDX
+    reg
+}
+
+/// Takes over the register of an operand whose last use this is, if there is one.
+fn IrLoweringA64.alloc_reuse(mut l: IrLoweringA64, kind: KindA64, index: u32, oprefs: [IrOp]) -> RegisterA64 {
+    for op in oprefs {
+        if op.kind != .Inst { continue }
+        let source = l.regs.locations[op.index]
+        if l.function.instructions[op.index].last_use == index && !source.reused && source.reg != NOREG_A64 {
+            assert !source.spilled && !source.needs_reload && source.reg.kind() == kind
+            assert l.regs.defs[source.reg.unit()] == op.index
+            l.regs.defs[source.reg.unit()] = index
+            l.regs.locations[op.index].reused = true
+            return source.reg
+        }
+    }
+    l.alloc_reg(kind, index)
+}
+
+fn IrLoweringA64.take_reg(mut l: IrLoweringA64, reg: RegisterA64, index: u32) -> RegisterA64 {
+    assert l.regs.free & reg.bit() != 0
+    assert l.regs.defs[reg.unit()] == INVALID_INST_IDX
+    l.regs.free &= ~reg.bit()
+    l.regs.defs[reg.unit()] = index
+    reg
+}
+
+@inline(always)
+fn IrLoweringA64.free_reg(mut l: IrLoweringA64, reg: RegisterA64) {
+    let bit = reg.bit()
+    assert ALLOCATED_REGS_A64 & bit != 0 && (l.regs.free | l.regs.temp) & bit == 0
+    l.regs.free |= bit
+    l.regs.defs[reg.unit()] = INVALID_INST_IDX
+}
+
+@inline(always)
+fn IrLoweringA64.free_last_use_reg(mut l: IrLoweringA64, target_idx: u32, index: u32) {
+    let location = l.regs.locations[target_idx]
+    if l.function.instructions[target_idx].last_use != index || location.reused { return }
+    assert !location.spilled && !location.needs_reload
+
+    // Register might have already been freed if it had multiple uses inside a single instruction
+    if location.reg == NOREG_A64 { return }
+    l.free_reg(location.reg)
+    l.regs.locations[target_idx].reg = NOREG_A64
+}
+
+@inline(always)
+fn IrLoweringA64.free_last_use_regs(mut l: IrLoweringA64, inst: IrInst, index: u32) {
+    for op in inst.ops { if op.kind == .Inst { l.free_last_use_reg(op.index, index) } }
+}
+
+fn IrLoweringA64.record_and_free_last_use(mut l: IrLoweringA64, block_idx: u32, target_idx: u32, origin_inst_idx: u32) {
+    let arg = ExitSyncArgA64 { inst_idx: target_idx }
+    let location = l.regs.locations[target_idx]
+    let last_use = l.function.instructions[target_idx].last_use == origin_inst_idx && !location.reused
+    if location.spilled || location.needs_reload {
+        for i in 0..l.regs.spills.len() {
+            let spill = l.regs.spills[i]
+            if spill.inst_idx != target_idx { continue }
+            arg.original_reg = spill.origin
+            arg.slot = spill.slot
+
+            // Capture restore location state at the current instruction
+            if arg.slot == NO_SPILL_SLOT { arg.restore_location = l.function.find_restore_location(target_idx, false) }
+
+            // If this was the last use, free register by not restoring it fully and remove the spill record
+            if last_use {
+                if arg.slot >= 0 { l.regs.free_spill(spill.origin.kind(), spill.slot) }
+                assert location.reg == NOREG_A64
+                l.regs.locations[target_idx].spilled = false
+                l.regs.locations[target_idx].needs_reload = false
+                swap_remove(mut l.regs.spills, i)
+            }
+            break
+        }
+    } else {
+        assert location.reg != NOREG_A64
+        arg.reg = location.reg
+        arg.original_reg = location.reg
+        if last_use {
+            l.free_reg(location.reg)
+            l.regs.locations[target_idx].reg = NOREG_A64
+        }
+    }
+    l.regs.exit_sync_args.push_entry(block_idx, arg)
+}
+
+/// Frees a temporary register before the end of the instruction.
+fn IrLoweringA64.free_temp(mut l: IrLoweringA64, reg: RegisterA64) {
+    let bit = reg.bit()
+    assert l.regs.free & bit == 0 && l.regs.temp & bit != 0
+    l.regs.free |= bit
+    l.regs.temp &= ~bit
+}
+
+@inline(always)
+fn IrLoweringA64.free_temp_regs(mut l: IrLoweringA64) {
+    assert l.regs.free & l.regs.temp == 0
+    l.regs.free |= l.regs.temp
+    l.regs.temp = 0
+}
+
+fn IrLoweringA64.setup_exit_sync_entry(mut l: IrLoweringA64, block_idx: u32) {
+    update_last_use_locations_in_block(mut l.function, block_idx)
+    let args = l.regs.exit_sync_args.take_or_default(block_idx)
+    for arg in args {
+        l.regs.locations[arg.inst_idx] = InstLocationA64 {}
+        if arg.reg != NOREG_A64 {
+            l.regs.locations[arg.inst_idx].reg = arg.reg
+            let _ = l.take_reg(arg.reg, arg.inst_idx)
+            continue
+        }
+        l.regs.spills.push(SpillA64 { inst_idx: arg.inst_idx, origin: arg.original_reg, slot: arg.slot })
+        if arg.slot >= 0 {
+            l.regs.locations[arg.inst_idx].spilled = true
+
+            // Mark the spill slot as occupied so restore can free it
+            let mask = spill_mask(arg.original_reg.kind(), arg.slot)
+            assert l.regs.free_spill_slots & mask == mask
+            l.regs.free_spill_slots &= ~mask
+        } else {
+            l.regs.locations[arg.inst_idx].needs_reload = true
+
+            // Re-record the restore location captured at snapshot time
+            // Later instructions in the source block may have invalidated it in IrValueLocationTracking
+            l.function.record_restore_location(arg.inst_idx, arg.restore_location)
+        }
+    }
+}
+
+/// Spills all live registers that outlive current instruction; all allocated registers are assumed to be undefined.
+/// Answers what `restore_spills` needs to bring them back.
+fn IrLoweringA64.spill_all(mut l: IrLoweringA64, index: u32, keep_lazy_locations: bool = false) -> u64 {
+    let start = l.regs.spills.len()
+
+    // free all temp registers
+    l.free_temp_regs()
+
+    // spill all allocated registers unless they aren't used anymore: general purpose ones first, and the last one of each first
+    for units in [GPRS_A64, SIMDS_A64] {
+        let taken = ALLOCATED_REGS_A64 & units & ~l.regs.free
+        while taken != 0 {
+            let unit = 63 - taken.leading_zeros()
+            let target = l.regs.defs[unit]
+            assert target != INVALID_INST_IDX && l.regs.locations[target].reg.unit() == unit
+            l.spill_value(index, target, keep_lazy_locations)
+            taken &= ~(1u64 << unit)
+        }
+    }
+    start
+}
+
+/// Restores registers starting from the offset returned by spill_all; all spills will be restored to the original registers
+fn IrLoweringA64.restore_spills(mut l: IrLoweringA64, start: u64) {
+    assert start <= l.regs.spills.len()
+    let i = start
+    while i < l.regs.spills.len() {
+        let spill = l.regs.spills[i]
+        let reg = l.take_reg(spill.origin, spill.inst_idx)
+        l.restore_spill(spill, reg)
+        i += 1
+    }
+    l.regs.spills.truncate(start)
+}
+
+/// Restores register for a single instruction; may not assign the previously used register!
+fn IrLoweringA64.restore_reg(mut l: IrLoweringA64, inst_idx: u32) {
+    for i in 0..l.regs.spills.len() {
+        let spill = l.regs.spills[i]
+        if spill.inst_idx != inst_idx { continue }
+
+        // Finding a register can spill other values, but those are added after this one
+        let reg = l.alloc_reg(spill.origin.kind(), inst_idx)
+        l.restore_spill(spill, reg)
+        swap_remove(mut l.regs.spills, i)
+        return
+    }
+    assert false // Expected to find a spill record
+}
+
+priv fn IrLoweringA64.restore_spill(mut l: IrLoweringA64, spill: SpillA64, reg: RegisterA64) {
+    let kind = get_cmd_value_kind(l.function.instructions[spill.inst_idx].cmd)
+    assert l.regs.locations[spill.inst_idx].reg == NOREG_A64
+    if spill.slot >= 0 {
+        l.build.ldr(reg, mem(SP, S_SPILL_AREA_A64 + spill.slot.to_i32() * 8))
+        if spill.slot != INVALID_SPILL {
+            l.regs.free_spill(reg.kind(), spill.slot)
+            if l.build.logger.include_reg_spills {
+                l.log_spill("restore %${spill.inst_idx} (${get_value_kind_name(kind)}) from slot ${spill.slot}")
+            }
+        }
+    } else {
+        assert l.regs.locations[spill.inst_idx].needs_reload
+
+        // When restoring the value, we allow cross-block restore because we have committed to the target location at spill time
+        let location = l.function.find_restore_location(spill.inst_idx, false)
+        let offset = get_reload_offset(location.kind)
+        let address = mem(XZR)
+        let address_temp = NOREG_A64
+        if location.op.kind == .VmReg {
+            address = mem(R_BASE_A64, vm_reg_op(location.op) * SIZEOF_TVALUE + offset)
+        } else if vm_const_op(location.op) * SIZEOF_TVALUE <= MAX_OFFSET_A64.to_i32() * 4 {
+            // loads are 4/8/16 bytes; we conservatively limit the offset to fit assuming a 4b index
+            address = mem(R_CONSTANTS_A64, vm_const_op(location.op) * SIZEOF_TVALUE + offset)
+        } else {
+            address_temp = l.alloc_temp(.X)
+            emit_add_offset(mut l.build, address_temp, R_CONSTANTS_A64, vm_const_op(location.op) * SIZEOF_TVALUE + offset)
+            address = mem(address_temp)
+        }
+        if kind == .Int && location.kind == .Double {
+            // Handle restore of an int/uint value from a location storing a double number
+            let temp = l.alloc_temp(.D)
+            l.build.ldr(temp, address)
+            if location.conversion_cmd == .INT_TO_NUM { l.build.fcvtzs(reg, temp) }
+            else {
+                assert location.conversion_cmd == .UINT_TO_NUM // re-materialization not supported for other conversion commands
+                l.build.fcvtzs(cast_reg(.X, reg), temp) // note: we don't use fcvtzu for consistency with C++ code
+            }
+
+            // Temporary might have taken a spot needed for other registers in spill restore process
+            l.free_temp(temp)
+        } else {
+            l.build.ldr(reg, address)
+        }
+        if address_temp != NOREG_A64 { l.free_temp(address_temp) }
+        if l.build.logger.include_reg_spills {
+            let place = "${restore_location_name(location.op)}${get_conversion_cmd_suffix(location.conversion_cmd)}"
+            l.log_spill("restore %${spill.inst_idx} (${get_value_kind_name(location.kind)}) from $place")
+        }
+    }
+    l.regs.locations[spill.inst_idx].spilled = false
+    l.regs.locations[spill.inst_idx].needs_reload = false
+    l.regs.locations[spill.inst_idx].reg = reg
+}
+
+/// Spills the value of `target`, which has a register, while `index` is lowered.
+priv fn IrLoweringA64.spill_value(mut l: IrLoweringA64, index: u32, target: u32, keep_lazy_locations: bool) {
+    let location = l.regs.locations[target]
+    let reg = location.reg
+    assert !location.reused && !location.spilled && !location.needs_reload
+    let loc = l.function.find_restore_location(target, true)
+    if l.function.instructions[target].last_use == index && !is_used_in_vm_exit_sync(l.function, index, target) {
+        // instead of spilling the register to never reload it, we assume the register is not needed anymore
+    } else if loc.op.kind != .None {
+        // If the value restore location is lazy, we need to materialize it
+        if loc.lazy {
+            assert loc.conversion_cmd == .NOP
+            let store_reg = vm_reg_op(loc.op)
+            l.build.str(reg, mem(R_BASE_A64, store_reg * SIZEOF_TVALUE + get_reload_offset(loc.kind)))
+
+            // Partial value store should not have an interpretation in VM/GC and is protected by 'nil' tag
+            if loc.kind != .Tvalue { l.build.str(WZR, mem(R_BASE_A64, store_reg * SIZEOF_TVALUE + TVALUE_TT)) }
+            if !keep_lazy_locations { l.function.materialize_restore_location(target) }
+        }
+
+        // when checking if value has a restore operation to spill it, we only allow it in the same block
+        // instead of spilling the register to stack, we can reload it from VM stack/constants
+        // we still need to record the spill for restore_spills to work
+        l.regs.spills.push(SpillA64 { inst_idx: target, origin: reg, slot: NO_SPILL_SLOT })
+        l.regs.locations[target].needs_reload = true
+        l.stats.spills_to_restore += 1
+        if l.build.logger.include_reg_spills {
+            l.log_spill("evict %$target (${get_value_kind_name(loc.kind)}) into ${restore_location_name(loc.op)}${if loc.lazy { " [lazy]" } else { "" }}")
+        }
+    } else {
+        let slot = l.regs.alloc_spill(reg.kind()) ?? INVALID_SPILL
+        if slot == INVALID_SPILL { l.regs.error = true }
+        else { l.stats.max_spill_slots_used = std.num.max(l.stats.max_spill_slots_used, slot.to_u32() + 1) }
+        l.build.str(reg, mem(SP, S_SPILL_AREA_A64 + slot.to_i32() * 8))
+        l.regs.spills.push(SpillA64 { inst_idx: target, origin: reg, slot })
+        l.regs.locations[target].spilled = true
+        l.stats.spills_to_slot += 1
+        if l.build.logger.include_reg_spills {
+            let kind = get_cmd_value_kind(l.function.instructions[target].cmd)
+            l.log_spill("spill %$target (${get_value_kind_name(kind)}) to slot $slot")
+        }
+    }
+    l.regs.locations[target].reg = NOREG_A64
+    l.regs.free |= reg.bit()
+    l.regs.defs[reg.unit()] = INVALID_INST_IDX
+}
+
+priv fn IrLoweringA64.log_spill(mut l: IrLoweringA64, text: str) {
+    l.build.logger.prefix()
+    l.build.logger.text.push_str("  ; $text\n")
+}
+
+priv fn IrLoweringA64.find_furthest_next_use(l: IrLoweringA64, kind: KindA64) -> u32 {
+    let current = l.regs.curr_inst_idx
+    if current == INVALID_INST_IDX { return INVALID_INST_IDX }
+    let furthest_use_target = INVALID_INST_IDX
+    let furthest_use_location: u32 = 0
+    let first: u32 = if units_of(kind) == GPRS_A64 { 0 } else { 32 }
+    for unit in first..first + 32 {
+        let user = l.regs.defs[unit]
+
+        // Cannot spill temporary registers or the register of the value that's defined in the current instruction
+        if user == INVALID_INST_IDX || user == current { continue }
+        let (next_use, in_vm_exit_sync) = get_next_inst_use(l.function, user, current)
+
+        // Cannot spill value that is about to be used in the current instruction
+        if next_use == current && !in_vm_exit_sync { continue }
+        if furthest_use_target == INVALID_INST_IDX || next_use > furthest_use_location {
+            furthest_use_location = next_use
+            furthest_use_target = user
+        }
+    }
+    furthest_use_target
+}
+
+/// Records which register the result of the current instruction is in.
+@inline(always) fn IrLoweringA64.define(mut l: IrLoweringA64, index: u32, reg: RegisterA64) -> RegisterA64 {
+    l.regs.locations[index].reg = reg
+    reg
+}

@@ -1,0 +1,282 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.cli.replay
+
+priv fn handle(mut state: Fixture, value: Option<luau.analysis.TypeId>) -> std.json.Value {
+    let .Some(ty) = value else { return .Null }
+    state.handles.push(ty)
+    array([num(state.handles.len()), printed(state.f.types, ty)])
+}
+
+priv fn query_type(f: luau.analysis.Frontend, r: luau.tests.replay.Request) -> Option<luau.analysis.TypeId> {
+    let name = string(r.args, 0)
+    if r.op == "global" { return .Some(f.globals.try_get_global_binding(f.types, name)?.type_id) }
+    let named = r.op == "requireType" || r.op == "requireExportedType" || r.op == "requireTypeAtPosition" || r.op == "findTypeAtPosition"
+    let key = if named { name.clone() } else { MAIN }
+    let .Some(m) = f.get_module(key, r.op == "getType" && bit(r.args, 1) && f.solver is .Old) else { return .None }
+    if r.op == "findTypeAtPosition" || r.op == "requireTypeAtPosition" || r.op == "findExpectedTypeAtPosition" {
+        let .Some(source) = f.get_source_module(key) else { return .None }
+        let pos = position(item(r.args, if named { 1 } else { 0 }))
+        if named { return luau.analysis.find_type_at_position(m, source, pos) }
+        return luau.analysis.find_expected_type_at_position(m, source, pos)
+    }
+    let symbol = if named { string(r.args, 1) } else { name.clone() }
+    let .Some(n) = f.types.names.find(symbol) else { return .None }
+    return lookup_type_query(f.types, m, n, r)
+}
+
+priv fn lookup_type_query(types: luau.analysis.TypeStore, m: luau.analysis.Module, n: luau.analysis.Name, r: luau.tests.replay.Request) -> Option<luau.analysis.TypeId> {
+    if r.op == "requireExportedType" { return .Some(m.exported_type_bindings.get_view(n)?.ty) }
+    if !m.has_module_scope() { return .None }
+    let scope = m.module_scope()
+    let ty = match r.op {
+        "lookupType" | "requireTypeAlias" => scope.lookup_type(types, n)?.ty
+        "lookupImportedType" => scope.lookup_imported_type(types, n, types.names.find(string(r.args, 1))?)?.ty
+        _ => scope.linear_search_for_binding(types, n, true)?.1.type_id
+    }
+    .Some(types.follow(ty))
+}
+
+priv fn type_request(mut state: Fixture, r: luau.tests.replay.Request) -> Option<std.json.Value> {
+    if r.op == "primitive" {
+        let .Type(ty) = type_input(mut state, item(r.args, 0))? else { return .None }
+        let .Primitive(p) = state.f.types.followed(ty) else { return .Some(.Null) }
+        return .Some(num(match p.kind { .Nil => 0, .Boolean => 1, .Number => 2, .String => 3, .Thread => 4, .Function => 5, .Table => 6, .Buffer => 7 }))
+    }
+    if r.op == "parseType" || r.op == "normalize" {
+        let arena = state.f.types.new_arena()
+        if r.op == "parseType" {
+            let ty = state.f.parse_type(string(r.args, 0), arena) catch { luau.analysis.InternalCompilerError { message, .. } => return .Some(.Str(message)) }
+            return .Some(handle(mut state, .Some(ty)))
+        }
+        let ty = normalization_input(state.f)?
+        let n = luau.analysis.Normalizer.new(arena, state.f.solver, false)
+        let .Some(id) = n.normalize(mut state.f.types, ty) ?? Option.None else { return .Some(.Null) }
+        let norm = n.type_from_normal(mut state.f.types, id)
+        return .Some(handle(mut state, .Some(norm)))
+    }
+    let ty = query_type(state.f, r)
+    .Some(handle(mut state, ty))
+}
+
+priv fn type_input(mut state: Fixture, value: std.json.Value) -> Option<luau.analysis.TypeOrPack> {
+    if value.as_i64() is .Some(n) {
+        if n > 0 { return .Some(.Type(state.handles.get_cloned(n.to_u64() - 1)?)) }
+        if n == 0 { return .None }
+        let index = (-n - 1).to_u64()
+        let e = state.last.errors.get_view(index / 2)?
+        let ty = match e.data {
+            .TypeMismatch { wanted_type, given_type, .. } => if index % 2 == 0 { wanted_type } else { given_type }
+            .CheckedFunctionCallError { expected, passed, .. } => if index % 2 == 0 { expected } else { passed }
+            _ => return .None
+        }
+        return .Some(.Type(ty))
+    }
+    let arena = state.f.types.new_arena()
+    let g = decode_graph(mut state.f.types, arena, state.f.globals.global_scope, value)?
+    graph_root(g, g.left)
+}
+
+// The recorder serializes a name map as detached type graphs. When callers
+// reuse their options, recover the identities assigned by the last print.
+priv fn name_map_key(mut state: Fixture, graph: std.json.Value, name: [u8]) -> Option<luau.analysis.TypeOrPack> {
+    for (ty, text) in state.printed_names.types.entries() {
+        if std.bytes.eq(name, text) && graph == encode_graph(state.f.types, .Type(ty), .None) { return .Some(.Type(ty)) }
+    }
+    for (tp, text) in state.printed_names.type_packs.entries() {
+        if std.bytes.eq(name, text) && graph == encode_graph(state.f.types, .Pack(tp), .None) { return .Some(.Pack(tp)) }
+    }
+    type_input(mut state, graph)
+}
+
+// Two operations may construct the same anonymous type in separate
+// arenas. Match a name to a unique reachable node in the current graph.
+// Keep unrelated names in the map, since they still reserve their letters.
+priv fn reattach_name(t: luau.analysis.TypeStore, ids: Map<luau.analysis.TypeOrPack, u64>, old: luau.analysis.TypeOrPack,
+    graph: std.json.Value) -> luau.analysis.TypeOrPack {
+    if ids.contains(old) { return old }
+    let found: Option<luau.analysis.TypeOrPack> = .None
+    for (key, _) in ids.entries() {
+        if graph != encode_graph(t, key, .None) { continue }
+        if found.is_some() { return old }
+        found = .Some(key)
+    }
+    found ?? old
+}
+
+priv fn print_options(mut state: Fixture, rows: std.json.Value, target: luau.analysis.TypeOrPack, detached: bool) -> luau.analysis.ToStringOptions {
+    let o = luau.analysis.ToStringOptions { max_table_length: state.f.types.max_table_length }
+    for i in 0..rows.len() {
+        let p = item(rows, i)
+        let enabled = bit(p, 1)
+        match string(p, 0) {
+            "exhaustive" => o.exhaustive = enabled
+            "useLineBreaks" => o.use_line_breaks = enabled
+            "functionTypeArguments" => o.function_type_arguments = enabled
+            "hideTableKind" => o.hide_table_kind = enabled
+            "hideNamedFunctionTypeParameters" => o.hide_named_function_type_parameters = enabled
+            "hideFunctionSelfArgument" => o.hide_function_self_argument = enabled
+            "hideTableAliasExpansions" => o.hide_table_alias_expansions = enabled
+            "useQuestionMarks" => o.use_question_marks = enabled
+            "ignoreSyntheticName" => o.ignore_synthetic_name = enabled
+            "maxTableLength" => o.max_table_length = integer(p, 1)
+            "maxTypeLength" => o.max_type_length = integer(p, 1)
+            "compositeTypesSingleLineLimit" => o.composite_types_single_line_limit = integer(p, 1)
+            "scope" => if state.f.get_module(MAIN, false) is .Some(m) && m.has_module_scope() { o.scope = .Some(m.module_scope()) }
+            "namedFunctionOverrideArgNames" => {
+                let values = item(p, 1)
+                for j in 0..values.len() { o.named_function_override_arg_names.push(std.bytes.of_str(string(values, j))) }
+            }
+            "nameMap" => {
+                let values = item(p, 1)
+                let g = Encoder {}
+                let _ = ref_node(mut g, state.f.types, target)
+                for j in 0..values.len() {
+                    let row = item(values, j)
+                    let name = std.bytes.of_str(string(row, 1))
+                    let graph = item(row, 0)
+                    if name_map_key(mut state, graph, name) is .Some(previous) {
+                        // Two detached anonymous variables with equal bounds
+                        // have no shared identity. Reconnect a handle or a
+                        // graph with several distinct named nodes.
+                        let unique = for k in 0..values.len() {
+                            if k != j && item(item(values, k), 0) == graph { break false }
+                        } else { true }
+                        let value = if unique && (!detached || values.len() > 1) { reattach_name(state.f.types, g.ids, previous, graph) } else { previous }
+                        match value {
+                            .Type(ty) => o.name_map.types.insert(ty, move name)
+                            .Pack(tp) => o.name_map.type_packs.insert(tp, move name)
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    o
+}
+
+priv fn fixture_errors(state: Fixture) -> str {
+    let out = ""
+    let t = state.f.types
+    for e in state.last.errors {
+        let name = t.names.text(e.module_name)
+        let b = e.location.begin
+        let end = e.location.end
+        let desc = match e.data {
+            .UnknownSymbol { name: key, context } => {
+                let index: u64 = if context is .Type { 1 } else { 0 }
+                "UnknownSymbol { ${t.names.text(key)} , context $index }"
+            }
+            .TypeMismatch { wanted_type, given_type, .. } => {
+                let a = std.text.from_utf8_lossy(t.to_string(wanted_type) ?? b"")
+                let z = std.text.from_utf8_lossy(t.to_string(given_type) ?? b"")
+                "TypeMismatch { $a, $z }"
+            }
+            _ => error_kind(e.data)
+        }
+        out.push("\nError: TypeError { \"$name\", Location { { line = ${b.line + 1}, col = ${b.column + 1} }, { line = ${end.line + 1}, col = ${end.column + 1} } }, $desc }\n")
+        let lines = (state.resolver.sources.lookup(name) ?? "").split("\n")
+        if b.line >= lines.len() { out.push("\tSource not available?\n"); continue }
+        let line = lines[b.line]
+        out.push("Line:\t$line\n\t")
+        for _ in 0..b.column { out.push(" ") }
+        let stop = if b.line == end.line { end.column.to_u64() } else { line.len() }
+        for _ in b.column.to_u64()..std.num.max(stop, b.column.to_u64()+1) { out.push("-") }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn print_request(mut state: Fixture, r: luau.tests.replay.Request) -> Option<std.json.Value> {
+    if r.op == "getErrors" { return .Some(.Str(fixture_errors(state))) }
+    let offset: u64 = if r.op == "namedFunction" { 1 } else { 0 }
+    let input = item(r.args, offset)
+    let target = type_input(mut state, input)?
+    // ToStringDetailed subsequently prints the function's parameters in
+    // declaration order. Anonymous generics have identical detached graphs.
+    if r.op == "toString" && input.is_array() && state.next_param < state.printed_params.len() {
+        let parameter = state.printed_params[state.next_param]
+        if encode_graph(state.f.types, .Type(parameter), .None) == input {
+            target = .Type(parameter)
+            state.next_param += 1
+        } else { state.printed_params.clear() }
+    }
+    let opts = print_options(mut state, item(r.args, offset + 1), target, input.is_array())
+    let t = state.f.types
+    let bytes = match r.op {
+        "dot" => t.to_dot(target, luau.analysis.ToDotOptions { duplicate_primitives: bit(r.args, 1), show_pointers: false })
+        "namedFunction" => {
+            let .Type(ty) = target else { return .None }
+            let .Function(f) = t.followed(ty) else { return .None }
+            t.to_string_named_function(string(r.args, 0), f, mut opts)
+        }
+        "detailed" => {
+            let detail = match target {
+                .Type(ty) => t.to_string_detailed(ty, mut opts) ?? return .None
+                .Pack(tp) => t.pack_to_string_detailed(tp, mut opts) ?? return .None
+            }
+            state.printed_params.clear()
+            state.next_param = 0
+            if target is .Type(ty) && t.followed(ty) is .Function(f) {
+                let (params, _) = t.flatten(t.functions[f.raw].arg_types)
+                state.printed_params = move params
+            }
+            let spans: Vec<std.json.Value> = []
+            for s in detail.type_spans { spans.push(array([num(s.start_pos), num(s.end_pos), printed(t, s.ty)])) }
+            state.printed_names = move opts.name_map
+            return .Some(array([.Str(std.text.from_utf8_lossy(detail.name)), flag(detail.invalid), flag(detail.error),
+                flag(detail.cycle), flag(detail.truncated), array(move spans)]))
+        }
+        _ => t.type_or_pack_to_string(target, mut opts) catch {
+            luau.analysis.InternalCompilerError { message, .. } => return .Some(array([.Str("exception"), .Str(message)]))
+        }
+    }
+    state.printed_names = move opts.name_map
+    .Some(.Str(std.text.from_utf8_lossy(bytes)))
+}
+
+priv fn add_documentation(mut rows: Vec<std.json.Value>, t: luau.analysis.TypeStore, key: str, symbol: Option<luau.analysis.Name>) {
+    let doc: std.json.Value = if symbol is .Some(name) { .Str(t.names.text(name)) } else { .Null }
+    rows.push(array([.Str(key.clone()), move doc]))
+}
+
+priv fn builtin_documentation(t: luau.analysis.TypeStore, scope: luau.analysis.ScopeId) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for (sym, binding) in t.scopes[scope.raw].bindings.entries() {
+        let root = t.names.text(sym.name)
+        add_documentation(mut rows, t, root, binding.documentation_symbol)
+        let props = match t.get(binding.type_id) {
+            .Table(id) => t.tables[id.raw].props
+            .Extern(id) => t.externs[id.raw].props
+            _ => continue
+        }
+        for p in props.entries {
+            add_documentation(mut rows, t, "$root.${t.names.text(p.name)}", p.prop.documentation_symbol)
+        }
+    }
+    sorted_rows(move rows)
+}
+
+// NormalizeFixture checks a synthetic alias and normalizes the annotation's
+// resolved type. Re-parsing the text would lose aliases and constraint solving.
+priv fn normalization_input(f: luau.analysis.Frontend) -> Option<luau.analysis.TypeId> {
+    let .Some(m) = f.get_module(MAIN, false) else { return .None }
+    let .Some(key) = f.types.names.find("_Res") else { return .None }
+    if f.solver is .Old {
+        let .Some(alias) = m.module_scope().lookup_type(f.types, key) else { return .None }
+        return .Some(alias.ty)
+    }
+    let .Some(source) = f.get_source_module(MAIN) else { return .None }
+    let .Some(root) = source.parsed.root else { return .None }
+    return resolved_alias(m, source.parsed.ast, root)
+}
+
+priv fn resolved_alias(m: luau.analysis.Module, tree: luau.ast.Ast, root: luau.ast.StatId) -> Option<luau.analysis.TypeId> {
+    let .Block { body, .. } = tree.stat_kind(root) else { return .None }
+    for id in tree.list(body) {
+        if tree.stat_kind(id) is .TypeAlias { name, ty, .. } && tree.names.bytes(name).eq("_Res") {
+            return m.types.ast_resolved_types.lookup(ty)
+        }
+    }
+    .None
+}

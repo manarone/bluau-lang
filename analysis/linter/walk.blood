@@ -1,0 +1,547 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+// Upstream has a visitor for each rule. Here all rules share one walk over the syntax tree, which goes through it in the
+// order of upstream's visitors: a node first, then its children from left to right.
+//
+// Some of upstream's visitors skip parts of the tree. What they skip is a field of `Linter` that says so while the walk
+// is in there. The warnings are sorted at the end, so only the order within a rule matters.
+
+/// No node or name.
+priv const NO_NODE: u32 = std.u32.MAX
+
+/// What the rules know about a name.
+@derive(Copy)
+priv struct LintName {
+    /// The first `.Global` with this name
+    first: u32 = NO_NODE
+    /// The name in the last statement `function name() .. end`
+    definition: u32 = NO_NODE
+    /// The last local with this name that is a `require`d module
+    imported: u32 = NO_NODE
+    /// Where `LintGlobals.uses` has it, plus 1
+    use: u32 = 0
+    is_builtin: bool = false
+    /// Whether it is used as a global, other than in its definition as a function
+    is_used: bool = false
+    /// Whether a property with this name may be deprecated
+    may_be_deprecated: bool = false
+    /// A function of `string` that takes a format, or `date`
+    takes_format: bool = false
+    /// A function of `table` that has rules
+    edits_table: bool = false
+}
+
+@derive(Copy)
+priv struct LintLocal {
+    /// The `.Local` or `.LocalFunction` statement
+    defined: u32 = NO_NODE
+    /// The first expression that names it, outside of types
+    first: u32 = NO_NODE
+    function: bool = false
+    imported: bool = false
+    used: bool = false
+    present: bool = false
+    /// Defined without a value
+    empty: bool = false
+    assigned: bool = false
+    is_placeholder: bool = false
+}
+
+/// The names that rules ask for. NO_NAME if the file doesn't have them.
+@derive(Copy)
+priv struct LintKnownNames { require: luau.ast.Name, ipairs: luau.ast.Name, table: luau.ast.Name, getfenv: luau.ast.Name, setfenv: luau.ast.Name, placeholder: luau.ast.Name }
+
+/// The rules that decide what the walk collects.
+@derive(Copy)
+priv struct LintRules {
+    globals: bool, hygiene: bool, uninitialized: bool, lines: bool, unreachable: bool, conditions: bool, literals: bool, deprecation: bool, tables: bool, format: bool
+    implicit_return: bool, duplicate_function: bool
+    /// Whether functions may be deprecated, or else only the properties that say so
+    deprecated_functions: bool = false
+    /// Whether the file has `--!native`
+    native: bool
+    /// Whether the new solver has checked the file
+    new_solver: bool
+}
+
+@derive(Copy)
+priv struct LintStatement { start: luau.ast.Position = luau.ast.Position {}, last_line: u32 = 0, flagged: bool = false }
+
+priv struct Linter {
+    c: LintContext
+    rules: LintRules
+    known: LintKnownNames
+    names: Vec<LintName>
+    locals: Vec<LintLocal>
+    events: Vec<LintEvent> = []
+    keys: LintKeys = LintKeys {}
+    /// The deprecated functions that we are inside of
+    stack: Vec<TypeId> = []
+    /// The statement that we are inside of
+    statement: LintStatement = LintStatement {}
+    /// The last line that LintSameLineStatement warned about
+    last_line: u32 = std.u32.MAX
+    /// The first `return` with a value in the current function
+    value_return: u32 = NO_NODE
+    /// The rest of a chain of conditions that was looked at as a whole: a `.If` statement, and an expression
+    chained_stat: u32 = NO_NODE
+    chained_expr: u32 = NO_NODE
+    /// Whether the code might not run when the function does
+    conditional: bool = false
+    /// In code that was found to be unreachable, or that LintUnreachableCode doesn't look at
+    is_dead: bool = false
+    /// Where LintMultiLineStatement, LintDuplicateCondition and LintDeprecatedApi don't look
+    skips_lines: bool = false
+    skips_conditions: bool = false
+    skips_deprecation: bool = false
+}
+
+priv fn new_linter(move c: LintContext, tree: luau.ast.Ast, env: LintEnvironment, native: bool) -> Linter needs { LintTypes } {
+    let o = c.options
+    let rules = LintRules {
+        globals: o.is_enabled(.UnknownGlobal) || o.is_enabled(.DeprecatedGlobal) || o.is_enabled(.GlobalUsedAsLocal) || o.is_enabled(.PlaceholderRead) || o.is_enabled(.BuiltinGlobalWrite)
+        hygiene: o.is_enabled(.LocalShadow) || o.is_enabled(.FunctionUnused) || o.is_enabled(.ImportUnused) || o.is_enabled(.LocalUnused)
+        uninitialized: o.is_enabled(.UninitializedLocal), lines: o.is_enabled(.MultiLineStatement), unreachable: o.is_enabled(.UnreachableCode)
+        conditions: o.is_enabled(.DuplicateCondition), literals: o.is_enabled(.TableLiteral), deprecation: o.is_enabled(.DeprecatedApi)
+        tables: o.is_enabled(.TableOperations), format: o.is_enabled(.FormatString), implicit_return: o.is_enabled(.ImplicitReturn)
+        duplicate_function: o.is_enabled(.DuplicateFunction), native, new_solver: env.checked_in_new_solver
+    }
+    let known = LintKnownNames {
+        require: tree.names.get("require"), ipairs: tree.names.get("ipairs"), table: tree.names.get("table"), getfenv: tree.names.get("getfenv")
+        setfenv: tree.names.get("setfenv"), placeholder: tree.names.get("_")
+    }
+
+    let names: Vec<LintName> = Vec.filled(tree.names.len(), LintName {})
+    for name in env.globals.keys_view() { if name != luau.ast.NO_NAME { names[name.raw].is_builtin = true } }
+    for text in ["format", "pack", "packsize", "unpack", "find", "gsub", "match", "gmatch", "date"] {
+        let name = tree.names.get(text)
+        if name != luau.ast.NO_NAME { names[name.raw].takes_format = true }
+    }
+    for text in ["insert", "create", "remove", "move"] {
+        let name = tree.names.get(text)
+        if name != luau.ast.NO_NAME { names[name.raw].edits_table = true }
+    }
+    if rules.deprecation {
+        if LintTypes.deprecated_properties() is .Some(properties) {
+            for text in properties {
+                let name = tree.names.get(text)
+                if name != luau.ast.NO_NAME { names[name.raw].may_be_deprecated = true }
+            }
+        } else {
+            rules.deprecated_functions = true
+        }
+    }
+
+    let locals: Vec<LintLocal> = Vec.filled(tree.locals.len(), LintLocal {})
+    if known.placeholder != luau.ast.NO_NAME {
+        for i in 0..locals.len() { if tree.locals[i].name == known.placeholder { locals[i].is_placeholder = true } }
+    }
+    Linter { c: move c, rules, known, names: move names, locals: move locals }
+}
+
+// Statements
+
+/// Answers how the statement ends, for LintUnreachableCode.
+priv fn lint_stat(mut l: Linter, tree: luau.ast.Ast, env: LintEnvironment, id: luau.ast.StatId) -> Termination needs { LintTypes } {
+    match tree.stat_kind(id) {
+        .Block { body, .. } => return lint_body(mut l, tree, env, tree.list(body))
+        .If { condition, thenbody, elsebody, condition_local, .. } => {
+            if l.rules.conditions && !l.skips_conditions && l.chained_stat != id.raw { lint_if_chain(mut l, tree, id) }
+            lint_annotation(mut l, tree, condition_local)
+            let outer = l.conditional
+            l.conditional = true
+            lint_expr(mut l, tree, env, condition)
+            let yes = lint_stat(mut l, tree, env, thenbody)
+            let no = Termination.Unknown
+            if elsebody is .Some(s) {
+                l.chained_stat = s.raw
+                no = lint_stat(mut l, tree, env, s)
+            }
+            l.conditional = outer
+            return if yes < no { yes } else { no }
+        }
+        .While { condition, body, condition_local, .. } => {
+            lint_annotation(mut l, tree, condition_local)
+            let outer = l.conditional
+            l.conditional = true
+            lint_expr(mut l, tree, env, condition)
+            let _ = lint_stat(mut l, tree, env, body)
+            l.conditional = outer
+        }
+        .Repeat { condition, body, .. } => {
+            let outer = l.conditional
+            l.conditional = true
+            let start = l.events.len()
+            let _ = lint_stat(mut l, tree, env, body)
+            let middle = l.events.len()
+            let skips_lines = l.skips_lines
+            l.skips_lines = true
+            lint_expr(mut l, tree, env, condition)
+            l.skips_lines = skips_lines
+            l.conditional = outer
+            // LintGlobalLocal looks at the condition first.
+            if l.events.len() != middle { swap_events(mut l.events, start, middle) }
+        }
+        .Break => return .Break
+        .Continue => return .Continue
+        .Return(list) => {
+            if !list.is_empty() && l.value_return == NO_NODE { l.value_return = id.raw }
+            for e in tree.list(list) { lint_expr(mut l, tree, env, e) }
+            return .Return
+        }
+        .Expr(e) => {
+            lint_expr(mut l, tree, env, e)
+            if does_call_error(tree, e) { return .Error }
+        }
+        .Local { vars, values, .. } => {
+            lint_new_locals(mut l, tree, id, tree.list(vars), tree.list(values))
+            for x in tree.list(vars) { lint_annotation(mut l, tree, .Some(x)) }
+            for e in tree.list(values) { lint_expr(mut l, tree, env, e) }
+        }
+        .For { var, r#from, to, step, body, .. } => {
+            if step.is_none() { lint_for_range(mut l.c, tree, r#from, to) }
+            lint_annotation(mut l, tree, .Some(var))
+            let outer = l.conditional
+            l.conditional = true
+            lint_expr(mut l, tree, env, r#from)
+            lint_expr(mut l, tree, env, to)
+            if step is .Some(e) { lint_expr(mut l, tree, env, e) }
+            let _ = lint_stat(mut l, tree, env, body)
+            l.conditional = outer
+        }
+        .ForIn { vars, values, body, .. } => {
+            for x in tree.list(vars) { lint_annotation(mut l, tree, .Some(x)) }
+            let outer = l.conditional
+            l.conditional = true
+            for e in tree.list(values) { lint_expr(mut l, tree, env, e) }
+            let _ = lint_stat(mut l, tree, env, body)
+            l.conditional = outer
+        }
+        .Assign { vars, values } => {
+            lint_assignment(mut l.c, tree, tree.stat(id).loc, vars.len(), tree.list(values))
+            for e in tree.list(vars) { lint_assigned(mut l, tree, env, e) }
+            for e in tree.list(values) { lint_expr(mut l, tree, env, e) }
+        }
+        .CompoundAssign { var, value, .. } => {
+            lint_expr(mut l, tree, env, var)
+            lint_expr(mut l, tree, env, value)
+        }
+        .Function { name, func } => {
+            lint_defined_name(mut l, tree, env, name)
+            lint_defined_function(mut l, tree, env, func)
+        }
+        .LocalFunction { name, func, .. } => {
+            l.locals[name.raw].defined = id.raw
+            l.locals[name.raw].function = true
+            l.locals[name.raw].present = true
+            lint_defined_function(mut l, tree, env, func)
+        }
+        .TypeFunction { body, .. } => lint_expr(mut l, tree, env, body)
+        .TypeAlias { .. } | .DeclareGlobal { .. } | .DeclareFunction { .. } | .DeclareExternType { .. } => lint_type_children(mut l, tree, .Stat(id))
+        .TryCatch { try_body, catch_body, .. } => {
+            let outer = l.is_dead
+            l.is_dead = true
+            let _ = lint_stat(mut l, tree, env, try_body)
+            let _ = lint_stat(mut l, tree, env, catch_body)
+            l.is_dead = outer
+        }
+        .Class { expr_name, super, members, .. } => {
+            if expr_name is .Some(e) { lint_expr(mut l, tree, env, e) }
+            if super is .Some(e) { lint_expr(mut l, tree, env, e) }
+            for member in tree.list(members) {
+                match member {
+                    .Property { ty, .. } => { if ty is .Some(t) { lint_types_below(mut l, tree, .Type(t)) } }
+                    .Method { function, .. } => lint_expr(mut l, tree, env, function)
+                }
+            }
+        }
+        .Error { expressions, statements, .. } => {
+            let outer = l.is_dead
+            l.is_dead = true
+            for e in tree.list(expressions) { lint_expr(mut l, tree, env, e) }
+            for s in tree.list(statements) { let _ = lint_stat(mut l, tree, env, s) }
+            l.is_dead = outer
+        }
+    }
+    .Unknown
+}
+
+/// The statements of a block.
+priv fn lint_body(mut l: Linter, tree: luau.ast.Ast, env: LintEnvironment, body: [luau.ast.StatId]) -> Termination needs { LintTypes } {
+    lint_block(mut l, tree, body)
+    let outer = l.statement
+    let was_dead = l.is_dead
+    let ending = Termination.Unknown
+    for i in 0..body.len() {
+        let start = tree.stat(body[i]).loc.begin
+        l.statement = LintStatement { start, last_line: start.line }
+        let step = lint_stat(mut l, tree, env, body[i])
+        if step == .Unknown || ending != .Unknown { continue }
+        ending = step
+        if i + 1 < body.len() {
+            if l.rules.unreachable && !l.is_dead { lint_unreachable(mut l.c, tree, body, i, step) }
+            l.is_dead = true
+        }
+    }
+    l.is_dead = was_dead
+    l.statement = outer
+    ending
+}
+
+/// A variable that gets a value. A local isn't read by this.
+priv fn lint_assigned(mut l: Linter, tree: luau.ast.Ast, env: LintEnvironment, id: luau.ast.ExprId) needs { LintTypes } {
+    match tree.expr_kind(id) {
+        .Local { local, .. } => {
+            lint_line(mut l, tree.expr(id).loc)
+            l.locals[local.raw].assigned = true
+            if l.locals[local.raw].first == NO_NODE { l.locals[local.raw].first = id.raw }
+            if l.rules.deprecated_functions { lint_deprecated_name(mut l, tree, id, tree.local(local).name) }
+        }
+        .Global(name) => {
+            lint_line(mut l, tree.expr(id).loc)
+            lint_global(mut l, tree, id, name, .Write)
+        }
+        _ => lint_expr(mut l, tree, env, id)
+    }
+}
+
+/// The name in `function name() .. end`. LintDeprecatedApi lets a deprecated function define itself.
+priv fn lint_defined_name(mut l: Linter, tree: luau.ast.Ast, env: LintEnvironment, id: luau.ast.ExprId) needs { LintTypes } {
+    let outer = l.skips_deprecation
+    l.skips_deprecation = true
+    if tree.expr_kind(id) is .Global(name) {
+        lint_line(mut l, tree.expr(id).loc)
+        let was_used = l.names[name.raw].is_used
+        l.names[name.raw].definition = id.raw
+        if l.rules.globals { l.events.push(LintEvent { expr: id.raw, name: name.raw, kind: .Function }) }
+        // Upstream takes it as a read, too.
+        lint_global(mut l, tree, id, name, .Read)
+        l.names[name.raw].is_used = was_used
+    } else {
+        if tree.expr_kind(id) is .Local { local, .. } { l.locals[local.raw].assigned = true }
+        lint_expr(mut l, tree, env, id)
+    }
+    l.skips_deprecation = outer
+}
+
+/// The function in a statement that defines one. Recursive uses of a deprecated function are allowed.
+priv fn lint_defined_function(mut l: Linter, tree: luau.ast.Ast, env: LintEnvironment, func: luau.ast.ExprId) needs { LintTypes } {
+    let depth = l.stack.len()
+    if l.rules.deprecated_functions && LintTypes.expression_type(func) is .Some(ty) &&
+        LintTypes.describe(ty) is .Function { deprecated: .Some(_), .. } { l.stack.push(ty) }
+    lint_expr(mut l, tree, env, func)
+    l.stack.truncate(depth)
+}
+
+// Expressions
+
+priv fn lint_expr(mut l: Linter, tree: luau.ast.Ast, env: LintEnvironment, id: luau.ast.ExprId) needs { LintTypes } {
+    if !(tree.expr_kind(id) is .Table(_)) { lint_line(mut l, tree.expr(id).loc) }
+    match tree.expr_kind(id) {
+        .Local { local, .. } => {
+            l.locals[local.raw].used = true
+            l.locals[local.raw].present = true
+            if l.locals[local.raw].first == NO_NODE { l.locals[local.raw].first = id.raw }
+            if l.locals[local.raw].is_placeholder { lint_placeholder(mut l.c, tree, id) }
+            if l.rules.deprecated_functions { lint_deprecated_name(mut l, tree, id, tree.local(local).name) }
+        }
+        .Global(name) => lint_global(mut l, tree, id, name, .Read)
+        .ConstantNil | .ConstantBool(_) | .ConstantString { .. } | .Varargs => ()
+        .ConstantNumber { parse_result, .. } => { if parse_result != .Ok { lint_number_literal(mut l.c, tree.expr(id).loc, parse_result) } }
+        .Group(e) => lint_expr(mut l, tree, env, e)
+        .IndexName { expr, index, .. } => {
+            if (l.rules.deprecated_functions || l.names[index.raw].may_be_deprecated) && !l.skips_deprecation { lint_member(mut l.c, tree, id, env, l.stack) }
+            lint_expr(mut l, tree, env, expr)
+        }
+        .Call { func, args, r#self, .. } => {
+            lint_call(mut l, tree, id, func, tree.list(args), r#self)
+            lint_expr(mut l, tree, env, func)
+            for e in tree.list(args) { lint_expr(mut l, tree, env, e) }
+        }
+        .IndexExpr { expr, index } => {
+            lint_expr(mut l, tree, env, expr)
+            lint_expr(mut l, tree, env, index)
+        }
+        .Binary { op, left, right } => {
+            let outer = l.skips_conditions
+            if op is .And | .Or { if l.rules.conditions && !outer && l.chained_expr != id.raw { lint_operator_chain(mut l, tree, id, op, left) } }
+            lint_binary(mut l.c, tree, env, tree.expr(id).loc, op, left, right)
+            lint_expr(mut l, tree, env, left)
+            lint_expr(mut l, tree, env, right)
+            l.skips_conditions = outer
+        }
+        .Unary { op, expr } => {
+            if op == .Len && l.rules.tables { lint_check_indexer(mut l.c, tree.expr(id).loc, expr, "#") }
+            lint_expr(mut l, tree, env, expr)
+        }
+        .Function(f) => lint_function(mut l, tree, env, id, f)
+        .Table(items) => {
+            if l.rules.literals { lint_literal(mut l, tree, tree.list(items)) }
+            let outer = l.skips_lines
+            l.skips_lines = true
+            for item in tree.list(items) {
+                // The key of a record is a string, which has no rules.
+                if item.key is .Some(k) && item.kind != .Record { lint_expr(mut l, tree, env, k) }
+                lint_expr(mut l, tree, env, item.value)
+            }
+            l.skips_lines = outer
+        }
+        .TypeAssertion { expr, annotation } => {
+            lint_expr(mut l, tree, env, expr)
+            lint_types_below(mut l, tree, .Type(annotation))
+        }
+        .IfElse { condition, true_expr, false_expr, condition_local, .. } => {
+            if l.rules.conditions && !l.skips_conditions && l.chained_expr != id.raw { lint_if_else_chain(mut l, tree, id) }
+            lint_annotation(mut l, tree, condition_local)
+            lint_expr(mut l, tree, env, condition)
+            lint_expr(mut l, tree, env, true_expr)
+            if tree.expr_kind(false_expr) is .IfElse { .. } { l.chained_expr = false_expr.raw }
+            lint_expr(mut l, tree, env, false_expr)
+        }
+        .InterpString { expressions, .. } | .Error { expressions, .. } => for e in tree.list(expressions) { lint_expr(mut l, tree, env, e) }
+        .Instantiate { expr, type_arguments } => {
+            lint_expr(mut l, tree, env, expr)
+            for x in tree.list(type_arguments) {
+                match x {
+                    .Type(t) => lint_types_below(mut l, tree, .Type(t))
+                    .TypePack(t) => lint_types_below(mut l, tree, .TypePack(t))
+                }
+            }
+        }
+    }
+}
+
+priv fn lint_global(mut l: Linter, tree: luau.ast.Ast, id: luau.ast.ExprId, name: luau.ast.Name, access: LintAccess) needs { LintTypes } {
+    l.names[name.raw].is_used = true
+    if l.names[name.raw].first == NO_NODE { l.names[name.raw].first = id.raw }
+    if l.rules.globals {
+        let kind: LintEventKind = if access == .Read { .Read } else if l.conditional { .ConditionalWrite } else { .Write }
+        l.events.push(LintEvent { expr: id.raw, name: name.raw, kind })
+        if name == l.known.placeholder && access == .Read { lint_placeholder(mut l.c, tree, id) }
+    }
+    if l.rules.deprecated_functions { lint_deprecated_name(mut l, tree, id, name) }
+}
+
+priv fn lint_function(mut l: Linter, tree: luau.ast.Ast, env: LintEnvironment, id: luau.ast.ExprId, f: luau.ast.FunctionId) needs { LintTypes } {
+    let fun: view luau.ast.Function = tree.function(f)
+    lint_duplicate_locals(mut l.c, tree, tree.list(fun.args), fun.r#self, true)
+    if l.rules.native { lint_native_attribute(mut l.c, tree, tree.list(fun.attributes)) }
+    if fun.r#self is .Some(x) { l.locals[x.raw].present = true }
+    for x in tree.list(fun.args) {
+        l.locals[x.raw].present = true
+        lint_annotation(mut l, tree, .Some(x))
+    }
+    if fun.vararg_annotation is .Some(t) { lint_types_below(mut l, tree, .TypePack(t)) }
+    if fun.return_annotation is .Some(t) { lint_types_below(mut l, tree, .TypePack(t)) }
+
+    let was_dead = l.is_dead
+    let was_conditional = l.conditional
+    let outer_return = l.value_return
+    l.is_dead = false
+    l.conditional = false
+    l.value_return = NO_NODE
+    if l.rules.globals { l.events.push(LintEvent { expr: id.raw, kind: .Enter }) }
+    let _ = lint_stat(mut l, tree, env, fun.body)
+    if l.rules.globals { l.events.push(LintEvent { expr: id.raw, kind: .Leave }) }
+    if l.rules.implicit_return && l.value_return != NO_NODE { lint_implicit_return(mut l.c, tree, f, luau.ast.StatId { raw: l.value_return }) }
+    l.is_dead = was_dead
+    l.conditional = was_conditional
+    l.value_return = outer_return
+}
+
+/// The rules for calls of some built-in functions.
+priv fn lint_call(mut l: Linter, tree: luau.ast.Ast, id: luau.ast.ExprId, func: luau.ast.ExprId, args: [luau.ast.ExprId], is_method: bool) needs { LintTypes } {
+    match tree.expr_kind(func) {
+        .Global(name) => {
+            if args.is_empty() { return }
+            if name == l.known.ipairs {
+                if l.rules.tables && args.len() == 1 { lint_check_indexer(mut l.c, tree.expr(id).loc, args[0], "ipairs") }
+            } else if name == l.known.getfenv || name == l.known.setfenv {
+                if l.rules.deprecation && !is_method { lint_fenv(mut l.c, tree, tree.expr(id).loc, func, args[0]) }
+            }
+        }
+        .IndexName { expr, index, .. } => {
+            let known = l.names[index.raw]
+            if known.takes_format && l.rules.format { lint_format_call(mut l.c, tree, func, args, is_method) }
+            if known.edits_table && l.rules.tables && args.len() >= 2 && tree.expr_kind(expr) is .Global(name) && name == l.known.table {
+                lint_table_call(mut l.c, tree, func, args)
+            }
+        }
+        _ => ()
+    }
+}
+
+/// LintMultiLineStatement
+@inline
+priv fn lint_line(mut l: Linter, loc: luau.ast.Location) {
+    if loc.begin.line > l.statement.last_line && !l.skips_lines && l.rules.lines { lint_new_line(mut l, loc) }
+}
+
+priv fn lint_new_line(mut l: Linter, loc: luau.ast.Location) {
+    if l.statement.flagged { return }
+    l.statement.last_line = loc.begin.line
+    if loc.begin.column <= l.statement.start.column {
+        lint_warn(mut l.c, .MultiLineStatement, loc, "Statement spans multiple lines; use indentation to silence")
+        l.statement.flagged = true
+    }
+}
+
+// Types. Only LintLocalHygiene and LintTableLiteral go into them, also into the code in a `typeof`.
+
+@inline
+priv fn lint_annotation(mut l: Linter, tree: luau.ast.Ast, local: Option<luau.ast.LocalId>) {
+    if local is .Some(x) && tree.local(x).annotation is .Some(t) { lint_types_below(mut l, tree, .Type(t)) }
+}
+
+/// The types in a statement that has nothing else.
+priv fn lint_type_children(mut l: Linter, tree: luau.ast.Ast, node: luau.ast.NodeId) {
+    let children: Vec<luau.ast.NodeId> = []
+    tree.children(node, mut children)
+    for child in children { lint_types_below(mut l, tree, child) }
+}
+
+priv fn lint_types_below(mut l: Linter, tree: luau.ast.Ast, root: luau.ast.NodeId) {
+    if !l.rules.hygiene && !l.rules.literals { return }
+    // Most annotations are a name without arguments.
+    if root is .Type(t) && tree.type_kind(t) is .Reference { prefix: .None, parameters, .. } && parameters.is_empty() { return }
+    // What a statement in a `typeof` assigns to isn't read. The assignment comes before its variables.
+    let writes: Vec<luau.ast.ExprId> = []
+    tree.visit(root) { node =>
+        match node {
+            .Type(t) => match tree.type_kind(t) {
+                .Reference { prefix, .. } => if prefix is .Some(name) && l.names[name.raw].imported != NO_NODE {
+                    l.locals[l.names[name.raw].imported].used = true
+                }
+                .Table { props, .. } => if l.rules.literals { lint_table_type(mut l, tree, tree.list(props)) }
+                _ => ()
+            }
+            .Expr(e) => match tree.expr_kind(e) {
+                .Function(f) => {
+                    let fun: view luau.ast.Function = tree.function(f)
+                    if fun.r#self is .Some(x) { l.locals[x.raw].present = true }
+                    for x in tree.list(fun.args) { l.locals[x.raw].present = true }
+                }
+                .Local { local, .. } => if !writes.contains(e) {
+                    l.locals[local.raw].used = true
+                    l.locals[local.raw].present = true
+                }
+                .Global(name) => if l.names[name.raw].first == NO_NODE { l.names[name.raw].first = e.raw }
+                .Table(items) => if l.rules.literals { lint_literal(mut l, tree, tree.list(items)) }
+                _ => ()
+            }
+            .Stat(s) => match tree.stat_kind(s) {
+                .Assign { vars, .. } => for v in tree.list(vars) { if tree.expr_kind(v) is .Local { .. } { writes.push(v) } }
+                .Local { vars, values, .. } => lint_defined_locals(mut l, tree, s, tree.list(vars), tree.list(values))
+                .LocalFunction { name, .. } => {
+                    l.locals[name.raw].defined = s.raw
+                    l.locals[name.raw].function = true
+                    l.locals[name.raw].present = true
+                }
+                _ => ()
+            }
+            _ => ()
+        }
+        true
+    }
+}

@@ -1,0 +1,215 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv layer PrepareTestScope: FrontendCallbacks {
+    fn prepare_module_scope(mut types: TypeStore, name: Name, scope: ScopeId, for_autocomplete: bool) {
+        let x = types.names.intern("x")
+        types.scopes[scope.raw].bindings.insert(Symbol.global(x), Binding { type_id: NUMBER_TYPE })
+    }
+}
+
+test "module_scope_check" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "local a = x")
+    let f = frontend_fixture()?
+    provide { FrontendFiles(files), ConfigResolver.Default, PrepareTestScope } {
+        assert f.check("game/A", .None)?.errors.is_empty()
+    }
+    assert f.get_module("game/A", false) is .Some(m) && f.types.names.find("a") is .Some(a) &&
+        m.module_scope().linear_search_for_binding(f.types, a, true) is .Some(pair) && f.types.follow(pair.1.type_id) == NUMBER_TYPE
+}
+
+priv layer EnvironmentFiles: FileResolver {
+    fn read_source(name: str) -> Option<SourceCode> {
+        let mode = if name == "C" { "strict" } else { "nonstrict" }
+        .Some(SourceCode { source: std.bytes.of_str("--!$mode\nlocal foo: Foo = 1"), kind: .Module })
+    }
+    fn environment_for_module(name: str) -> Option<str> { if name == "A" { .Some("test") } else { .None } }
+}
+
+test "environments" {
+    let f = frontend_fixture()?
+    let scope = f.add_environment("test")
+    provide { EnvironmentFiles, ConfigResolver.Default, FrontendCallbacks.Default } {
+        let def = f.load_definition_file(f.globals, scope, "export type Foo = number | string", "@test")?
+        assert def.success
+        assert f.check("A", .None)?.errors.is_empty()
+        assert f.check("B", .None)?.errors.len() == 1
+        assert f.check("C", .None)?.errors.len() == 1
+    }
+}
+
+priv fn discarded_module(f: Frontend, name: str) -> bool {
+    let .Some(m) = f.get_module(name, false) else { return false }
+    let arena = f.types.arenas[m.internal_types.raw]
+    arena.type_count == 0 && arena.pack_count == 0 && m.scopes.is_empty() && m.types.ast_types.is_empty() &&
+        m.types.ast_resolved_types.is_empty() && m.types.ast_resolved_type_packs.is_empty()
+}
+
+test "discard_type_graphs" {
+    let files: Map<str, str> = Map.new()
+    files.insert("Module/A", "local a = {1,2,3,4,5}")
+    let f = check_sources(files, "Module/A", false)?
+    assert discarded_module(f, "Module/A")
+}
+
+test "it_should_be_safe_to_stringify_errors_when_full_type_graph_is_discarded" {
+    let files: Map<str, str> = Map.new()
+    files.insert("Module/A", "--!strict\nlocal a: {Count: number} = {count='five'}")
+    let f = frontend_fixture()?
+    f.options.retain_full_type_graphs = false
+    let result = provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } { f.check("Module/A", .None)? }
+    assert result.errors.len() == 1
+    let text = std.text.from_utf8_lossy(f.types.error_to_string(result.errors[0])?)
+    assert text.contains("Count") && text.contains("count")
+}
+
+test "scc_discard_type_graphs" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "local b = require(game.B) export local a = {1, 2, 3}")
+    files.insert("game/B", "local a = require(game.A) export local b = {4, 5, 6}")
+    let f = check_sources(files, "game/A", false)?
+    assert discarded_module(f, "game/A") && discarded_module(f, "game/B")
+}
+
+test "scc_errors_and_interface_survive_discarding_type_graphs" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "--!strict\nlocal b = require(game.B) local x: string = 1 export local a = 1")
+    files.insert("game/B", "--!strict\nlocal a = require(game.A) export local b = 2")
+    files.insert("game/C", "--!strict\nlocal A = require(game.A) local s: string = A.a")
+    let f = frontend_fixture()?
+    f.options.retain_full_type_graphs = false
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } { let _ = f.check("game/C", .None)? }
+    for name in ["game/A", "game/C"] {
+        assert discarded_module(f, name)
+        let .Some(m) = f.get_module(name, false) else { fail InternalCompilerError { message: "Missing module $name" } }
+        assert m.errors.len() == 1
+        assert std.text.from_utf8_lossy(f.types.error_to_string(m.errors[0])?) == "Expected this to be 'string', but got 'number'"
+    }
+}
+
+test "scc_queued_multiple_independent_cycles" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "local b = require(game.B) export local a = 1")
+    files.insert("game/B", "local a = require(game.A) export local b = 2")
+    files.insert("game/C", "local d = require(game.D) export local c = 3")
+    files.insert("game/D", "local c = require(game.C) export local d = 4")
+    let f = frontend_fixture()?
+    f.queue_module_check("game/A")
+    f.queue_module_check("game/C")
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } {
+        let result = f.check_queued_modules(.None)?
+        assert result.len() == 4
+    }
+    assert f.get_module("game/A", false) is .Some(a) && f.get_module("game/B", false) is .Some(b) &&
+        f.get_module("game/C", false) is .Some(c) && f.get_module("game/D", false) is .Some(d) &&
+        a.internal_types == b.internal_types && c.internal_types == d.internal_types && a.internal_types != c.internal_types
+    let marked = f.mark_dirty("game/A")
+    // markDirty reports a revisit before stopping traversal at an already dirty node.
+    assert marked.len() == 3 && marked[0] == "game/A" && marked[1] == "game/B" && marked[2] == "game/A"
+    assert f.is_dirty("game/A", false) && f.is_dirty("game/B", false) && !f.is_dirty("game/C", false)
+}
+
+test "scc_queued_cycle_with_non_cyclic_dependent" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "local b = require(game.B) export local a = 1")
+    files.insert("game/B", "local a = require(game.A) export local b = 2")
+    files.insert("game/C", "local a = require(game.A) return {c = a.a}")
+    let f = frontend_fixture()?
+    f.queue_module_check("game/C")
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } {
+        let checked = f.check_queued_modules(.None)?
+        assert checked.len() == 3 && checked[2] == "game/C"
+    }
+    assert f.get_module("game/A", false) is .Some(a) && f.get_module("game/B", false) is .Some(b) &&
+        f.get_module("game/C", false) is .Some(c) && a.internal_types == b.internal_types && a.internal_types != c.internal_types
+    assert f.get_check_result("game/C", CheckResultOptions { accumulate_nested: true }) is .Some(result) && result.errors.is_empty()
+}
+
+test "scc_cyclic_dependency_error_only_lists_non_export_modules" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "local c = require(game.C) export local a = 1")
+    files.insert("game/B", "local a = require(game.A) export local b = 2")
+    files.insert("game/C", "local b = require(game.B) return {c = b.b}")
+    let f = frontend_fixture()?
+    f.queue_module_check("game/C")
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } { let _ = f.check_queued_modules(.None)? }
+    let .Some(result) = f.get_check_result("game/C", CheckResultOptions { accumulate_nested: true }) else {
+        fail InternalCompilerError { message: "No cycle result" }
+    }
+    let found = false
+    for e in result.errors {
+        if e.data is .ModuleHasCyclicDependency(path) {
+            assert path.len() == 1 && f.types.names.text(path[0]) == "game/C"
+            found = true
+        }
+    }
+    assert found
+}
+
+priv fn group_test(first: str, second: str, shared: bool) fails { InternalCompilerError } {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "local b = require(game.B)\n$first")
+    files.insert("game/B", "local a = require(game.A)\n$second")
+    let f = frontend_fixture()?
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } {
+        let _ = f.check("game/A", .None)?
+    }
+    assert f.node("game/A") is .Some(a) && a.source.cyclic && f.node("game/B") is .Some(b) && b.source.cyclic
+    assert f.get_module("game/A", false) is .Some(a) && f.get_module("game/B", false) is .Some(b) &&
+        (a.internal_types == b.internal_types) == shared
+}
+
+test "scc_mixed_export_non_export_not_grouped" { group_test("export local x=1", "return {y=2}", false)? }
+test "scc_export_type_only_module_participates_in_cycle" { group_test("export type T = number", "export local y=2", true)? }
+test "scc_export_type_only_with_return_empty_table_not_grouped" { group_test("export type T = number return {}", "export local y=2", false)? }
+test "scc_export_type_only_with_return_non_empty_table_not_grouped" { group_test("export type T = number return {x=1}", "export local y=2", false)? }
+test "scc_no_return_no_export_module_participates_in_cycle" { group_test("", "export local y=2", true)? }
+test "scc_no_return_mixed_with_return_not_grouped" { group_test("", "return {y=2}", false)? }
+
+test "scc_queued_recheck_after_dirty" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "local b = require(game.B) export local a = 1")
+    files.insert("game/B", "local a = require(game.A) export local b = 2")
+    let f = check_sources(files, "game/A")?
+    let previous = returned_table(f, "game/A")?
+    let _ = f.mark_dirty("game/A")
+    files.insert("game/A", "local b = require(game.B) export local a = 'hello'")
+    f.queue_module_check("game/A")
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } { assert f.check_queued_modules(.None)?.len() == 2 }
+    let next = returned_table(f, "game/A")?
+    assert previous != next
+    assert exported_property(f, next, "a")?.read_ty is .Some(ty) && f.types.is_string(f.types.follow(ty))
+}
+
+priv layer CancelAtStart: FrontendCallbacks {
+    fn cancelled() -> bool { true }
+}
+
+test "cancelled queue publishes no partially checked modules" {
+    let files = frontend_chain()
+    let f = frontend_fixture()?
+    f.queue_module_check("game/B")
+    provide { FrontendFiles(files), ConfigResolver.Default, CancelAtStart } {
+        assert f.check_queued_modules(.None)?.is_empty()
+    }
+    assert f.is_dirty("game/A", false) && f.is_dirty("game/B", false)
+    assert f.get_check_result("game/B").is_none()
+}
+
+test "rechecking a dependency invalidates the dependent until its result is replaced" {
+    let f = frontend_fixture()?
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "return 1")
+    files.insert("game/B", "return require(game.A)")
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } {
+        assert f.check("game/B", .None)?.errors.is_empty()
+        assert f.all_module_dependencies_valid("game/B", false)
+        let _ = f.mark_dirty("game/A")
+        assert f.check("game/A", .None)?.errors.is_empty()
+        assert f.all_module_dependencies_valid("game/A", false)
+        assert !f.all_module_dependencies_valid("game/B", false)
+        assert f.check("game/B", .None)?.errors.is_empty()
+        assert f.all_module_dependencies_valid("game/B", false)
+    }
+}

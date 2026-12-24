@@ -1,0 +1,426 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// One module or a strongly connected component. The owned source nodes
+/// are lent back to the frontend after the solve, including on failure.
+priv struct SolveGroup {
+    type_infer: TypeInferOptions = TypeInferOptions {}
+    sources: Vec<SourceNode> = []
+    indices: Map<Name, u64> = Map.new()
+    dependencies: Map<str, RequiredModule> = Map.new()
+    known: Set<str> = Set.new()
+    missing_names: Map<str, str> = Map.new()
+    imports: Map<str, RequiredTypes> = Map.new()
+    /// Requires whose modules are checked in this run too, in a store of their own: the key, the item and its member.
+    pending: Vec<(str, u32, u32)> = []
+    cycles: Vec<RequireCycle> = []
+    /// What the errors about `cycles` list.
+    cycle_paths: Vec<Vec<Name>> = []
+    shared: bool = false
+    configs: Vec<luau.config.Config> = []
+    /// The environment of each source, and the scope in it that has the globals of its configuration.
+    environments: Vec<ScopeId> = []
+    scopes: Vec<ScopeId> = []
+    /// The nodes of each public interface, and those that errors refer to.
+    interfaces: Vec<NodeRange> = []
+    error_nodes: NodeRange = NodeRange {}
+}
+
+impl SolverEnvironment for SolveGroup {
+    fn tree(env: Self, module: Name) -> view luau.ast.Ast {
+        env.sources[env.indices.lookup(module) ?? 0].source.parsed.ast
+    }
+    fn resolve_module_info(env: Self, types: TypeStore, current: Name, require: luau.ast.ExprId) -> Option<ModuleInfo> {
+        env.sources[env.indices.lookup(current)?].trace.exprs.lookup(.Expr(require))
+    }
+    fn get_module(env: Self, name: str) -> Option<RequiredModule> { env.dependencies.lookup(name) }
+    fn module_exists(env: Self, name: str) -> bool { env.known.contains(name) }
+    fn human_readable_module_name(env: Self, name: str) -> str {
+        if env.dependencies.get_view(name) is .Some(m) { m.human_readable_name.clone() } else { env.missing_names.lookup(name) ?? name.clone() }
+    }
+}
+
+priv fn config_environment(mut types: TypeStore, environment: ScopeId, source: SourceModule, config: luau.config.Config) -> ScopeId {
+    let scope = environment
+    if !config.globals.is_empty() {
+        scope = types.new_child_scope(scope, 0)
+        for key in config.globals {
+            if source.parsed.ast.names.get(key) == luau.ast.NO_NAME { continue }
+            let sym = Symbol.global(types.names.intern(key))
+            types.scopes[scope.raw].bindings.insert(sym, Binding { type_id: ANY_TYPE })
+        }
+    }
+    scope
+}
+
+// A SourceNode contains the parsed tree. Keep temporary moves out of
+// the frame that stays on the stack for the entire recursive typecheck.
+@inline(never)
+priv fn collect_sources(mut f: Frontend, item: BuildItem, options: FrontendOptions, global: ScopeId, mut group: SolveGroup)
+    needs { ConfigResolver } {
+    for id in item.members {
+        let .Some(node) = std.mem.take(mut f.modules[id.raw]) else { continue }
+        let config = ConfigResolver.get_config(node.source.name, frontend_limits(options, 1.0))
+        node.source.mode = .Some(node.source.mode ?? config.mode)
+        node.source.cyclic = item.cyclic
+        group.indices.insert(node.name, group.sources.len())
+        let environment: Option<ScopeId> = if node.source.environment_name is .Some(name) { f.environments.lookup(name) } else { .None }
+        group.environments.push(environment ?? global)
+        group.configs.push(move config)
+        group.sources.push(move node)
+    }
+}
+
+@inline(never)
+priv fn restore_sources(mut f: Frontend, mut group: SolveGroup) {
+    while (try group.sources.pop()).ok() is .Some(node) {
+        let id = node.id
+        f.modules[id.raw] = .Some(move node)
+    }
+}
+
+/// The item and the member of each module that is checked in this run, for checking in several stores.
+priv struct RunMembers { at: Map<ModuleId, (u32, u32)> = Map.new() }
+
+/// What an item requires. Results of an earlier item of this run aren't there yet, so they are only noted down.
+priv fn prepare_requires(f: Frontend, item: BuildItem, index: u32, members: RunMembers, options: FrontendOptions) -> SolveGroup needs { FileResolver } {
+    let group = SolveGroup { shared: item.shared, type_infer: f.type_infer }
+    let slot = check_slot(options.for_autocomplete && f.solver is .Old)
+    if item.cyclic && !item.shared { group.cycles = require_cycles(f, item.members[0]) }
+    for id in item.members {
+        let .Some(node) = f.modules[id.raw] else { continue }
+        for key in node.require_set.items_view() {
+            let .Some(dep) = f.node(key) else {
+                group.missing_names.insert(key.clone(), FileResolver.human_readable_module_name(key))
+                continue
+            }
+            let _ = group.known.insert(key.clone())
+            let cyclic = group.cycles.any { cycle => !cycle.path.is_empty() && cycle.path[0] == dep.name }
+            let import = RequiredTypes { name: dep.name, cyclic }
+            if members.at.lookup(dep.id) is .Some(place) && place.0 < index { group.pending.push((key.clone(), place.0, place.1)) }
+            else if dep.checked[slot] is .Some(cached) {
+                let m = cached.module
+                group.dependencies.insert(key.clone(), RequiredModule { kind: m.kind, human_readable_name: m.human_readable_name.clone(), return_type: m.return_type })
+                import.exported_type_bindings = m.exported_type_bindings.clone()
+            }
+            group.imports.insert(key.clone(), move import)
+        }
+    }
+    for cycle in group.cycles {
+        let path: Vec<Name> = []
+        for name in cycle.path {
+            if f.node(f.types.names.text(name)) is .Some(node) && !top_level_return(node.source) { continue }
+            path.push(name)
+        }
+        group.cycle_paths.push(move path)
+    }
+    group
+}
+
+priv fn check_build_item(mut f: Frontend, item: BuildItem, options: FrontendOptions) -> Vec<CheckedModule>
+    needs { FileResolver, ConfigResolver, FrontendCallbacks } fails { InternalCompilerError } {
+    let group = prepare_requires(f, item, 0, RunMembers {}, options)
+    let globals = if options.for_autocomplete && f.solver is .Old { f.globals_for_autocomplete } else { f.globals }
+    collect_sources(mut f, item, options, globals.global_scope, mut group)
+    let outcome = try check_prepared(mut f.types, mut f.runtime, mut f.stats, mut f.next_def, globals, f.solver, mut group, options)
+    restore_sources(mut f, mut group)
+    outcome?
+}
+
+/// Checks a prepared item. Its modules have the ids of `types`.
+priv fn check_prepared(mut types: TypeStore, mut runtime: TypeFunctionRuntime, mut stats: FrontendStats, mut next_def: u32, globals: GlobalTypes, solver: SolverMode,
+    mut group: SolveGroup, options: FrontendOptions) -> Vec<CheckedModule> needs { FrontendCallbacks } fails { InternalCompilerError } {
+    for i in 0..group.sources.len() {
+        group.scopes.push(config_environment(mut types, group.environments[i], group.sources[i].source, group.configs[i]))
+    }
+    let checked = check_group(mut types, mut runtime, mut stats, mut next_def, globals, solver, mut group, options)?
+    let ac = options.for_autocomplete && solver is .Old
+    if !group.shared && !ac && checked[0].module.mode != .NoCheck {
+        for i in 0..group.cycles.len() {
+            checked[0].module.errors.push(TypeError { location: group.cycles[i].location, module_name: checked[0].module.name,
+                data: .ModuleHasCyclicDependency(group.cycle_paths[i].clone()) })
+        }
+    }
+    for i in 0..group.sources.len() {
+        let node = group.sources[i]
+        if ac || (group.shared && checked[i].module.mode == .NoCheck) { continue }
+        let parse_errors: Vec<TypeError> = []
+        for err in node.source.parsed.errors {
+            let message: Vec<u8> = []
+            err.write_message(mut message)
+            parse_errors.push(TypeError { location: err.loc, module_name: node.name, data: .SyntaxError(move message) })
+        }
+        if !parse_errors.is_empty() {
+            parse_errors.append_move(std.mem.take(mut checked[i].module.errors))
+            checked[i].module.errors = move parse_errors
+        }
+    }
+    checked
+}
+
+priv fn install_placeholders(mut types: TypeStore, mut group: SolveGroup, arena: ArenaId) {
+    for node in group.sources {
+        let ty = types.add_type(arena, types.make_blocked())
+        let tp = types.add_type_pack(arena, [ty], .None)
+        let name = node.source.name
+        group.dependencies.insert(name.clone(), RequiredModule { kind: .Module, human_readable_name: node.source.human_readable_name.clone(), return_type: .Some(tp) })
+        group.imports.insert(name.clone(), RequiredTypes { name: node.name })
+    }
+}
+
+priv fn generate_module(mut types: TypeStore, mut runtime: TypeFunctionRuntime, mut next_def: u32, group: SolveGroup, index: u64, arena: ArenaId,
+    global_tf: ScopeId, move graph: ConstraintGraph, mut deferred: Vec<ConstraintId>, mut modules: Vec<SolverModule>, mut checked: Vec<CheckedModule>)
+    -> ConstraintGraph needs { FrontendCallbacks } fails { InternalCompilerError } {
+    let node = group.sources[index]
+    let source = node.source
+    let tree = source.parsed.ast
+    let .Some(root) = source.parsed.root else { fail InternalCompilerError { message: "Missing module root" } }
+    let dfg = build_data_flow_graph(tree, root, next_def)
+    next_def = dfg.arena.next_id()
+    let cg = ConstraintGenerator.new(mut types, arena, node.id, node.name, group.scopes[index], global_tf, move dfg)
+    cg.user_defined_classes = node.user_defined_classes
+    group.type_infer.configure_normalizer(mut cg.normalizer)
+    cg.graph = move graph
+    cg.registration_errors = runtime.register_module(mut types, node.id, tree)
+    node.trace.exprs.for_each { expr, info =>
+        if expr is .Expr(e) && group.imports.lookup(info.name) is .Some(import) { cg.imports.insert(e, move import) }
+    }
+    FrontendCallbacks.prepare_module_scope(mut types, node.name, cg.root_scope, false)
+    let interface = types.new_arena()
+    types.arenas[arena.raw].owning_module = .Some(node.id)
+    types.arenas[interface.raw].owning_module = .Some(node.id)
+    cg.run(mut types, tree, root)?
+    let module = Module { name: node.name, checked_in_new_solver: true, human_readable_name: source.human_readable_name.clone(),
+        kind: source.kind, mode: source.mode ?? .Nonstrict, internal_types: arena, interface_types: interface,
+        scopes: move cg.scopes, errors: move cg.errors, constraint_generation_did_not_complete: cg.recursion_limit_met }
+    deferred.append_move(move cg.deferred_constraints)
+    if group.shared {
+        // Export-only peers need the shape with free types during generation.
+        module.types = move cg.module
+        module.synthesize_export_return(mut types, tree, root)
+        cg.module = std.mem.replace(mut module.types, ModuleTypes {})
+        let pack = types.scopes[cg.root_scope.raw].return_type
+        if group.dependencies.get_view(source.name) is .Some(placeholder) && placeholder.return_type is .Some(tp) &&
+            types.first_of_pack(tp, false) is .Some(head) && types.get(head) is .Blocked(_) {
+            let actual = types.extend_type_pack(arena, pack, 1)
+            if !actual.head.is_empty() { types.bind(head, actual.head[0]) }
+        }
+    }
+    modules.push(SolverModule { name: node.name, types: move cg.module, dfg: move cg.dfg })
+    checked.push(CheckedModule { module: move module })
+    cg.graph
+}
+
+priv fn check_group(mut types: TypeStore, mut runtime: TypeFunctionRuntime, mut stats: FrontendStats, mut next_def: u32, globals: GlobalTypes, solver: SolverMode,
+    mut group: SolveGroup, options: FrontendOptions) -> Vec<CheckedModule> needs { FrontendCallbacks } fails { InternalCompilerError } {
+    let start = frontend_clock()
+    let limits = frontend_limits(options, group.sources[0].autocomplete_limits_mult)
+    let first_type = types.nodes.len()
+    if solver is .Old {
+        let module = check_old_solver(mut types, group, globals, options, limits)?
+        let arena = module.internal_types
+        group.interfaces.push(types.arena_nodes(module.interface_types))
+        return finish_group(mut types, mut stats, mut group, options, start, first_type, arena, [CheckedModule { module: move module }])
+    }
+    let arena = types.new_arena()
+    let graph = ConstraintGraph {}
+    let deferred: Vec<ConstraintId> = []
+    let modules: Vec<SolverModule> = []
+    let checked: Vec<CheckedModule> = []
+    if group.shared { install_placeholders(mut types, mut group, arena) }
+    for i in 0..group.sources.len() {
+        graph = generate_module(mut types, mut runtime, mut next_def, group, i, arena, globals.global_type_function_scope,
+            move graph, mut deferred, mut modules, mut checked)?
+        if group.shared {
+            let scope = checked[i].module.module_scope()
+            let node = group.sources[i]
+            group.imports.insert(node.source.name.clone(), RequiredTypes { name: node.name, exported_type_bindings: types.scopes[scope.raw].exported_type_bindings.clone() })
+        }
+    }
+    if FrontendCallbacks.cancelled() || limit_exceeded(limits) {
+        for result in mut checked {
+            result.module.timeout = limit_exceeded(limits)
+            result.module.cancelled = !result.module.timeout
+        }
+    } else {
+        solve_group(mut types, mut runtime, mut stats, group, options, limits, move graph, move deferred, mut modules, mut checked)?
+    }
+    modules.reverse()
+    for i in 0..checked.len() {
+        let .Some(data) = (try modules.pop()).ok() else { break }
+        checked[i].module.types = move data.types
+        group.interfaces.push(finish_module(mut types, mut runtime, group, i, limits, data.dfg, mut checked[i].module)?)
+        if options.retain_full_type_graphs { checked[i].dfg = .Some(move data.dfg) }
+    }
+    finish_group(mut types, mut stats, mut group, options, start, first_type, arena, move checked)
+}
+
+priv fn finish_group(mut types: TypeStore, mut stats: FrontendStats, mut group: SolveGroup, options: FrontendOptions, start: f64,
+    first_type: u64, arena: ArenaId, move checked: Vec<CheckedModule>) -> Vec<CheckedModule> needs { FrontendCallbacks } {
+    types.freeze(arena)
+    for result in checked { types.freeze(result.module.interface_types) }
+    if !group.shared {
+        let duration = frontend_clock() - start
+        checked[0].module.check_duration_sec = duration
+        let m = checked[0].module
+        stats.time_check += duration
+        if m.mode == .Strict { stats.files_strict += 1 }
+        if m.mode == .Nonstrict { stats.files_nonstrict += 1 }
+        if options.collect_type_allocation_stats { allocation_stats(mut stats, types, arena, first_type) }
+        if options.module_time_limit_sec is .Some(limit) && options.apply_internal_limit_scaling {
+            let mult = group.sources[0].autocomplete_limits_mult
+            if m.timeout { group.sources[0].autocomplete_limits_mult = mult / 2.0 }
+            else if duration < limit / 2.0 { group.sources[0].autocomplete_limits_mult = std.num.min(mult * 2.0, 1.0) }
+        }
+        FrontendCallbacks.custom_module_check(types, group.sources[0].source, m)
+        // The old solver's autocomplete cache is queried by later fragment
+        // requests even if the caller left retain_full_type_graphs unset.
+        if options.for_autocomplete && !m.checked_in_new_solver { return move checked }
+        if checked[0].module.mode == .NoCheck { checked[0].module.errors.clear() }
+        if options.run_lint_checks {
+            let timestamp = frontend_clock()
+            checked[0].lint = run_lint(types, group.sources[0].source, group.scopes[0], checked[0].module, group.configs[0], options)
+            stats.time_lint += frontend_clock() - timestamp
+        }
+    } else {
+        for i in 0..checked.len() { cyclic_access(mut types, group, i, mut checked[i].module) }
+    }
+    if !options.retain_full_type_graphs {
+        let first = nodes_since(types, types.nodes.len(), types.pack_nodes.len())
+        for result in mut checked {
+            types.unfreeze(result.module.interface_types)
+            types.copy_errors(mut result.module.errors, result.module.interface_types)
+            types.freeze(result.module.interface_types)
+            let saved = std.mem.replace(mut result.module.types, ModuleTypes {})
+            result.module.types.declared_globals = move saved.declared_globals
+            result.module.types.type_function_aliases = move saved.type_function_aliases
+            result.module.upper_bound_contributors.clear()
+            result.module.scopes.clear()
+        }
+        group.error_nodes = nodes_since(types, first.ty.to_u64(), first.pack.to_u64())
+        // Every peer must have copied its errors before releasing the shared arena.
+        types.clear_arena(arena)
+    }
+    checked
+}
+
+priv fn limit_exceeded(limits: TypeCheckLimits) -> bool { limits.finish_time is .Some(time) && frontend_clock() > time }
+
+priv fn allocation_stats(mut stats: FrontendStats, t: TypeStore, arena: ArenaId, first: u64) {
+    stats.types_allocated += t.arenas[arena.raw].type_count
+    stats.type_packs_allocated += t.arenas[arena.raw].pack_count
+    let unique: Set<Name> = Set.new()
+    for i in first..t.nodes.len() {
+        if t.nodes[i].arena != arena { continue }
+        match t.nodes[i].ty {
+            .Singleton(.Bool(_)) => stats.bool_singletons_minted += 1
+            .Singleton(.String(name)) => { stats.str_singletons_minted += 1; let _ = unique.insert(name) }
+            _ => ()
+        }
+    }
+    stats.unique_str_singletons_minted += unique.len()
+}
+
+priv fn cyclic_access(mut types: TypeStore, group: SolveGroup, i: u64, mut m: Module) {
+    let s = m.module_scope()
+    if types.scopes[s.raw].imported_modules.is_empty() { return }
+    let source = group.sources[i].source
+    let tree = source.parsed.ast
+    let .Some(root) = source.parsed.root else { return }
+    tree.visit(.Stat(root)) { node =>
+        if node is .Type(_) | .TypePack(_) { return false }
+        let .Expr(e) = node else { return true }
+        let key = EMPTY_NAME
+        let base = match tree.expr_kind(e) {
+            .Function(_) => return false
+            .IndexName { expr, index, .. } => { key = types.name_of(tree, index); expr }
+            .IndexExpr { expr, index, .. } => {
+                if tree.expr_kind(index) is .ConstantString { value, .. } { key = types.names.intern(tree.bytes(value)) }
+                expr
+            }
+            _ => return true
+        }
+        let .Local { local, .. } = tree.expr_kind(base) else { return true }
+        let name = types.name_of(tree, tree.local(local).name)
+        if types.scopes[s.raw].imported_modules.lookup(name) is .Some(peer) && peer != m.name && group.indices.contains(peer) {
+            m.errors.push(TypeError { location: tree.expr(e).loc, module_name: m.name,
+                data: .CyclicModuleTopLevelAccess { cyclic_module_name: peer, local_name: name, prop_name: key } })
+        }
+        true
+    }
+}
+
+priv fn finish_module(mut types: TypeStore, mut runtime: TypeFunctionRuntime, group: SolveGroup, i: u64, limits: TypeCheckLimits, dfg: DataFlowGraph, mut m: Module)
+    -> NodeRange fails { InternalCompilerError } {
+    let source = group.sources[i].source
+    let .Some(root) = source.parsed.root else { return NodeRange {} }
+    let scope = m.module_scope()
+    if m.timeout || m.cancelled {
+        types.scopes[scope.raw].return_type = ERROR_TYPE_PACK
+        m.types.declared_globals.for_each_mut { _, ty => ty = ERROR_TYPE }
+        types.scopes[scope.raw].exported_type_bindings.for_each_mut { _, tf => tf.ty = ERROR_TYPE }
+    } else {
+        if m.mode != .NoCheck { check_inferred_types(mut types, mut runtime, source, dfg, limits, group.type_infer, mut m)? }
+        if !group.shared && !m.timeout && !m.cancelled { m.synthesize_export_return(mut types, source.parsed.ast, root) }
+    }
+    if !group.shared {
+        if m.errors.len() == 1 && m.errors[0].data is .ConstraintSolvingIncompleteError { m.errors.clear() }
+        visit_expected_types(mut types, m.internal_types, mut m.types, source.parsed.ast, group.scopes[i], root)?
+    }
+    let first = nodes_since(types, types.nodes.len(), types.pack_nodes.len())
+    m.clone_public_interface(mut types, .New)?
+    if group.shared && m.mode == .NoCheck { m.errors.clear() }
+    nodes_since(types, first.ty.to_u64(), first.pack.to_u64())
+}
+
+priv layer Interrupt: TypeCheckInterrupt needs { FrontendCallbacks } {
+    fn poll(limits: TypeCheckLimits) -> Option<InternalErrorKind> {
+        if limit_exceeded(limits) { return .Some(.TimeLimit) }
+        if FrontendCallbacks.cancelled() { return .Some(.UserCancel) }
+        .None
+    }
+}
+
+priv fn interrupt_module(mut m: Module, error: InternalCompilerError) fails { InternalCompilerError } {
+    match error.kind {
+        .TimeLimit => m.timeout = true
+        .UserCancel => m.cancelled = true
+        _ => fail error.clone()
+    }
+}
+
+priv fn solve_group(mut types: TypeStore, mut runtime: TypeFunctionRuntime, mut stats: FrontendStats, group: SolveGroup, options: FrontendOptions,
+    limits: TypeCheckLimits, move graph: ConstraintGraph, move deferred: Vec<ConstraintId>, mut modules: Vec<SolverModule>,
+    mut checked: Vec<CheckedModule>) needs { FrontendCallbacks } fails { InternalCompilerError } {
+    let arena = checked[0].module.internal_types
+    let subtyping = Subtyping.new(arena)
+    subtyping.limits = limits
+    let solver = ConstraintSolver.new(types, Normalizer.new(arena, .New, false), move subtyping, checked[0].module.module_scope(),
+        checked[0].module.name, move graph, move deferred)
+    solver.limits = limits
+    solver.solver_constraint_limit = options.solver_constraint_limit
+    group.type_infer.configure_normalizer(mut solver.normalizer)
+    solver.require_cycles = group.cycles.clone()
+    if !group.shared && options.randomize_constraint_resolution_seed is .Some(seed) { solver.randomize(seed) }
+    let done = provide { Interrupt } { try solver.run(mut types, mut runtime, mut modules, group) }
+    if done is .Err(error) {
+        for result in mut checked { interrupt_module(mut result.module, error)? }
+    }
+    if !group.shared {
+        stats.dynamic_constraints_created += solver.dynamic_constraints_created
+        checked[0].module.upper_bound_contributors = move solver.upper_bound_contributors
+        checked[0].module.errors.append_move(move solver.errors)
+    } else {
+        for error in solver.errors {
+            if group.indices.lookup(error.module_name) is .Some(i) { checked[i].module.errors.push(error.clone()) }
+        }
+    }
+}
+
+priv fn check_inferred_types(mut types: TypeStore, mut runtime: TypeFunctionRuntime, source: SourceModule, dfg: DataFlowGraph,
+    limits: TypeCheckLimits, options: TypeInferOptions, mut m: Module) fails { InternalCompilerError } {
+    let .Some(root) = source.parsed.root else { return }
+    let done = if m.mode == .Nonstrict { try check_nonstrict(mut types, mut runtime, limits, source.parsed.ast, root, dfg, mut m, options) }
+        else { try check(mut types, mut runtime, limits, source.parsed.ast, root, mut m, options) }
+    if done is .Err(error) { interrupt_module(mut m, error)? }
+}

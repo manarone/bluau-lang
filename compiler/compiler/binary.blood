@@ -1,0 +1,272 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.compiler
+
+priv fn arith_op(op: luau.ast.BinaryOp, k: bool) -> u32 {
+    match op {
+        .Add => if k { luau.bytecode.LOP_ADDK } else { luau.bytecode.LOP_ADD }
+        .Sub => if k { luau.bytecode.LOP_SUBK } else { luau.bytecode.LOP_SUB }
+        .Mul => if k { luau.bytecode.LOP_MULK } else { luau.bytecode.LOP_MUL }
+        .Div => if k { luau.bytecode.LOP_DIVK } else { luau.bytecode.LOP_DIV }
+        .FloorDiv => if k { luau.bytecode.LOP_IDIVK } else { luau.bytecode.LOP_IDIV }
+        .Mod => if k { luau.bytecode.LOP_MODK } else { luau.bytecode.LOP_MOD }
+        .Pow => if k { luau.bytecode.LOP_POWK } else { luau.bytecode.LOP_POW }
+        _ => luau.bytecode.LOP_NOP
+    }
+}
+
+priv fn comparison(op: luau.ast.BinaryOp) -> bool { op is .CompareNe | .CompareEq | .CompareLt | .CompareLe | .CompareGt | .CompareGe }
+
+priv fn compare_jump(mut c: Compiler, a: luau.ast.Ast, x: luau.ast.ExprId, invert: bool) -> u32 fails { CompileAbort } {
+    let scope = c.top
+    let .Binary { op, left, right } = a.expr_kind(x) else { return 0 }
+    let eq = op is .CompareNe | .CompareEq
+    let swap = eq && !known(c.p.constants[right.raw]) && known(c.p.constants[left.raw])
+    let l = if swap { right } else { left }
+    let r = if swap { left } else { right }
+    let k = c.p.constants[r.raw]
+    let rl = auto_expr(mut c, a, l)?
+    if eq && known(k) && !(k is .Vector(_)) {
+        let flip: u32 = if (op is .CompareEq) == invert { 0x80000000 } else { 0 }
+        let pair: (u32, u32) = match k {
+            .Nil => (luau.bytecode.LOP_JUMPXEQKNIL, 0)
+            .Boolean(b) => (luau.bytecode.LOP_JUMPXEQKB, bit(b))
+            .Number(_) => (luau.bytecode.LOP_JUMPXEQKN, constant_index(mut c, a, r)?.to_u32())
+            _ => (luau.bytecode.LOP_JUMPXEQKS, constant_index(mut c, a, r)?.to_u32())
+        }
+        let label = jump(mut c, pair.0, rl)
+        c.b.emit_aux(pair.1 | flip)
+        c.top = scope
+        return label
+    }
+    let code = match op {
+        .CompareNe => if invert { luau.bytecode.LOP_JUMPIFEQ } else { luau.bytecode.LOP_JUMPIFNOTEQ }
+        .CompareEq => if invert { luau.bytecode.LOP_JUMPIFNOTEQ } else { luau.bytecode.LOP_JUMPIFEQ }
+        .CompareLt | .CompareGt => if invert { luau.bytecode.LOP_JUMPIFNOTLT } else { luau.bytecode.LOP_JUMPIFLT }
+        _ => if invert { luau.bytecode.LOP_JUMPIFNOTLE } else { luau.bytecode.LOP_JUMPIFLE }
+    }
+    let rr = auto_expr(mut c, a, r)?
+    let reverse = op is .CompareGt | .CompareGe
+    let label = jump(mut c, code, if reverse { rr } else { rl })
+    c.b.emit_aux(if reverse { rl } else { rr })
+    c.top = scope
+    label
+}
+
+// On the selected branch set target and jump. On fallthrough its value is unspecified.
+priv fn condition_value(mut c: Compiler, a: luau.ast.Ast, x: luau.ast.ExprId, target: u32, mut jumps: Vec<u32>, truth: bool) fails { CompileAbort } {
+    let k = c.p.constants[x.raw]
+    if known(k) {
+        if truthful(k) == truth {
+            if target != INVALID { compile_expr(mut c, a, x, target, true)? }
+            jumps.push(jump(mut c, luau.bytecode.LOP_JUMP, 0))
+        }
+        return
+    }
+    match a.expr_kind(x) {
+        .Binary { op, left, right } if op is .And | .Or => {
+            if truth == (op is .And) {
+                let skip: Vec<u32> = []
+                condition_value(mut c, a, left, INVALID, mut skip, !truth)?
+                condition_value(mut c, a, right, target, mut jumps, truth)?
+                let end = c.b.emit_label()
+                patch_all(mut c, a.expr(x).loc, skip, end)?
+            } else {
+                condition_value(mut c, a, left, target, mut jumps, truth)?
+                condition_value(mut c, a, right, target, mut jumps, truth)?
+            }
+        }
+        .Binary { op, .. } if comparison(op) => {
+            if target != INVALID { c.b.emit_abc(luau.bytecode.LOP_LOADB, target, bit(truth), 0) }
+            jumps.push(compare_jump(mut c, a, x, !truth)?)
+        }
+        .Unary { op: .Not, expr } if target == INVALID => condition_value(mut c, a, expr, target, mut jumps, !truth)?
+        .Group(expr) => condition_value(mut c, a, expr, target, mut jumps, truth)?
+        _ => {
+            let top = c.top
+            let reg = target
+            if reg == INVALID { reg = auto_expr(mut c, a, x)? }
+            else { compile_expr(mut c, a, x, target, true)? }
+            jumps.push(jump(mut c, if truth { luau.bytecode.LOP_JUMPIF } else { luau.bytecode.LOP_JUMPIFNOT }, reg))
+            c.top = top
+        }
+    }
+}
+
+priv fn condition_fast(c: Compiler, a: luau.ast.Ast, x: luau.ast.ExprId) -> bool {
+    if known(c.p.constants[x.raw]) { return true }
+    match a.expr_kind(x) {
+        .Binary { op, .. } => op is .And | .Or || comparison(op)
+        .Group(expr) => condition_fast(c, a, expr)
+        _ => false
+    }
+}
+
+priv fn and_or(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, both: bool, left: luau.ast.ExprId, right: luau.ast.ExprId, target: u32, temp: bool) fails { CompileAbort } {
+    let k = c.p.constants[left.raw]
+    if known(k) { return compile_expr(mut c, a, if both == truthful(k) { right } else { left }, target, temp)? }
+    if !condition_fast(c, a, left) {
+        let rr = expr_reg(c, a, right)
+        if rr != INVALID {
+            let lr = auto_expr(mut c, a, left)?
+            c.b.emit_abc(if both { luau.bytecode.LOP_AND } else { luau.bytecode.LOP_OR }, target, lr, rr)
+            return
+        }
+        let cid = constant_index(mut c, a, right)?
+        if cid >= 0 && cid <= 255 {
+            let lr = auto_expr(mut c, a, left)?
+            c.b.emit_abc(if both { luau.bytecode.LOP_ANDK } else { luau.bytecode.LOP_ORK }, target, lr, cid.to_u32())
+            return
+        }
+    }
+    // Do not clobber a while evaluating a = a > 1 or a + 2.
+    let reg = if temp { target } else { alloc(mut c, loc, 1)? }
+    let skip: Vec<u32> = []
+    condition_value(mut c, a, left, reg, mut skip, !both)?
+    compile_expr(mut c, a, right, reg, true)?
+    let end = c.b.emit_label()
+    patch_all(mut c, loc, skip, end)?
+    if reg != target { c.b.emit_abc(luau.bytecode.LOP_MOVE, target, reg, 0) }
+}
+
+priv fn concat_args(a: luau.ast.Ast, x: luau.ast.ExprId) -> Vec<luau.ast.ExprId> {
+    let args: Vec<luau.ast.ExprId> = []
+    let node = x
+    while a.expr_kind(node) is .Binary { op: .Concat, left, right } {
+        args.push(left)
+        node = right
+    }
+    args.push(node)
+    args
+}
+
+priv fn compile_binary(mut c: Compiler, a: luau.ast.Ast, x: luau.ast.ExprId, op: luau.ast.BinaryOp, left: luau.ast.ExprId, right: luau.ast.ExprId, target: u32, temp: bool) fails { CompileAbort } {
+    let loc = a.expr(x).loc
+    if op is .And | .Or { return and_or(mut c, a, loc, op is .And, left, right, target, temp)? }
+    if op is .Concat {
+        let args = concat_args(a, x)
+        let regs = alloc(mut c, loc, args.len().to_u32())?
+        for i in 0..args.len() { temp_top(mut c, a, args[i], regs + i.to_u32())? }
+        c.b.emit_abc(luau.bytecode.LOP_CONCAT, target, regs, regs + args.len().to_u32() - 1)
+        return
+    }
+    if comparison(op) {
+        let label = compare_jump(mut c, a, x, false)?
+        c.b.emit_abc(luau.bytecode.LOP_LOADB, target, 0, 1)
+        let then_label = c.b.emit_label()
+        c.b.emit_abc(luau.bytecode.LOP_LOADB, target, 1, 0)
+        return patch(mut c, loc, label, then_label)?
+    }
+    let rc = constant_number(mut c, a, right)?
+    if rc >= 0 && rc <= 255 {
+        let rl = auto_expr(mut c, a, left)?
+        c.b.emit_abc(arith_op(op, true), target, rl, rc.to_u32())
+        hint(mut c, a, left, rl, luau.bytecode.LBC_TYPE_NUMBER, 1)
+        return
+    }
+    let ty = c.types.exprs[x.raw].to_u32()
+    // Commuting the operands is only valid when metamethods can't be involved.
+    if op is .Sub | .Div || (c.opt >= 2 && (op is .Add | .Mul) &&
+        (ty == luau.bytecode.LBC_TYPE_NUMBER || (ty == luau.bytecode.LBC_TYPE_VECTOR && op is .Mul))) {
+        let lc = constant_number(mut c, a, left)?
+        if lc >= 0 && lc <= 255 {
+            let rr = auto_expr(mut c, a, right)?
+            if op is .Sub | .Div { c.b.emit_abc(if op is .Sub { luau.bytecode.LOP_SUBRK } else { luau.bytecode.LOP_DIVRK }, target, lc.to_u32(), rr) }
+            else { c.b.emit_abc(arith_op(op, true), target, rr, lc.to_u32()) }
+            hint(mut c, a, right, rr, luau.bytecode.LBC_TYPE_NUMBER, 1)
+            return
+        }
+    }
+    let rl = auto_expr(mut c, a, left)?
+    let rr = auto_expr(mut c, a, right)?
+    c.b.emit_abc(arith_op(op, false), target, rl, rr)
+    hint(mut c, a, left, rl, luau.bytecode.LBC_TYPE_NUMBER, 1)
+    hint(mut c, a, right, rr, luau.bytecode.LBC_TYPE_NUMBER, 1)
+}
+
+priv fn bind_condition(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, v: luau.ast.LocalId, condition: luau.ast.ExprId) -> u32 fails { CompileAbort } {
+    let reg = alloc(mut c, loc, 1)?
+    let pc = c.b.get_debug_pc()
+    compile_expr(mut c, a, condition, reg, true)?
+    push_local(mut c, a, v, reg, pc)?
+    reg
+}
+
+priv fn compile_if_expr(mut c: Compiler, a: luau.ast.Ast, x: luau.ast.ExprId, target: u32, temp: bool) fails { CompileAbort } {
+    let .IfElse { condition, condition_local, true_expr, false_expr, .. } = a.expr_kind(x) else { return }
+    let loc = a.expr(x).loc
+    let k = c.p.constants[condition.raw]
+    let skip: Vec<u32> = []
+    if condition_local is .Some(v) {
+        let top = c.top
+        let old = c.stack.len()
+        let reg = bind_condition(mut c, a, loc, v, condition)?
+        if !truthful(k) { skip.push(jump(mut c, luau.bytecode.LOP_JUMPIFNOT, reg)) }
+        compile_expr(mut c, a, true_expr, target, temp)?
+        close_locals(mut c, old)
+        pop_locals(mut c, a, old)
+        c.top = top
+        if truthful(k) { return }
+    } else {
+        if known(k) { return compile_expr(mut c, a, if truthful(k) { true_expr } else { false_expr }, target, temp)? }
+        let reg = expr_reg(c, a, condition)
+        if reg != INVALID {
+            let both = reg != expr_reg(c, a, true_expr)
+            let other = if both { true_expr } else { false_expr }
+            if (!both || reg == expr_reg(c, a, false_expr)) && (expr_reg(c, a, other) != INVALID || known(c.p.constants[other.raw])) {
+                let cid = constant_index(mut c, a, other)?
+                if cid >= 0 && cid <= 255 { c.b.emit_abc(if both { luau.bytecode.LOP_ANDK } else { luau.bytecode.LOP_ORK }, target, reg, cid.to_u32()) }
+                else {
+                    let rr = auto_expr(mut c, a, other)?
+                    c.b.emit_abc(if both { luau.bytecode.LOP_AND } else { luau.bytecode.LOP_OR }, target, reg, rr)
+                }
+                return
+            }
+        }
+        condition_value(mut c, a, condition, INVALID, mut skip, false)?
+        compile_expr(mut c, a, true_expr, target, temp)?
+    }
+    let then_label = jump(mut c, luau.bytecode.LOP_JUMP, 0)
+    let else_label = c.b.emit_label()
+    compile_expr(mut c, a, false_expr, target, temp)?
+    let end = c.b.emit_label()
+    patch_all(mut c, loc, skip, else_label)?
+    patch(mut c, loc, then_label, end)?
+}
+
+priv fn escape_and_append(mut out: std.bytes.Bytes, s: [u8]) {
+    for ch in s {
+        out.push_byte(ch)
+        if ch == '%' { out.push_byte(ch) }
+    }
+}
+
+priv fn compile_interp(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, strings: [luau.ast.Text], exprs: [luau.ast.ExprId], target: u32, temp: bool) fails { CompileAbort } {
+    let format = std.bytes.Bytes.new()
+    let count: u32 = 2
+    for i in 0..strings.len() {
+        escape_and_append(mut format, a.bytes(strings[i]))
+        if i < exprs.len() {
+            if c.p.constants[exprs[i].raw] is .String(s) { escape_and_append(mut format, c.p.strings.bytes(s)) }
+            else {
+                format.push_str("%*")
+                count += 1
+            }
+        }
+    }
+    let cid = string_id(mut c, format, loc)?
+    let reuse = bit(temp && target + 1 == c.top)
+    let base = alloc(mut c, loc, count - reuse)? - reuse
+    load_k(mut c, base, cid)
+    let reg = base + 2
+    for e in exprs {
+        if !(c.p.constants[e.raw] is .String(_)) {
+            temp_top(mut c, a, e, reg)?
+            reg += 1
+        }
+    }
+    let method = string_id(mut c, "format", loc)?
+    c.b.emit_abc(luau.bytecode.LOP_NAMECALL, base, base, hash_key("format"))
+    c.b.emit_aux(method)
+    c.b.emit_abc(luau.bytecode.LOP_CALL, base, count, 2)
+    if target != base { c.b.emit_abc(luau.bytecode.LOP_MOVE, target, base, 0) }
+}

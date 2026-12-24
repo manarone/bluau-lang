@@ -1,0 +1,246 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// What the checks of a `for ... in` loop share.
+priv struct ForInCheck {
+    variables: Vec<TypeId> = []
+    /// Of all the values
+    values_loc: luau.ast.Location
+    /// Of the first value
+    first_loc: luau.ast.Location
+}
+
+/// `visit(AstStatForIn*)`
+priv fn tc_for_in(
+    mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, vars: [luau.ast.LocalId], values: [luau.ast.ExprId], body: luau.ast.StatId
+) fails { InternalCompilerError } {
+    for local in vars { if tree.local(local).annotation is .Some(annotation) { tc_type(mut c, mut types, tree, annotation)? } }
+    for value in values { tc_expr(mut c, mut types, tree, value, .RValue)? }
+    tc_stat(mut c, mut types, tree, body)?
+
+    // Rule out crazy stuff.  Maybe possible if the file is not syntactically valid.
+    if vars.is_empty() || values.is_empty() { return }
+
+    let scope = tc_scope(c)
+    let first = values[0]
+    let check = ForInCheck { values_loc: location_of_exprs(tree, values), first_loc: tree.expr(first).loc }
+    let loc = check.first_loc
+    // Upstream asserts that each variable has a type.
+    for var in vars { check.variables.push(scope.lookup(types, types.symbol_of_local(tree, var)) ?? ERROR_TYPE) }
+
+    let iterators = tc_iterators(mut c, mut types, tree, values)?
+    if iterators.is_empty() {
+        tc_generic_error(mut c, types, check.values_loc, "for..in loops require at least one value to iterate over.  Got zero")
+        return
+    }
+    let iterator = types.follow(iterators[0])
+
+    let norm = c.normalizer.normalize(mut types, iterator)?
+    if norm.is_none() { tc_report(mut c, types, loc, .NormalizationTooComplex) }
+    let suppressed = norm is .Some(id) && c.normalizer.normal(id).should_suppress_errors(types)
+
+    // If the first iterator argument is a function
+    //  * There must be 1 to 3 iterator arguments.  Name them (nextTy,
+    //    arrayTy, startIndexTy)
+    //  * The return type of nextTy() must correspond to the variables'
+    //    types and counts.  HOWEVER the first iterator will never be nil.
+    //  * The first return value of nextTy must be compatible with
+    //    startIndexTy.
+    //  * The first argument to nextTy() must be compatible with arrayTy if
+    //    present.  nil if not.
+    //  * The second argument to nextTy() must be compatible with
+    //    startIndexTy if it is present.  Else, it must be compatible with
+    //    nil.
+    //  * nextTy() must be callable with only 2 arguments.
+    match types.get(iterator) {
+        .Function(f) => tc_iterator_function(mut c, mut types, check, f, iterators, false)?
+        .Table(t) => {
+            if vars.len() <= 2 && types.tables[t.raw].indexer is .Some(indexer) {
+                let _ = tc_test_subtype(mut c, mut types, check.variables[0], indexer.index_type, tree.local(vars[0]).loc)?
+                if vars.len() == 2 {
+                    let _ = tc_test_subtype(mut c, mut types, check.variables[1], indexer.index_result_type, tree.local(vars[1]).loc)?
+                }
+            } else {
+                tc_generic_error(mut c, types, loc, "Cannot iterate over a table without indexer")
+            }
+        }
+        .Any | .Error(_) | .Never => ()
+        _ => {
+            if types.is_optional(iterator) && !suppressed {
+                tc_report(mut c, types, loc, .OptionalValueAccess(iterator))
+            } else if types.find_metatable_entry(mut c.module.errors, iterator, META_ITER, loc) is .Some(metamethod) {
+                tc_iter_metamethod(mut c, mut types, check, iterator, metamethod)?
+            } else if norm is .Some(id) && c.normalizer.normal(id).has_tables(types) {
+                // All tables can be iterated.
+                if !suppressed && !c.normalizer.normal(id).is_subtype_of_table(types) { tc_report(mut c, types, loc, .NotIterable(iterator)) }
+            } else if !suppressed {
+                tc_report(mut c, types, loc, .NotIterable(iterator))
+            }
+        }
+    }
+    if norm is .Some(id) { c.normalizer.release(id) }
+}
+
+/// The types of the iterator, its state and the first index, or as many of them as there are.
+priv fn tc_iterators(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, values: [luau.ast.ExprId]) -> Vec<TypeId> fails { InternalCompilerError } {
+    let first = values[0]
+    // we need to build up a typepack for the iterators/values portion of the for-in statement.
+    let head: Vec<TypeId> = []
+    let tail: Option<TypePackId> = .None
+
+    // since the first value may be the only iterator (e.g. if it is a call), we want to
+    // look to see if it has a resulting typepack as our iterators.
+    let pack = c.module.types.ast_type_packs.get_cloned(first)
+    if pack is .Some(tp) {
+        let (types_of_first, rest) = types.flatten(tp)
+        head = types_of_first
+        tail = rest
+    } else {
+        head.push(tc_lookup(mut c, mut types, tree, first)?)
+    }
+
+    // if the initial and expected types from the iterator unified during constraint solving,
+    // we'll have a resolved type to use here, but we'll only use it if either the iterator is
+    // directly present in the for-in statement or if we have an iterator state constraining us
+    if c.module.types.ast_for_in_next_types.get_cloned(.Expr(first)) is .Some(resolved) && (pack.is_none() || head.len() > 1) { head[0] = resolved }
+
+    for i in 1..std.num.max(values.len() - 1, 1) { head.push(tc_lookup(mut c, mut types, tree, values[i])?) }
+
+    // if we had more than one value, the tail from the first value is no longer appropriate to use.
+    if values.len() > 1 {
+        let (last_types, rest) = types.flatten(tc_lookup_pack(c, types, values[values.len() - 1]))
+        head.append_copy(last_types)
+        tail = rest
+    }
+
+    // and now we can put everything together to get the actual typepack of the iterators.
+    let iterator_pack = types.add_type_pack(c.arena, move head, tail)
+    // ... and then expand it out to 3 values (if possible)
+    types.extend_type_pack(c.arena, iterator_pack, 3).head
+}
+
+/// The `checkFunction` in upstream's function for these loops: `f` is the `next` function that the loop calls.
+priv fn tc_iterator_function(mut c: TypeChecker2, mut types: TypeStore, check: ForInCheck, f: FunctionId, iterators: [TypeId], is_metamethod: bool) fails { InternalCompilerError } {
+    let loc = check.first_loc
+    let arg_types = types.functions[f.raw].arg_types
+    let ret_types = types.functions[f.raw].ret_types
+    if iterators.is_empty() || iterators.len() > 3 {
+        let message = if is_metamethod { "__iter metamethod must return (next[, table[, state]])" } else { "for..in loops must be passed (next[, table[, state]])" }
+        tc_generic_error(mut c, types, check.values_loc, message)
+        return
+    }
+
+    // It is okay if there aren't enough iterators, but the iteratee must provide enough.
+    let expected_count = types.extend_type_pack(c.arena, ret_types, check.variables.len()).head.len()
+    if expected_count < check.variables.len() {
+        if is_metamethod {
+            tc_generic_error(mut c, types, check.values_loc, "__iter metamethod's next() function does not return enough values")
+        } else {
+            tc_generic_error(mut c, types, loc, "next() does not return enough values")
+        }
+        return
+    }
+
+    // nextFn is going to be invoked with (arrayTy, startIndexTy)
+
+    // It will be passed two arguments on every iteration save the
+    // first.
+
+    // It may be invoked with 0 or 1 argument on the first iteration.
+    // This depends on the types in iterateePack and therefore
+    // iteratorTypes.
+
+    // If the iteratee is an error type, then we can't really say anything else about iteration over it.
+    // After all, it _could've_ been a table.
+    let first_arg = tc_flatten_pack(mut c, mut types, arg_types)
+    if types.followed(first_arg) is .Error(_) { return }
+
+    // If iteratorTypes is too short to be a valid call to nextFn, we have to report a count mismatch error.
+    // If 2 is too short to be a valid call to nextFn, we have to report a count mismatch error.
+    // If 2 is too long to be a valid call to nextFn, we have to report a count mismatch error.
+    let (min_count, _) = types.get_parameter_extents(NO_LOG, arg_types, true)
+    let _ = types.extend_type_pack(c.arena, arg_types, 2)
+    let first_iteration_arg_count = iterators.len() - 1
+    if first_iteration_arg_count < min_count || expected_count < min_count {
+        if is_metamethod {
+            tc_generic_error(mut c, types, check.values_loc, "__iter metamethod must return (next[, table[, state]])")
+        } else {
+            tc_report(mut c, types, loc, .CountMismatch { expected: 2, actual: first_iteration_arg_count })
+        }
+        return
+    }
+
+    let prospective_args = iterators[1..].to_vec()
+    // Right pad with nils if needed
+    if types.followed_pack(arg_types) is .Pack(p) {
+        for _ in prospective_args.len()..types.packs[p.raw].head.len() { prospective_args.push(NIL_TYPE) }
+    }
+    let args = types.add_type_pack(c.arena, move prospective_args, .None)
+
+    let prospective_rets: Vec<TypeId> = []
+    // Type inference intersects the control variable with ~nil, so we make it optional here
+    if !check.variables.is_empty() { prospective_rets.push(types.add_union(c.arena, [check.variables[0], NIL_TYPE])) }
+    if check.variables.len() > 1 { prospective_rets.push(check.variables[1]) }
+    // Right pad with anys, since not all the return values are used (eg for key in pairs(t))
+    if types.followed_pack(ret_types) is .Pack(p) {
+        for _ in prospective_rets.len()..types.packs[p.raw].head.len() { prospective_rets.push(ANY_TYPE) }
+    }
+    // Add a variadic any tail because sometimes iterFunc returns a variadic pack (see forin_metatable_iter_mm)
+    let rets = types.add_type_pack(c.arena, move prospective_rets, .Some(ANY_TYPE_PACK))
+    let prospective = types.add_function(c.arena, FunctionType { arg_types: args, ret_types: rets, has_self: is_metamethod })
+
+    // `testIsSubtypeForInStat`
+    let iterator = types.follow(iterators[0])
+    let scope = tc_scope(c)
+    let r = c.subtyping.is_subtype(mut types, mut c.normalizer, mut c.runtime, iterator, prospective, scope)?
+    let errors = std.mem.replace(mut r.errors, [])
+    if tc_suppresses(mut c, mut types, loc, iterator)? { tc_report_all(mut c, types, move errors) } else { tc_report_all_at(mut c, types, loc, move errors) }
+    if r.normalization_too_complex { tc_report(mut c, types, loc, .NormalizationTooComplex) }
+
+    // TODO, CLI-177651: We do not get amazing errors from this, we probably
+    // want to do something more bidirectional here.
+    if !r.is_subtype { tc_explain_error(mut c, mut types, .Type(iterator), .Type(prospective), loc, r)? }
+}
+
+/// The value to iterate over has the metamethod `__iter`.
+priv fn tc_iter_metamethod(mut c: TypeChecker2, mut types: TypeStore, check: ForInCheck, iterator: TypeId, metamethod: TypeId) fails { InternalCompilerError } {
+    let loc = check.first_loc
+    let scope = tc_scope(c)
+    let .Some(instantiated) = types.instantiate(c.arena, c.limits, scope, metamethod) else {
+        tc_report(mut c, types, loc, .UnificationTooComplex)
+        return
+    }
+    let .Function(f) = types.get(instantiated) else {
+        // TODO: This will not tell the user that this is because the
+        // metamethod isn't callable. This is not ideal, and we should
+        // improve this error message.
+
+        // TODO: This will also not handle intersections of functions or
+        // callable tables (which are supported by the runtime).
+        tc_report_unless_suppressed(mut c, mut types, loc, metamethod, .CannotCallNonFunction(metamethod))?
+        return
+    }
+
+    let args = types.add_type_pack(c.arena, [iterator], .None)
+    let params = types.functions[f.raw].arg_types
+    let _ = tc_test_pack_subtype(mut c, mut types, args, params, loc)?
+
+    let iterators = types.extend_type_pack(c.arena, types.functions[f.raw].ret_types, 3).head
+    if iterators.is_empty() {
+        tc_generic_error(mut c, types, loc, "__iter must return at least one value")
+        return
+    }
+
+    let instantiation = Instantiation { level: TypeLevel {}, scope: .Some(scope) }
+    let s = Substitution.new(NO_LOG, c.arena)
+    let .Some(next) = s.substitute(mut types, mut instantiation, types.follow(iterators[0])) else {
+        tc_report(mut c, types, loc, .UnificationTooComplex)
+        return
+    }
+    iterators[0] = next
+    if types.get(next) is .Function(g) {
+        tc_iterator_function(mut c, mut types, check, g, iterators, true)?
+    } else {
+        tc_report_unless_suppressed(mut c, mut types, loc, next, .CannotCallNonFunction(next))?
+    }
+}

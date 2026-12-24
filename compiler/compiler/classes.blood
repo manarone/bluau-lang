@@ -1,0 +1,153 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.compiler
+
+@derive(Copy)
+priv struct Field { offset: u32, nest: u32, is_static: bool }
+
+priv struct Classes {
+    enclosing: Map<luau.ast.FunctionId, Vec<luau.ast.StatId>> = Map.new()
+    fields: Map<(luau.ast.StatId, luau.ast.Name), Field> = Map.new()
+    stack: Vec<luau.ast.StatId> = []
+    capture: bool = false
+}
+
+priv fn visit_class_nodes(mut classes: Classes, a: luau.ast.Ast, root: luau.ast.NodeId) fails { CompileError } {
+    let todo: Vec<luau.ast.NodeId> = [root]
+    while (try todo.pop()).ok() is .Some(node) {
+        if node is .Stat(s) && a.stat_kind(s) is .Class { members, super, .. } {
+            if super is .Some(x) { visit_class_nodes(mut classes, a, .Expr(x))? }
+            let nest = classes.stack.len().to_u32()
+            if nest >= 256 { fail CompileError { loc: a.stat(s).loc, message: "Class nest exceeded the maximum depth of 256" } }
+            classes.stack.push(s)
+            let fields: u32 = 0
+            let methods: u32 = 0
+            for m in a.list(members) {
+                match m {
+                    .Property { access: .Private, name, .. } => {
+                        classes.fields.insert((s, name), Field { offset: fields, nest, is_static: false })
+                        fields += 1
+                    }
+                    .Method { function_name, function, access, .. } => {
+                        if access is .Private {
+                            classes.fields.insert((s, function_name), Field { offset: methods, nest, is_static: true })
+                            methods += 1
+                        }
+                        visit_class_nodes(mut classes, a, .Expr(function))?
+                    }
+                    _ => ()
+                }
+            }
+            classes.stack.truncate(nest.to_u64())
+            if nest == 0 { classes.capture = false }
+        } else if node is .Expr(x) && a.expr_kind(x) is .Function(id) {
+            visit_class_nodes(mut classes, a, .Stat(a.function(id).body))?
+            if classes.capture { classes.enclosing.insert(id, classes.stack.clone()) }
+        } else if node is .Expr(_) | .Stat(_) {
+            if node is .Expr(x) && a.expr_kind(x) is .IndexName { private_access: true, .. } { classes.capture = true }
+            push_children(a, node, mut todo)
+        }
+    }
+}
+
+priv fn class_name(a: luau.ast.Ast, s: luau.ast.StatId) -> luau.ast.Name {
+    let .Class { local_name, expr_name, .. } = a.stat_kind(s) else { return luau.ast.NO_NAME }
+    if local_name is .Some(v) { return a.local(v).name }
+    if expr_name is .Some(x) {
+        if a.expr_kind(x) is .IndexName { index, .. } { return index }
+        return a.get_identifier(x)
+    }
+    luau.ast.NO_NAME
+}
+
+priv fn private_field(mut c: Compiler, name: luau.ast.Name, loc: luau.ast.Location) -> Field fails { CompileAbort } {
+    if c.classes.enclosing.get_view(c.current_classes) is .Some(stack) {
+        let i = stack.len()
+        while i > 0 {
+            i -= 1
+            if c.classes.fields.lookup((stack[i], name)) is .Some(info) { return info }
+        }
+    }
+    fail compile_error(mut c.error, loc, "Attempt to access undefined private field")
+}
+
+priv fn private_access_get(mut c: Compiler, name: luau.ast.Name, loc: luau.ast.Location, target: u32, source: u32, call: bool) fails { CompileAbort } {
+    let info = private_field(mut c, name, loc)?
+    c.b.emit_abc(luau.bytecode.LOP_GETPRIVATEFIELD, target, source, info.nest)
+    c.b.emit_aux((bit(call) << 9) | (bit(info.is_static) << 8) | info.offset)
+}
+
+priv fn compile_class_object(mut c: Compiler, a: luau.ast.Ast, s: luau.ast.StatId, dest: u32) fails { CompileAbort } {
+    let .Class { super, members, open, .. } = a.stat_kind(s) else { return }
+    let scope = c.top
+    let loc = a.stat(s).loc
+    let base = INVALID
+    if super is .Some(x) {
+        base = expr_reg(c, a, x)
+        if base == INVALID {
+            base = alloc(mut c, loc, 1)?
+            compile_expr(mut c, a, x, base, false)?
+        }
+    }
+    c.b.emit_abc(luau.bytecode.LOP_NEWCLASS, dest, base, bit(open))
+    // Build the shape together with the method closures, then patch NEWCLASS.
+    let aux = c.b.emit_label()
+    c.b.emit_aux(0xdeadbeef)
+    let name = string_id(mut c, a.names.bytes(class_name(a, s)), loc)?
+    let shape = luau.bytecode.ClassShape { class_name: name }
+    let temp = alloc(mut c, loc, 1)?
+    let ctor = false
+    for member in a.list(members) {
+        match member {
+            .Property { name: key, access, name_location, .. } => {
+                if access is .Public { shape.property_names.push(string_id(mut c, a.names.bytes(key), name_location)?) }
+                else { shape.num_private_instance_props += 1 }
+            }
+            .Method { function_name, function, access, .. } => {
+                let .Function(id) = a.expr_kind(function) else { continue }
+                compile_closure(mut c, a, id, a.expr(function).loc, temp, dest)?
+                let method = a.names.bytes(function_name)
+                if access is .Public {
+                    let cid = string_id(mut c, method, a.expr(function).loc)?
+                    shape.method_names.push(cid)
+                    c.b.emit_abc(luau.bytecode.LOP_NEWCLASSMEMBER, dest, luau.bytecode.LCMV_PUBLIC, temp)
+                    c.b.emit_aux(cid)
+                } else {
+                    c.b.emit_abc(luau.bytecode.LOP_NEWCLASSMEMBER, dest, luau.bytecode.LCMV_PRIVATE, temp)
+                    c.b.emit_aux(shape.num_private_static_props.to_u32())
+                    shape.num_private_static_props += 1
+                }
+                if method.eq("__init") { ctor = true }
+            }
+        }
+    }
+    if !ctor { shape.method_names.push(string_id(mut c, "__init", loc)?) }
+    let cid = check_constant(mut c.error, c.b.add_class_shape(move shape), loc)?
+    c.b.patch_aux(aux, cid.to_i32())
+    c.top = scope
+}
+
+priv fn compile_class(mut c: Compiler, a: luau.ast.Ast, s: luau.ast.StatId) fails { CompileAbort } {
+    let .Class { expr_name, local_name, super, decl_modifier, .. } = a.stat_kind(s) else { return }
+    let loc = a.stat(s).loc
+    if expr_name is .Some(x) && decl_modifier is .None {
+        let reg = expr_reg(c, a, x)
+        if reg != INVALID && !(super is .Some(y) && reg == expr_reg(c, a, y)) {
+            return compile_class_object(mut c, a, s, reg)?
+        }
+        let top = c.top
+        reg = alloc(mut c, loc, 1)?
+        compile_class_object(mut c, a, s, reg)?
+        let lv = lvalue(mut c, a, x)?
+        use_lvalue(mut c, a, lv, reg, true, .Some(x))?
+        c.top = top
+    } else if local_name is .Some(v) {
+        let reg = alloc(mut c, loc, 1)?
+        push_local(mut c, a, v, reg, DEFAULT_PC)?
+        if decl_modifier is .Export {
+            check_export(mut c, a, v, loc)?
+            ensure_export_table(mut c, a, loc)?
+            c.exported_classes.insert(v, reg)
+        }
+        compile_class_object(mut c, a, s, reg)?
+    }
+}

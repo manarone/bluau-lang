@@ -1,0 +1,331 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+// Machine code for this port's VM. Registers:
+//
+//   r15  MachineState, the start of Vm, which everything in the VM is at a fixed distance from
+//   r14  the first register of the running function, as in upstream's code
+//   r13  the pool of tables
+//   r12  the constants of the running function, as in upstream's code
+//   rbp  MachineFrame, with the spilled values
+//
+// Machine code never calls into the VM. It leaves with a request in eax, after noting where it goes on, and the function that
+// entered it does what was asked and enters it again there. That loses all registers. See vm/machine_code.blood.
+//
+// Objects can have another address after a request, because the pool that holds them can have grown. So an address of one is only
+// used within an instruction, and the values that the code generator works with are handles. The elements and nodes of a table and
+// the upvalues of a closure are in memory of their own, which stays where it is until the table is resized, as in upstream's VM. The
+// results of instructions like GET_ARR_ADDR are such addresses.
+const R_MACHINE_X64: RegisterX64 = R15
+const R_TABLES_X64: RegisterX64 = R13
+const R_FRAME_X64: RegisterX64 = RBP
+
+const LUA_CALLINFO_NATIVE_BIT: i32 = 4
+
+/// What an address is needed of. The pools hold the first ones; the others are the memory that an object owns.
+@derive(Copy, Eq)
+enum ObjectKind { Table, Closure, Upval, Str, Buffer, Udata, Proto, BufferBytes, UdataBytes }
+
+fn machine_qword(offset: i32) -> OperandX64 { qword(R_MACHINE_X64, offset) }
+fn machine_dword(offset: i32) -> OperandX64 { dword(R_MACHINE_X64, offset) }
+
+/// Turns the handle of an object into its address.
+fn emit_object_address(mut build: AssemblyBuilderX64, to: RegisterX64, named: RegisterX64, kind: ObjectKind) {
+    let handle = qword_reg(named)
+    match kind {
+        .Table => {
+            if to != handle { build.mov(to, handle) }
+            build.shl(to, TABLE_SIZE_LOG2)
+            build.add(to, R_TABLES_X64)
+        }
+        .Buffer | .BufferBytes | .Udata | .UdataBytes => {
+            if to != handle { build.mov(to, handle) }
+            build.shl(to, BUFFER_SIZE_LOG2)
+            build.add(to, machine_qword(if kind == .Buffer || kind == .BufferBytes { VM_BUFFERS } else { VM_UDATA }))
+            if kind == .BufferBytes || kind == .UdataBytes { build.mov(to, qword(to, BLUAU_BUFFER_DATA)) }
+        }
+        .Str => {
+            if to != handle { build.mov(to, handle) }
+            build.shl(to, STR_SIZE_LOG2)
+            build.add(to, machine_qword(VM_STRINGS))
+        }
+        .Upval => {
+            // 40 bytes
+            build.lea(to, addr(handle, 0, handle, 4))
+            build.shl(to, 3i32)
+            build.add(to, machine_qword(VM_UPVALS))
+        }
+        .Closure => {
+            build.imul_imm(to, handle, SIZEOF_BLUAU_CLOSURE)
+            build.add(to, machine_qword(VM_CLOSURES))
+        }
+        .Proto => {
+            build.imul_imm(to, handle, SIZEOF_BLUAU_PROTO)
+            build.add(to, machine_qword(VM_PROTOS))
+        }
+    }
+}
+
+/// The address of an object that stays in a register for the instructions after the one that computed it, because most guards come in
+/// groups. It is dropped at the end of the block, at a request, and when somebody needs the register.
+@derive(Copy)
+struct CachedAddressX64 {
+    /// The instruction that made or loaded the object
+    inst_idx: u32 = INVALID_INST_IDX
+    kind: ObjectKind = .Table
+    reg: RegisterX64 = NOREG_X64
+    /// The last instruction that used it
+    used_at: u32 = INVALID_INST_IDX
+}
+
+/// Whether there is an address which the current instruction doesn't use.
+fn CachedAddressX64.is_idle(c: CachedAddressX64, curr_inst_idx: u32) -> bool { c.inst_idx != INVALID_INST_IDX && c.used_at != curr_inst_idx }
+
+fn IrLoweringX64.drop_cached_address(mut l: IrLoweringX64) {
+    if l.cached_address.inst_idx == INVALID_INST_IDX { return }
+    l.free_reg(l.cached_address.reg)
+    l.cached_address = CachedAddressX64 {}
+}
+
+/// The address of the object that an instruction made or loaded, which must not be changed. For upstream's VM that's the value itself.
+fn IrLoweringX64.object_ptr(mut l: IrLoweringX64, op: IrOp, kind: ObjectKind) -> RegisterX64 {
+    let curr = l.regs.curr_inst_idx
+    if l.cached_address.inst_idx == op.index && l.cached_address.kind == kind && op.index != INVALID_INST_IDX && l.layout == .Bluau {
+        l.cached_address.used_at = curr
+        return l.cached_address.reg
+    }
+    let value = l.reg_op(op)
+    if l.layout == .Upstream { return value }
+    if l.cached_address.is_idle(curr) { l.drop_cached_address() }
+    let to = l.alloc_reg(.Qword, INVALID_INST_IDX)
+    // the current instruction can need the address of another object too
+    if l.cached_address.inst_idx != INVALID_INST_IDX { l.instruction_temps.push(to) }
+    else { l.cached_address = CachedAddressX64 { inst_idx: op.index, kind, reg: to, used_at: curr } }
+    emit_object_address(mut l.build, to, value, kind)
+    to
+}
+
+fn IrLoweringX64.table_array(l: IrLoweringX64) -> i32 { if l.layout == .Bluau { TABLE_ARRAY + VEC_DATA } else { LUA_TABLE_ARRAY } }
+fn IrLoweringX64.table_sizearray(l: IrLoweringX64) -> i32 { if l.layout == .Bluau { TABLE_ARRAY + VEC_LEN } else { LUA_TABLE_SIZEARRAY } }
+
+/// A register that is free again after the current instruction.
+fn IrLoweringX64.instruction_temp(mut l: IrLoweringX64, size: SizeX64) -> RegisterX64 {
+    let reg = l.alloc_reg(size, INVALID_INST_IDX)
+    l.instruction_temps.push(reg)
+    reg
+}
+
+fn IrLoweringX64.free_instruction_temps(mut l: IrLoweringX64) { while l.instruction_temps.try_pop() is .Some(reg) { l.free_reg(reg) } }
+
+/// Leaves machine code with a request, and goes on behind it once it was served. All registers have to be free.
+fn emit_request(mut l: IrLoweringX64, request: u32) {
+    let resume = Label {}
+    l.build.lea_label(RAX, mut resume)
+    l.build.mov(machine_qword(MACHINE_RESUME), RAX)
+    l.build.mov(EAX, request.to_i32())
+    l.build.jmp(mut l.helpers.exit_no_continue_vm)
+    l.build.set_label(mut resume)
+}
+
+/// The same from the middle of an instruction whose operands are stored already, where some values can still be in registers.
+fn IrLoweringX64.request(mut l: IrLoweringX64, inst: IrInst, index: u32, request: u32) {
+    l.free_registers(inst, index)
+    emit_request(mut l, request)
+}
+
+/// Gives all registers up, for a request or a shared lookup.
+fn IrLoweringX64.free_registers(mut l: IrLoweringX64, inst: IrInst, index: u32) {
+    l.free_instruction_temps()
+    l.free_last_use_regs(inst, index)
+    l.preserve_and_free_inst_values()
+}
+
+/// The address of a value that is an operand of a request.
+fn emit_operand_address(mut l: IrLoweringX64, to: RegisterX64, op: IrOp) {
+    l.build.lea(to, if op.kind == .VmConst { luau_constant_address(vm_const_op(op)) } else { luau_reg_address(vm_reg_op(op)) })
+}
+
+/// Copies the value at rax to a register of the VM. It is in memory for longer than the ones that instructions make in parts.
+fn emit_copy_found(mut l: IrLoweringX64, ra: i32) {
+    l.build.vmovups(XMM0, xmmword(RAX))
+    l.build.vmovups(luau_reg(ra), XMM0)
+}
+
+/// A request that isn't made each time: values are in the same registers afterwards. `result` is a register that the instruction
+/// has for its result and sets after this.
+fn IrLoweringX64.conditional_request(mut l: IrLoweringX64, index: u32, request: u32, result: RegisterX64) {
+    if result != NOREG_X64 { l.free_reg(result) }
+    let spill_guard = l.scoped_spills()
+    l.preserve_and_free_inst_values()
+    emit_request(mut l, request)
+    l.restore_scoped_spills(spill_guard)
+    if result != NOREG_X64 { let _ = l.take_reg(result, index) }
+}
+
+fn IrLoweringX64.set_operand(mut l: IrLoweringX64, offset: i32, value: i32) { l.build.mov(machine_dword(offset), value) }
+
+/// A register, or a constant as a negative number.
+fn request_operand(op: IrOp) -> i32 {
+    if op.kind == .VmConst { return -1 - vm_const_op(op) }
+    assert op.kind == .VmReg
+    vm_reg_op(op)
+}
+
+/// Stores a number for a request.
+fn IrLoweringX64.set_number_operand(mut l: IrLoweringX64, offset: i32, op: IrOp) {
+    if op.kind == .Inst {
+        l.build.vmovsd(machine_qword(offset), l.reg_op(op))
+        return
+    }
+    let tmp = l.scoped_reg(.Xmmword)
+    defer { tmp.drop(mut l) }
+    l.build.vmovsd(tmp.reg, l.mem_reg_double_op(op))
+    l.build.vmovsd(machine_qword(offset), tmp.reg)
+}
+
+/// Gives the function up: it stays interpreted.
+fn IrLoweringX64.unsupported(mut l: IrLoweringX64) -> bool {
+    l.regs.error = true
+    true
+}
+
+/// The table's node that the running instruction expects its key in.
+priv fn IrLoweringX64.emit_slot_node(mut l: IrLoweringX64, result: RegisterX64, tmp: RegisterX64, table: RegisterX64, pcpos: i32) {
+    l.build.mov(tmp, qword(R_FRAME_X64, FRAME_CODE))
+    l.build.movzx(dword_reg(tmp), byte_ptr(tmp, pcpos * SIZEOF_INSTRUCTION + OFFSET_OF_INSTRUCTION_C))
+    l.build.and_(byte_reg(tmp), byte_ptr(table, TABLE_NODEMASK8))
+    l.build.shl(dword_reg(tmp), LUA_NODE_SIZE_LOG2)
+    l.build.mov(result, qword(table, TABLE_NODE + VEC_DATA))
+    // a table without nodes has the mask 0; it gets an empty one, like upstream's dummynode
+    l.build.cmp(dword(table, TABLE_NODE + VEC_LEN), 0i32)
+    l.build.cmov(.Equal, result, machine_qword(MACHINE_NO_NODE_AT))
+    l.build.add(result, tmp)
+}
+
+/// Loads, stores and lookups that work differently here. Returns whether `inst` is one of them.
+fn IrLoweringX64.lower_bluau_memory_inst(mut l: IrLoweringX64, inst: IrInst, index: u32) -> bool {
+    match inst.cmd {
+        .LOAD_ENV => {
+            let result = l.define(index, l.alloc_reg(.Qword, index))
+            l.build.mov(result, qword(R_FRAME_X64, FRAME_CLOSURE))
+            l.build.mov(dword_reg(result), dword(result, BLUAU_CLOSURE_ENV))
+        }
+        .GET_SLOT_NODE_ADDR => {
+            let table = l.object_ptr(inst.ops[0], .Table)
+            let result = l.define(index, l.alloc_reg(.Qword, index))
+            let tmp = l.scoped_reg(.Qword)
+            defer { tmp.drop(mut l) }
+            l.emit_slot_node(result, tmp.reg, table, l.uint_op(inst.ops[1]).to_i32())
+        }
+        .GET_HASH_NODE_ADDR => {
+            let table = l.object_ptr(inst.ops[0], .Table)
+            let result = l.define(index, l.alloc_reg(.Qword, index))
+            let tmp = l.scoped_reg(.Qword)
+            defer { tmp.drop(mut l) }
+            l.build.mov(result, qword(table, TABLE_NODE + VEC_DATA))
+            // the number of nodes is a power of two, or zero
+            l.build.mov(dword_reg(tmp.reg), dword(table, TABLE_NODE + VEC_LEN))
+            l.build.sub(dword_reg(tmp.reg), 1i32)
+            l.build.cmov(.Below, result, machine_qword(MACHINE_NO_NODE_AT))
+            l.build.cmov(.Below, dword_reg(tmp.reg), machine_dword(MACHINE_NO_NODE))
+            l.build.and_(dword_reg(tmp.reg), l.uint_op(inst.ops[1]).to_i32())
+            l.build.shl(tmp.reg, LUA_NODE_SIZE_LOG2)
+            l.build.add(result, tmp.reg)
+        }
+        .GET_CLOSURE_UPVAL_ADDR => {
+            if inst.ops[0].kind == .Undef {
+                let result = l.define(index, l.alloc_reg(.Qword, index))
+                l.build.mov(result, qword(R_FRAME_X64, FRAME_UPVALS))
+                l.build.add(result, SIZEOF_TVALUE * vm_upvalue_op(inst.ops[1]))
+            } else {
+                let closure = l.object_ptr(inst.ops[0], .Closure)
+                let result = l.define(index, l.alloc_reg(.Qword, index))
+                l.build.mov(result, qword(closure, BLUAU_CLOSURE_UPVALS))
+                l.build.add(result, SIZEOF_TVALUE * vm_upvalue_op(inst.ops[1]))
+            }
+        }
+        .GET_UPVALUE => {
+            let result = l.define(index, l.alloc_reg(.Xmmword, index))
+            let slot = SIZEOF_TVALUE * vm_upvalue_op(inst.ops[0])
+            let is_value = Label {}
+            let is_open = Label {}
+            let ask = Label {}
+            let done = Label {}
+            {
+                let tmp1 = l.scoped_reg(.Qword)
+                defer { tmp1.drop(mut l) }
+                let tmp2 = l.scoped_reg(.Qword)
+                defer { tmp2.drop(mut l) }
+                l.build.mov(tmp1.reg, qword(R_FRAME_X64, FRAME_UPVALS))
+                l.build.cmp(dword(tmp1.reg, slot + TVALUE_TT), LUA_TUPVAL.to_i32())
+                l.build.jcc(.NotEqual, mut is_value)
+                l.build.mov(dword_reg(tmp1.reg), dword(tmp1.reg, slot))
+                emit_object_address(mut l.build, tmp1.reg, tmp1.reg, .Upval)
+                l.build.cmp(byte_ptr(tmp1.reg, UPVAL_OPEN), 0i32)
+                l.build.jcc(.NotEqual, mut is_open)
+                l.build.vmovups(result, xmmword(tmp1.reg, UPVAL_VALUE))
+                l.build.jmp(mut done)
+                l.build.set_label(mut is_value)
+                l.build.vmovups(result, xmmword(tmp1.reg, slot))
+                l.build.jmp(mut done)
+
+                // the variable is still on a stack; if that's this thread's, it is in reach
+                l.build.set_label(mut is_open)
+                l.build.mov(dword_reg(tmp2.reg), dword(tmp1.reg, UPVAL_THREAD))
+                l.build.cmp(dword_reg(tmp2.reg), machine_dword(VM_CUR_ID))
+                l.build.jcc(.NotEqual, mut ask)
+                l.build.mov(dword_reg(tmp1.reg), dword(tmp1.reg, UPVAL_INDEX))
+                l.build.shl(tmp1.reg, TVALUE_SIZE_LOG2)
+                l.build.add(tmp1.reg, machine_qword(VM_STACK))
+                l.build.vmovups(result, xmmword(tmp1.reg))
+                l.build.jmp(mut done)
+            }
+            l.build.set_label(mut ask)
+            l.set_operand(MACHINE_A, vm_upvalue_op(inst.ops[0]))
+            l.conditional_request(index, luau.vm.MC_GET_UPVALUE, result)
+            l.build.vmovups(result, xmmword(R_MACHINE_X64, MACHINE_X))
+            l.build.set_label(mut done)
+        }
+        .SET_UPVALUE => {
+            let value = l.reg_op(inst.ops[1])
+            let slot = SIZEOF_TVALUE * vm_upvalue_op(inst.ops[0])
+            let is_open = Label {}
+            let ask = Label {}
+            let done = Label {}
+            {
+                let tmp1 = l.scoped_reg(.Qword)
+                defer { tmp1.drop(mut l) }
+                let tmp2 = l.scoped_reg(.Dword)
+                defer { tmp2.drop(mut l) }
+                l.build.mov(tmp1.reg, qword(R_FRAME_X64, FRAME_UPVALS))
+                l.build.mov(dword_reg(tmp1.reg), dword(tmp1.reg, slot))
+                emit_object_address(mut l.build, tmp1.reg, tmp1.reg, .Upval)
+                // a black upvalue needs a barrier for a new object
+                if inst.ops[2].kind == .Undef || is_gco(l.tag_op(inst.ops[2])) {
+                    l.build.test_(byte_ptr(tmp1.reg, UPVAL_MARKED), BLACK_MARK)
+                    l.build.jcc(.NotZero, mut ask)
+                }
+                l.build.cmp(byte_ptr(tmp1.reg, UPVAL_OPEN), 0i32)
+                l.build.jcc(.NotEqual, mut is_open)
+                l.build.vmovups(xmmword(tmp1.reg, UPVAL_VALUE), value)
+                l.build.jmp(mut done)
+                l.build.set_label(mut is_open)
+                l.build.mov(tmp2.reg, dword(tmp1.reg, UPVAL_THREAD))
+                l.build.cmp(tmp2.reg, machine_dword(VM_CUR_ID))
+                l.build.jcc(.NotEqual, mut ask)
+                l.build.mov(dword_reg(tmp1.reg), dword(tmp1.reg, UPVAL_INDEX))
+                l.build.shl(tmp1.reg, TVALUE_SIZE_LOG2)
+                l.build.add(tmp1.reg, machine_qword(VM_STACK))
+                l.build.vmovups(xmmword(tmp1.reg), value)
+                l.build.jmp(mut done)
+            }
+            l.build.set_label(mut ask)
+            l.build.vmovups(xmmword(R_MACHINE_X64, MACHINE_X), value)
+            l.set_operand(MACHINE_A, vm_upvalue_op(inst.ops[0]))
+            l.conditional_request(index, luau.vm.MC_SET_UPVALUE, NOREG_X64)
+            l.build.set_label(mut done)
+        }
+        _ => { return false }
+    }
+    true
+}

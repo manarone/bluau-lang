@@ -1,0 +1,471 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// Singleton widening only descends into unions and packs. A nested table
+/// may have other aliases, so its property types must be left alone.
+@derive(Copy) pub struct Widen {}
+
+impl Substitutor for Widen {
+    fn is_dirty(mut v: Self, s: Substitution, types: TypeStore, ty: TypeId) -> bool { types.get(ty) is .Singleton(_) }
+    fn is_pack_dirty(mut v: Self, s: Substitution, types: TypeStore, tp: TypePackId) -> bool { false }
+    fn clean(mut v: Self, mut s: Substitution, mut types: TypeStore, ty: TypeId) -> TypeId {
+        if types.get(ty) is .Singleton(.String(_)) { STRING_TYPE } else { BOOLEAN_TYPE }
+    }
+    fn clean_pack(mut v: Self, mut s: Substitution, mut types: TypeStore, tp: TypePackId) -> TypePackId { tp }
+    fn ignore_children(v: Self, s: Substitution, types: TypeStore, ty: TypeId) -> bool { !(types.get(ty) is .Union(_)) }
+}
+
+pub fn widen_type(mut types: TypeStore, arena: ArenaId, ty: TypeId) -> TypeId {
+    let w = Widen {}
+    let s = Substitution.new(NO_LOG, arena)
+    s.substitute(mut types, mut w, ty) ?? ty
+}
+
+pub fn widen_pack(mut types: TypeStore, arena: ArenaId, tp: TypePackId) -> TypePackId {
+    let w = Widen {}
+    let s = Substitution.new(NO_LOG, arena)
+    s.substitute_pack(mut types, mut w, tp) ?? tp
+}
+
+/// TypeOnceVisitor walks the committed graph and consults pending levels.
+/// Defer the writes until traversal succeeds so a recursion error cannot
+/// partially promote the graph.
+priv struct PromoteTypeLevels {
+    log: LogId
+    arena: ArenaId
+    level: TypeLevel
+    changes: Vec<TypeOrPack> = []
+}
+
+impl TypeVisitor for PromoteTypeLevels {
+    fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit {
+        if types.arena_of(ty) != v.arena { return .Skip }
+        if v.log.get_level(types, ty) is .Some(old) && v.level.subsumes_strict(old) {
+            v.changes.push(.Type(ty))
+        }
+        .Children
+    }
+
+    fn visit_pack(mut v: Self, types: TypeStore, tp: TypePackId, walk: TypeWalk) -> Visit {
+        if types.arena_of_pack(tp) != v.arena { return .Skip }
+        if v.log.get_pack(types, tp) is .Free(f) && v.level.subsumes_strict(types.free_packs[f.raw].level) {
+            v.changes.push(.Pack(tp))
+        }
+        .Children
+    }
+}
+
+pub fn promote_type_levels(mut types: TypeStore, log: LogId, arena: ArenaId, level: TypeLevel, root: TypeOrPack) fails { InternalCompilerError } {
+    let walk = TypeWalk.once("PromoteTypeLevels", false)
+    let visitor = PromoteTypeLevels { log, arena, level }
+    types.traverse(mut walk, mut visitor, root)?
+    for change in visitor.changes {
+        match change {
+            .Type(ty) => log.change_level(mut types, ty, level)
+            .Pack(tp) => log.change_pack_level(mut types, tp, level)
+        }
+    }
+}
+
+priv fn unify_promote(mut u: Unifier, mut types: TypeStore, level: TypeLevel, ty: TypeId) -> bool {
+    if types.arena_of(ty) != u.normalizer.arena { return true }
+    if (try promote_type_levels(mut types, u.state.log, u.normalizer.arena, level, .Type(ty))).is_err() {
+        u.recursion_exceeded = true
+        unify_error(mut u, .CodeTooComplex)
+        return false
+    }
+    true
+}
+
+pub const TYPE_INFER_TYPE_PACK_LOOP_LIMIT: u32 = 5000
+
+/// State local to one attempt. A failed speculative check can suppress its
+/// diagnostics (for example, any <: number) and still set failure.
+pub struct Unification {
+    pub log: LogId = NO_LOG
+    pub location: luau.ast.Location = luau.ast.Location {}
+    pub variance: MismatchContext = .Covariant
+    pub normalize: bool = true
+    pub check_inhabited: bool = true
+    pub context: CountMismatchContext = .Arg
+    pub failure: bool = false
+    pub errors: Vec<TypeError> = []
+    pub first_pack_error_pos: Option<u64> = .None
+    pub blocked_types: Vec<TypeId> = []
+    pub blocked_packs: Vec<TypePackId> = []
+}
+
+/// All attempts in a module share one normalizer and cache. Child unifiers
+/// exchange just the current attempt, keeping the same recursion counters.
+pub struct Unifier {
+    pub options: TypeInferOptions = TypeInferOptions {}
+    pub normalizer: Normalizer
+    pub scope: ScopeId
+    pub state: Unification
+    pub recursion_exceeded: bool = false
+    priv skip_cache: Map<TypeId, bool> = Map.new()
+    priv cached: Set<(TypeId, TypeId)> = Set.new()
+    priv cached_errors: Map<(TypeId, TypeId), TypeErrorData> = Map.new()
+}
+
+pub fn Unifier.new(arena: ArenaId, scope: ScopeId) -> Unifier {
+    let normalizer = Normalizer.new(arena, .Old, false)
+    normalizer.counters.iteration_limit = TYPE_INFER_ITERATION_LIMIT
+    Unifier { normalizer, scope, state: Unification {} }
+}
+
+pub fn Unifier.begin(mut u: Unifier, mut types: TypeStore, location: luau.ast.Location, variance: MismatchContext) {
+    u.state = Unification { log: types.new_log(NO_LOG), location, variance }
+}
+
+pub fn Unifier.finish(mut u: Unifier, mut types: TypeStore, commit: bool) -> Vec<TypeError> {
+    if commit && !u.recursion_exceeded { u.state.log.commit(mut types) }
+    types.drop_log(u.state.log)
+    u.state.log = NO_LOG
+    std.mem.replace(mut u.state.errors, [])
+}
+
+priv fn unify_child(mut u: Unifier, mut types: TypeStore) -> Unification {
+    let child = Unification {
+        log: types.new_log(u.state.log), location: u.state.location, variance: u.state.variance
+        normalize: u.state.normalize, check_inhabited: u.state.check_inhabited
+    }
+    std.mem.replace(mut u.state, child)
+}
+
+priv fn unify_restore(mut u: Unifier, move parent: Unification) -> Unification {
+    std.mem.replace(mut u.state, parent)
+}
+
+priv fn unify_join(mut u: Unifier, mut types: TypeStore, child: Unification, keep: bool) {
+    if keep { u.state.log.concat(mut types, child.log) }
+    types.drop_log(child.log)
+}
+
+priv fn unify_error(mut u: Unifier, move data: TypeErrorData) {
+    u.state.errors.push(TypeError { location: u.state.location, data })
+    u.state.failure = true
+}
+
+priv fn unify_mismatch(mut u: Unifier, sub: TypeId, super: TypeId, reason: str, move error: Option<Box<TypeError>>) {
+    unify_error(mut u, .TypeMismatch {
+        wanted_type: super, given_type: sub, context: u.state.variance, reason: std.bytes.of_str(reason), error
+    })
+}
+
+priv fn unify_complex(errors: [TypeError]) -> bool {
+    for e in errors { if e.data is .UnificationTooComplex { return true } }
+    false
+}
+
+priv fn unify_nested(mut u: Unifier, errors: [TypeError], sub: TypeId, super: TypeId, reason: str) {
+    if unify_complex(errors) { unify_error(mut u, .UnificationTooComplex) }
+    else if !errors.is_empty() { unify_mismatch(mut u, sub, super, reason, .Some(Box.new(errors[0].clone()))) }
+}
+
+priv fn unify_has_depth(mut u: Unifier, additional: u32) -> bool {
+    let counts = u.normalizer.counters
+    if u.recursion_exceeded || (counts.recursion_limit > 0 && counts.recursion_count + additional > counts.recursion_limit) {
+        u.recursion_exceeded = true
+        unify_error(mut u, .CodeTooComplex)
+        return false
+    }
+    true
+}
+
+priv fn unify_enter(mut u: Unifier) -> bool {
+    if !unify_has_depth(mut u, 1) { return false }
+    let counts = u.normalizer.counters
+    u.normalizer.counters.iteration_count += 1
+    if counts.iteration_limit > 0 && counts.iteration_count >= counts.iteration_limit {
+        unify_error(mut u, .UnificationTooComplex)
+        return false
+    }
+    u.normalizer.counters.recursion_count += 1
+    true
+}
+
+@derive(Copy)
+priv struct SkipCacheForType {
+    arena: ArenaId
+    previous: view Map<TypeId, bool>
+    skip: bool = false
+}
+
+impl TypeVisitor for SkipCacheForType {
+    fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit {
+        if types.get(ty) is .Free(_) | .Bound(_) | .Generic(_) | .Blocked(_) | .PendingExpansion(_) {
+            v.skip = true
+            return .Skip
+        }
+        // Types owned by other modules are immutable.
+        if types.arena_of(ty) != v.arena { return .Skip }
+        if types.get(ty) is .Table(t) {
+            if types.nodes[ty.raw].bound_to != NO_TYPE || types.tables[t.raw].state != .Sealed {
+                v.skip = true
+                return .Skip
+            }
+        } else if v.previous.lookup(ty) == .Some(true) {
+            v.skip = true
+            return .Skip
+        }
+        .Children
+    }
+
+    fn visit_pack(mut v: Self, types: TypeStore, tp: TypePackId, walk: TypeWalk) -> Visit {
+        if types.get_pack(tp) is .Free(_) | .Bound(_) | .Generic(_) | .Blocked(_) {
+            v.skip = true
+            return .Skip
+        }
+        if types.arena_of_pack(tp) == v.arena { .Children } else { .Skip }
+    }
+}
+
+priv fn unify_skip_cache(mut u: Unifier, types: TypeStore, root: TypeId) -> bool {
+    if u.skip_cache.lookup(root) is .Some(b) { return b }
+    let walk = TypeWalk.once("SkipCacheForType", false)
+    let visitor = SkipCacheForType { arena: u.normalizer.arena, previous: u.skip_cache }
+    if (try types.traverse(mut walk, mut visitor, .Type(root))).is_err() {
+        u.recursion_exceeded = true
+        unify_error(mut u, .CodeTooComplex)
+        return true
+    }
+    let skip = visitor.skip
+    u.skip_cache.insert(root, skip)
+    skip
+}
+
+priv fn unify_can_cache(mut u: Unifier, types: TypeStore, sub: TypeId, super: TypeId) -> bool {
+    if u.recursion_exceeded || u.skip_cache.lookup(sub) == .Some(true) { return false }
+    !unify_skip_cache(mut u, types, super) && !unify_skip_cache(mut u, types, sub)
+}
+
+pub fn Unifier.try_unify(mut u: Unifier, mut types: TypeStore, sub: TypeId, super: TypeId) {
+    unify_attempt(mut u, mut types, sub, super, false, false, [])
+}
+
+priv fn unify_attempt(mut u: Unifier, mut types: TypeStore, sub: TypeId, super: TypeId, call: bool, intersection: bool, literals: [Name]) {
+    u.normalizer.counters.iteration_count = 0
+    old_unify_types(mut u, mut types, sub, super, call, intersection, literals)
+}
+
+pub fn Unifier.can_unify(mut u: Unifier, mut types: TypeStore, sub: TypeId, super: TypeId) -> Vec<TypeError> {
+    let save = unify_child(mut u, mut types)
+    unify_pair(mut u, mut types, sub, super)
+    let child = unify_restore(mut u, move save)
+    types.drop_log(child.log)
+    child.errors
+}
+
+priv fn unify_pair(mut u: Unifier, mut types: TypeStore, sub: TypeId, super: TypeId) {
+    old_unify_types(mut u, mut types, sub, super, false, false, [])
+}
+
+priv fn old_unify_types(mut u: Unifier, mut types: TypeStore, a: TypeId, b: TypeId, call: bool, intersection: bool, literals: [Name]) {
+    if !unify_enter(mut u) { return }
+    defer { u.normalizer.counters.recursion_count -= 1 }
+    let log = u.state.log
+    let sub = log.follow(types, a)
+    let super = log.follow(types, b)
+    if sub == super { return }
+    let l = log.get(types, sub)
+    let r = log.get(types, super)
+    if l is .Blocked(_) | .PendingExpansion(_) { u.state.blocked_types.push(sub) }
+    if r is .Blocked(_) | .PendingExpansion(_) { u.state.blocked_types.push(super) }
+    if l is .Free(f) && r is .Free(g) {
+        if types.frees[g.raw].level.subsumes(types.frees[f.raw].level) { log.replace(mut types, sub, .Bound(super)) }
+        else { log.replace(mut types, super, .Bound(sub)) }
+        return
+    }
+    if r is .Free(f) {
+        let level = types.frees[f.raw].level
+        if l is .Generic(g) && !types.generics[g.raw].level.subsumes(level) {
+            unify_error(mut u, .GenericError(b"Generic subtype escaping scope"))
+        } else if !unify_occurs(mut u, mut types, super, sub, true) {
+            if !unify_promote(mut u, mut types, level, sub) { return }
+            let wide = widen_type(mut types, u.normalizer.arena, sub)
+            log.replace(mut types, super, .Bound(wide))
+        }
+        return
+    }
+    if l is .Free(f) {
+        // Preserve the old solver's exception only for unknown.
+        if r is .Unknown { return }
+        let level = types.frees[f.raw].level
+        if r is .Generic(g) && !types.generics[g.raw].level.subsumes(level) {
+            unify_error(mut u, .GenericError(b"Generic supertype escaping scope"))
+        } else if !unify_occurs(mut u, mut types, sub, super, false) {
+            if !unify_promote(mut u, mut types, level, super) { return }
+            log.replace(mut types, sub, .Bound(super))
+        }
+        return
+    }
+    if r is .Any { return old_unify_with_any(mut u, mut types, sub, ANY_TYPE) }
+    if l is .Any {
+        if u.state.normalize {
+            let .Some(n) = u.normalizer.normalize(mut types, super) ?? .None else { return unify_error(mut u, .NormalizationTooComplex) }
+            if !(log.get(types, u.normalizer.normal(n).tops) is .Any) { u.state.failure = true }
+            u.normalizer.release(n)
+        } else { u.state.failure = true }
+        return old_unify_with_any(mut u, mut types, super, ANY_TYPE)
+    }
+    if l is .Never { return old_unify_with_any(mut u, mut types, super, NEVER_TYPE) }
+    let cache = !call && !intersection && u.state.variance == .Invariant
+    if cache {
+        if u.cached.contains((sub, super)) { return }
+        if u.cached_errors.lookup((sub, super)) is .Some(e) { return unify_error(mut u, e.clone()) }
+    }
+    // Assume a pair on the stack unifies. A failure will surface on return.
+    if log.have_seen(types, .Type(super), .Type(sub)) { return }
+    log.push_seen(mut types, .Type(super), .Type(sub))
+    let before = u.state.errors.len()
+    unify_nonfree(mut u, mut types, sub, super, l, r, call, intersection, literals, cache)
+    if cache && u.state.errors.len() <= before + 1 && unify_can_cache(mut u, types, sub, super) {
+        if before == u.state.errors.len() { let _ = u.cached.insert((sub, super)) }
+        else { u.cached_errors.insert((sub, super), u.state.errors[before].data.clone()) }
+    }
+    log.pop_seen(mut types)
+}
+
+priv fn unify_nonfree(mut u: Unifier, mut types: TypeStore, sub: TypeId, super: TypeId, l: Type, r: Type, call: bool, intersection: bool, literals: [Name], cache: bool) {
+    if l is .Union(i) { return unify_all(mut u, mut types, sub, super, .Union(i)) }
+    if r is .Intersection(i) { return unify_all(mut u, mut types, sub, super, .Intersection(i)) }
+    if r is .Union(i) { return unify_one(mut u, mut types, sub, super, .Union(i), cache, call) }
+    if l is .Intersection(i) { return unify_one(mut u, mut types, sub, super, .Intersection(i), cache, call) }
+    if l is .Error(_) && r is .Error(_) { return }
+    if l is .Error(_) || r is .Error(_) {
+        u.state.failure = true
+        return old_unify_with_any(mut u, mut types, if l is .Error(_) { super } else { sub }, ERROR_TYPE)
+    }
+    if r is .Unknown { return old_unify_with_any(mut u, mut types, sub, UNKNOWN_TYPE) }
+    if l is .Primitive(x) && r is .Primitive(y) {
+        if x.kind != y.kind { unify_mismatch(mut u, sub, super, "", .None) }
+        return
+    }
+    if l is .Singleton(x) && (r is .Singleton(_) | .Primitive(_)) {
+        if r is .Singleton(y) && x == y { return }
+        if u.state.variance == .Covariant && ((types.is_prim(super, .String) && x is .String(_)) || (types.is_prim(super, .Boolean) && x is .Bool(_))) { return }
+        return unify_mismatch(mut u, sub, super, "", .None)
+    }
+    if types.is_prim(super, .Function) && l is .Function(_) { return }
+    if types.is_prim(super, .Table) && l is .Table(_) | .Metatable(_) { return }
+    if l is .Function(f) && r is .Function(g) { return old_unify_functions(mut u, mut types, sub, super, f, g, call) }
+    if types.is_prim(super, .Table) { return unify_attempt(mut u, mut types, sub, EMPTY_TABLE_TYPE, call, intersection, []) }
+    if types.is_prim(sub, .Table) { return unify_attempt(mut u, mut types, EMPTY_TABLE_TYPE, super, call, intersection, []) }
+    if l is .Table(_) && r is .Table(_) { return old_unify_tables(mut u, mut types, sub, super, intersection, literals) }
+    if (l is .Table(_) && r is .Primitive(_) | .Singleton(_)) || (r is .Table(_) && l is .Primitive(_) | .Singleton(_)) {
+        return unify_scalar_shape(mut u, mut types, sub, super, l is .Table(_))
+    }
+    if r is .Metatable(m) { return unify_metatable(mut u, mut types, sub, super, sub, m, super) }
+    if l is .Metatable(m) { return unify_metatable(mut u, mut types, sub, super, super, m, sub) }
+    if r is .Extern(e) { return unify_extern(mut u, mut types, sub, super, sub, e, super) }
+    if l is .Extern(e) { return unify_extern(mut u, mut types, sub, super, super, e, sub) }
+    if l is .Negation(_) || r is .Negation(_) {
+        // LuauRefactorStringSemanticSubtyping is experimental. The old
+        // negation path rejects a successful normalized comparison.
+        let parent = unify_child(mut u, mut types)
+        unify_normal(mut u, mut types, sub, super, "", .None)
+        let child = unify_restore(mut u, move parent)
+        types.drop_log(child.log)
+        if child.errors.is_empty() { unify_mismatch(mut u, sub, super, "", .None) }
+        else if child.errors[0].data is .NormalizationTooComplex { unify_error(mut u, .NormalizationTooComplex) }
+        return
+    }
+    if u.state.check_inhabited && (u.normalizer.is_inhabited(mut types, sub) ?? .HitLimits) is .False { return }
+    unify_mismatch(mut u, sub, super, "", .None)
+}
+
+priv fn old_prop_type(p: Property) -> TypeId { p.read_ty ?? (p.write_ty ?? ERROR_TYPE) }
+
+priv fn old_unify_with_any(mut u: Unifier, mut types: TypeStore, sub: TypeId, any: TypeId) {
+    if u.state.log.get(types, sub) is .Primitive(_) | .Any | .Extern(_) { return }
+    let tp = types.add_variadic_pack(u.normalizer.arena, any, false)
+    unify_any_graph(mut u, mut types, .Type(sub), any, tp)
+}
+
+priv fn unify_any_graph(mut u: Unifier, mut types: TypeStore, root: TypeOrPack, any: TypeId, any_pack: TypePackId) {
+    let log = u.state.log
+    let seen: Set<TypeOrPack> = Set.new()
+    let todo: Vec<TypeOrPack> = [root]
+    while (try todo.pop()).ok() is .Some(item) {
+        match item {
+            .Pack(id) => {
+                let tp = log.follow_pack(types, id)
+                if !seen.insert(.Pack(tp)) { continue }
+                match log.get_pack(types, tp) {
+                    .Free(_) => log.replace_pack(mut types, tp, .Bound(any_pack))
+                    .Pack(p) => {
+                        for x in types.packs[p.raw].head { todo.push(.Type(x)) }
+                        if types.packs[p.raw].tail is .Some(t) { todo.push(.Pack(t)) }
+                    }
+                    _ => ()
+                }
+            }
+            .Type(id) => {
+                let ty = log.follow(types, id)
+                if types.arena_of(ty) != u.normalizer.arena || !seen.insert(.Type(ty)) { continue }
+                match log.get(types, ty) {
+                    .Free(_) => log.replace(mut types, ty, .Bound(any))
+                    .Function(f) => {
+                        todo.push(.Pack(types.functions[f.raw].arg_types))
+                        todo.push(.Pack(types.functions[f.raw].ret_types))
+                    }
+                    .Table(t) => {
+                        for p in types.tables[t.raw].props.entries { todo.push(.Type(old_prop_type(p.prop))) }
+                        if types.tables[t.raw].indexer is .Some(i) {
+                            todo.push(.Type(i.index_type))
+                            todo.push(.Type(i.index_result_type))
+                        }
+                    }
+                    .Metatable(m) => {
+                        todo.push(.Type(m.table))
+                        todo.push(.Type(m.metatable))
+                    }
+                    .Union(i) => { for x in types.unions[i.raw].options { todo.push(.Type(x)) } }
+                    .Intersection(i) => { for x in types.intersections[i.raw].parts { todo.push(.Type(x)) } }
+                    _ => ()
+                }
+            }
+        }
+    }
+}
+
+priv fn unify_occurs(mut u: Unifier, mut types: TypeStore, needle: TypeId, haystack: TypeId, reversed: bool) -> bool {
+    let log = u.state.log
+    let seen = TypeIds {}
+    let todo: Vec<(TypeId, u32)> = [(haystack, 1)]
+    while (try todo.pop()).ok() is .Some((id, depth)) {
+        if !unify_has_depth(mut u, depth) { return true }
+        let ty = log.follow(types, id)
+        if !seen.insert_raw(ty) { continue }
+        if ty == needle {
+            // A recursive union or intersection may already satisfy the
+            // constraint without binding the free variable at all.
+            let save = unify_child(mut u, mut types)
+            match types.get(haystack) {
+                .Union(i) => {
+                    if reversed { unify_all(mut u, mut types, haystack, needle, .Union(i)) }
+                    else { unify_one(mut u, mut types, needle, haystack, .Union(i), false, false) }
+                }
+                .Intersection(i) => {
+                    if reversed { unify_one(mut u, mut types, haystack, needle, .Intersection(i), false, false) }
+                    else { unify_all(mut u, mut types, needle, haystack, .Intersection(i)) }
+                }
+                _ => u.state.failure = true
+            }
+            let child = unify_restore(mut u, move save)
+            types.drop_log(child.log)
+            if child.failure {
+                unify_error(mut u, .OccursCheckFailed)
+                log.replace(mut types, needle, .Bound(ERROR_TYPE))
+            }
+            return true
+        }
+        match log.get(types, ty) {
+            .Union(i) => { for option in types.unions[i.raw].options { todo.push((option, depth + 1)) } }
+            .Intersection(i) => { for part in types.intersections[i.raw].parts { todo.push((part, depth + 1)) } }
+            _ => ()
+        }
+    }
+    false
+}

@@ -1,0 +1,178 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// A substitution which replaces generic types in a given set by free types.
+pub struct ReplaceGenerics {
+    pub level: TypeLevel
+    pub scope: Option<ScopeId>
+    pub generics: Vec<TypeId> = []
+    pub generic_packs: Vec<TypePackId> = []
+}
+
+impl Substitutor for ReplaceGenerics {
+    fn ignore_children(v: Self, s: Substitution, types: TypeStore, ty: TypeId) -> bool {
+        if s.log.get(types, ty) is .Function(f) {
+            if types.functions[f.raw].has_no_free_or_generic_types { return true }
+            // We aren't recursing in the case of a generic function which
+            // binds the same generics. This can happen if, for example, there's recursive types.
+            // If T = <a>(a,T)->T then instantiating T should produce T' = (X,T)->T not T' = (X,T')->T'.
+            // It's OK to use vector equality here, since we always generate fresh generics
+            // whenever we quantify, so the vectors overlap if and only if they are equal.
+            return (!v.generics.is_empty() || !v.generic_packs.is_empty())
+                && types.functions[f.raw].generics == v.generics
+                && types.functions[f.raw].generic_packs == v.generic_packs
+        }
+        types.get(ty) is .Extern(_)
+    }
+
+    fn is_dirty(mut v: Self, s: Substitution, types: TypeStore, ty: TypeId) -> bool {
+        match s.log.get(types, ty) {
+            .Table(t) => types.tables[t.raw].state == .Generic
+            .Generic(_) => v.generics.contains(ty)
+            _ => false
+        }
+    }
+
+    fn is_pack_dirty(mut v: Self, s: Substitution, types: TypeStore, tp: TypePackId) -> bool {
+        s.log.get_pack(types, tp) is .Generic(_) && v.generic_packs.contains(tp)
+    }
+
+    fn clean(mut v: Self, mut s: Substitution, mut types: TypeStore, ty: TypeId) -> TypeId {
+        let .Table(t) = s.log.get(types, ty) else { return types.fresh_type_at(s.arena, v.scope, v.level) }
+        types.add_table(s.arena, TableType {
+            props: types.tables[t.raw].props.clone()
+            indexer: types.tables[t.raw].indexer
+            level: v.level
+            scope: v.scope
+            state: .Free
+            definition_module_name: types.tables[t.raw].definition_module_name
+            definition_location: types.tables[t.raw].definition_location
+        })
+    }
+
+    fn clean_pack(mut v: Self, mut s: Substitution, mut types: TypeStore, tp: TypePackId) -> TypePackId {
+        types.add_pack(s.arena, types.make_free_pack(v.scope, v.level, Polarity.UNKNOWN))
+    }
+}
+
+/// A substitution which replaces generic functions by monomorphic functions
+@derive(Copy) pub struct Instantiation { pub level: TypeLevel, pub scope: Option<ScopeId> }
+
+impl Substitutor for Instantiation {
+    fn is_dirty(mut v: Self, s: Substitution, types: TypeStore, ty: TypeId) -> bool {
+        s.log.get(types, ty) is .Function(f) && !types.functions[f.raw].has_no_free_or_generic_types
+    }
+
+    fn is_pack_dirty(mut v: Self, s: Substitution, types: TypeStore, tp: TypePackId) -> bool { false }
+
+    fn ignore_children(v: Self, s: Substitution, types: TypeStore, ty: TypeId) -> bool {
+        s.log.get(types, ty) is .Function(_) || types.get(ty) is .Extern(_)
+    }
+
+    fn clean(mut v: Self, mut s: Substitution, mut types: TypeStore, ty: TypeId) -> TypeId {
+        let .Function(f) = s.log.get(types, ty) else { return ty }
+        let replace = ReplaceGenerics {
+            level: v.level
+            scope: v.scope
+            generics: types.functions[f.raw].generics.clone()
+            generic_packs: types.functions[f.raw].generic_packs.clone()
+        }
+        let monomorphic = types.add_function(s.arena, FunctionType {
+            generics: [], generic_packs: [], level: v.level, has_no_free_or_generic_types: false, is_checked_function: false
+            ..types.functions[f.raw].clone()
+        })
+
+        // Annoyingly, we have to do this even if there are no generics,
+        // to replace any generic tables.
+        let inner = Substitution.new(s.log, s.arena)
+        // TODO: What to do if this answers nothing?
+        // We don't have access to the error-reporting machinery
+        let result = inner.substitute(mut types, mut replace, monomorphic) ?? monomorphic
+        types.nodes[result.raw].documentation_symbol = types.nodes[ty.raw].documentation_symbol
+        result
+    }
+
+    fn clean_pack(mut v: Self, mut s: Substitution, mut types: TypeStore, tp: TypePackId) -> TypePackId { tp }
+}
+
+/// Used to find if a FunctionType requires generic type cleanup during instantiation
+@derive(Copy) pub struct GenericTypeFinder { pub found: bool = false }
+
+impl TypeVisitor for GenericTypeFinder {
+    fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit {
+        match types.get(ty) {
+            .Function(f) => {
+                if types.functions[f.raw].has_no_free_or_generic_types { return .Skip }
+                if types.is_generic(ty) { v.found = true }
+            }
+            .Table(t) => { if types.tables[t.raw].state == .Generic { v.found = true } }
+            .Generic(_) => v.found = true
+            // During function instantiation, extern types are not traversed even if they have generics
+            .Extern(_) => return .Skip
+            _ => ()
+        }
+        if v.found { .Skip } else { .Children }
+    }
+
+    fn visit_pack(mut v: Self, types: TypeStore, tp: TypePackId, walk: TypeWalk) -> Visit {
+        if types.get_pack(tp) is .Generic(_) { v.found = true }
+        if v.found { .Skip } else { .Children }
+    }
+
+    fn is_done(v: Self) -> bool { v.found }
+}
+
+/// `GenericTypeFinder marker; marker.traverse(ty); marker.found`
+pub fn TypeStore.finds_generic_type(types: TypeStore, ty: TypeId) -> bool fails { InternalCompilerError } {
+    let walk = TypeWalk.once("GenericTypeFinder", true)
+    let finder = GenericTypeFinder {}
+    types.traverse(mut walk, mut finder, .Type(ty))?
+    finder.found
+}
+
+/// Attempt to instantiate a type.  Only used under local type inference.
+///
+/// When given a generic function type, instantiate() will return a copy with the
+/// generics replaced by fresh types.  Instantiation will return the same TypeId
+/// back if the function does not have any generics.
+///
+/// All higher order generics are left as-is.  For example, instantiation of
+/// <X>(<Y>(Y) -> (X, Y)) -> (X, Y) is (<Y>(Y) -> ('x, Y)) -> ('x, Y)
+///
+/// We substitute the generic X for the free 'x, but leave the generic Y alone.
+///
+/// Instantiation fails only when processing the type causes internal recursion
+/// limits to be exceeded.
+pub fn TypeStore.instantiate(mut types: TypeStore, arena: ArenaId, limits: TypeCheckLimits, scope: ScopeId, start: TypeId) -> Option<TypeId> {
+    let ty = types.follow(start)
+    let .Function(f) = types.get(ty) else { return .Some(ty) }
+    if types.functions[f.raw].generics.is_empty() && types.functions[f.raw].generic_packs.is_empty() { return .Some(ty) }
+
+    let replacer = Replacer {}
+    for i in 0..types.functions[f.raw].generics.len() {
+        let g = types.functions[f.raw].generics[i]
+        if types.followed(g) is .Generic(gen) {
+            replacer.replacements.insert(g, types.fresh_type(arena, .Some(scope), types.generics[gen.raw].polarity))
+        }
+    }
+    for i in 0..types.functions[f.raw].generic_packs.len() {
+        let g = types.functions[f.raw].generic_packs[i]
+        if types.followed_pack(g) is .Generic(gen) {
+            replacer.replacement_packs.insert(g, types.fresh_type_pack(arena, .Some(scope), types.generic_packs[gen.raw].polarity))
+        }
+    }
+
+    let s = Substitution.new(NO_LOG, arena)
+    if limits.instantiation_child_limit is .Some(limit) { s.child_limit = limit }
+
+    // We clone persistent types here to enable instantiation for generic
+    // builtins like `table.find`; otherwise, the lines after would
+    // immediately corrupt the definitions of the original function.
+    let state = CloneState {}
+    let cloned = types.shallow_clone(arena, mut state, ty, true)
+    if types.get(cloned) is .Function(f2) {
+        types.functions[f2.raw].generics.clear()
+        types.functions[f2.raw].generic_packs.clear()
+    }
+    s.substitute(mut types, mut replacer, cloned)
+}

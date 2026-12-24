@@ -1,0 +1,305 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+pub const VISIT_RECURSION_LIMIT: u32 = 500
+
+/// What to do after visiting a type or pack: upstream answers a bool, and calls `traverse` itself for the last two.
+pub enum Visit {
+    /// Go on with everything it refers to.
+    Children
+    Skip
+    /// Go on with these instead.
+    Only(Vec<TypeOrPack>)
+    /// Go on with these, and then with everything it refers to.
+    First(Vec<TypeOrPack>)
+}
+
+/// Upstream's subclasses of `TypeVisitor`, `TypeOnceVisitor` and `IterativeTypeVisitor`. Implement what you need, and
+/// match on the type instead of overriding an overload:
+///
+/// ```
+/// impl TypeVisitor for FreeTypeSearcher {
+///     fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit {
+///         match types.get(ty) {
+///             .Free(_) => { v.found = true; .Skip }
+///             .Extern(_) => .Skip
+///             _ => .Children
+///         }
+///     }
+/// }
+///
+/// let walk = TypeWalk.once("FreeTypeSearcher", true)
+/// let search = FreeTypeSearcher {}
+/// types.traverse(mut walk, mut search, .Type(ty))?
+/// ```
+///
+/// A visitor only reads the store. If it has to change types, collect them and do it after the walk.
+pub trait TypeVisitor {
+    fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit { .Children }
+    fn visit_pack(mut v: Self, types: TypeStore, tp: TypePackId, walk: TypeWalk) -> Visit { .Children }
+    fn cycle(mut v: Self, types: TypeStore, ty: TypeId) {}
+    fn cycle_pack(mut v: Self, types: TypeStore, tp: TypePackId) {}
+    /// Must be true for a visitor that has `cycle` or `cycle_pack`: `run_visitor` only looks for cycles then.
+    fn wants_cycles(v: Self) -> bool { false }
+    /// Whether the walk can stop here, because nothing that follows makes a difference.
+    fn is_done(v: Self) -> bool { false }
+}
+
+/// The state of a walk. Keep it to continue with another root: what was seen stays seen.
+pub struct TypeWalk {
+    priv name: view str
+    priv once: bool
+    priv skip_bound_types: bool
+    priv seen: NodeSet = NodeSet {}
+    /// How many type functions we are inside of. Only `TypeStore.traverse` counts it.
+    pub type_function_depth: u32 = 0
+    priv depth: u32 = 0
+    /// What the types that we are inside of still have to visit, or what `run_visitor` has yet to visit.
+    priv todo: Vec<TypeOrPack> = []
+    /// Where the children of each item in `todo` start, for `run_visitor` and only if it looks for cycles.
+    priv starts: Vec<u32> = []
+}
+
+/// For upstream's `TypeOnceVisitor`, and the `IterativeTypeVisitor`s that visit once, which is the default: each type is
+/// visited once, even if there are multiple paths to it.
+pub fn TypeWalk.once(name: str, skip_bound_types: bool) -> TypeWalk from name {
+    TypeWalk { name, once: true, skip_bound_types }
+}
+
+/// For upstream's `TypeVisitor`: skips over cycles, but a type may be visited multiple times if there are multiple
+/// distinct paths to it.
+pub fn TypeWalk.every(name: str, skip_bound_types: bool) -> TypeWalk from name {
+    TypeWalk { name, once: false, skip_bound_types }
+}
+
+/// Depth first, in order: `traverse` of upstream's recursive visitors.
+pub fn TypeStore.traverse<V: TypeVisitor>(types: TypeStore, mut walk: TypeWalk, mut v: V, item: TypeOrPack) fails { InternalCompilerError } {
+    match item {
+        .Type(ty) => traverse_type(types, mut walk, mut v, ty)?
+        .Pack(tp) => traverse_pack(types, mut walk, mut v, tp)?
+    }
+}
+
+priv fn traverse_type<V: TypeVisitor>(types: TypeStore, mut walk: TypeWalk, mut v: V, start: TypeId) fails { InternalCompilerError } {
+    // Morally, if `skip_bound_types` is set, then whenever we
+    // encounter a bound type we should "skip" ahead to the first
+    // non-bound type. This helps keep stack pressure in check
+    // while using bound types instead of mutating types in place
+    // elsewhere (such as in generalization).
+    //
+    // We do this check here such that we now will now treat all
+    // bound types as if they're direct pointers to some final
+    // non-bound type. If we do the check later, then we might
+    // get slightly different behavior depending on the exact
+    // entry point for cyclic types.
+    let ty = if walk.skip_bound_types && types.get(start) is .Bound(_) { types.follow(start) } else { start }
+    if types.visit_recursion_limit > 0 && walk.depth >= types.visit_recursion_limit { fail InternalCompilerError.recursion_limit(walk.name) }
+    if !walk.seen.insert_type(ty) {
+        v.cycle(types, ty)
+        return
+    }
+    walk.depth += 1
+    let in_type_function = types.get(ty) is .TypeFunctionInstance(_)
+    if in_type_function { walk.type_function_depth += 1 }
+
+    let first = walk.todo.len()
+    // Some visitors want to see bound tables, that's why we traverse the original type
+    let bound_table = types.get(ty) is .Table(_) && types.nodes[ty.raw].bound_to != NO_TYPE
+    let next = if walk.skip_bound_types && bound_table { Visit.Children } else { v.visit(types, ty, walk) }
+    if queue_visit(mut walk.todo, next) { types.children(ty, mut walk.todo) }
+    traverse_todo(types, mut walk, mut v, first)?
+
+    if in_type_function { walk.type_function_depth -= 1 }
+    walk.depth -= 1
+    if !walk.once { walk.seen.remove(.Type(ty)) }
+}
+
+priv fn traverse_pack<V: TypeVisitor>(types: TypeStore, mut walk: TypeWalk, mut v: V, tp: TypePackId) fails { InternalCompilerError } {
+    if !walk.seen.insert_pack(tp) {
+        v.cycle_pack(types, tp)
+        return
+    }
+    let in_type_function = types.get_pack(tp) is .TypeFunctionInstance(_)
+    if in_type_function { walk.type_function_depth += 1 }
+    let first = walk.todo.len()
+    let next = v.visit_pack(types, tp, walk)
+    if queue_visit(mut walk.todo, next) { types.pack_children(tp, mut walk.todo) }
+    traverse_todo(types, mut walk, mut v, first)?
+    if in_type_function { walk.type_function_depth -= 1 }
+    if !walk.once { walk.seen.remove(.Pack(tp)) }
+}
+
+/// Adds what the visitor asks for. Answers whether the children should follow.
+priv fn queue_visit(mut todo: Vec<TypeOrPack>, next: Visit) -> bool {
+    match next {
+        .Children => true
+        .Skip => false
+        .Only(items) => {
+            for x in items { todo.push(x) }
+            false
+        }
+        .First(items) => {
+            for x in items { todo.push(x) }
+            true
+        }
+    }
+}
+
+priv fn traverse_todo<V: TypeVisitor>(types: TypeStore, mut walk: TypeWalk, mut v: V, first: u64) fails { InternalCompilerError } {
+    let end = walk.todo.len()
+    for i in first..end {
+        if v.is_done() { break }
+        types.traverse(mut walk, mut v, walk.todo[i])?
+    }
+    walk.todo.truncate(first)
+}
+
+/// Breadth first and without recursion, so without a limit: `run` of upstream's `IterativeTypeVisitor`.
+pub fn TypeStore.run_visitor<V: TypeVisitor>(types: TypeStore, mut walk: TypeWalk, mut v: V, root: TypeOrPack) {
+    walk.todo.clear()
+    walk.starts.clear()
+    visit_item(types, mut walk, mut v, root, root, 0)
+    let cursor: u64 = 0
+    while cursor < walk.todo.len() {
+        if v.is_done() { return }
+        if v.wants_cycles() { walk.starts.push(walk.todo.len().to_u32()) }
+        visit_item(types, mut walk, mut v, root, walk.todo[cursor], cursor + 1)
+        cursor += 1
+    }
+}
+
+/// `at` is one more than the position of the item, and zero for the root.
+priv fn visit_item<V: TypeVisitor>(types: TypeStore, mut walk: TypeWalk, mut v: V, root: TypeOrPack, item: TypeOrPack, at: u64) {
+    // In a walk that visits once, what led to an item was seen, so only an item that was seen can be in a cycle.
+    if !walk.once && v.wants_cycles() && is_cyclic_item(walk, root, item, at) { return meet_cycle(types, mut v, item) }
+    match item {
+        .Type(start) => {
+            // Follows bound tables too, unlike the recursive walk.
+            let ty = if walk.skip_bound_types { types.follow(start) } else { start }
+            if walk.once && !walk.seen.insert_type(ty) {
+                if v.wants_cycles() && is_cyclic_item(walk, root, item, at) { v.cycle(types, start) }
+                return
+            }
+            let visit = v.visit(types, ty, walk)
+            if queue_visit(mut walk.todo, visit) { types.children(ty, mut walk.todo) }
+        }
+        .Pack(tp) => {
+            if walk.once && !walk.seen.insert_pack(tp) {
+                if v.wants_cycles() && is_cyclic_item(walk, root, item, at) { v.cycle_pack(types, tp) }
+                return
+            }
+            let visit = v.visit_pack(types, tp, walk)
+            if queue_visit(mut walk.todo, visit) { types.pack_children(tp, mut walk.todo) }
+        }
+    }
+}
+
+priv fn meet_cycle<V: TypeVisitor>(types: TypeStore, mut v: V, item: TypeOrPack) {
+    match item {
+        .Type(ty) => v.cycle(types, ty)
+        .Pack(tp) => v.cycle_pack(types, tp)
+    }
+}
+
+/// Whether the item is among those that led to it.
+priv fn is_cyclic_item(walk: TypeWalk, root: TypeOrPack, item: TypeOrPack, at: u64) -> bool {
+    let current = at
+    while current > 0 {
+        current = walk.parent_of(current - 1)
+        if (if current == 0 { root } else { walk.todo[current - 1] }) == item { return true }
+    }
+    false
+}
+
+/// Which item had the one at this position as a child, plus one, or zero for the root.
+priv fn TypeWalk.parent_of(walk: TypeWalk, i: u64) -> u64 {
+    // `starts[k]` is where the children of item `k` start, and those of the root come first.
+    let low: u64 = 0
+    let high = walk.starts.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if walk.starts[mid].to_u64() <= i { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+priv fn push_props(props: Props, mut out: Vec<TypeOrPack>) {
+    for p in props.entries {
+        if p.prop.read_ty is .Some(ty) { out.push(.Type(ty)) }
+        // In the case that the read type and the write type
+        // are the same pointer, just traverse once.
+        // Traversing each property twice has pretty
+        // significant performance consequences.
+        if p.prop.write_ty is .Some(ty) && !p.prop.is_shared() { out.push(.Type(ty)) }
+    }
+}
+
+/// Appends what a type refers to, in the order that the visitors go through it. It doesn't include the generics of a
+/// function, or the type parameters that a table was instantiated with.
+pub fn TypeStore.children(types: TypeStore, ty: TypeId, mut out: Vec<TypeOrPack>) {
+    match types.get(ty) {
+        .Bound(target) => out.push(.Type(target))
+        .Free(f) => {
+            out.push(.Type(types.frees[f.raw].lower_bound))
+            out.push(.Type(types.frees[f.raw].upper_bound))
+            if types.frees[f.raw].primitive_type is .Some(p) { out.push(.Type(p)) }
+        }
+        .Error(e) => { if e.synthetic is .Some(s) { out.push(.Type(s)) } }
+        .Function(f) => {
+            out.push(.Pack(types.functions[f.raw].arg_types))
+            out.push(.Pack(types.functions[f.raw].ret_types))
+        }
+        .Table(t) => {
+            if types.nodes[ty.raw].bound_to != NO_TYPE {
+                out.push(.Type(types.nodes[ty.raw].bound_to))
+                return
+            }
+            push_props(types.tables[t.raw].props, mut out)
+            if types.tables[t.raw].indexer is .Some(i) {
+                out.push(.Type(i.index_type))
+                out.push(.Type(i.index_result_type))
+            }
+        }
+        .Metatable(m) => {
+            out.push(.Type(m.table))
+            out.push(.Type(m.metatable))
+        }
+        .Extern(e) => {
+            push_props(types.externs[e.raw].props, mut out)
+            if types.externs[e.raw].parent is .Some(p) { out.push(.Type(p)) }
+            if types.externs[e.raw].metatable is .Some(m) { out.push(.Type(m)) }
+            if types.externs[e.raw].indexer is .Some(i) {
+                out.push(.Type(i.index_type))
+                out.push(.Type(i.index_result_type))
+            }
+        }
+        .Union(u) => { for x in types.unions[u.raw].options { out.push(.Type(x)) } }
+        .Intersection(i) => { for x in types.intersections[i.raw].parts { out.push(.Type(x)) } }
+        .PendingExpansion(p) => {
+            for x in types.pending_expansions[p.raw].type_arguments { out.push(.Type(x)) }
+            for x in types.pending_expansions[p.raw].pack_arguments { out.push(.Pack(x)) }
+        }
+        .Negation(x) => out.push(.Type(x))
+        .TypeFunctionInstance(t) => {
+            for x in types.instances[t.raw].type_arguments { out.push(.Type(x)) }
+            for x in types.instances[t.raw].pack_arguments { out.push(.Pack(x)) }
+        }
+        .Generic(_) | .Primitive(_) | .Singleton(_) | .Blocked(_) | .Any | .Unknown | .Never | .NoRefine => ()
+    }
+}
+
+pub fn TypeStore.pack_children(types: TypeStore, tp: TypePackId, mut out: Vec<TypeOrPack>) {
+    match types.get_pack(tp) {
+        .Bound(target) => out.push(.Pack(target))
+        .Pack(p) => {
+            for ty in types.packs[p.raw].head { out.push(.Type(ty)) }
+            if types.packs[p.raw].tail is .Some(tail) { out.push(.Pack(tail)) }
+        }
+        .Variadic(v) => out.push(.Type(v.ty))
+        .TypeFunctionInstance(t) => {
+            for x in types.instance_packs[t.raw].type_arguments { out.push(.Type(x)) }
+            for x in types.instance_packs[t.raw].pack_arguments { out.push(.Pack(x)) }
+        }
+        .Error(_) | .Free(_) | .Generic(_) | .Blocked(_) => ()
+    }
+}

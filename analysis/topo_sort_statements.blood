@@ -1,0 +1,286 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+pub fn is_function(tree: luau.ast.Ast, stat: luau.ast.StatId) -> bool {
+    tree.stat_kind(stat) is .Function { .. } | .LocalFunction { .. }
+}
+
+priv fn sortable(tree: luau.ast.Ast, stat: luau.ast.StatId) -> bool {
+    tree.stat_kind(stat) is .Function { .. } | .LocalFunction { .. } | .TypeAlias { .. }
+}
+
+/// Which statements of a tree call something, outside of functions they contain. The checker asks about each statement
+/// of each block, so the answer for a statement is remembered for the blocks around it.
+pub struct CallFinder {
+    /// For each statement HAS_CALL and HAS_CALL_OR_RETURN, and two bits above them that say which of the two is known.
+    priv known: Vec<u8> = []
+    priv todo: Vec<luau.ast.NodeId> = []
+}
+
+pub fn CallFinder.new() -> CallFinder { CallFinder {} }
+
+priv const HAS_CALL: u8 = 1
+priv const HAS_CALL_OR_RETURN: u8 = 2
+
+pub fn CallFinder.contains_function_call(mut f: CallFinder, tree: luau.ast.Ast, stat: luau.ast.StatId) -> bool { f.stat(tree, stat, HAS_CALL) }
+pub fn CallFinder.contains_function_call_or_return(mut f: CallFinder, tree: luau.ast.Ast, stat: luau.ast.StatId) -> bool { f.stat(tree, stat, HAS_CALL_OR_RETURN) }
+
+priv fn CallFinder.stat(mut f: CallFinder, tree: luau.ast.Ast, stat: luau.ast.StatId, what: u8) -> bool {
+    if stat.raw >= f.known.len() { f.known = Vec.filled(tree.stats.len(), 0) }
+    let before = f.known[stat.raw]
+    if (before & (what << 2)) != 0 { return (before & what) != 0 }
+    let found = match tree.stat_kind(stat) {
+        .ForIn { .. } => true
+        .Return(_) if what == HAS_CALL_OR_RETURN => true
+        .Function { .. } | .LocalFunction { .. } | .Break | .Continue => false
+        .Expr(e) => f.expr(tree, e)
+        _ => f.children(tree, .Stat(stat), what)
+    }
+    f.known[stat.raw] |= (what << 2) | (if found { what } else { 0 })
+    found
+}
+
+priv fn CallFinder.expr(mut f: CallFinder, tree: luau.ast.Ast, start: luau.ast.ExprId) -> bool {
+    let e = start
+    loop {
+        match tree.expr_kind(e) {
+            .Call { .. } => return true
+            .Local { .. } | .Global(_) | .Function(_) | .Varargs | .ConstantNil | .ConstantBool(_) | .ConstantNumber { .. } | .ConstantString { .. } => return false
+            .Group(x) | .IndexName { expr: x, .. } | .Unary { expr: x, .. } => e = x
+            .IndexExpr { expr, index } => {
+                if f.expr(tree, index) { return true }
+                e = expr
+            }
+            .Binary { left, right, .. } => {
+                if f.expr(tree, right) { return true }
+                e = left
+            }
+            _ => return f.children(tree, .Expr(e), HAS_CALL)
+        }
+    }
+}
+
+priv fn CallFinder.children(mut f: CallFinder, tree: luau.ast.Ast, node: luau.ast.NodeId, what: u8) -> bool {
+    let start = f.todo.len()
+    tree.children(node, mut f.todo)
+    let found = for i in start..f.todo.len() {
+        let hit = match f.todo[i] {
+            .Expr(e) => f.expr(tree, e)
+            .Stat(s) => f.stat(tree, s, what)
+            .TypePack(_) => false
+            other => f.children(tree, other, what)
+        }
+        if hit { break true }
+    } else { false }
+    f.todo.truncate(start)
+    found
+}
+
+priv const NO_PATH: u32 = std.u32.MAX
+priv const NO_STATEMENT: u32 = std.u32.MAX
+
+/// The variables, types and fields of them that the statements of a block define: upstream's `Identifier`s, which are
+/// texts such as "a.b.c". Here `a.b` is an entry with the path `a` and the name `b`.
+///
+/// Shadowed locals with the same textual path denote different declarations.
+priv struct TopoPaths {
+    ids: Map<u64, u32> = Map.new()
+    /// For each path, the first statement that defines it, or NO_STATEMENT.
+    definer: Vec<u32> = []
+}
+
+priv fn path_key(parent: u32, name: u32) -> u64 { (parent.to_u64() << 32) | name.to_u64() }
+priv fn local_key(local: luau.ast.LocalId) -> u64 { path_key(0x8000_0000, local.raw) }
+priv fn global_key(name: luau.ast.Name) -> u64 { path_key(0x8000_0001, name.raw) }
+priv fn error_key(message_index: u32) -> u64 { path_key(0x8000_0002, message_index) }
+
+priv fn TopoPaths.define(mut p: TopoPaths, key: u64) -> u32 {
+    if p.ids.get_cloned(key) is .Some(id) { return id }
+    let id = p.definer.len().to_u32()
+    p.ids.insert(key, id)
+    p.definer.push(NO_STATEMENT)
+    id
+}
+
+priv fn TopoPaths.define_expr(mut p: TopoPaths, tree: luau.ast.Ast, id: luau.ast.ExprId) -> u32 {
+    match tree.expr_kind(id) {
+        .Local { local, .. } => p.define(local_key(local))
+        .Global(name) => p.define(global_key(name))
+        .IndexName { expr, index, .. } => {
+            let base = p.define_expr(tree, expr)
+            if base == NO_PATH { NO_PATH } else { p.define(path_key(base, index.raw)) }
+        }
+        .Error { message_index, .. } => p.define(error_key(message_index))
+        _ => NO_PATH
+    }
+}
+
+priv fn TopoPaths.define_stat(mut p: TopoPaths, tree: luau.ast.Ast, stat: luau.ast.StatId) -> u32 {
+    match tree.stat_kind(stat) {
+        .Function { name, .. } => p.define_expr(tree, name)
+        .LocalFunction { name, .. } => p.define(local_key(name))
+        .Local { vars, .. } if vars.len() == 1 => p.define(local_key(tree.list(vars)[0]))
+        .Assign { vars, .. } if vars.len() == 1 => p.define_expr(tree, tree.list(vars)[0])
+        .TypeAlias { name, .. } => p.define(global_key(name))
+        _ => NO_PATH
+    }
+}
+
+@derive(Copy)
+priv struct TopoNode {
+    stat: luau.ast.StatId
+    terminator: bool
+    done: bool = false
+    queued: bool = false
+    /// Where in `TopoSort.depends` are the statements that should come first.
+    first: u32 = 0
+    end: u32 = 0
+}
+
+priv struct TopoSort {
+    paths: TopoPaths = TopoPaths {}
+    nodes: Vec<TopoNode> = []
+    depends: Vec<u32> = []
+    /// The last statement that was found to depend on each statement.
+    dependent: Vec<u32> = []
+    todo: Vec<luau.ast.NodeId> = []
+    /// Its first `emitted` entries are done.
+    queue: Vec<u32> = []
+    emitted: u64 = 0
+    result: Vec<luau.ast.StatId> = []
+}
+
+priv fn TopoSort.depend(mut sort: TopoSort, index: u32, on: u32) {
+    if on == index || sort.dependent[on] == index { return }
+    sort.dependent[on] = index
+    sort.depends.push(on)
+}
+
+/// The path for a key, which the statement at `index` refers to.
+priv fn TopoSort.refer(mut sort: TopoSort, index: u32, key: u64) -> u32 {
+    let .Some(path) = sort.paths.ids.get_cloned(key) else { return NO_PATH }
+    let definer = sort.paths.definer[path]
+    if definer != NO_STATEMENT { sort.depend(index, definer) }
+    path
+}
+
+/// A variable or a chain of fields, each part of which is a reference. Whatever else it starts with is left to do.
+priv fn TopoSort.refer_expr(mut sort: TopoSort, tree: luau.ast.Ast, index: u32, id: luau.ast.ExprId) -> u32 {
+    match tree.expr_kind(id) {
+        .Local { local, .. } => sort.refer(index, local_key(local))
+        .Global(name) => sort.refer(index, global_key(name))
+        .IndexName { expr, index: field, .. } => {
+            let base = sort.refer_expr(tree, index, expr)
+            if base == NO_PATH { NO_PATH } else { sort.refer(index, path_key(base, field.raw)) }
+        }
+        .Error { message_index, .. } => {
+            sort.todo.push(.Expr(id))
+            sort.paths.ids.get_cloned(error_key(message_index)) ?? NO_PATH
+        }
+        _ => {
+            sort.todo.push(.Expr(id))
+            NO_PATH
+        }
+    }
+}
+
+/// Collects what a statement refers to anywhere in it.
+priv fn TopoSort.refer_all(mut sort: TopoSort, tree: luau.ast.Ast, index: u32, stat: luau.ast.StatId) {
+    sort.todo.push(.Stat(stat))
+    while !sort.todo.is_empty() {
+        let node = sort.todo[sort.todo.len() - 1]
+        sort.todo.truncate(sort.todo.len() - 1)
+        match node {
+            .Expr(e) => {
+                if tree.expr_kind(e) is .Local { .. } | .Global(_) | .IndexName { .. } {
+                    let _ = sort.refer_expr(tree, index, e)
+                    continue
+                }
+            }
+            .Stat(s) => match tree.stat_kind(s) {
+                // The name of any other function is an expression of its own.
+                .LocalFunction { name, .. } => { let _ = sort.refer(index, local_key(name)) }
+                .TypeAlias { name, .. } => { let _ = sort.refer(index, global_key(name)) }
+                _ => ()
+            }
+            .Type(t) => { if tree.type_kind(t) is .Reference { name, .. } { let _ = sort.refer(index, global_key(name)) } }
+            _ => ()
+        }
+        tree.children(node, mut sort.todo)
+    }
+}
+
+// Marking a node done prunes it from every dependency set. During a drain
+// only arcs inside the pending subgraph constrain the choice of a ready node.
+priv fn topo_ready(sort: TopoSort, index: u32, queued_only: bool) -> bool {
+    let node = sort.nodes[index]
+    for i in node.first..node.end {
+        let other = sort.nodes[sort.depends[i]]
+        if !other.done && (!queued_only || other.queued) { return false }
+    }
+    true
+}
+
+priv fn topo_emit(mut sort: TopoSort, index: u32) {
+    sort.nodes[index].done = true
+    sort.result.push(sort.nodes[index].stat)
+}
+
+priv fn topo_drain(mut sort: TopoSort, target: Option<u32>) {
+    while sort.emitted < sort.queue.len() {
+        if target is .Some(id) && topo_ready(sort, id, false) { break }
+        // A cycle or a queue of terminators falls back to the first node.
+        let pick = sort.emitted
+        for i in sort.emitted..sort.queue.len() {
+            let id = sort.queue[i]
+            if !sort.nodes[id].terminator && topo_ready(sort, id, true) {
+                pick = i
+                break
+            }
+        }
+        let next = sort.queue[pick]
+        while pick > sort.emitted {
+            sort.queue[pick] = sort.queue[pick - 1]
+            pick -= 1
+        }
+        sort.emitted += 1
+        topo_emit(mut sort, next)
+    }
+    if target is .Some(id) { topo_emit(mut sort, id) }
+}
+
+/// Preserve the lexical order of imperative statements, deferring function
+/// and type declarations until dependencies or a call force the queue to drain.
+pub fn toposort(tree: luau.ast.Ast, stats: [luau.ast.StatId], mut calls: CallFinder) -> Vec<luau.ast.StatId> {
+    let any = for stat in stats {
+        if sortable(tree, stat) { break true }
+    } else { false }
+    if !any { return stats.to_vec() }
+    let sort = TopoSort { dependent: Vec.filled(stats.len(), NO_STATEMENT) }
+    let n = stats.len().to_u32()
+    for i in 0..n {
+        let stat = stats[i]
+        sort.nodes.push(TopoNode { stat, terminator: tree.stat_kind(stat) is .Return(_) | .Break | .Continue })
+        let path = sort.paths.define_stat(tree, stat)
+        if path != NO_PATH && sort.paths.definer[path] == NO_STATEMENT { sort.paths.definer[path] = i }
+    }
+    let previous: u32 = 0
+    for i in 0..n {
+        sort.nodes[i].first = sort.depends.len().to_u32()
+        sort.refer_all(tree, i, stats[i])
+        if i != previous && !sortable(tree, stats[i]) {
+            sort.depend(i, previous)
+            previous = i
+        }
+        sort.nodes[i].end = sort.depends.len().to_u32()
+    }
+    for i in 0..n {
+        if !sort.nodes[i].terminator && topo_ready(sort, i, false) { topo_emit(mut sort, i) }
+        else if !calls.contains_function_call(tree, stats[i]) {
+            sort.nodes[i].queued = true
+            sort.queue.push(i)
+        } else { topo_drain(mut sort, .Some(i)) }
+    }
+    topo_drain(mut sort, .None)
+    std.mem.replace(mut sort.result, [])
+}

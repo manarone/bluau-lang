@@ -1,0 +1,130 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn cycle_test(files: Map<str, str>, root: str, queued: bool) -> Frontend fails { InternalCompilerError } {
+    let f = frontend_fixture()?
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } {
+        if queued {
+            f.queue_module_check(root)
+            let checked = f.check_queued_modules(.None)?
+            assert checked.len() == files.len()
+        } else { let _ = f.check(root, .None)? }
+    }
+    f
+}
+
+priv fn error_paths(queued: bool) fails { InternalCompilerError } {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "local b = require(game.B) return {hello = b.hello}")
+    files.insert("game/B", "local a = require(game.A) return {hello = a.hello}")
+    let f = cycle_test(files, "game/A", queued)?
+    let .Some(res) = f.get_check_result("game/A", CheckResultOptions { accumulate_nested: true }) else {
+        fail InternalCompilerError { message: "No result" }
+    }
+    assert res.errors.len() == 2
+    let names: Vec<str> = ["game/B", "game/A"]
+    for i in 0..2 {
+        let err = res.errors[i]
+        assert f.types.names.text(err.module_name) == names[i]
+        let .ModuleHasCyclicDependency(path) = err.data else { fail InternalCompilerError { message: "No cycle" } }
+        assert path.len() == 2 && f.types.names.text(path[0]) == names[1-i] && f.types.names.text(path[1]) == names[i]
+    }
+    assert f.get_module("game/A", false) is .Some(a) && f.get_module("game/B", false) is .Some(b) && a.internal_types != b.internal_types
+}
+
+test "cycle_error_paths" { error_paths(false)? }
+test "queue_check_cycle_instant" { error_paths(true)? }
+
+priv fn three_module_cycle(queued: bool) fails { InternalCompilerError } {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "local b = require(game.B) export local a_val = 1")
+    files.insert("game/B", "local c = require(game.C) export local b_val = c.c_val")
+    files.insert("game/C", "local a = require(game.A) export local c_val = 2")
+    let f = cycle_test(files, "game/A", queued)?
+    assert f.get_module("game/A", false) is .Some(a) && f.get_module("game/B", false) is .Some(b) && f.get_module("game/C", false) is .Some(c) &&
+        a.internal_types == b.internal_types && a.internal_types == c.internal_types
+    for name in files.keys_view() { assert f.types.followed(returned_table(f, name)?) is .Table(_) }
+    let .Some(result) = f.get_check_result("game/A", CheckResultOptions { accumulate_nested: true }) else {
+        fail InternalCompilerError { message: "Missing check result" }
+    }
+    assert result.errors.len() == 1
+    assert result.errors[0].data is .CyclicModuleTopLevelAccess { cyclic_module_name, local_name, prop_name } &&
+        f.types.names.text(cyclic_module_name) == "game/C" && f.types.names.text(local_name) == "c" && f.types.names.text(prop_name) == "c_val"
+}
+
+test "scc_three_module_cycle" { three_module_cycle(false)? }
+test "scc_queued_modules_three_module_cycle" { three_module_cycle(true)? }
+
+test "scc_old_solver_independent" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "local b = require(game.B) return {}")
+    files.insert("game/B", "local a = require(game.A) return {}")
+    let f = Frontend.new(.Old, FrontendOptions {})
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } { let _ = f.check("game/A", .None)? }
+    assert f.get_module("game/A", false) is .Some(a) && f.get_module("game/B", false) is .Some(b) && a.internal_types != b.internal_types
+}
+
+test "scc_self_loop" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "local a = require(game.A) export local x = 1")
+    files.insert("game/B", "local a = require(game.A) return { y = a.x }")
+    let f = cycle_test(files, "game/B", true)?
+    assert f.node("game/A") is .Some(a) && a.source.cyclic
+    assert f.node("game/B") is .Some(b) && !b.source.cyclic
+    assert f.get_module("game/A", false) is .Some(a) && f.get_module("game/B", false) is .Some(b) && a.internal_types != b.internal_types
+    assert exported_property(f, returned_table(f, "game/A")?, "x")?.read_ty.is_some()
+    assert exported_property(f, returned_table(f, "game/B")?, "y")?.read_ty.is_some()
+}
+
+test "scc_error_attributed_to_correct_module" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "--!strict\nlocal b = require(game.B) export local a: number = 'oops'")
+    files.insert("game/B", "--!strict\nlocal a = require(game.A) export local b = 2")
+    let f = cycle_test(files, "game/A", false)?
+    assert f.get_module("game/A", false) is .Some(a) && !a.errors.is_empty() && f.types.names.text(a.errors[0].module_name) == "game/A"
+    assert f.get_module("game/B", false) is .Some(b) && b.errors.is_empty()
+}
+
+test "scc_export_cycle_strict_sees_nocheck_exports" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "--!strict\nlocal b = require(game.B) export local a = b.b")
+    files.insert("game/B", "--!nocheck\nlocal a = require(game.A) export local b = 2")
+    let f = cycle_test(files, "game/A", false)?
+    assert f.get_module("game/A", false) is .Some(a) && f.get_module("game/B", false) is .Some(b) && a.internal_types == b.internal_types
+    assert exported_property(f, returned_table(f, "game/B")?, "b")?.read_ty is .Some(ty) && f.types.is_number(f.types.follow(ty))
+}
+
+priv fn exported_text(f: Frontend, name: str, property: str) -> str fails { InternalCompilerError } {
+    let prop = exported_property(f, returned_table(f, name)?, property)?
+    let .Some(ty) = prop.read_ty else { fail InternalCompilerError { message: "Missing exported property" } }
+    std.text.from_utf8_lossy(f.types.to_string(f.types.follow(ty))?)
+}
+
+test "scc_cyclic_peer_exports_from_later_module_not_unknown" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "--!strict\nlocal B = require(game.B)\nexport local fromA: string | number = 1\nexport local fromB = B.fromB")
+    files.insert("game/B", "--!strict\nlocal A = require(game.A)\nexport local fromB = 2\nexport local fromA = A.fromA")
+    let f = cycle_test(files, "game/A", false)?
+    assert exported_text(f, "game/A", "fromB")? == "number"
+    assert exported_text(f, "game/B", "fromA")? == "number | string"
+}
+
+test "scc_cyclic_peer_sees_exported_type_bindings" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/C", "--!strict\nlocal d = require(game.D)\nexport type shape = { a: string }\nexport local name: string = 'c'")
+    files.insert("game/D", "--!strict\nlocal c = require(game.C)\nlocal x: c.shape = { a = 'hello' }\nexport local val = x\nexport local cRef = c")
+    let f = cycle_test(files, "game/D", false)?
+    let d = returned_table(f, "game/D")?
+    assert exported_property(f, d, "val")?.read_ty is .Some(ty) && f.types.followed(ty) is .Table(_)
+    assert exported_property(f, d, "cRef")?.read_ty is .Some(ty) && f.types.followed(ty) is .Table(_)
+}
+
+test "nocheck_export_cycle_produces_error_type" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "--!nocheck\nlocal B = require(game.B) export local hello = B.hello")
+    files.insert("game/B", "--!nocheck\nlocal A = require(game.A) export local hello = A.hello")
+    files.insert("game/C", "--!strict\nlocal A = require(game.A) local B = require(game.B) return { a=A, b=B }")
+    let f = cycle_test(files, "game/C", false)?
+    let ty = returned_table(f, "game/C")?
+    assert std.text.from_utf8_lossy(f.types.to_string(ty)?) == "{ a: { read hello: unknown }, b: { read hello: unknown } }"
+}

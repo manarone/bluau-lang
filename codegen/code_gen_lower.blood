@@ -1,0 +1,354 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+/// Functions with more blocks than this stay in the interpreter
+const HEURISTICS_BLOCK_LIMIT: u32 = 32768
+/// Functions with a larger block than this stay in the interpreter
+const HEURISTICS_BLOCK_INSTRUCTION_LIMIT: u32 = 65536
+
+/// The lowering for one architecture, as the driver below sees it.
+trait LoweringTarget {
+    /// Emits code for an instruction. Jumps to the block that comes after this one, which starts at `next`, are left out.
+    fn lower_inst(mut l: Self, index: u32, next: u32) -> ()
+    fn start_block(mut l: Self, block_idx: u32) -> ()
+    /// `next_idx` is the block that follows in the code, if any.
+    fn finish_block(mut l: Self, block_idx: u32, next_idx: Option<u32>) -> ()
+    fn finish_function(mut l: Self) -> ()
+    fn has_error(l: Self) -> bool
+    fn check_safe_env(mut l: Self, target: IrOp, index: u32, next: u32) -> ()
+    fn set_current_inst(mut l: Self, inst_idx: u32) -> ()
+    fn with_log(mut l: Self, f: |mut LogBuilder, IrFunction| -> ()) -> ()
+
+    /// Places the label of a block here.
+    fn place_block(mut l: Self, block_idx: u32) -> ()
+    /// Places a new label here and answers its offset.
+    fn mark_location(mut l: Self) -> u32
+    fn label_offset(l: Self, label: Label) -> u32
+    /// How many bytes of code there are.
+    fn code_bytes(l: Self) -> u64
+    fn nop(mut l: Self, bytes: u32) -> ()
+}
+
+/// The part of a lowering that emits an instruction.
+@derive(Copy, Eq, std.arena.Ordinal)
+enum LoweringGroup { Memory, Arithmetic, Control, Runtime, Integer }
+
+const LOWERING_GROUPS: [u8; 256] = lowering_groups()
+
+priv fn lowering_groups() -> [u8; 256] {
+    let groups = [0u8; 256]
+    for i in 0..=IrCmd.FALLBACK_SETPRIVATEFIELD.index() { groups[i] = find_lowering_group(IrCmd.of(i)).index().to_u8() }
+    groups
+}
+
+/// Which of its functions a lowering has to ask, so that it needn't try all of them.
+@inline(always)
+fn get_lowering_group(cmd: IrCmd) -> LoweringGroup {
+    match LOWERING_GROUPS[cmd.index()] {
+        0 => .Memory
+        1 => .Arithmetic
+        2 => .Control
+        3 => .Runtime
+        _ => .Integer
+    }
+}
+
+priv fn find_lowering_group(cmd: IrCmd) -> LoweringGroup {
+    match cmd {
+        .LOAD_TAG | .LOAD_POINTER | .LOAD_DOUBLE | .LOAD_INT | .LOAD_FLOAT | .LOAD_TVALUE | .LOAD_ENV |
+            .GET_ARR_ADDR | .GET_SLOT_NODE_ADDR | .GET_HASH_NODE_ADDR | .GET_CLOSURE_UPVAL_ADDR | .STORE_TAG |
+            .STORE_EXTRA | .STORE_POINTER | .STORE_DOUBLE | .STORE_INT | .STORE_VECTOR | .STORE_TVALUE |
+            .STORE_SPLIT_TVALUE | .GET_UPVALUE | .SET_UPVALUE | .BUFFER_READI8 | .BUFFER_READU8 | .BUFFER_WRITEI8 |
+            .BUFFER_READI16 | .BUFFER_READU16 | .BUFFER_WRITEI16 | .BUFFER_READI32 | .BUFFER_WRITEI32 |
+            .BUFFER_READF32 | .BUFFER_WRITEF32 | .BUFFER_READF64 | .BUFFER_WRITEF64 | .BUFFER_READI64 |
+            .BUFFER_WRITEI64 | .BUFFER_READVECTOR | .BUFFER_WRITEVECTOR | .BUFFER_READF32X4 | .BUFFER_WRITEF32X4 => .Memory
+        .ADD_INT | .SUB_INT | .ADD_NUM | .SUB_NUM | .MUL_NUM | .DIV_NUM | .IDIV_NUM | .MOD_NUM | .MULADD_NUM |
+            .MIN_NUM | .MAX_NUM | .UNM_NUM | .FLOOR_NUM | .CEIL_NUM | .ROUND_NUM | .SQRT_NUM | .ABS_NUM | .SIGN_NUM |
+            .ADD_FLOAT | .SUB_FLOAT | .MUL_FLOAT | .DIV_FLOAT | .MIN_FLOAT | .MAX_FLOAT | .UNM_FLOAT | .FLOOR_FLOAT |
+            .CEIL_FLOAT | .SQRT_FLOAT | .ABS_FLOAT | .SIGN_FLOAT | .ADD_VEC | .SUB_VEC | .MUL_VEC | .DIV_VEC |
+            .IDIV_VEC | .MULADD_VEC | .UNM_VEC | .MIN_VEC | .MAX_VEC | .FLOOR_VEC | .CEIL_VEC | .ABS_VEC | .DOT_VEC |
+            .EXTRACT_VEC | .INT_TO_NUM | .UINT_TO_NUM | .UINT_TO_FLOAT | .NUM_TO_INT | .NUM_TO_UINT | .FLOAT_TO_NUM |
+            .NUM_TO_FLOAT | .FLOAT_TO_VEC | .TAG_VECTOR | .UNTAG_VECTOR | .TRUNCATE_UINT => .Arithmetic
+        .CHECK_DIV_INT64 | .SELECT_NUM | .SELECT_INT64 | .SELECT_VEC | .SELECT_IF_TRUTHY | .NOT_ANY | .CMP_ANY |
+            .CMP_INT | .CMP_INT64 | .CMP_TAG | .CMP_SPLIT_TVALUE | .JUMP | .JUMP_IF_TRUTHY | .JUMP_IF_FALSY |
+            .JUMP_EQ_TAG | .JUMP_CMP_INT | .JUMP_CMP_INT64 | .JUMP_EQ_POINTER | .JUMP_CMP_NUM | .JUMP_CMP_FLOAT |
+            .JUMP_FORN_LOOP_COND | .JUMP_SLOT_MATCH | .TRY_NUM_TO_INDEX | .CHECK_FASTCALL_RES | .CHECK_TAG |
+            .CHECK_TRUTHY | .CHECK_READONLY | .CHECK_NO_METATABLE | .CHECK_SAFE_ENV | .CHECK_YIELDABLE |
+            .CHECK_ARRAY_SIZE | .CHECK_SLOT_MATCH | .CHECK_NODE_NO_NEXT | .CHECK_NODE_VALUE | .CHECK_BUFFER_LEN |
+            .CHECK_USERDATA_TAG | .CHECK_CMP_NUM | .CHECK_CMP_FLOAT | .CHECK_CMP_INT | .CHECK_CMP_INT64 | .CHECK_GC |
+            .JUMP_CMP_PROTOID => .Control
+        .NOP | .TABLE_LEN | .STRING_LEN | .NEW_TABLE | .DUP_TABLE | .TABLE_SETNUM | .TRY_CALL_FASTGETTM |
+            .NEW_USERDATA | .NEW_VECTOR | .ADJUST_STACK_TO_REG | .ADJUST_STACK_TO_TOP | .FASTCALL | .INVOKE_FASTCALL |
+            .INVOKE_FASTPCALL | .INVOKE_NAMECALL | .DO_ARITH | .DO_LEN | .CONSTRUCT | .GET_TABLE | .SET_TABLE |
+            .GET_CACHED_IMPORT | .CONCAT | .INTERRUPT | .UPDATE_COUNTERS | .BARRIER_OBJ | .BARRIER_TABLE_BACK |
+            .BARRIER_TABLE_FORWARD | .SET_SAVEDPC | .CLOSE_UPVALS | .CAPTURE | .SETLIST | .CALL | .RETURN |
+            .FORGLOOP | .FORGLOOP_FALLBACK | .FORGPREP_XNEXT_FALLBACK | .COVERAGE | .FALLBACK_GETGLOBAL |
+            .FALLBACK_SETGLOBAL | .FALLBACK_GETTABLEKS | .FALLBACK_SETTABLEKS | .FALLBACK_NAMECALL |
+            .FALLBACK_PREPVARARGS | .FALLBACK_GETVARARGS | .NEWCLOSURE | .FALLBACK_DUPCLOSURE | .FALLBACK_FORGPREP |
+            .SUBSTITUTE | .MARK_USED | .MARK_DEAD | .INVOKE_LIBM | .CALL_ATOMIC_NOGC_NUM | .CALL_ATOMIC_NOGC_INT |
+            .CALL_ATOMIC_GC | .CALL_ATOMIC_GC_GATED | .CALL_ATOMIC_NOGC_VEC | .CALL_ATOMIC_NOGC_BOXED | .GET_TYPE |
+            .GET_TYPEOF | .FINDUPVAL | .FALLBACK_NEWCLASS | .FALLBACK_NEWCLASSMEMBER | .FALLBACK_GETPRIVATEFIELD |
+            .FALLBACK_SETPRIVATEFIELD => .Runtime
+        .ADD_INT64 | .SUB_INT64 | .MUL_INT64 | .DIV_INT64 | .IDIV_INT64 | .UDIV_INT64 | .REM_INT64 | .UREM_INT64 |
+            .MOD_INT64 | .SEXTI8_INT | .SEXTI16_INT | .INT64_TO_NUM | .NUM_TO_INT64 | .BITAND_INT64 | .BITXOR_INT64 |
+            .BITOR_INT64 | .BITNOT_INT64 | .BITLSHIFT_INT64 | .BITRSHIFT_INT64 | .BITARSHIFT_INT64 |
+            .BITLROTATE_INT64 | .BITRROTATE_INT64 | .BITCOUNTLZ_INT64 | .BITCOUNTRZ_INT64 | .BYTESWAP_INT64 |
+            .BITAND_UINT | .BITXOR_UINT | .BITOR_UINT | .BITNOT_UINT | .BITLSHIFT_UINT | .BITRSHIFT_UINT |
+            .BITARSHIFT_UINT | .BITLROTATE_UINT | .BITRROTATE_UINT | .BITCOUNTLZ_UINT | .BITCOUNTRZ_UINT |
+            .BYTESWAP_UINT => .Integer
+    }
+}
+
+/// Collects the functions of a module to compile, by their ids.
+pub fn gather_functions(module: luau.bytecode.Module, flags: u32) -> Vec<u32> {
+    let seen: Vec<bool> = Vec.filled(module.functions.len(), false)
+    let gathered: Vec<bool> = Vec.filled(module.functions.len(), false)
+    let has_native_functions = module.functions[module.main].flags & luau.bytecode.LPF_NATIVE_FUNCTION != 0
+    let pending: Vec<u32> = [module.main]
+    while pending.try_pop() is .Some(id) {
+        // Skip protos that we've already compiled in this run: this happens because at -O2, inlined functions get their protos reused
+        if seen[id] { continue }
+        let f: view luau.bytecode.FunctionBody = module.functions[id]
+
+        // if native module, compile cold functions if requested
+        // if not native module, compile function if it has native attribute and is not root
+        let should_gather = if has_native_functions {
+            id != module.main && f.flags & luau.bytecode.LPF_NATIVE_FUNCTION != 0
+        } else {
+            f.flags & luau.bytecode.LPF_NATIVE_COLD == 0 || flags & CODEGEN_COLD_FUNCTIONS != 0
+        }
+        seen[id] = true
+        gathered[id] = should_gather
+
+        // Recursively traverse child protos even if we aren't compiling this one
+        pending.append_copy(f.protos)
+    }
+    let ids: Vec<u32> = []
+    for id in 0..gathered.len().to_u32() { if gathered[id] { ids.push(id) } }
+    ids
+}
+
+// PCG32 PRNG helpers for JIT layout randomization.
+@overflow(wrap)
+fn jit_rng_seed(seed: u64) -> u64 { (105 + seed) * 6364136223846793005 + 105 }
+
+@overflow(wrap)
+priv fn jit_rng_random(mut state: u64) -> u32 {
+    let old = state
+    state = old * 6364136223846793005 + 105
+    let xorshifted = ((old >> 18 ^ old) >> 27 & 0xffff_ffff).to_u32()
+    xorshifted.rotate_right((old >> 59).to_u32())
+}
+
+/// If available, report inferred register tags
+priv fn log_bytecode_types(mut out: std.bytes.Bytes, f: IrFunction, pc: u32, userdata_types: [str]) {
+    let types = f.get_bytecode_types_at(pc.to_i32())
+    if types == (BytecodeTypes {}) { return }
+    dump_bytecode_types(mut out, types, userdata_types)
+    out.push_byte('\n')
+}
+
+/// Emits the blocks of a function in order. If the options ask for annotations, `annotations` has the lines to put in
+/// front of the code of each bytecode instruction, by position. Returns false if the function can't be lowered.
+fn lower_impl<L: ValueLocationHost + LoweringTarget>(
+    mut l: L,
+    sorted_blocks: [u32],
+    options: AssemblyOptions,
+    annotations: [std.bytes.Bytes]
+) -> bool {
+    // For each IR instruction that begins a bytecode instruction, which bytecode instruction is it?
+    let bc_locations: Vec<u32> = Vec.filled(l.function_of().instructions.len() + 1, std.u32.MAX)
+    for i in 0..l.function_of().bc_mapping.len() {
+        let location = l.function_of().bc_mapping[i].ir_location
+        if location != std.u32.MAX { bc_locations[location] = i.to_u32() }
+    }
+    l.with_tracking { mut f, mut _ => f.value_restore_ops = Vec.filled(f.instructions.len(), ValueRestoreLocation {}) }
+    let output_enabled = options.include_assembly || options.include_ir
+    let dump_options = IrDumpOptions { use_info: options.include_use_info, cfg_info: options.include_cfg_info, reg_flow_info: options.include_reg_flow_info }
+
+    let has_hints = !l.function_of().store_location_hints.is_empty()
+
+    // We use this to skip outlined fallback blocks from IR/asm text output
+    let text_size: u64 = 0
+    let code_size: u64 = 0
+    let seen_fallback = false
+
+    // Make sure entry block is first
+    assert sorted_blocks[0] == 0 && l.function_of().entry_block == 0
+    for i in 0..sorted_blocks.len() {
+        let block_idx = sorted_blocks[i]
+        let block = l.function_of().blocks[block_idx]
+        if block.kind == .Dead { continue }
+        assert block.start != std.u32.MAX && block.finish != std.u32.MAX
+        let outlined = block.kind == .Fallback || block.kind == .ExitSync
+        assert !seen_fallback || outlined
+
+        // If we want to skip fallback/exit code IR/asm, we'll record when those blocks start once we see them
+        if outlined && !seen_fallback {
+            l.with_log { mut log, _ => text_size = log.text.len() }
+            code_size = l.code_bytes()
+            seen_fallback = true
+        }
+        if options.include_ir {
+            l.with_log { mut log, f =>
+                log.prefix()
+                dump_block_detailed(mut log.text, f, block_idx, dump_options)
+            }
+        }
+
+        // Values can only reference restore operands in the current block chain
+        l.with_tracking { mut f, mut _ => f.valid_restore_op_blocks.push(block_idx) }
+        l.place_block(block_idx)
+        let block_offset = l.label_offset(l.function_of().blocks[block_idx].label)
+        if block_idx == 0 { l.with_tracking { mut f, mut _ => f.entry_location = block_offset } }
+        l.start_block(block_idx)
+        let next_idx = get_next_block(l.function_of(), sorted_blocks, i)
+        let next = if next_idx is .Some(next) { l.function_of().blocks[next].start } else { std.u32.MAX }
+
+        // Optimizations often propagate information between blocks
+        // To make sure the register and spill state is correct when blocks are lowered, we check that sorted block order matches the expected one
+        if block.expected_next_block != std.u32.MAX { assert next_idx == .Some(block.expected_next_block) }
+
+        // Block might establish a safe environment right at the start
+        if block.flags & BLOCK_FLAG_SAFE_ENV_CHECK != 0 {
+            if options.include_ir {
+                l.with_log { mut log, _ =>
+                    log.prefix()
+                    log.text.push_str("  implicit CHECK_SAFE_ENV exit(${block.startpc})\n")
+                }
+            }
+            assert block.startpc != BLOCK_NO_START_PC
+            l.check_safe_env(IrOp { kind: .VmExit, index: block.startpc }, INVALID_INST_IDX, next)
+        }
+        for index in block.start..=block.finish {
+            let pc = bc_locations[index]
+            if pc != std.u32.MAX {
+                // If IR instruction is the first one for the original bytecode, we can annotate it with source code text
+                if output_enabled && options.annotate {
+                    l.with_log { mut log, f =>
+                        log.text.push_bytes(annotations[pc])
+                        log_bytecode_types(mut log.text, f, pc, options.compilation_options.userdata_types)
+                    }
+                }
+
+                // If bytecode needs the location of this instruction for jumps, record it
+                let offset = if index == block.start { block_offset } else { l.mark_location() }
+                l.with_tracking { mut f, mut _ => f.bc_mapping[pc].asm_location = offset }
+            }
+
+            // Skip pseudo instructions, but make sure they are not used at this stage
+            // This also prevents them from getting into text output when that's enabled
+            let inst: view IrInst = l.function_of().instructions[index]
+            let use_count = inst.use_count
+            if is_pseudo(inst.cmd) {
+                // Process potential store location hint that existed at this location
+                if has_hints && l.function_of().store_location_hints.lookup(index) is .Some(hint) {
+                    l.set_current_inst(index)
+                    process_store_location_hint(mut l, hint)
+                    l.set_current_inst(INVALID_INST_IDX)
+                }
+                assert use_count == 0
+                continue
+            }
+
+            // Either instruction result value is not referenced or the use count is not zero
+            assert inst.last_use == 0 || use_count != 0
+            if options.include_ir {
+                l.with_log { mut log, f =>
+                    log.prefix()
+                    dump_inst_detailed(mut log.text, f, block_idx, index, options.include_use_info)
+                }
+            }
+            l.lower_inst(index, next)
+            if l.has_error() {
+                // Place labels for all blocks that we're skipping
+                // This is needed to avoid AssemblyBuilder assertions about jumps in earlier blocks with unplaced labels
+                for abandoned in get_abandoned_blocks(l.function_of(), block_idx) { l.place_block(abandoned) }
+                l.finish_function()
+                return false
+            }
+        }
+        l.finish_block(block_idx, next_idx)
+        if l.function_of().jit_rng_state != 0 { pad_block(mut l, block_idx, next_idx) }
+        if options.include_ir && options.include_ir_prefix { l.with_log { mut log, _ => log.text.push_str("#\n") } }
+        if block.expected_next_block == std.u32.MAX { l.with_tracking { mut f, mut _ => f.valid_restore_op_blocks.clear() } }
+    }
+    if !seen_fallback {
+        l.with_log { mut log, _ => text_size = log.text.len() }
+        code_size = l.code_bytes()
+    }
+    l.finish_function()
+    let skipped = l.code_bytes() - code_size
+    if output_enabled && !options.include_outlined_code {
+        l.with_log { mut log, _ =>
+            if text_size < log.text.len() {
+                log.text.truncate(text_size)
+                if options.include_assembly { log.text.push_str("; skipping $skipped bytes of outlined code\n") }
+            }
+        }
+    }
+    true
+}
+
+/// Insert a random-length NOP sled after each block to make intra-function
+/// gadget offsets unpredictable. 0-7 bytes; A64 rounds down to a multiple of 4.
+priv fn pad_block<L: ValueLocationHost + LoweringTarget>(mut l: L, block_idx: u32, next_idx: Option<u32>) {
+    let next = if next_idx is .Some(next) { l.function_of().blocks[next] } else { IrBlock {} }
+    let term_inst = l.function_of().instructions[l.function_of().blocks[block_idx].finish]
+    let falls_through = false
+    for op in term_inst.args() {
+        if op.kind == .Block && l.function_of().blocks[op.index].start == next.start { falls_through = true }
+    }
+
+    // Single-predecessor fallthrough should skip padding altogether
+    if falls_through && term_inst.cmd == .JUMP && next.use_count == 1 { return }
+    let random: u32 = 0
+    l.with_tracking { mut f, mut _ => random = jit_rng_random(mut f.jit_rng_state) }
+    let nop_bytes = random % if falls_through { 4 } else { 8 }
+    if nop_bytes > 0 { l.nop(nop_bytes) }
+}
+
+/// Runs the optimizations. Answers the order of blocks in the code, or nothing if the function is too large to compile.
+fn prepare_function(mut ir: IrBuilder, options: AssemblyOptions, mut stats: LoweringStats) -> Option<Vec<u32>> {
+    ir.function.record_counters = options.compilation_options.record_counters
+    if options.compilation_options.nop_padding_seed != 0 {
+        ir.function.jit_rng_state = jit_rng_seed(options.compilation_options.nop_padding_seed ^ ir.function.proto.bytecodeid.to_u64())
+    }
+    kill_unused_blocks(mut ir.function)
+    let pre_opt_block_count: u32 = 0
+    let max_block_instructions: u32 = 0
+    for block in ir.function.blocks {
+        if block.kind != .Dead { pre_opt_block_count += 1 }
+        max_block_instructions = std.num.max(max_block_instructions, block.finish - block.start)
+    }
+
+    // we update stats before checking the heuristic so that even if we bail out
+    // our stats include information about the limit that was exceeded.
+    stats.blocks_pre_opt += pre_opt_block_count
+    stats.max_block_instructions = max_block_instructions
+    if pre_opt_block_count >= HEURISTICS_BLOCK_LIMIT || max_block_instructions >= HEURISTICS_BLOCK_INSTRUCTION_LIMIT { return .None }
+    compute_cfg_flow(mut ir.function)
+    let state = ConstPropState.new(ir.function)
+    const_prop_in_block_chains_with(mut ir, mut state)
+    let substituted_before = count_substitutions(ir.function)
+    let start = std.perf.now_ns()
+    create_linear_blocks_with(mut ir, mut state)
+    stats.linearization_time_seconds += (std.perf.now_ns() - start).to_f64() / 1e9
+    stats.linearization_const_prop_instruction_count += count_substitutions(ir.function) - substituted_before
+    mark_dead_stores_in_block_chains(mut ir)
+
+    // Recompute the CFG predecessors/successors to match block uses after optimizations
+    compute_cfg_block_edges(mut ir.function)
+    let sorted_blocks = get_sorted_block_order(ir.function)
+
+    // In order to allocate registers during lowering, we need to know where instruction results are last used
+    update_last_use_locations(mut ir.function, sorted_blocks)
+    for block in ir.function.blocks { if block.kind != .Dead { stats.blocks_post_opt += 1 } }
+    .Some(sorted_blocks)
+}
+
+priv fn count_substitutions(f: IrFunction) -> u32 {
+    let count: u32 = 0
+    for inst in f.instructions { if inst.cmd == .SUBSTITUTE { count += 1 } }
+    count
+}

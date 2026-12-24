@@ -1,0 +1,645 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv struct CfgFixture {
+    tree: luau.ast.Ast
+    root: luau.ast.StatId
+    graph: ControlFlowGraph
+}
+
+priv fn cfg_fixture(source: str) -> CfgFixture {
+    let p = luau.ast.parse(source, luau.ast.ParseOptions {})
+    assert p.errors.is_empty()
+    let root = p.root ?? luau.ast.StatId { raw: 0 }
+    let graph = make_cfg(p.ast, root)
+    CfgFixture { tree: move p.ast, root, graph: move graph }
+}
+
+priv fn cfg_reaches(f: CfgFixture, line: u32, column: u32, name: str) {
+    let node = find_node_at_position(f.tree, f.root, luau.ast.Position { line, column })
+    assert node is .Some(.Expr(_))
+    if node is .Some(.Expr(expr)) {
+        let d = f.graph.get_use_def(expr)
+        assert d.is_some()
+        if d is .Some(id) { assert f.graph.versioned_name(f.tree, id) == name }
+    }
+}
+
+priv fn cfg_edges(actual: [CfgBlockId], expected: Vec<u32>) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() { assert actual[i].raw == expected[i] }
+}
+
+priv fn cfg_join(f: CfgFixture, id: SsaId, name: str, expected: Vec<str>) {
+    assert f.graph.versioned_name(f.tree, id) == name
+    assert f.graph.definitions[id.raw].instruction is .Join(_)
+    if f.graph.definitions[id.raw].instruction is .Join(ops) {
+        assert ops.len() == expected.len()
+        for d in ops { assert expected.contains(f.graph.versioned_name(f.tree, d)) }
+    }
+}
+
+priv fn cfg_refinement(f: CfgFixture, id: SsaId, name: str, source: str, leaf: LeafConstraint) {
+    assert f.graph.versioned_name(f.tree, id) == name
+    assert f.graph.definitions[id.raw].instruction is .Refine { .. }
+    if f.graph.definitions[id.raw].instruction is .Refine { target, constraint } {
+        assert f.graph.versioned_name(f.tree, target) == source
+        assert constraint.leaf == leaf
+        assert constraint.path.is_empty()
+    }
+}
+
+test "ControlFlowGraph.single_local" {
+    let f = cfg_fixture("""
+
+                local x = 4
+        """)
+    assert f.graph.blocks.len() == 1
+    let entry = f.graph.blocks[0]
+    assert entry.kind == .Entry
+    assert entry.instructions.len() == 1
+    assert f.graph.definitions[entry.instructions[0].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, entry.instructions[0]) == "x-0"
+}
+
+test "ControlFlowGraph.two_locals" {
+    let f = cfg_fixture("""
+
+                local x = 4
+                local y = 5
+        """)
+    assert f.graph.blocks.len() == 1
+    let entry = f.graph.blocks[0]
+    assert f.graph.definitions[entry.instructions[0].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, entry.instructions[0]) == "x-0"
+    assert f.graph.definitions[entry.instructions[1].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, entry.instructions[1]) == "y-0"
+}
+
+test "ControlFlowGraph.simple_reassignment" {
+    let f = cfg_fixture("""
+
+                local x = 4
+                x = 5
+        """)
+    assert f.graph.blocks.len() == 1
+    let entry = f.graph.blocks[0]
+    assert f.graph.definitions[entry.instructions[0].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, entry.instructions[0]) == "x-0"
+    assert f.graph.definitions[entry.instructions[1].raw].instruction is .Assign
+    assert f.graph.versioned_name(f.tree, entry.instructions[1]) == "x-1"
+}
+
+test "ControlFlowGraph.reassignment_from_local" {
+    let f = cfg_fixture("""
+
+                local x = 1
+                local y = 2
+                x = y
+        """)
+    assert f.graph.blocks.len() == 1
+    let entry = f.graph.blocks[0]
+    assert f.graph.definitions[entry.instructions[0].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, entry.instructions[0]) == "x-0"
+    assert f.graph.definitions[entry.instructions[1].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, entry.instructions[1]) == "y-0"
+    assert f.graph.definitions[entry.instructions[2].raw].instruction is .Assign
+    assert f.graph.versioned_name(f.tree, entry.instructions[2]) == "x-1"
+}
+
+test "ControlFlowGraph.multi_assignment" {
+    let f = cfg_fixture("""
+
+                local a, b = 1, 2
+                a, b = b, a
+        """)
+    assert f.graph.blocks.len() == 1
+    let entry = f.graph.blocks[0]
+    assert f.graph.definitions[entry.instructions[0].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, entry.instructions[0]) == "a-0"
+    assert f.graph.definitions[entry.instructions[1].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, entry.instructions[1]) == "b-0"
+    assert f.graph.definitions[entry.instructions[2].raw].instruction is .Assign
+    assert f.graph.versioned_name(f.tree, entry.instructions[2]) == "a-1"
+    assert f.graph.definitions[entry.instructions[3].raw].instruction is .Assign
+    assert f.graph.versioned_name(f.tree, entry.instructions[3]) == "b-1"
+    cfg_reaches(f, 2, 15, "b-0")
+    cfg_reaches(f, 2, 18, "a-0")
+}
+
+test "ControlFlowGraph.basic_join" {
+    let f = cfg_fixture("""
+
+                local t = 8
+                if true then
+                    t = 9
+                else
+                    t = "hello"
+                end
+                local y = t
+        """)
+    assert f.graph.blocks.len() == 4
+    let entry = f.graph.blocks[0]
+    let then_block = f.graph.blocks[1]
+    let else_blk = f.graph.blocks[2]
+    let merge = f.graph.blocks[3]
+    assert entry.kind == .Entry
+    assert then_block.kind == .Linear
+    assert else_blk.kind == .Linear
+    assert merge.kind == .Linear
+    cfg_edges(entry.successors, [1, 2])
+    cfg_edges(then_block.successors, [3])
+    cfg_edges(else_blk.successors, [3])
+    cfg_edges(merge.predecessors, [1, 2])
+    assert f.graph.definitions[entry.instructions[0].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, entry.instructions[0]) == "t-0"
+    assert f.graph.definitions[then_block.instructions[0].raw].instruction is .Assign
+    assert f.graph.versioned_name(f.tree, then_block.instructions[0]) == "t-1"
+    assert f.graph.definitions[else_blk.instructions[0].raw].instruction is .Assign
+    assert f.graph.versioned_name(f.tree, else_blk.instructions[0]) == "t-2"
+    cfg_join(f, merge.instructions[0], "t-3", ["t-1", "t-2"])
+    assert f.graph.definitions[merge.instructions[1].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, merge.instructions[1]) == "y-0"
+}
+
+test "ControlFlowGraph.while_loop" {
+    let f = cfg_fixture("""
+
+                local x = nil
+                while not x do
+                    x = 5
+                end
+                local y = x
+        """)
+    assert f.graph.blocks.len() == 4
+    let entry = f.graph.blocks[0]
+    let header = f.graph.blocks[1]
+    let body = f.graph.blocks[2]
+    let exit = f.graph.blocks[3]
+    assert entry.kind == .Entry
+    assert header.kind == .Condition
+    assert body.kind == .Linear
+    assert exit.kind == .Linear
+    cfg_edges(entry.successors, [1])
+    cfg_edges(header.successors, [2, 3])
+    cfg_edges(body.successors, [1])
+    cfg_edges(header.predecessors, [0, 2])
+    assert f.graph.definitions[entry.instructions[0].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, entry.instructions[0]) == "x-0"
+    cfg_join(f, header.instructions[0], "x-1", ["x-0", "x-4"])
+    cfg_refinement(f, body.instructions[0], "x-2", "x-1", .Falsy)
+    assert f.graph.definitions[body.instructions[1].raw].instruction is .Assign
+    assert f.graph.versioned_name(f.tree, body.instructions[1]) == "x-4"
+    cfg_refinement(f, exit.instructions[0], "x-3", "x-1", .Truthy)
+    assert f.graph.definitions[exit.instructions[1].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, exit.instructions[1]) == "y-0"
+}
+
+test "ControlFlowGraph.call_expression_records_uses" {
+    let f = cfg_fixture("""
+
+                local f = nil
+                local x = 1
+                local y = f(x)
+        """)
+    assert f.graph.blocks.len() == 1
+    cfg_reaches(f, 3, 18, "f-0")
+    cfg_reaches(f, 3, 20, "x-0")
+}
+
+test "ControlFlowGraph.grouped_expression_records_use" {
+    let f = cfg_fixture("""
+
+                local x = 1
+                local y = (x)
+        """)
+    assert f.graph.blocks.len() == 1
+    cfg_reaches(f, 2, 19, "x-0")
+}
+
+test "ControlFlowGraph.trivial_phi_if_else_unmodified" {
+    let f = cfg_fixture("""
+
+                local x = 1
+                if true then
+                    local y = 2
+                else
+                    local z = 3
+                end
+                local w = x
+        """)
+    cfg_reaches(f, 7, 18, "x-0")
+}
+
+test "ControlFlowGraph.trivial_phi_while_loop_unmodified" {
+    let f = cfg_fixture("""
+
+                local x = 1
+                while true do
+                    local y = x
+                end
+        """)
+    cfg_reaches(f, 3, 22, "x-0")
+}
+
+test "ControlFlowGraph.nontrivial_phi_one_branch_modifies" {
+    let f = cfg_fixture("""
+
+                local x = 1
+                if true then
+                    x = 2
+                end
+                local w = x
+        """)
+    let merge = f.graph.blocks[3]
+    cfg_join(f, merge.instructions[0], "x-2", ["x-0", "x-1"])
+    cfg_reaches(f, 5, 18, "x-2")
+}
+
+test "ControlFlowGraph.while_break" {
+    let f = cfg_fixture("""
+
+                local x = 1
+                while true do
+                    if x > 0 then
+                        break
+                    end
+                    x = x + 1
+                end
+                local w = x
+        """)
+    assert f.graph.blocks.len() == 7
+    let loop_header = f.graph.blocks[1]
+    let loop_exit = f.graph.blocks[3]
+    let then_block = f.graph.blocks[4]
+    let merge = f.graph.blocks[6]
+    cfg_edges(then_block.successors, [3])
+    cfg_edges(merge.predecessors, [5])
+    cfg_edges(loop_exit.predecessors, [1, 4])
+    cfg_edges(merge.successors, [1])
+    cfg_edges(loop_header.predecessors, [0, 6])
+    cfg_join(f, loop_header.instructions[0], "x-1", ["x-0", "x-2"])
+    assert f.graph.definitions[merge.instructions[0].raw].instruction is .Assign
+    assert f.graph.versioned_name(f.tree, merge.instructions[0]) == "x-2"
+    cfg_reaches(f, 8, 18, "x-1")
+}
+
+test "ControlFlowGraph.while_continue" {
+    let f = cfg_fixture("""
+
+                local x = 1
+                while true do
+                    if x > 0 then
+                        continue
+                    end
+                    x = x + 1
+                end
+                local w = x
+        """)
+    assert f.graph.blocks.len() == 7
+    let loop_header = f.graph.blocks[1]
+    let loop_exit = f.graph.blocks[3]
+    let then_block = f.graph.blocks[4]
+    let merge = f.graph.blocks[6]
+    cfg_edges(then_block.successors, [1])
+    cfg_edges(merge.predecessors, [5])
+    cfg_edges(loop_header.predecessors, [0, 4, 6])
+    cfg_edges(loop_exit.predecessors, [1])
+    cfg_join(f, loop_header.instructions[0], "x-1", ["x-0", "x-2"])
+    assert f.graph.definitions[merge.instructions[0].raw].instruction is .Assign
+    assert f.graph.versioned_name(f.tree, merge.instructions[0]) == "x-2"
+    cfg_reaches(f, 8, 18, "x-1")
+}
+
+test "ControlFlowGraph.repeat_until" {
+    let f = cfg_fixture("""
+
+                local x = nil
+                repeat
+                    x = 5
+                until x
+                local y = x
+        """)
+    assert f.graph.blocks.len() == 6
+    let entry = f.graph.blocks[0]
+    let body = f.graph.blocks[1]
+    let cond = f.graph.blocks[2]
+    let exit = f.graph.blocks[3]
+    let truthy = f.graph.blocks[4]
+    let falsy = f.graph.blocks[5]
+    assert body.kind == .Linear
+    assert cond.kind == .Condition
+    assert exit.kind == .Linear
+    cfg_edges(entry.successors, [1])
+    cfg_edges(body.successors, [2])
+    cfg_edges(cond.successors, [4, 5])
+    cfg_edges(truthy.successors, [3])
+    cfg_edges(falsy.successors, [1])
+    cfg_edges(body.predecessors, [0, 5])
+    cfg_edges(exit.predecessors, [4])
+    assert f.graph.definitions[entry.instructions[0].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, entry.instructions[0]) == "x-0"
+    assert f.graph.definitions[body.instructions[0].raw].instruction is .Assign
+    assert f.graph.versioned_name(f.tree, body.instructions[0]) == "x-1"
+    cfg_refinement(f, truthy.instructions[0], "x-2", "x-1", .Truthy)
+    cfg_refinement(f, falsy.instructions[0], "x-3", "x-1", .Falsy)
+    assert f.graph.definitions[exit.instructions[0].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, exit.instructions[0]) == "y-0"
+    cfg_reaches(f, 5, 18, "x-2")
+}
+
+test "ControlFlowGraph.repeat_break" {
+    let f = cfg_fixture("""
+
+                local x = 1
+                repeat
+                    if x > 0 then
+                        break
+                    end
+                    x = x + 1
+                until x
+                local w = x
+        """)
+    assert f.graph.blocks.len() == 9
+    let body = f.graph.blocks[1]
+    let cond = f.graph.blocks[2]
+    let exit = f.graph.blocks[3]
+    let then_block = f.graph.blocks[4]
+    let merge = f.graph.blocks[6]
+    let truthy = f.graph.blocks[7]
+    let falsy = f.graph.blocks[8]
+    cfg_edges(then_block.successors, [3])
+    cfg_edges(merge.successors, [2])
+    cfg_edges(cond.successors, [7, 8])
+    cfg_edges(truthy.successors, [3])
+    cfg_edges(falsy.successors, [1])
+    cfg_edges(body.predecessors, [0, 8])
+    cfg_edges(cond.predecessors, [6])
+    cfg_edges(exit.predecessors, [4, 7])
+    cfg_join(f, body.instructions[0], "x-1", ["x-0", "x-4"])
+    assert f.graph.definitions[merge.instructions[0].raw].instruction is .Assign
+    assert f.graph.versioned_name(f.tree, merge.instructions[0]) == "x-2"
+    cfg_refinement(f, truthy.instructions[0], "x-3", "x-2", .Truthy)
+    cfg_refinement(f, falsy.instructions[0], "x-4", "x-2", .Falsy)
+    cfg_join(f, exit.instructions[0], "x-5", ["x-1", "x-3"])
+    assert f.graph.definitions[exit.instructions[1].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, exit.instructions[1]) == "w-0"
+    cfg_reaches(f, 8, 18, "x-5")
+}
+
+test "ControlFlowGraph.repeat_continue" {
+    let f = cfg_fixture("""
+
+                local x = 1
+                repeat
+                    if x > 0 then
+                        continue
+                    end
+                    x = x + 1
+                until x
+                local w = x
+        """)
+    assert f.graph.blocks.len() == 9
+    let body = f.graph.blocks[1]
+    let cond = f.graph.blocks[2]
+    let exit = f.graph.blocks[3]
+    let then_block = f.graph.blocks[4]
+    let merge = f.graph.blocks[6]
+    let truthy = f.graph.blocks[7]
+    let falsy = f.graph.blocks[8]
+    cfg_edges(then_block.successors, [2])
+    cfg_edges(merge.successors, [2])
+    cfg_edges(cond.successors, [7, 8])
+    cfg_edges(truthy.successors, [3])
+    cfg_edges(falsy.successors, [1])
+    cfg_edges(body.predecessors, [0, 8])
+    cfg_edges(cond.predecessors, [4, 6])
+    cfg_edges(exit.predecessors, [7])
+    cfg_join(f, body.instructions[0], "x-1", ["x-0", "x-5"])
+    assert f.graph.definitions[merge.instructions[0].raw].instruction is .Assign
+    assert f.graph.versioned_name(f.tree, merge.instructions[0]) == "x-2"
+    cfg_join(f, cond.instructions[0], "x-3", ["x-1", "x-2"])
+    cfg_refinement(f, truthy.instructions[0], "x-4", "x-3", .Truthy)
+    cfg_refinement(f, falsy.instructions[0], "x-5", "x-3", .Falsy)
+    assert f.graph.definitions[exit.instructions[0].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, exit.instructions[0]) == "w-0"
+    cfg_reaches(f, 8, 18, "x-4")
+}
+
+test "ControlFlowGraph.for_loop" {
+    let f = cfg_fixture("""
+
+                local x = 0
+                for i = 1, 10 do
+                    x = x + i
+                end
+                local y = x
+        """)
+    assert f.graph.blocks.len() == 4
+    let header = f.graph.blocks[1]
+    let body = f.graph.blocks[3]
+    assert header.kind == .Condition
+    cfg_edges(header.successors, [2, 3])
+    cfg_edges(header.predecessors, [0, 3])
+    cfg_edges(body.successors, [1])
+    assert f.graph.definitions[body.instructions[0].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, body.instructions[0]) == "i-0"
+    cfg_join(f, header.instructions[0], "x-1", ["x-0", "x-2"])
+    assert f.graph.definitions[body.instructions[1].raw].instruction is .Assign
+    assert f.graph.versioned_name(f.tree, body.instructions[1]) == "x-2"
+    cfg_reaches(f, 5, 18, "x-1")
+}
+
+test "ControlFlowGraph.for_break" {
+    let f = cfg_fixture("""
+
+                local x = 0
+                for i = 1, 10 do
+                    if x > 0 then
+                        break
+                    end
+                    x = x + 1
+                end
+                local w = x
+        """)
+    assert f.graph.blocks.len() == 7
+    let header = f.graph.blocks[1]
+    let exit = f.graph.blocks[2]
+    let then_block = f.graph.blocks[4]
+    let merge = f.graph.blocks[6]
+    cfg_edges(then_block.successors, [2])
+    cfg_edges(merge.predecessors, [5])
+    cfg_edges(exit.predecessors, [1, 4])
+    cfg_join(f, header.instructions[0], "x-1", ["x-0", "x-2"])
+    cfg_reaches(f, 8, 18, "x-1")
+}
+
+test "ControlFlowGraph.for_in_break" {
+    let f = cfg_fixture("""
+
+                local x = 0
+                local t
+                for k, v in t do
+                    if x > 0 then
+                        break
+                    end
+                    x = x + 1
+                end
+                local w = x
+        """)
+    assert f.graph.blocks.len() == 7
+    let header = f.graph.blocks[1]
+    let exit = f.graph.blocks[2]
+    let body = f.graph.blocks[3]
+    let then_block = f.graph.blocks[4]
+    let merge = f.graph.blocks[6]
+    cfg_edges(then_block.successors, [2])
+    cfg_edges(merge.predecessors, [5])
+    cfg_edges(exit.predecessors, [1, 4])
+    assert f.graph.definitions[body.instructions[0].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, body.instructions[0]) == "k-0"
+    assert f.graph.definitions[body.instructions[1].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, body.instructions[1]) == "v-0"
+    cfg_join(f, header.instructions[0], "x-1", ["x-0", "x-2"])
+    cfg_reaches(f, 9, 18, "x-1")
+}
+
+test "ControlFlowGraph.if_else_expression" {
+    let f = cfg_fixture("""
+
+                local x = nil
+                local y = if x then x else x
+        """)
+    assert f.graph.blocks.len() == 4
+    let cond_blk = f.graph.blocks[0]
+    let then_block = f.graph.blocks[1]
+    let else_blk = f.graph.blocks[2]
+    let merge = f.graph.blocks[3]
+    cfg_edges(cond_blk.successors, [1, 2])
+    cfg_edges(merge.predecessors, [1, 2])
+    cfg_refinement(f, then_block.instructions[0], "x-1", "x-0", .Truthy)
+    cfg_refinement(f, else_blk.instructions[0], "x-2", "x-0", .Falsy)
+    cfg_reaches(f, 2, 28, "x-1")
+    cfg_reaches(f, 2, 35, "x-2")
+}
+
+test "ControlFlowGraph.if_truthy_both_branches" {
+    let f = cfg_fixture("""
+
+                local x = nil
+                if x then
+                    local y = x
+                else
+                    local z = x
+                end
+
+                local y = x
+        """)
+    assert f.graph.blocks.len() == 4
+    let then_block = f.graph.blocks[1]
+    let else_blk = f.graph.blocks[2]
+    let merge = f.graph.blocks[3]
+    cfg_refinement(f, then_block.instructions[0], "x-1", "x-0", .Truthy)
+    assert f.graph.definitions[then_block.instructions[1].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, then_block.instructions[1]) == "y-0"
+    cfg_refinement(f, else_blk.instructions[0], "x-2", "x-0", .Falsy)
+    assert f.graph.definitions[else_blk.instructions[1].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, else_blk.instructions[1]) == "z-0"
+    cfg_join(f, merge.instructions[0], "x-3", ["x-1", "x-2"])
+    assert f.graph.definitions[merge.instructions[1].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, merge.instructions[1]) == "y-0"
+}
+
+test "ControlFlowGraph.if_falsy_single_branch" {
+    let f = cfg_fixture("""
+
+                local x = nil
+                if not x then
+                    local y = x
+                end
+                local z = x
+        """)
+    assert f.graph.blocks.len() == 4
+    let then_block = f.graph.blocks[1]
+    let else_blk = f.graph.blocks[2]
+    let merge = f.graph.blocks[3]
+    cfg_refinement(f, then_block.instructions[0], "x-1", "x-0", .Falsy)
+    cfg_refinement(f, else_blk.instructions[0], "x-2", "x-0", .Truthy)
+    cfg_join(f, merge.instructions[0], "x-3", ["x-1", "x-2"])
+}
+
+test "ControlFlowGraph.typeof_guard_emits_type_proposition" {
+    let f = cfg_fixture("""
+
+                local x = nil
+                if typeof(x) == "string" then
+                    local y = x
+                end
+        """)
+    assert f.graph.blocks.len() == 4
+    let then_block = f.graph.blocks[1]
+    let else_blk = f.graph.blocks[2]
+    cfg_refinement(f, then_block.instructions[0], "x-1", "x-0", .TypeEq { ty: ['s', 't', 'r', 'i', 'n', 'g'], is_typeof: true })
+    cfg_refinement(f, else_blk.instructions[0], "x-2", "x-0", .TypeNeq { ty: ['s', 't', 'r', 'i', 'n', 'g'], is_typeof: true })
+}
+
+test "ControlFlowGraph.dump_renders_type_guard_as_a_call" {
+    let f = cfg_fixture("""
+
+                local x = nil
+                if typeof(x) == "string" then
+                    local y = x
+                end
+        """)
+    let text = std.text.from_utf8_lossy(dump_cfg(f.graph, f.tree))
+    assert (try text.find("typeof(x-0) == \"string\"")).ok().is_some()
+    assert (try text.find("x-0 typeof")).ok().is_none()
+}
+
+test "ControlFlowGraph.type_guard_inequality_flips_sense" {
+    let f = cfg_fixture("""
+
+                local x = nil
+                if type(x) ~= "string" then
+                    local y = x
+                end
+        """)
+    assert f.graph.blocks.len() == 4
+    let then_block = f.graph.blocks[1]
+    let else_blk = f.graph.blocks[2]
+    cfg_refinement(f, then_block.instructions[0], "x-1", "x-0", .TypeNeq { ty: ['s', 't', 'r', 'i', 'n', 'g'], is_typeof: false })
+    cfg_refinement(f, else_blk.instructions[0], "x-2", "x-0", .TypeEq { ty: ['s', 't', 'r', 'i', 'n', 'g'], is_typeof: false })
+}
+
+test "ControlFlowGraph.conjunction_emits_flow_per_side" {
+    let f = cfg_fixture("""
+
+                local x = nil
+                local y = nil
+                if x and y then
+                    local z = x
+                end
+        """)
+    assert f.graph.blocks.len() == 8
+    let then_block = f.graph.blocks[1]
+    let else_blk = f.graph.blocks[2]
+    let and_rhs = f.graph.blocks[3]
+    let lhs_falsy = f.graph.blocks[4]
+    let rhs_falsy = f.graph.blocks[5]
+    let rhs_truthy = f.graph.blocks[6]
+    let merge = f.graph.blocks[7]
+    cfg_edges(f.graph.blocks[0].successors, [3, 4])
+    cfg_edges(and_rhs.successors, [5, 6])
+    cfg_edges(lhs_falsy.successors, [2])
+    cfg_edges(rhs_falsy.successors, [2])
+    cfg_edges(rhs_truthy.successors, [1])
+    cfg_edges(then_block.predecessors, [6])
+    cfg_edges(else_blk.predecessors, [4, 5])
+    cfg_edges(merge.predecessors, [1, 2])
+    cfg_refinement(f, and_rhs.instructions[0], "x-1", "x-0", .Truthy)
+    cfg_refinement(f, lhs_falsy.instructions[0], "x-2", "x-0", .Falsy)
+    cfg_refinement(f, rhs_falsy.instructions[0], "y-1", "y-0", .Falsy)
+    cfg_refinement(f, rhs_truthy.instructions[0], "y-2", "y-0", .Truthy)
+    assert f.graph.definitions[then_block.instructions[0].raw].instruction is .Declare
+    assert f.graph.versioned_name(f.tree, then_block.instructions[0]) == "z-0"
+}

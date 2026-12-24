@@ -1,0 +1,321 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// Compiles interpreted functions once they have run a lot, and compiles functions again with what their machine code recorded about
+/// the types of values (the parts of upstream's `CodeGenContext.cpp` for `enableRuntimeCompilation`).
+///
+/// The collector looks at every function it marks (`examine`), and at the end of its cycle the ones worth it are compiled (`commit`).
+/// An embedder forwards `examine_function` and `commit_functions` of `luau.vm.Host` to these two.
+namespace luau.native
+
+/// Number of counter hits after which the function might be rebuilt
+const REBUILD_COUNTER_HITS: u32 = 10000
+/// Number of counter hits after which the recorded register information is considered to be reliable
+const RELIABLE_FEEDBACK_HITS: u32 = 2000
+/// Maximum number of times a single function can be rebuilt
+const MAX_FUNCTION_REBUILDS: u32 = 5
+/// Number of calls and loop iterations after which an interpreted function is compiled
+const NATIVE_COMPILATION_HIT_THRESHOLD: u32 = 20000
+
+@derive(Copy)
+struct RecordedRegTags { pcpos: u32, reg: u8, tag_mask: u32, hits: u64 }
+
+@derive(Copy)
+struct RecordedUserdataTag { pcpos: u32, reg: u8, tag: u8, polymorphic: bool, hits: u64 }
+
+struct FunctionBuildHistory {
+    rebuild_count: u32 = 0
+    /// If the size of the function changes, history has to be invalidated
+    sizecode: u64 = 0
+    recorded_tags: Vec<RecordedRegTags> = []
+    recorded_userdata_tags: Vec<RecordedUserdataTag> = []
+    last_feedback: luau.codegen.BytecodeFeedback = luau.codegen.BytecodeFeedback {}
+}
+
+/// Which functions are compiled while a script runs.
+@derive(Copy, Eq)
+pub enum PromotionKind {
+    /// The ones that have machine code, for the types that it has seen
+    Recompile
+    /// Also interpreted ones that have run a lot
+    All
+}
+
+/// What has to be remembered between collections. An embedder keeps one of these for each VM.
+pub struct Promotion {
+    pub what: PromotionKind = .Recompile
+    /// What `commit` did, for a log: the caller takes the lines out.
+    pub log: Vec<str> = []
+    pub keep_log: bool = false
+    priv pending: Vec<u32> = []
+    priv history: Map<u32, FunctionBuildHistory> = Map.new()
+}
+
+pub fn Promotion.new(what: PromotionKind = .Recompile, keep_log: bool = false) -> Promotion { Promotion { what, keep_log } }
+
+/// A counter in `Proto.execdata`, behind the positions of the instructions. `data` is `{ uint8_t expectedTag + 1, uint8_t vmReg,
+/// uint16_t tagMask }` or `{ uint8_t firstTag + 1, uint8_t vmReg, uint16_t flags }`.
+@derive(Copy)
+struct NativeCounter { kind: u32, pcpos: u32, hits: u32, data: u32 }
+
+const COUNTER_WORDS: u64 = 4
+
+fn count_counters(p: luau.vm.Proto) -> u64 { if p.exectarget == 0 { 0 } else { (p.execdata.len() - p.code.len()) / COUNTER_WORDS } }
+
+fn read_counter(p: luau.vm.Proto, index: u64) -> NativeCounter {
+    let at = p.code.len() + index * COUNTER_WORDS
+    NativeCounter { kind: p.execdata[at], pcpos: p.execdata[at + 1], hits: p.execdata[at + 2], data: p.execdata[at + 3] }
+}
+
+fn matches_expected_tag(data: u32) -> bool {
+    let expected = data >> 24
+    expected != 0 && data & 0xffff == 1u32 << (expected - 1)
+}
+
+fn counter_signals_rebuild(c: NativeCounter) -> bool {
+    if c.kind == luau.codegen.CodeGenCounter.VmRegTagMismatch.value() { return !matches_expected_tag(c.data) }
+    if c.kind == luau.codegen.CodeGenCounter.VmRegUserdataTag.value() { return c.data >> 24 != 0 }
+    false
+}
+
+/// The collector has reached a function: notes it if it should be compiled at the end of the cycle.
+pub fn examine(mut state: Promotion, mut vm: luau.vm.Vm, id: luau.vm.ProtoId) {
+    let p: view luau.vm.Proto = vm.heap.protos[id.raw]
+    let wanted = false
+    let lock = false
+    if p.execflags & luau.vm.PEF_DEBUGLOCKED != 0 || !p.optimized.is_none() || p.funid == 0 {
+        lock = true
+    } else if p.exectarget == 0 {
+        // a function without machine code: promotion has to be enabled, and it has to have run enough
+        if state.what == .All { wanted = p.execcount >= NATIVE_COMPILATION_HIT_THRESHOLD } else { lock = true }
+    } else {
+        let count = count_counters(p)
+        // without any counters, there is no need to examine it any more
+        lock = count == 0
+        for i in 0..count {
+            let c = read_counter(p, i)
+            // one rebuild signal is enough for a whole function
+            if c.hits >= REBUILD_COUNTER_HITS && counter_signals_rebuild(c) { wanted = true }
+        }
+    }
+    if lock { vm.heap.protos[id.raw].execflags |= luau.vm.PEF_EXECLOCKED }
+    if wanted && !state.pending.contains(id.raw) { state.pending.push(id.raw) }
+}
+
+/// Adds info recorded at runtime to what is known about the function.
+fn merge_recorded_info(mut history: FunctionBuildHistory, p: luau.vm.Proto) {
+    for i in 0..count_counters(p) {
+        let c = read_counter(p, i)
+        if c.hits <= RELIABLE_FEEDBACK_HITS { continue }
+        let reg = ((c.data >> 16) & 0xff).to_u8()
+        if c.kind == luau.codegen.CodeGenCounter.VmRegTagMismatch.value() {
+            let mask = c.data & 0xffff
+            if mask == 0 || matches_expected_tag(c.data) { continue }
+            let known = false
+            for item in mut history.recorded_tags {
+                if item.pcpos != c.pcpos || item.reg != reg { continue }
+                item.tag_mask |= mask
+                item.hits += c.hits.to_u64()
+                known = true
+            }
+            if !known { history.recorded_tags.push(RecordedRegTags { pcpos: c.pcpos, reg, tag_mask: mask, hits: c.hits.to_u64() }) }
+        } else if c.kind == luau.codegen.CodeGenCounter.VmRegUserdataTag.value() {
+            if c.data >> 24 == 0 { continue }
+            let tag = ((c.data >> 24) - 1).to_u8() // stored with +1 to recognize an unset tag
+            let polymorphic = c.data & 1 == 1
+            let known = false
+            for item in mut history.recorded_userdata_tags {
+                if item.pcpos != c.pcpos || item.reg != reg { continue }
+                item.polymorphic = item.polymorphic || polymorphic || item.tag != tag
+                item.hits += c.hits.to_u64()
+                known = true
+            }
+            if !known { history.recorded_userdata_tags.push(RecordedUserdataTag { pcpos: c.pcpos, reg, tag, polymorphic, hits: c.hits.to_u64() }) }
+        }
+    }
+}
+
+/// Clears the counters to get a fresh recording and stop hitting the same function until new data is gathered.
+fn reset_recorded_counters(mut p: luau.vm.Proto) {
+    for i in 0..count_counters(p) {
+        let c = read_counter(p, i)
+        let at = p.code.len() + i * COUNTER_WORDS
+        if c.kind == luau.codegen.CodeGenCounter.VmRegTagMismatch.value() {
+            p.execdata[at + 2] = 0
+            p.execdata[at + 3] = c.data & 0xffff0000 // Keep the expected tag and the VM register, clear the tag mask
+        } else if c.kind == luau.codegen.CodeGenCounter.VmRegUserdataTag.value() {
+            p.execdata[at + 2] = 0
+            p.execdata[at + 3] = c.data & 0xff0000 // Keep the VM register, clear the tag and flags
+        }
+    }
+}
+
+/// The name of a userdata type as its metatable has it.
+fn userdata_type_name(vm: luau.vm.Vm, tag: u8) -> Option<luau.vm.StrId> {
+    if tag.to_u32() >= luau.vm.LUA_UTAG_LIMIT { return .None }
+    let mt = vm.udatamt[tag]
+    if mt.is_none() { return .None }
+    let name = vm.heap.tables[mt.raw].get(vm.heap.strings, luau.vm.Value.str(vm.tmname[luau.vm.TM_TYPE]))
+    if name.is_str() { .Some(name.as_str()) } else { .None }
+}
+
+fn userdata_bytecode_type(vm: luau.vm.Vm, tag: u8) -> u8 needs { luau.vm.Host } {
+    if !vm.hooks.userdatatypes { return luau.codegen.LBC_TYPE_ANY }
+    let .Some(name) = userdata_type_name(vm, tag) else { return luau.codegen.LBC_TYPE_ANY }
+    let ty = luau.vm.Host.userdata_type(vm.str_bytes(name))
+    if ty >= luau.codegen.LBC_TYPE_TAGGED_USERDATA_BASE && ty < luau.codegen.LBC_TYPE_TAGGED_USERDATA_END { ty } else { luau.codegen.LBC_TYPE_ANY }
+}
+
+fn userdata_name(vm: luau.vm.Vm, tag: u8) -> str {
+    if tag.to_u32() == luau.vm.LUA_UTAG_LIMIT + 1 { return "proxy" }
+    if tag.to_u32() >= luau.vm.LUA_UTAG_LIMIT { return "invalid tag" }
+    if vm.udatamt[tag].is_none() { return "no name assigned" }
+    if userdata_type_name(vm, tag) is .Some(name) { std.text.from_utf8_lossy(vm.str_bytes(name)) } else { "invalid name" }
+}
+
+/// Converts aggregated recorded history into bytecode feedback usable at translation time.
+fn compute_feedback(vm: luau.vm.Vm, history: FunctionBuildHistory) -> luau.codegen.BytecodeFeedback needs { luau.vm.Host } {
+    let feedback = luau.codegen.BytecodeFeedback {}
+    for item in history.recorded_tags {
+        // Polymorphic sites cannot be specialized for a single tag
+        if item.tag_mask & (item.tag_mask - 1) != 0 { continue }
+        feedback.tags.push(luau.codegen.BytecodeTagFeedback { pcpos: item.pcpos, reg: item.reg, tag: item.tag_mask.trailing_zeros().to_u8() })
+    }
+    feedback.tags.sort_by_key({ t => (t.pcpos, t.reg) })
+    for item in history.recorded_userdata_tags {
+        feedback.userdata_types.push(if item.polymorphic {
+            luau.codegen.BytecodeUserdataFeedback { pcpos: item.pcpos, reg: item.reg, tag: 0, ty: luau.codegen.LBC_TYPE_ANY }
+        } else {
+            luau.codegen.BytecodeUserdataFeedback { pcpos: item.pcpos, reg: item.reg, tag: item.tag, ty: userdata_bytecode_type(vm, item.tag) }
+        })
+    }
+    feedback.userdata_types.sort_by_key({ t => (t.pcpos, t.reg) })
+    feedback
+}
+
+fn describe(vm: luau.vm.Vm, id: u32) -> str {
+    let p: view luau.vm.Proto = vm.heap.protos[id]
+    let name: str = if p.debugname.is_none() { "<anonymous>" } else { std.text.from_utf8_lossy(vm.str_bytes(p.debugname)) }
+    "$name:${p.linedefined}"
+}
+
+fn log_history(vm: luau.vm.Vm, id: u32, history: FunctionBuildHistory) -> str {
+    let out: str = "${describe(vm, id)} rebuild ${history.rebuild_count}/$MAX_FUNCTION_REBUILDS\n"
+    let p: view luau.vm.Proto = vm.heap.protos[id]
+    for item in history.recorded_tags {
+        let names: Vec<str> = []
+        for tag in 0u32..13 { if item.tag_mask & (1u32 << tag) != 0 { names.push(std.text.from_utf8_lossy(vm.str_bytes(vm.ttname[tag]))) } }
+        out.push("  line ${p.line_at(item.pcpos.to_u64())} R${item.reg} tags={${std.text.join(names, ", ")}} (${item.hits} hits)\n")
+    }
+    for item in history.recorded_userdata_tags {
+        let what: str = if item.polymorphic { "userdata tags polymorphic" } else { "userdata tag ${item.tag} (${userdata_name(vm, item.tag)})" }
+        out.push("  line ${p.line_at(item.pcpos.to_u64())} R${item.reg} $what (${item.hits} hits)\n")
+    }
+    out
+}
+
+/// Compiles the functions that `examine` noted since the last time. Interpreted functions are compiled in place, others are rebuilt
+/// into a copy, so that calls which are running go on in the old code.
+pub fn commit(mut state: Promotion, mut vm: luau.vm.Vm, options: luau.codegen.CompilationOptions, instruction_limit: u32 = luau.codegen.HEURISTICS_INSTRUCTION_LIMIT)
+    -> Option<CompilationOutcome> needs { Engine, luau.codegen.HostIrHooks, luau.vm.Host }
+{
+    let sources: Vec<u32> = []
+    let ids: Vec<u32> = []
+    let feedbacks: Vec<luau.codegen.BytecodeFeedback> = []
+    for id in std.mem.take(mut state.pending) {
+        // Rechecking failure conditions since the time function was examined
+        if vm.heap.protos[id].execflags & luau.vm.PEF_DEBUGLOCKED != 0 || !vm.heap.protos[id].optimized.is_none() {
+            vm.heap.protos[id].execflags |= luau.vm.PEF_EXECLOCKED
+            continue
+        }
+        if vm.heap.protos[id].exectarget == 0 {
+            sources.push(id)
+            ids.push(id)
+            feedbacks.push(luau.codegen.BytecodeFeedback {})
+            vm.heap.protos[id].execcount = 0
+            if state.keep_log { state.log.push("${describe(vm, id)} promoting to native") }
+            continue
+        }
+        let funid = vm.heap.protos[id].funid
+        let history = state.history.remove(funid) ?? FunctionBuildHistory {}
+        let sizecode = vm.heap.protos[id].code.len()
+        // Reset history if it was recorded for a different form of the function
+        if history.sizecode != 0 && history.sizecode != sizecode {
+            if state.keep_log { state.log.push("${describe(vm, id)} code size changed, resetting runtime feedback history") }
+            history.recorded_tags = []
+            history.recorded_userdata_tags = []
+            history.last_feedback = luau.codegen.BytecodeFeedback {}
+        }
+        history.sizecode = sizecode
+        merge_recorded_info(mut history, vm.heap.protos[id])
+        reset_recorded_counters(mut vm.heap.protos[id])
+        let feedback = compute_feedback(vm, history)
+        // Rebuilding with the same feedback would produce the same code
+        if feedback.tags == history.last_feedback.tags && feedback.userdata_types == history.last_feedback.userdata_types {
+            state.history.insert(funid, move history)
+            continue
+        }
+        history.rebuild_count += 1
+        if state.keep_log { state.log.push(log_history(vm, id, history)) }
+        if history.rebuild_count >= MAX_FUNCTION_REBUILDS { vm.heap.protos[id].execflags |= luau.vm.PEF_EXECLOCKED }
+        else { state.history.insert(funid, move history) }
+        sources.push(id)
+        ids.push(vm.clone_proto(luau.vm.ProtoId { raw: id }).raw)
+        feedbacks.push(move feedback)
+    }
+    if ids.is_empty() { return .None }
+    if state.keep_log { state.log.push("building ${ids.len()} proto(s)") }
+    let outcome = compile_functions(mut vm, ids, options, instruction_limit, feedbacks)
+    for failure in outcome.failures {
+        // The instruction limit can be hit for the whole batch, so the function has to be too large by itself
+        if failure.result == .CodeGenOverflowInstructionLimit && failure.ir_inst_count < instruction_limit { continue }
+        let id = sources[failure.index]
+        vm.heap.protos[id].execflags |= luau.vm.PEF_EXECLOCKED
+        state.history.remove(vm.heap.protos[id].funid)
+        if state.keep_log { state.log.push("${describe(vm, id)} failed to compile") }
+    }
+    for i in 0..ids.len() {
+        let id = sources[i]
+        let copy = ids[i]
+        // The first promotion is in place. A copy without code is garbage.
+        if copy == id || vm.heap.protos[copy].exectarget == 0 { continue }
+        vm.heap.protos[copy].deoptimized = luau.vm.ProtoId { raw: id }
+        vm.heap.protos[id].optimized = luau.vm.ProtoId { raw: copy }
+        vm.barrier(luau.vm.LUA_TPROTO, id, luau.vm.Value.proto(luau.vm.ProtoId { raw: copy }))
+        // Only update history for the functions which haven't reached a limit
+        let funid = vm.heap.protos[id].funid
+        if state.history.remove(funid) is .Some(history) {
+            history.last_feedback = std.mem.replace(mut feedbacks[i], luau.codegen.BytecodeFeedback {})
+            state.history.insert(funid, move history)
+        }
+    }
+    .Some(outcome)
+}
+
+/// What the machine code of a function has counted.
+pub struct FunctionCounters { pub debugname: Vec<u8>, pub linedefined: i32, pub values: Vec<CounterValue> }
+
+/// `kind` is a `luau.codegen.CodeGenCounter`, and what `hits` means depends on it.
+@derive(Copy)
+pub struct CounterValue { pub kind: u32, pub line: i32, pub hits: u64 }
+
+/// The counters of a function and the ones inside it: `lua_getcounters`.
+pub fn counters(vm: luau.vm.Vm, closure: luau.vm.ClosureId) -> Vec<FunctionCounters> {
+    let out: Vec<FunctionCounters> = []
+    collect_counters(vm, vm.heap.closures[closure.raw].p, mut out)
+    out
+}
+
+fn collect_counters(vm: luau.vm.Vm, id: luau.vm.ProtoId, mut out: Vec<FunctionCounters>) {
+    let p: view luau.vm.Proto = vm.heap.protos[vm.heap.latest_proto(id).raw]
+    let count = count_counters(p)
+    if count != 0 {
+        let name: Vec<u8> = if p.debugname.is_none() { [] } else { vm.str_bytes(p.debugname).to_vec() }
+        let f = FunctionCounters { debugname: move name, linedefined: p.linedefined, values: [] }
+        for i in 0..count {
+            let c = read_counter(p, i)
+            let line = if c.pcpos == std.u32.MAX { p.linedefined } else { p.line_at(c.pcpos.to_u64()) }
+            f.values.push(CounterValue { kind: c.kind, line, hits: c.hits.to_u64() | (c.data.to_u64() << 32) })
+        }
+        out.push(move f)
+    }
+    for child in p.p { collect_counters(vm, child, mut out) }
+}

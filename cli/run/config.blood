@@ -1,0 +1,97 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.cli.run
+
+// Configuration files
+
+/// Stops a `.config.luau` that runs for too long. It prints and knows the time like any other script.
+priv layer ConfigHost(start_ms: u64): luau.vm.Host needs { luau.vm.Host } {
+    fn write_output(s: [u8]) { luau.vm.Host.write_output(s) }
+    fn wall_time() -> i64 { luau.vm.Host.wall_time() }
+    fn time_zone() -> luau.vm.kernel.TimeZone { luau.vm.Host.time_zone() }
+    fn interrupt(mut vm: luau.vm.Vm, gc: i32) fails { luau.vm.LuaError } {
+        let timer = luau.require.RuntimeLuauConfigTimer { start_ms }
+        if gc < 0 && timer.is_finished(std.perf.now_ns() / 1000000) {
+            provide { ConfigHost(start_ms) } { fail vm.error("configuration execution timed out") }
+        }
+    }
+}
+
+/// For running `.config.luau` files from a command that has no scripts of its own.
+pub layer ConfigOutput: luau.vm.Host needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    fn write_output(s: [u8]) { std.sys.Stdio.write_out(s) ?? {} }
+    fn wall_time() -> i64 { wall_seconds() }
+    fn time_zone() -> luau.vm.kernel.TimeZone { local_zone() }
+}
+
+/// Runs `.config.luau` files in a state of their own.
+pub layer VmConfig: luau.config.ConfigEvaluator needs { luau.vm.Host } {
+    fn evaluate(source: [u8], bytecode: bool) -> luau.config.ConfigTable fails { luau.config.ConfigError } {
+        let code = if bytecode { source.to_vec() } else { luau.compiler.compile(source) }
+        provide { ConfigHost(std.perf.now_ns() / 1000000) } {
+            let vm = luau.vm.Vm.new()
+            let result = try { evaluate_config(mut vm, code)? } catch { luau.vm.LuaError { .. } => .Err("not enough memory") }
+            vm.flush_output()
+            if result is .Err(why) { fail luau.config.ConfigError { message: why.clone() } }
+            let .Ok(table) = move result else { fail luau.config.ConfigError { message: "" } }
+            table
+        }
+    }
+}
+
+priv fn evaluate_config(mut vm: luau.vm.Vm, code: [u8]) -> Result<luau.config.ConfigTable, str> needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    vm.open_libs()?
+    vm.sandbox()?
+    if !vm.load("=config", code, 0)? { return .Err(top_text(mut vm)) }
+    vm.hooks.interrupt = true
+    let main_id = vm.mainthread
+    let status = vm.resume(main_id, false, 0)
+    if status == luau.vm.LUA_YIELD || status == luau.vm.LUA_BREAK { return .Err("configuration execution cannot yield") }
+    if status != luau.vm.LUA_OK { return .Err(top_text(mut vm)) }
+    if vm.get_top() != 1 { return .Err("configuration must return exactly one value") }
+    if !vm.is_table(-1) { return .Err("configuration did not return a table") }
+    let active: Set<u32> = Set.new()
+    config_table(mut vm, mut active)?
+}
+
+priv fn top_text(mut vm: luau.vm.Vm) -> str needs { luau.vm.Host } {
+    if vm.to_string(-1) is .Some(s) { std.text.from_utf8_lossy(luau.vm.cstr(vm.str_bytes(s))) } else { "" }
+}
+
+/// Turns the table on top of the stack into configuration values.
+priv fn config_table(mut vm: luau.vm.Vm, mut active: Set<u32>) -> Result<luau.config.ConfigTable, str> needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    // Upstream recursively serializes cycles until the host stack overflows.
+    // Only an ancestor is a cycle. Sharing between siblings is valid.
+    let id = vm.table_at(-1).raw
+    if !active.insert(id) { return .Err("configuration table contains a cycle") }
+    let table = luau.config.ConfigTable {}
+    // whether two keys can have become the same
+    let cut = false
+    vm.ensure_stack(4)?
+    vm.push_nil()?
+    while vm.next(-2)? {
+        let k = vm.at(-2)
+        let v = vm.at(-1)
+        if !k.is_num() && !k.is_str() { return .Err("configuration table keys must be strings or numbers") }
+        // Upstream takes every string as a C string, and prints a number with std::to_string.
+        let whole: [u8] = if k.is_str() { vm.str_bytes(k.as_str()) } else { [] }
+        let bytes = luau.vm.cstr(whole)
+        if bytes.len() < whole.len() { cut = true }
+        let name: str = if k.is_str() { std.text.from_utf8_lossy(bytes) } else { std.text.fmt_f64_fixed_ties_even(k.as_num(), 6) }
+        let key: luau.config.ConfigTableKey = if k.is_str() { .String(name.clone()) } else { .Number(k.as_num()) }
+        let value: luau.config.ConfigValue = if v.is_table() {
+            vm.push_value(-1)?
+            let nested = config_table(mut vm, mut active)?
+            vm.pop(1)
+            if nested is .Err(why) { return .Err(why.clone()) }
+            let .Ok(t) = move nested else { return .Err("") }
+            .Table(move t)
+        } else if v.is_num() { .Number(v.as_num()) }
+        else if v.is_str() { .String(std.text.from_utf8_lossy(luau.vm.cstr(vm.str_bytes(v.as_str())))) }
+        else if v.tag == luau.vm.LUA_TBOOLEAN { .Boolean(v.as_bool()) }
+        else { return .Err("configuration value for key \"$name\" must be a string, number, boolean, or nested table") }
+        if cut && k.is_str() { table.set(name, move value) } else { table.fields.push((move key, move value)) }
+        vm.pop(1)
+    }
+    let _ = active.remove(id)
+    .Ok(move table)
+}

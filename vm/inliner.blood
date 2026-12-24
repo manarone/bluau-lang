@@ -1,0 +1,237 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// Runtime bytecode inlining (upstream Inliner/ and luaF_recordhit).
+namespace luau.vm
+
+priv const INLINE_HITS_THRESHOLD: u32 = 32
+priv const INLINE_THRESHOLD: i32 = 25
+priv const INLINE_THRESHOLD_MAX_BOOST: i32 = 300
+priv const INLINE_SMALL_SIZE: u64 = 128
+priv const INLINE_MAX_SIZE: u64 = 65535
+
+/// Enable inlining at monomorphic CALLFB sites. Enable before executing the chunk,
+/// since a call with no inliner seals its slot.
+pub fn Vm.enable_jit_inliner(mut vm: Vm) { vm.jit_inliner = true }
+
+/// Stop collecting feedback. Already optimized functions keep their code.
+pub fn Vm.disable_jit_inliner(mut vm: Vm) { vm.jit_inliner = false }
+
+pub fn Heap.latest_proto(h: Heap, id: ProtoId) -> ProtoId {
+    let p = id
+    while !h.protos[p.raw].optimized.is_none() { p = h.protos[p.raw].optimized }
+    p
+}
+
+fn Heap.promote_proto(mut h: Heap, cl: u32) -> ProtoId {
+    let p = h.closures[cl].p
+    if p.is_none() || h.protos[p.raw].optimized.is_none() { return p }
+    let latest = h.latest_proto(p)
+    h.closures[cl].p = latest
+    h.closures[cl].stacksize = h.protos[latest.raw].maxstacksize
+    latest
+}
+
+@inline(never)
+fn Vm.record_hit(mut vm: Vm, cl: u32, caller: u32, target: Value, slot: u32, aux: u64) needs { Host } {
+    if vm.jit_inliner && target.is_function() && !vm.heap.closures[target.bits].is_c {
+        let q = vm.heap.promote_proto(target.bits.to_u32())
+        let id = vm.heap.protos[q.raw].funid
+        if vm.heap.protos[caller].feedbackvec[slot] is .CallTarget { pc, proto, hits } && (proto == 0 || proto == id) {
+            vm.heap.protos[caller].feedbackvec[slot] = .CallTarget { pc, proto: id, hits: hits + 1 }
+            if hits + 1 < INLINE_HITS_THRESHOLD { return }
+            vm.inline_function(cl, caller, target.bits.to_u32(), q.raw, slot)
+        }
+    }
+    vm.heap.protos[caller].code[aux] = NONE
+}
+
+// Preserve the original runtime constant pool (including resolved imports and closure
+// identities). The graph only needs the values of constants that SCCP can inspect.
+priv fn build_graph(h: Heap, p: Proto) -> Option<luau.bytecode.BcFunction> {
+    let body = luau.bytecode.FunctionBody {
+        numparams: p.numparams.to_u32(), isvararg: p.is_vararg, maxstacksize: p.maxstacksize.to_u32(),
+        numupvalues: p.nups.to_u32(), flags: p.flags.to_u32(), debuglinedefined: p.linedefined.to_u32(),
+        typeinfo: p.typeinfo.clone(), insns: p.plain_code(), protos: [i.to_u32() for i in 0..p.p.len()],
+        lines: [p.line_at(i).to_u32() for i in 0..p.code.len()]
+    }
+    let strings: Vec<Vec<u8>> = []
+    for k in p.k {
+        body.constants.push(match k.tag {
+            LUA_TNIL => .Nil
+            LUA_TBOOLEAN => .Boolean(k.bits != 0)
+            LUA_TNUMBER => .Number(k.bits)
+            LUA_TVECTOR => .Vectorf(k.bits.to_u32(), (k.bits >> 32).to_u32(), k.extra, 0)
+            LUA_TSTRING => {
+                strings.push(h.strings[k.bits].bytes().to_vec())
+                .String(strings.len().to_u32())
+            }
+            LUA_TFUNCTION => .Closure(k.bits.to_u32())
+            LUA_TTABLE => .Table(k.bits.to_u32())
+            LUA_TCLASS => .ClassShape(k.bits.to_u32())
+            _ => .Import(k.tag)
+        })
+    }
+    for slot in p.feedbackvec {
+        body.fb_slots.push(match slot {
+            .CallTarget { pc, .. } => .CallTarget(pc)
+            .Construct { shape, .. } => .Construct(shape)
+        })
+    }
+    luau.bytecode.rebuild_graph(move body, strings)
+}
+
+priv fn foldable_load(op: u32) -> bool {
+    op is luau.bytecode.LOP_LOADB | luau.bytecode.LOP_LOADNIL | luau.bytecode.LOP_LOADN |
+        luau.bytecode.LOP_LOADK | luau.bytecode.LOP_LOADKX
+}
+
+priv fn const_arg(f: luau.bytecode.BcFunction, arg: luau.bytecode.BcOp) -> bool {
+    let op = arg
+    while op is .Inst(i) {
+        if f.instructions[i].op != luau.bytecode.LOP_MOVE { return foldable_load(f.instructions[i].op) }
+        op = f.instructions[i].ops[0]
+    }
+    false
+}
+
+priv fn profitable(model: u64, f: luau.bytecode.BcFunction, call: luau.bytecode.BcOp) -> bool {
+    let cost = (model & 127).to_i32()
+    let baseline = cost + 3
+    // A saturated sum has lost the information needed to apply discounts.
+    if cost == 127 { return false }
+    let args = f.params(call)
+    for i in 0..std.num.min(args.len(), 7) {
+        if const_arg(f, args[i]) { cost -= ((model >> (8 + 8 * i)) & 127).to_i32() }
+    }
+    let boost = if cost == 0 { INLINE_THRESHOLD_MAX_BOOST } else { std.num.min(INLINE_THRESHOLD_MAX_BOOST, 100 * baseline / cost) }
+    cost <= INLINE_THRESHOLD * boost / 100
+}
+
+priv fn env_dependent_or_select(p: Proto, cross_env: bool) -> bool {
+    let code = p.plain_code()
+    let pc: u64 = 0
+    while pc < code.len() {
+        let word = code[pc]
+        let op = word & 255
+        match op {
+            luau.bytecode.LOP_GETIMPORT => {
+                if cross_env && p.k[word >> 16].is_nil() { return true }
+            }
+            luau.bytecode.LOP_GETGLOBAL | luau.bytecode.LOP_SETGLOBAL | luau.bytecode.LOP_NEWCLOSURE | luau.bytecode.LOP_DUPCLOSURE => {
+                if cross_env { return true }
+            }
+            luau.bytecode.LOP_FASTCALL | luau.bytecode.LOP_FASTCALL1 | luau.bytecode.LOP_FASTCALL2 |
+            luau.bytecode.LOP_FASTCALL2K | luau.bytecode.LOP_FASTCALL3 => {
+                if luau.bytecode.insn_a(word) == luau.bytecode.LBF_SELECT_VARARG { return true }
+            }
+            _ => {}
+        }
+        pc += luau.bytecode.get_op_length(op).to_u64()
+    }
+    false
+}
+
+priv fn pack_lines(mut p: Proto, lines: [u32]) {
+    p.linegaplog2 = luau.bytecode.calc_lines_span(lines)
+    let span: u64 = 1 << p.linegaplog2.to_u64()
+    let start: u64 = 0
+    while start < lines.len() {
+        let end = std.num.min(start + span, lines.len())
+        let base = lines[start]
+        for i in start..end { base = std.num.min(base, lines[i]) }
+        p.abslineinfo.push(base.to_i32())
+        for i in start..end { p.lineinfo.push((lines[i] - base).to_u8()) }
+        start = end
+    }
+    p.sizelineinfo = ((lines.len() + 3) & ~3u64) + p.abslineinfo.len() * 4
+}
+
+priv fn inlined_body(caller: Proto, target: Proto, graph: luau.bytecode.BcFunction, move code: luau.bytecode.FunctionBody) -> Proto {
+    let p = Proto.vacant()
+    p.debugname = caller.debugname
+    p.maxstacksize = graph.meta.maxstacksize.to_u8()
+    p.numparams = caller.numparams
+    p.nups = caller.nups
+    p.is_vararg = caller.is_vararg
+    p.flags = caller.flags
+    p.funid = caller.funid
+    p.userdata = caller.userdata
+    p.source = caller.source
+    p.linedefined = caller.linedefined
+    p.bytecodeid = caller.bytecodeid
+    p.cost = caller.cost
+    p.execflags = caller.execflags
+    p.k.append_copy(caller.k)
+    p.k.append_copy(target.k)
+    // Only constants created during folding need to be converted back.
+    for i in p.k.len()..graph.meta.constants.len() {
+        p.k.push(match graph.meta.constants[i] {
+            .Nil => NIL
+            .Number(n) => Value.num(std.f64.from_bits(n))
+            .Vectorf(x, y, z, _) => Value.vector(std.f32.from_bits(x), std.f32.from_bits(y), std.f32.from_bits(z))
+            _ => { assert false; NIL }
+        })
+    }
+    p.p.append_copy(caller.p)
+    p.p.append_copy(target.p)
+    pack_lines(mut p, code.lines)
+    p.feedbackvec.append_copy(caller.feedbackvec)
+    p.feedbackvec.append_copy(target.feedbackvec)
+    for i in 0..p.feedbackvec.len() {
+        match p.feedbackvec[i] {
+            .CallTarget { proto, hits, .. } => {
+                let .CallTarget(pc) = code.fb_slots[i] else { assert false; continue }
+                p.feedbackvec[i] = .CallTarget { pc, proto, hits }
+            }
+            .Construct { classid, matched, .. } => {
+                let .Construct(shape) = code.fb_slots[i] else { assert false; continue }
+                p.feedbackvec[i] = .Construct { shape, classid, matched }
+            }
+        }
+    }
+    p.code = move code.insns
+    specialize(mut p.code, p.k)
+    p
+}
+
+priv fn seal_all_slots(mut code: Vec<u32>) {
+    let pc: u64 = 0
+    while pc < code.len() {
+        let op = code[pc] & 255
+        if op == luau.bytecode.LOP_CALLFB { code[pc + 1] = NONE }
+        pc += if has_aux(op) { 2 } else { 1 }
+    }
+}
+
+@inline(never)
+fn Vm.inline_function(mut vm: Vm, cl: u32, caller: u32, callee: u32, target: u32, slot: u32) needs { Host } {
+    let env = vm.heap.closures[cl].env
+    let other = vm.heap.closures[callee].env
+    let a: view Proto = vm.heap.protos[caller]
+    let b: view Proto = vm.heap.protos[target]
+    if !a.optimized.is_none() || b.flags.to_u32() & luau.bytecode.LPF_INLINABLE == 0 || b.funid == a.funid { return }
+    if !vm.heap.tables[env.raw].safeenv || !vm.heap.tables[other.raw].safeenv { return }
+    if (a.execflags | b.execflags) & PEF_DEBUGLOCKED != 0 || env_dependent_or_select(b, env != other) { return }
+    if a.code.len() > INLINE_MAX_SIZE || b.code.len() > INLINE_MAX_SIZE { return }
+    let .Some(graph) = build_graph(vm.heap, a) else { return }
+    let .CallTarget(inst) = graph.meta.fb_slots[slot] else { return }
+    if inst == NONE { return }
+    let call = luau.bytecode.BcOp.Inst(inst)
+    if b.cost != 0 && b.code.len() > INLINE_SMALL_SIZE && !profitable(b.cost, graph, call) { return }
+    let .Some(body) = build_graph(vm.heap, b) else { return }
+    if !luau.bytecode.inline_call(mut graph, body, call, b.funid) { return }
+    if (graph.instructions.any { ins => foldable_load(ins.op) }) { luau.bytecode.fold_constants(mut graph, true) }
+    let _ = luau.bytecode.allocate_bytecode_slots(mut graph)
+    if luau.bytecode.emit_runtime_code(mut graph) is .Some(code) {
+        let p = inlined_body(a, b, graph, move code)
+        let id = vm.new_proto()
+        p.marked = vm.heap.protos[id.raw].marked
+        p.memcat = vm.heap.protos[id.raw].memcat
+        p.deoptimized = ProtoId { raw: caller }
+        vm.heap.charge(p.array_bytes(), p.memcat)
+        vm.heap.protos[id.raw] = move p
+        vm.heap.protos[caller].optimized = id
+        vm.barrier(LUA_TPROTO, caller, Value.proto(id))
+    }
+    // The new version owns all future optimizations. An older frame may still be running.
+    seal_all_slots(mut vm.heap.protos[caller].code)
+}

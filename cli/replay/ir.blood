@@ -1,0 +1,177 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.cli.replay
+
+// IrBuilder recordings contain the dump before the first optimization.
+// Read definitions and references independently so that forward edges work.
+priv fn ir_index(text: str) -> Option<u32> {
+    let n = std.num.parse_u64(text) ?? return .None
+    if n > std.u32.MAX { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn ir_block_id(label: str) -> Option<u32> {
+    if label.starts_with("bb_fallback_") { ir_index(label[12..]) }
+    else if label.starts_with("bb_") { ir_index(label[3..]) } else { .None }
+}
+
+priv fn ir_arg(mut b: luau.codegen.IrBuilder, word: str, wide: bool) -> Option<luau.codegen.IrOp> {
+    if word.starts_with("%") {
+        let index = ir_index(word[1..])?
+        if index >= b.function.instructions.len() { return .None }
+        return .Some(luau.codegen.IrOp { kind: .Inst, index })
+    }
+    if word.starts_with("bb_") {
+        let index = ir_block_id(word)?
+        if index >= b.function.blocks.len() { return .None }
+        return .Some(luau.codegen.IrOp { kind: .Block, index })
+    }
+    if word.starts_with("R") {
+        let reg = ir_index(word[1..])?
+        if reg > 255 { return .None }
+        return .Some(b.vm_reg(reg.to_i32()))
+    }
+    if word.starts_with("U") { return .Some(b.vm_upvalue(ir_index(word[1..])?.to_i32())) }
+    if word.starts_with("K") { return .Some(b.vm_const(ir_index(word[1..])?)) }
+    if word == "undef" { return .Some(b.undef()) }
+    if word == "exit(entry)" { return .Some(b.vm_exit(0x0fff_ffff)) }
+    if word.starts_with("exit(") && word.ends_with(")") { return .Some(b.vm_exit(ir_index(word[5..word.len()-1])?)) }
+    let tags: Vec<str> = ["tnil","tboolean","tlightuserdata","tnumber","tvector","tstring","ttable","tfunction","tuserdata","tthread","tbuffer","tclass","tobject","tdeadkey","tproto","tupval"]
+    for i in 0..tags.len() { if word == tags[i] { return .Some(b.const_tag(i.to_u8())) } }
+    let conds: Vec<str> = ["eq","not_eq","lt","not_lt","le","not_le","gt","not_gt","ge","not_ge","u_lt","u_le","u_gt","u_ge"]
+    for i in 0..conds.len() { if word == conds[i] { return .Some(b.cond(luau.codegen.IrCondition.of(i))) } }
+    if word.ends_with("i") {
+        // The dump uses the same suffix for int and int64 constants.
+        let value = std.num.parse_i64(word[..word.len()-1]) ?? return .None
+        return .Some(if wide { b.const_int64(value) } else { b.const_int(value.to_i32()) })
+    }
+    if word.ends_with("u") { return .Some(b.const_uint(ir_index(word[..word.len()-1])?)) }
+    .Some(b.const_double(std.num.parse_f64(word) ?? return .None))
+}
+
+// Blocks print in allocation order, but may have been emitted in another
+// order. Result numbers give the starting instruction of a block. Fill
+// unnumbered spans in allocation order, then verify by dumping the result.
+priv fn emission_order(lines: [str]) -> Option<Vec<u64>> {
+    let headers: Vec<u64> = []
+    let starts: Map<u64, u64> = Map.new()
+    let unnumbered: Vec<u64> = []
+    let first: u64 = 0
+    let count: u64 = 0
+    let anchored = false
+    for i in 0..lines.len() {
+        let row = lines[i].trim()
+        if row.ends_with(":") {
+            if !headers.is_empty() && !anchored { unnumbered.push(first) }
+            first = i
+            headers.push(i)
+            count = 0
+            anchored = false
+        } else if !row.is_empty() {
+            if headers.is_empty() { return .None }
+            if !anchored && row.starts_with("%") {
+                let end = row.find(" ") ?? return .None
+                let index = ir_index(row[1..end])?.to_u64()
+                if index < count || starts.contains(index - count) { return .None }
+                starts.insert(index - count, first)
+                anchored = true
+            }
+            count += 1
+        }
+    }
+    if !anchored { unnumbered.push(first) }
+    let result: Vec<u64> = []
+    let inst: u64 = 0
+    let next: u64 = 0
+    for _ in headers {
+        let i = starts.remove(inst) ?? {
+            let id = unnumbered.get_cloned(next)?
+            next += 1
+            id
+        }
+        result.push(i)
+        i += 1
+        while i < lines.len() && !lines[i].ends_with(":") {
+            if !lines[i].trim().is_empty() { result.push(i); inst += 1 }
+            i += 1
+        }
+    }
+    .Some(move result)
+}
+
+priv fn read_ir(text: str) -> Option<luau.codegen.IrBuilder> {
+    let build = luau.codegen.IrBuilder.new(luau.codegen.VmEnvironmentInfo {})
+    let commands: Map<str, luau.codegen.IrCmd> = Map.new()
+    let last = luau.codegen.IrCmd.FALLBACK_SETPRIVATEFIELD.index()
+    for i in 0..(last + 1) {
+        let cmd = luau.codegen.IrCmd.of(i)
+        let name = std.bytes.Bytes.new()
+        luau.codegen.push_cmd_name(mut name, cmd)
+        commands.insert(name.to_str() ?? return .None, cmd)
+    }
+    let lines = text.split("\n")
+    for line in lines {
+        if !line.ends_with(":") { continue }
+        let index = ir_block_id(line[..line.len()-1])?
+        if index != build.function.blocks.len() { return .None }
+        let kind: luau.codegen.IrBlockKind = if line.starts_with("bb_fallback_") { .Fallback } else { .Internal }
+        build.function.blocks.push(luau.codegen.IrBlock { kind })
+    }
+    let order = emission_order(lines)?
+    for n in order {
+        let row = lines[n].trim()
+        if row.is_empty() { continue }
+        if row.ends_with(":") {
+            let index = ir_block_id(row[..row.len()-1])?
+            build.begin_block(luau.codegen.IrOp { kind: .Block, index })
+            continue
+        }
+        if build.in_terminated_block { return .None }
+        let start = if row.starts_with("%") { (row.find(" = ") ?? return .None) + 3 } else { 0 }
+        let inst = row[start..]
+        let end = inst.find(" ") ?? inst.len()
+        let cmd = commands.lookup(inst[..end])?
+        let ops: [luau.codegen.IrOp; 7] = [luau.codegen.IrOp {}; 7]
+        if end < inst.len() {
+            let args = inst[end+1..].clone().split(", ")
+            if args.len() > 7 { return .None }
+            let wide = inst[..end].ends_with("_INT64") || cmd == .INT64_TO_NUM
+            for i in 0..args.len() { ops[i] = ir_arg(mut build, args[i], wide)? }
+        }
+        build.emit(cmd, ops[0], ops[1], ops[2], ops[3], ops[4], ops[5], ops[6])
+    }
+    // Do not run passes if the dump omitted instructions or block state.
+    let dumped = luau.codegen.dump_function(build.function, false).to_str() ?? return .None
+    if dumped != text { return .None }
+    .Some(move build)
+}
+
+priv fn ir_fold(mut b: luau.codegen.IrBuilder) {
+    for block in 0..b.function.blocks.len().to_u32() {
+        if b.function.blocks[block].kind == .Dead { continue }
+        let i = b.function.blocks[block].start
+        while i <= b.function.blocks[block].finish && i < b.function.instructions.len() {
+            luau.codegen.apply_substitutions(mut b.function, i)
+            luau.codegen.fold_constants(mut b, block, i)
+            i += 1
+        }
+    }
+}
+
+priv fn replay_ir(args: std.json.Value) -> Option<std.json.Value> {
+    let b = read_ir(string(args, 0))?
+    let passes = item(args, 1)
+    for i in 0..passes.len() {
+        match string(passes, i) {
+            "updateUseCounts" => luau.codegen.update_use_counts(mut b.function)
+            "computeCfgInfo" => luau.codegen.compute_cfg_info(mut b.function)
+            "computeCfgBlockEdges" => luau.codegen.compute_cfg_block_edges(mut b.function)
+            "markDeadStoresInBlockChains" => luau.codegen.mark_dead_stores_in_block_chains(mut b)
+            "constPropInBlockChains" => luau.codegen.const_prop_in_block_chains(mut b)
+            "createLinearBlocks" => luau.codegen.create_linear_blocks(mut b)
+            "constantFold" => ir_fold(mut b)
+            "optimizeMemoryOperandsX64" => luau.codegen.optimize_memory_operands_x64(mut b.function)
+            _ => return .None
+        }
+    }
+    .Some(.Str(luau.codegen.dump_function(b.function, bit(args, 2)).to_str() ?? return .None))
+}

@@ -1,0 +1,1227 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.bytecode
+
+priv fn inliner_pair(name: str) -> (BcFunction, BcFunction) needs { std.sys.Fs } fails { InvalidBytecode, NotFound, std.sys.IoError } {
+    let m = fixture_module(name)?
+    let target = fixture_graph(m, m.functions.len() - 3)?
+    let caller = fixture_graph(m, m.functions.len() - 2)?
+    assert target.strings[target.meta.debugname - 1].view_of().eq("inlinee")
+    assert caller.strings[caller.meta.debugname - 1].view_of().eq("caller")
+    (move target, move caller)
+}
+
+priv fn inline_nth(mut caller: BcFunction, target: BcFunction, index: u32) -> bool fails { NotFound } {
+    let n: u32 = 0
+    for i in 0..caller.instructions.len() {
+        if caller.instructions[i].op == LOP_CALLFB {
+            if n == index { return inline_call(mut caller, target, .Inst(i.to_u32()), 0) }
+            n += 1
+        }
+    }
+    fail NotFound {}
+}
+
+priv fn inlined(name: str, index: u32, fold: bool) -> BcFunction needs { std.sys.Fs } fails { InvalidBytecode, NotFound, std.sys.IoError } {
+    let (target, f) = inliner_pair(name)?
+    assert inline_nth(mut f, target, index)?
+    assert verify_use_consistency(f)
+    if fold {
+        fold_constants(mut f)
+        assert verify_use_consistency(f)
+    }
+    f
+}
+
+priv fn print_function(mut f: BcFunction) -> str fails { std.Malformed } {
+    let b = BytecodeBuilder.new()
+    b.set_dump_flags(DUMP_CODE)
+    let data = to_function_bytecode(mut b, mut f)
+    assert !data.is_empty()
+    std.bytes.to_str(b.dump_function(0))?
+}
+
+priv fn allocate_slots(mut f: BcFunction) -> SlotAllocationResult {
+    f.meta.debug_locals.clear()
+    f.meta.typed_locals.clear()
+    assert verify_use_consistency(f)
+    let result = allocate_bytecode_slots(mut f)
+    assert verify_use_consistency(f)
+    result
+}
+
+priv fn count_moves(f: BcFunction) -> u32 {
+    let n: u32 = 0
+    for block in f.blocks {
+        if !block.dead {
+            for op in block.ops {
+                if f.instructions[op.index()].op == LOP_MOVE { n += 1 }
+            }
+        }
+    }
+    n
+}
+
+priv fn has_registered_phi(f: BcFunction) -> bool {
+    for op in f.regs.keys_view() {
+        if op is .Phi(_) { return true }
+    }
+    false
+}
+
+test "simple_inlining" {
+    provide { std.sys.Host } {
+        let f = inlined("simple_inlining", 0, false)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R1 U0
+            MOVE R2 R0
+            LOADK R3 K0 [42]
+            CMPPROTO R1 #0 L0
+            ADD R4 R2 R3
+            MOVE R1 R4
+            JUMP L1
+            L0: CALLFB R1 2 1 [-1]
+            L1: LOADK R3 K1 [2]
+            ADD R2 R1 R3
+            RETURN R2 1
+
+            """)
+    }
+}
+
+test "simple_inlining_undercall" {
+    provide { std.sys.Host } {
+        let f = inlined("simple_inlining_undercall", 0, false)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R1 U0
+            MOVE R2 R0
+            CMPPROTO R1 #0 L1
+            LOADNIL R3
+            MOVE R5 R3
+            JUMPIF R5 L0
+            LOADK R5 K1 [42]
+            L0: ADD R4 R2 R5
+            MOVE R1 R4
+            JUMP L2
+            L1: CALLFB R1 1 1 [-1]
+            L2: LOADK R3 K0 [2]
+            ADD R2 R1 R3
+            RETURN R2 1
+
+            """)
+    }
+}
+
+test "simple_inlining_under_return" {
+    provide { std.sys.Host } {
+        let f = inlined("simple_inlining_under_return", 0, false)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R0 U0
+            LOADK R1 K0 [10]
+            CMPPROTO R0 #0 L0
+            MOVE R0 R1
+            LOADNIL R1
+            RETURN R1 1
+            L0: CALLFB R0 1 2 [-1]
+            RETURN R1 1
+
+            """)
+    }
+}
+
+test "namecall_inlining" {
+    provide { std.sys.Host } {
+        let f = inlined("namecall_inlining", 0, false)?
+        check_dump(print_function(mut f)?, """
+            DUPTABLE R1 2
+            LOADK R2 K0 ['v']
+            LOADK R3 K3 [7]
+            SETTABLE R3 R1 R2
+            LOADK R2 K1 ['inlinee']
+            GETUPVAL R3 U0
+            SETTABLE R3 R1 R2
+            LOADK R4 K4 [42]
+            MOVE R3 R1
+            GETTABLEKS R2 R3 K1 ['inlinee']
+            CMPPROTO R2 #0 L0
+            GETTABLEKS R6 R3 K0 ['v']
+            ADD R5 R6 R4
+            MOVE R2 R5
+            JUMP L1
+            L0: NAMECALL R2 R3 K1 ['inlinee']
+            CALLFB R2 2 1 [-1]
+            L1: LOADK R4 K5 [2]
+            ADD R3 R2 R4
+            RETURN R3 1
+
+            """)
+    }
+}
+
+test "early_return_inlining" {
+    provide { std.sys.Host } {
+        let f = inlined("early_return_inlining", 0, false)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R1 U0
+            MOVE R2 R0
+            LOADK R3 K0 [42]
+            CMPPROTO R1 #0 L1
+            LOADK R4 K2 [0]
+            JUMPIFNOTLT R3 R4 L0
+            SUB R4 R2 R3
+            MOVE R1 R4
+            JUMP L2
+            L0: ADD R4 R2 R3
+            MOVE R1 R4
+            JUMP L2
+            L1: CALLFB R1 2 1 [-1]
+            L2: LOADK R3 K1 [2]
+            ADD R2 R1 R3
+            RETURN R2 1
+
+            """)
+    }
+}
+
+test "multi_return_inlining" {
+    provide { std.sys.Host } {
+        let f = inlined("multi_return_inlining", 0, false)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R1 U0
+            MOVE R2 R0
+            LOADK R3 K0 [42]
+            CMPPROTO R1 #0 L1
+            LOADK R4 K2 [0]
+            JUMPIFNOTLT R3 R4 L0
+            SUB R4 R2 R3
+            MOVE R1 R4
+            JUMP L2
+            L0: ADD R4 R2 R3
+            LOADK R5 K3 [12]
+            MOVE R1 R4
+            MOVE R2 R5
+            JUMP L2
+            L1: CALLFB R1 2 1 [-1]
+            L2: LOADK R3 K1 [2]
+            ADD R2 R1 R3
+            RETURN R2 1
+
+            """)
+    }
+}
+
+test "var_return_inlining" {
+    provide { std.sys.Host } {
+        let (target, f) = inliner_pair("var_return_inlining")?
+        assert !inline_nth(mut f, target, 0)?
+    }
+}
+
+test "vararg_func_inlining" {
+    provide { std.sys.Host } {
+        let f = inlined("vararg_func_inlining", 0, false)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R1 U0
+            MOVE R2 R0
+            LOADK R3 K0 [42]
+            CMPPROTO R1 #0 L1
+            LOADK R4 K2 [12]
+            MOVE R5 R2
+            MOVE R6 R3
+            LOADK R7 K3 [0]
+            JUMPIFNOTLT R6 R7 L0
+            SUB R7 R5 R6
+            MOVE R1 R7
+            JUMP L2
+            L0: ADD R7 R5 R6
+            MOVE R1 R7
+            JUMP L2
+            L1: CALLFB R1 2 1 [-1]
+            L2: LOADK R3 K1 [2]
+            ADD R2 R1 R3
+            RETURN R2 1
+
+            """)
+    }
+}
+
+test "mixed_vararg_func_inlining" {
+    provide { std.sys.Host } {
+        let f = inlined("mixed_vararg_func_inlining", 0, false)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R1 U0
+            MOVE R2 R0
+            LOADK R3 K0 [100]
+            CMPPROTO R1 #0 L0
+            MOVE R4 R2
+            MOVE R5 R3
+            ADD R6 R4 R5
+            MOVE R1 R6
+            JUMP L1
+            L0: CALLFB R1 2 1 [-1]
+            L1: LOADK R3 K1 [2]
+            ADD R2 R1 R3
+            RETURN R2 1
+
+            """)
+    }
+}
+
+test "mixed_vararg_func_inlining_nil_factory" {
+    provide { std.sys.Host } {
+        let f = inlined("mixed_vararg_func_inlining_nil_factory", 0, false)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R1 U0
+            MOVE R2 R0
+            LOADK R3 K0 [100]
+            CMPPROTO R1 #0 L0
+            MOVE R4 R2
+            MOVE R5 R3
+            LOADNIL R6
+            LOADNIL R7
+            ADD R10 R4 R5
+            ADD R9 R10 R6
+            ADD R8 R9 R7
+            MOVE R1 R8
+            JUMP L1
+            L0: CALLFB R1 2 1 [-1]
+            L1: LOADK R3 K1 [2]
+            ADD R2 R1 R3
+            RETURN R2 1
+
+            """)
+    }
+}
+
+test "vararg_func_vararg_multi_usage" {
+    provide { std.sys.Host } {
+        let f = inlined("vararg_func_vararg_multi_usage", 0, false)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R0 U0
+            LOADK R1 K0 [10]
+            LOADK R2 K1 [20]
+            LOADK R3 K2 [30]
+            CMPPROTO R0 #0 L0
+            NEWTABLE R4 0 2
+            LOADK R5 K3 [1]
+            LOADK R6 K4 [2]
+            MOVE R7 R1
+            MOVE R8 R2
+            MOVE R9 R3
+            SETLIST R4 R5 5 [1]
+            LOADK R6 K5 [3]
+            GETTABLE R5 R4 R6
+            MOVE R0 R5
+            RETURN R0 1
+            L0: CALLFB R0 3 1 [-1]
+            RETURN R0 1
+
+            """)
+    }
+}
+
+test "vararg_func_vararg_multi_usage_2" {
+    provide { std.sys.Host } {
+        let f = inlined("vararg_func_vararg_multi_usage_2", 0, false)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R0 U0
+            LOADK R1 K0 [10]
+            LOADK R2 K1 [20]
+            LOADK R3 K2 [30]
+            CMPPROTO R0 #0 L0
+            MOVE R4 R1
+            NEWTABLE R5 0 2
+            LOADK R6 K3 [1]
+            MOVE R7 R4
+            MOVE R8 R2
+            MOVE R9 R3
+            SETLIST R5 R6 4 [1]
+            LOADK R7 K4 [3]
+            GETTABLE R6 R5 R7
+            MOVE R0 R6
+            RETURN R0 1
+            L0: CALLFB R0 3 1 [-1]
+            RETURN R0 1
+
+            """)
+    }
+}
+
+test "loop_phis" {
+    provide { std.sys.Host } {
+        let f = inlined("loop_phis", 0, false)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R1 U0
+            MOVE R2 R0
+            CMPPROTO R1 #0 L4
+            LOADK R3 K0 [0]
+            LOADK R6 K1 [1]
+            MOVE R4 R2
+            LOADN R5 1
+            FORNPREP R4 L3
+            L0: LOADK R9 K1 [1]
+            MOVE R7 R6
+            LOADN R8 1
+            FORNPREP R7 L2
+            L1: ADD R3 R3 R9
+            FORNLOOP R7 L1
+            L2: FORNLOOP R4 L0
+            L3: MOVE R1 R3
+            RETURN R1 1
+            L4: CALLFB R1 1 1 [-1]
+            RETURN R1 1
+
+            """)
+    }
+}
+
+test "preserve_loop_phi_registers_when_inlining" {
+    provide { std.sys.Host } {
+        let (target, f) = inliner_pair("preserve_loop_phi_registers_when_inlining")?
+        assert inline_nth(mut f, target, 0)?
+        assert has_registered_phi(target)
+        assert has_registered_phi(f)
+        assert verify_use_consistency(f)
+        let _ = print_function(mut f)?
+    }
+}
+
+test "retain_target_on_block_split" {
+    provide { std.sys.Host } {
+        let f = inlined("retain_target_on_block_split", 0, false)?
+        check_dump(print_function(mut f)?, """
+            LOADK R1 K0 [0]
+            LOADK R4 K1 [1]
+            MOVE R2 R0
+            LOADN R3 1
+            FORNPREP R2 L3
+            L0: GETUPVAL R5 U0
+            MOVE R6 R4
+            CMPPROTO R5 #0 L1
+            LOADK R8 K1 [1]
+            ADD R7 R6 R8
+            MOVE R5 R7
+            JUMP L2
+            L1: CALLFB R5 1 1 [-1]
+            L2: ADD R1 R1 R5
+            FORNLOOP R2 L0
+            L3: RETURN R1 1
+
+            """)
+    }
+}
+
+test "inliner fold_constants" {
+    provide { std.sys.Host } {
+        let f = inlined("fold_constants", 0, true)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R1 U0
+            LOADK R2 K0 [5]
+            LOADK R3 K1 [42]
+            CMPPROTO R1 #0 L0
+            LOADK R4 K3 [47]
+            LOADK R1 K3 [47]
+            JUMP L1
+            L0: CALLFB R1 2 1 [-1]
+            L1: ADDK R2 R1 K2 [2]
+            RETURN R2 1
+
+            """)
+    }
+}
+
+test "fold_constants_chained" {
+    provide { std.sys.Host } {
+        let f = inlined("fold_constants_chained", 0, true)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R1 U0
+            LOADK R2 K0 [10]
+            LOADK R3 K1 [11]
+            CMPPROTO R1 #0 L0
+            LOADK R5 K3 [21]
+            LOADK R6 K2 [2]
+            LOADK R4 K4 [42]
+            LOADK R1 K4 [42]
+            JUMP L1
+            L0: CALLFB R1 2 1 [-1]
+            L1: ADD R2 R1 R0
+            RETURN R2 1
+
+            """)
+    }
+}
+
+test "fold_constants_div_by_zero" {
+    provide { std.sys.Host } {
+        let f = inlined("fold_constants_div_by_zero", 0, true)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R1 U0
+            LOADK R2 K0 [10]
+            LOADK R3 K1 [0]
+            CMPPROTO R1 #0 L0
+            LOADK R4 K2 [inf]
+            LOADK R1 K2 [inf]
+            JUMP L1
+            L0: CALLFB R1 2 1 [-1]
+            L1: ADD R2 R1 R0
+            RETURN R2 1
+
+            """)
+    }
+}
+
+test "fold_constants_with_branch" {
+    provide { std.sys.Host } {
+        let f = inlined("fold_constants_with_branch", 0, true)?
+        check_dump(print_function(mut f)?, """
+            LOADB R0 1
+            GETUPVAL R1 U0
+            LOADB R2 1
+            CMPPROTO R1 #0 L0
+            LOADK R3 K0 [1]
+            LOADK R1 K0 [1]
+            RETURN R1 1
+            L0: CALLFB R1 1 1 [-1]
+            RETURN R1 1
+
+            """)
+    }
+}
+
+test "fold_constants_with_branches" {
+    provide { std.sys.Host } {
+        let f = inlined("fold_constants_with_branches", 0, true)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R0 U0
+            LOADK R1 K0 [5]
+            CMPPROTO R0 #0 L0
+            LOADK R2 K1 [1]
+            LOADK R2 K2 [3]
+            LOADK R0 K2 [3]
+            RETURN R0 1
+            L0: CALLFB R0 1 1 [-1]
+            RETURN R0 1
+
+            """)
+    }
+}
+
+test "fold_constants_with_for_loop" {
+    provide { std.sys.Host } {
+        let f = inlined("fold_constants_with_for_loop", 0, true)?
+        check_dump(print_function(mut f)?, """
+            LOADK R0 K0 [10]
+            GETUPVAL R1 U0
+            LOADK R2 K0 [10]
+            CMPPROTO R1 #0 L2
+            LOADK R3 K1 [0]
+            LOADK R6 K2 [1]
+            LOADK R4 K0 [10]
+            LOADN R5 1
+            FORNPREP R4 L1
+            L0: ADD R3 R3 R6
+            FORNLOOP R4 L0
+            L1: MOVE R1 R3
+            RETURN R1 1
+            L2: CALLFB R1 1 1 [-1]
+            RETURN R1 1
+
+            """)
+    }
+}
+
+test "fold_constants_prunes_ordering_branch" {
+    provide { std.sys.Host } {
+        let f = inlined("fold_constants_prunes_ordering_branch", 0, true)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R0 U0
+            LOADK R1 K0 [3]
+            LOADK R2 K1 [10]
+            CMPPROTO R0 #0 L0
+            LOADK R0 K0 [3]
+            RETURN R0 1
+            L0: CALLFB R0 2 1 [-1]
+            RETURN R0 1
+
+            """)
+    }
+}
+
+test "fold_constants_prunes_equality_branch" {
+    provide { std.sys.Host } {
+        let f = inlined("fold_constants_prunes_equality_branch", 0, true)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R0 U0
+            LOADK R1 K0 [7]
+            LOADK R2 K0 [7]
+            CMPPROTO R0 #0 L0
+            LOADK R3 K1 [1]
+            LOADK R0 K1 [1]
+            RETURN R0 1
+            L0: CALLFB R0 2 1 [-1]
+            RETURN R0 1
+
+            """)
+    }
+}
+
+test "fold_constants_string_equality" {
+    provide { std.sys.Host } {
+        let f = inlined("fold_constants_string_equality", 0, true)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R0 U0
+            LOADK R1 K0 ['yes']
+            CMPPROTO R0 #0 L0
+            LOADK R2 K0 ['yes']
+            LOADK R2 K1 [1]
+            LOADK R0 K1 [1]
+            RETURN R0 1
+            L0: CALLFB R0 1 1 [-1]
+            RETURN R0 1
+
+            """)
+    }
+}
+
+test "fold_constants_nil_argument" {
+    provide { std.sys.Host } {
+        let f = inlined("fold_constants_nil_argument", 0, true)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R0 U0
+            CMPPROTO R0 #0 L0
+            LOADNIL R1
+            LOADNIL R2
+            LOADK R2 K0 [0]
+            LOADK R0 K0 [0]
+            RETURN R0 1
+            L0: CALLFB R0 0 1 [-1]
+            RETURN R0 1
+
+            """)
+    }
+}
+
+test "does_not_fold_runtime_arguments" {
+    provide { std.sys.Host } {
+        let f = inlined("does_not_fold_runtime_arguments", 0, true)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R2 U0
+            MOVE R3 R0
+            MOVE R4 R1
+            CMPPROTO R2 #0 L0
+            ADD R5 R3 R4
+            MOVE R2 R5
+            RETURN R2 1
+            L0: CALLFB R2 2 1 [-1]
+            RETURN R2 1
+
+            """)
+    }
+}
+
+test "graph_builds_loop_exit_phi_for_downstream_use" {
+    provide { std.sys.Host } {
+        let m = fixture_module("graph_builds_loop_exit_phi_for_downstream_use")?
+        let found = false
+        for i in 0..m.functions.len() {
+            let f = fixture_graph(m, i)?
+            for block in f.blocks {
+                for e in block.predecessors {
+                    if e.kind == .Loop {
+                        for phi in block.phis {
+                            if f.operands(phi).len() < 2 { continue }
+                            for v in f.operands(phi) {
+                                if v is .Inst(j) && f.instructions[j].op == LOP_LOADNIL { found = true }
+                            }
+                        }
+                    }
+                }
+                for node in block.ops {
+                    if f.instructions[node.index()].op is LOP_JUMPIF | LOP_JUMPIFNOT {
+                        for v in f.operands(node) {
+                            if v is .Inst(j) { assert f.instructions[j].op != LOP_LOADNIL }
+                        }
+                    }
+                }
+            }
+        }
+        assert found
+    }
+}
+
+test "empty_inlinee_with_vararg" {
+    provide { std.sys.Host } {
+        let f = inlined("empty_inlinee_with_vararg", 0, false)?
+        check_dump(print_function(mut f)?, """
+            NEWTABLE R0 0 2
+            GETUPVAL R1 U0
+            GETUPVAL R2 U0
+            CMPPROTO R2 #0 L0
+            LOADNIL R3
+            MOVE R4 R3
+            LOADNIL R2
+            JUMP L1
+            L0: CALLFB R2 0 1 [-1]
+            L1: SETLIST R0 R1 2 [1]
+            RETURN R0 1
+
+            """)
+    }
+}
+
+test "empty_varargs_sequence_in_setlist" {
+    provide { std.sys.Host } {
+        let f = inlined("empty_varargs_sequence_in_setlist", 0, false)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R0 U0
+            CMPPROTO R0 #0 L0
+            NEWTABLE R1 0 0
+            MOVE R0 R1
+            RETURN R0 0
+            L0: CALLFB R0 0 0 [-1]
+            RETURN R0 0
+
+            """)
+    }
+}
+
+test "empty_varargs_sequence_in_for_loop" {
+    provide { std.sys.Host } {
+        let f = inlined("empty_varargs_sequence_in_for_loop", 0, false)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R0 U0
+            CMPPROTO R0 #0 L2
+            LOADNIL R1
+            MOVE R2 R1
+            LOADNIL R3
+            LOADNIL R4
+            LOADNIL R5
+            FORGPREP R3 L1
+            L0: GETGLOBAL R8 K0 ['pcall']
+            ADD R8 R8 R6
+            SETGLOBAL R8 K0 ['pcall']
+            L1: FORGLOOP R3 L0 1
+            RETURN R0 0
+            L2: CALLFB R0 0 0 [-1]
+            RETURN R0 0
+
+            """)
+    }
+}
+
+test "vararg_in_loops_phi" {
+    provide { std.sys.Host } {
+        let f = inlined("vararg_in_loops_phi", 0, false)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R0 U0
+            CMPPROTO R0 #0 L3
+            L0: LOADNIL R1
+            L1: JUMPIFNOT R1 L2
+            JUMP L2
+            JUMPBACK L1
+            L2: LOADB R2 0
+            JUMPIF R2 L4
+            JUMPBACK L0
+            RETURN R0 0
+            L3: CALLFB R0 0 0 [-1]
+            L4: RETURN R0 0
+
+            """)
+    }
+}
+
+test "fold_removes_unreachable_closeupvals_block" {
+    provide { std.sys.Host } {
+        let m = fixture_module("fold_removes_unreachable_closeupvals_block")?
+        let f = fixture_graph(m, m.functions.len() - 2)?
+        assert f.strings[f.meta.debugname - 1].view_of().eq("caller")
+        fold_constants(mut f)
+        check_dump(std.bytes.to_str(f.to_string(true))?, """
+            ; function caller() line 2 maxstacksize: 3 upvalues: 0 flags: 8
+            ; feedback slot 0: CALLTARGET %4
+            bb_0 (entry):
+            ; successors: bb_2 [fallthrough], bb_2 [loop]
+              %0 = DUPCLOSURE K0 (0)                                     ; uses: phi.0, phi.0, %2, %3
+
+            bb_2:
+            ; predecessors: bb_0 [fallthrough], bb_0 [loop]
+              %1 = NEWCLOSURE P1
+              %2 = CAPTURE 1, %0, 0
+              %3 = MOVE %0                                               ; uses: %4
+              %4 = CALLFB 0, 0, 0, %3
+              %5 = JUMPBACK bb_2
+
+            bb_1 (exit):
+            ; predecessors: bb_3 [fallthrough]
+
+            """)
+    }
+}
+
+test "fold_removes_unreachable_closeupvals_scc" {
+    provide { std.sys.Host } {
+        let m = fixture_module("fold_removes_unreachable_closeupvals_scc")?
+        let f = fixture_graph(m, m.functions.len() - 2)?
+        assert f.strings[f.meta.debugname - 1].view_of().eq("caller")
+        fold_constants(mut f)
+        check_dump(std.bytes.to_str(f.to_string(true))?, """
+            ; function caller($$arg0) line 2 maxstacksize: 3 upvalues: 0 flags: 8
+            ; feedback slot 0: CALLTARGET %2
+            bb_0 (entry):
+            ; predecessors: bb_3 [loop]
+            ; successors: bb_3 [fallthrough]
+              %0 = LOADNIL
+              %1 = DUPCLOSURE K0 (0)                                     ; uses: %2
+              %2 = CALLFB 0, 0, 0, %1
+
+            bb_3:
+            ; predecessors: bb_0 [fallthrough]
+            ; successors: bb_0 [loop]
+              %4 = JUMPBACK bb_0
+
+            bb_1 (exit):
+            ; predecessors: bb_4 [fallthrough]
+
+            """)
+    }
+}
+
+test "vararg_projection_in_return_phi" {
+    provide { std.sys.Host } {
+        let f = inlined("vararg_projection_in_return_phi", 0, false)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R1 U0
+            MOVE R2 R0
+            CMPPROTO R1 #0 L1
+            MOVE R3 R2
+            MOVE R4 R3
+            JUMPIFNOT R4 L0
+            LOADNIL R4
+            L0: MOVE R1 R4
+            RETURN R1 1
+            L1: CALLFB R1 1 1 [-1]
+            RETURN R1 1
+
+            """)
+    }
+}
+
+test "fold_sub_constant_lhs_is_negation_not_move" {
+    provide { std.sys.Host } {
+        let f = inlined("fold_sub_constant_lhs_is_negation_not_move", 0, true)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R1 U0
+            LOADK R2 K0 [0]
+            MOVE R3 R0
+            CMPPROTO R1 #0 L0
+            SUB R4 R2 R3
+            MOVE R1 R4
+            JUMP L1
+            L0: CALLFB R1 2 1 [-1]
+            L1: ADD R2 R1 R0
+            RETURN R2 1
+
+            """)
+    }
+}
+
+test "fold_div_constant_lhs_one_is_reciprocal_not_move" {
+    provide { std.sys.Host } {
+        let f = inlined("fold_div_constant_lhs_one_is_reciprocal_not_move", 0, true)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R1 U0
+            LOADK R2 K0 [1]
+            MOVE R3 R0
+            CMPPROTO R1 #0 L0
+            DIV R4 R2 R3
+            MOVE R1 R4
+            JUMP L1
+            L0: CALLFB R1 2 1 [-1]
+            L1: ADD R2 R1 R0
+            RETURN R2 1
+
+            """)
+    }
+}
+
+test "fold_jumpxeqkb_bool_immediate_value" {
+    provide { std.sys.Host } {
+        let f = inlined("fold_jumpxeqkb_bool_immediate_value", 0, true)?
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R1 U0
+            LOADB R2 1
+            CMPPROTO R1 #0 L0
+            LOADN R3 1
+            LOADN R1 1
+            JUMP L1
+            L0: CALLFB R1 1 1 [-1]
+            L1: ADD R2 R1 R0
+            RETURN R2 1
+
+            """)
+    }
+}
+
+test "slot_allocation_removes_inlined_moves" {
+    provide { std.sys.Host } {
+        let before = inlined("slot_allocation_removes_inlined_moves", 0, false)?
+        check_dump(print_function(mut before)?, """
+            GETUPVAL R1 U0
+            MOVE R2 R0
+            CMPPROTO R1 #0 L1
+            LOADNIL R3
+            MOVE R5 R3
+            JUMPIF R5 L0
+            LOADK R5 K1 [42]
+            L0: ADD R4 R2 R5
+            MOVE R1 R4
+            JUMP L2
+            L1: CALLFB R1 1 1 [-1]
+            L2: LOADK R3 K0 [2]
+            ADD R2 R1 R3
+            RETURN R2 1
+
+            """)
+        let f = inlined("slot_allocation_removes_inlined_moves", 0, false)?
+        let moves = count_moves(f)
+        let result = allocate_slots(mut f)
+        assert result.applied
+        assert result.moves_removed == 2
+        assert result.frame_size_after == f.meta.maxstacksize
+        assert count_moves(f) + result.moves_removed == moves
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R1 U0
+            MOVE R2 R0
+            CMPPROTO R1 #0 L1
+            LOADNIL R5
+            JUMPIF R5 L0
+            LOADK R5 K1 [42]
+            L0: ADD R1 R2 R5
+            JUMP L2
+            L1: CALLFB R1 1 1 [-1]
+            L2: LOADK R3 K0 [2]
+            ADD R2 R1 R3
+            RETURN R2 1
+
+            """)
+    }
+}
+
+test "slot_allocation_preserves_required_parallel_copies" {
+    provide { std.sys.Host } {
+        let before = inlined("slot_allocation_preserves_required_parallel_copies", 0, false)?
+        check_dump(print_function(mut before)?, """
+            GETUPVAL R1 U0
+            MOVE R2 R0
+            LOADK R3 K0 [42]
+            CMPPROTO R1 #0 L0
+            MOVE R4 R2
+            MOVE R2 R3
+            MOVE R3 R4
+            ADD R5 R2 R3
+            MOVE R1 R5
+            JUMP L1
+            L0: CALLFB R1 2 1 [-1]
+            L1: LOADK R3 K1 [2]
+            ADD R2 R1 R3
+            RETURN R2 1
+
+            """)
+        let f = inlined("slot_allocation_preserves_required_parallel_copies", 0, false)?
+        let moves = count_moves(f)
+        let result = allocate_slots(mut f)
+        assert result.applied
+        assert result.moves_removed == 1
+        assert result.frame_size_after == f.meta.maxstacksize
+        assert count_moves(f) + result.moves_removed == moves
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R1 U0
+            MOVE R2 R0
+            LOADK R3 K0 [42]
+            CMPPROTO R1 #0 L0
+            MOVE R4 R2
+            MOVE R2 R3
+            MOVE R3 R4
+            ADD R1 R2 R3
+            JUMP L1
+            L0: CALLFB R1 2 1 [-1]
+            L1: LOADK R3 K1 [2]
+            ADD R2 R1 R3
+            RETURN R2 1
+
+            """)
+    }
+}
+
+test "slot_allocation_keeps_generic_for_key_value_pair_in_frame" {
+    provide { std.sys.Host } {
+        let f = inlined("slot_allocation_keeps_generic_for_key_value_pair_in_frame", 0, false)?
+        assert allocate_slots(mut f).applied
+        assert f.meta.maxstacksize >= 8
+        check_dump(print_function(mut f)?, """
+            GETUPVAL R1 U0
+            MOVE R2 R0
+            CMPPROTO R1 #0 L1
+            MOVE R3 R2
+            LOADNIL R4
+            LOADNIL R5
+            FORGPREP R3 L0
+            L0: FORGLOOP R3 L0 1
+            JUMP L2
+            L1: CALLFB R1 1 0 [-1]
+            L2: LOADK R1 K0 [1]
+            RETURN R1 1
+
+            """)
+    }
+}
+
+test "slot_allocation_keeps_all_generic_for_results_in_frame" {
+    provide { std.sys.Host } {
+        let f = inlined("slot_allocation_keeps_all_generic_for_results_in_frame", 0, false)?
+        assert allocate_slots(mut f).applied
+        assert f.meta.maxstacksize >= 9
+    }
+}
+
+test "slot_allocation_keeps_unread_call_results_in_frame" {
+    provide { std.sys.Host } {
+        let f = inlined("slot_allocation_keeps_unread_call_results_in_frame", 0, false)?
+        assert allocate_slots(mut f).applied
+        check_dump(std.bytes.to_str(f.to_string(true))?, """
+            ; function caller($$arg0) line 6 maxstacksize: 8 upvalues: 1 flags: 0
+            ; feedback slot 0: CALLTARGET %2
+            ; feedback slot 1: CALLTARGET %7
+            bb_0 (entry):
+            ; successors: bb_4 [fallthrough], bb_2 [branch]
+              %0 = GETUPVAL U0                                           ; uses: %2, %4
+              %1 = MOVE R0                                               ; uses: %2
+              %4 = CMPPROTO %0, 0, bb_2
+
+            bb_4:
+            ; predecessors: bb_0 [fallthrough]
+            ; successors: bb_3 [fallthrough]
+              %5 = GETGLOBAL 10, K0 ('os')                               ; uses: %6
+              %6 = GETTABLEKS %5, 140, K1 ('clock')                      ; uses: %7
+              %7 = CALLFB 0, 5, 1, %6
+
+            bb_2:
+            ; predecessors: bb_0 [branch]
+            ; successors: bb_3 [fallthrough]
+              %2 = CALLFB 1, 0, -1, %0, %1
+
+            bb_3:
+            ; predecessors: bb_2 [fallthrough], bb_4 [fallthrough]
+            ; successors: bb_1 [fallthrough]
+              %3 = RETURN 0, R0
+
+            bb_1 (exit):
+            ; predecessors: bb_3 [fallthrough]
+
+            """)
+    }
+}
+
+test "slot_allocation_keeps_newclass_superclass_apart_from_result" {
+    provide { std.sys.Host } {
+        let m = fixture_module("slot_allocation_keeps_newclass_superclass_apart_from_result")?
+        let found = false
+        for i in 0..m.functions.len() {
+            let f = fixture_graph(m, i)?
+            let _ = allocate_slots(mut f)
+            for block in f.blocks {
+                if block.dead { continue }
+                for op in block.ops {
+                    let ins: view BcInst = f.instructions[op.index()]
+                    if ins.op == LOP_NEWCLASS && !ins.ops.is_empty() && ins.ops[0] != .None {
+                        let .Some(dest) = f.regs.lookup(op) else { fail NotFound {} }
+                        let .Some(base) = f.regs.lookup(ins.ops[0]) else { fail NotFound {} }
+                        assert dest != base
+                        found = true
+                    }
+                }
+            }
+        }
+        assert found
+    }
+}
+
+test "slot_allocation_keeps_inlined_namecall_self_in_register" {
+    provide { std.sys.Host } {
+        let f = inlined("slot_allocation_keeps_inlined_namecall_self_in_register", 0, false)?
+        assert allocate_slots(mut f).applied
+        check_dump(print_function(mut f)?, """
+            DUPTABLE R1 2
+            LOADK R2 K0 ['v']
+            LOADK R3 K3 [7]
+            SETTABLE R3 R1 R2
+            LOADK R2 K1 ['inlinee']
+            GETUPVAL R3 U0
+            SETTABLE R3 R1 R2
+            LOADK R4 K4 [42]
+            MOVE R3 R1
+            GETTABLEKS R2 R3 K1 ['inlinee']
+            CMPPROTO R2 #0 L0
+            GETTABLEKS R1 R3 K0 ['v']
+            ADD R2 R1 R4
+            JUMP L1
+            L0: NAMECALL R2 R3 K1 ['inlinee']
+            CALLFB R2 2 1 [-1]
+            L1: LOADK R4 K5 [2]
+            ADD R3 R2 R4
+            RETURN R3 1
+
+            """)
+    }
+}
+
+test "folds_inlined_function_with_dead_loop" {
+    provide { std.sys.Host } {
+        let f = inlined("folds_inlined_function_with_dead_loop", 0, true)?
+        assert verify_use_consistency(f)
+    }
+}
+
+test "feedback_slots_after_inlining" {
+    provide { std.sys.Host } {
+        let f = inlined("feedback_slots_after_inlining", 1, false)?
+        check_dump(std.bytes.to_str(f.to_string(false))?, """
+            ; function caller($$arg0) line 6 maxstacksize: 7 upvalues: 1 flags: 0
+            ; feedback slot 0: CALLTARGET %1
+            ; feedback slot 1: CALLTARGET %4
+            ; feedback slot 2: CALLTARGET %6
+            bb_0 (entry):
+            ; successors: bb_4 [fallthrough], bb_2 [branch]
+              %0 = GETGLOBAL 135, K0 ('f')
+              %1 = CALLFB 0, 1, 0, %0
+              %2 = GETUPVAL U0
+              %3 = MOVE R0
+              %8 = CMPPROTO %2, 0, bb_2
+
+            bb_4:
+            ; predecessors: bb_0 [fallthrough]
+            ; successors: bb_3 [fallthrough]
+              %9 = LOADK K2 (1)
+              %10 = ADD %3, %9
+              %12 = MOVE %10
+
+            bb_2:
+            ; predecessors: bb_0 [branch]
+            ; successors: bb_3 [fallthrough]
+              %4 = CALLFB 1, 1, -1, %2, %3
+
+            bb_3:
+            ; predecessors: bb_2 [fallthrough], bb_4 [fallthrough]
+            ; successors: bb_1 [fallthrough]
+              phi.0 = %4[0], %12 from bb_4
+              %5 = GETGLOBAL 134, K1 ('g')
+              %6 = CALLFB 0, 1, 2, %5
+              %7 = RETURN 3, %1[0], phi.0, %6[0]
+
+            bb_1 (exit):
+            ; predecessors: bb_3 [fallthrough]
+
+            """)
+    }
+}
+
+test "inlinee_feedback_slots_after_inlining" {
+    provide { std.sys.Host } {
+        let f = inlined("inlinee_feedback_slots_after_inlining", 1, false)?
+        check_dump(std.bytes.to_str(f.to_string(false))?, """
+            ; function caller($$arg0) line 7 maxstacksize: 7 upvalues: 1 flags: 0
+            ; feedback slot 0: CALLTARGET %1
+            ; feedback slot 1: CALLTARGET %4
+            ; feedback slot 2: CALLTARGET %6
+            ; feedback slot 3: CALLTARGET %10
+            bb_0 (entry):
+            ; successors: bb_4 [fallthrough], bb_2 [branch]
+              %0 = GETGLOBAL 135, K0 ('f')
+              %1 = CALLFB 0, 1, 0, %0
+              %2 = GETUPVAL U0
+              %3 = MOVE R0
+              %8 = CMPPROTO %2, 0, bb_2
+
+            bb_4:
+            ; predecessors: bb_0 [fallthrough]
+            ; successors: bb_3 [fallthrough]
+              %9 = GETGLOBAL 137, K2 ('h')
+              %10 = CALLFB 0, 1, 3, %9
+              %11 = ADD %3, %10[0]
+              %13 = MOVE %11
+
+            bb_2:
+            ; predecessors: bb_0 [branch]
+            ; successors: bb_3 [fallthrough]
+              %4 = CALLFB 1, 1, -1, %2, %3
+
+            bb_3:
+            ; predecessors: bb_2 [fallthrough], bb_4 [fallthrough]
+            ; successors: bb_1 [fallthrough]
+              phi.0 = %4[0], %13 from bb_4
+              %5 = GETGLOBAL 134, K1 ('g')
+              %6 = CALLFB 0, 1, 2, %5
+              %7 = RETURN 3, %1[0], phi.0, %6[0]
+
+            bb_1 (exit):
+            ; predecessors: bb_3 [fallthrough]
+
+            """)
+    }
+}
+
+test "construct_feedback_slot_after_inlining" {
+    provide { std.sys.Host } {
+        let f = inlined("construct_feedback_slot_after_inlining", 0, false)?
+        check_dump(std.bytes.to_str(f.to_string(false))?, """
+            ; function caller($$arg0) line 12 maxstacksize: 11 upvalues: 2 flags: 0
+            ; feedback slot 0: CALLTARGET %4
+            ; feedback slot 1: CONSTRUCT K3 ({...})
+            bb_0 (entry):
+            ; successors: bb_4 [fallthrough], bb_2 [branch]
+              %0 = LOADK K0 ('caller')
+              %1 = GETUPVAL U0
+              %2 = GETUPVAL U1
+              %3 = MOVE R0
+              %6 = CMPPROTO %1, 0, bb_2
+
+            bb_4:
+            ; predecessors: bb_0 [fallthrough]
+            ; successors: bb_3 [fallthrough]
+              %7 = MOVE %2
+              %8 = CONSTRUCT %7, 1
+              %9 = LOADK K1 ('x')
+              %10 = SETTABLE %3, %8, %9
+              %11 = LOADK K2 ('y')
+              %12 = LOADK K4 (42)
+              %13 = SETTABLE %12, %8, %11
+              %14 = FINCONSTRUCT %8, 0
+              %15 = CALL 1, 1, %7, %8
+              %17 = MOVE %15[0]
+
+            bb_2:
+            ; predecessors: bb_0 [branch]
+            ; successors: bb_3 [fallthrough]
+              %4 = CALLFB 2, 1, -1, %1, %2, %3
+
+            bb_3:
+            ; predecessors: bb_2 [fallthrough], bb_4 [fallthrough]
+            ; successors: bb_1 [fallthrough]
+              phi.0 = %4[0], %17 from bb_4
+              %5 = RETURN 2, %0, phi.0
+
+            bb_1 (exit):
+            ; predecessors: bb_3 [fallthrough]
+
+            """)
+    }
+}
+
+test "parser_does_not_reference_removed_phi" {
+    provide { std.sys.Host } {
+        let m = fixture_module("parser_does_not_reference_removed_phi")?
+        for i in 0..m.functions.len() {
+            let f = fixture_graph(m, i)?
+            assert no_operand_references_removed_phi(f)
+        }
+    }
+}

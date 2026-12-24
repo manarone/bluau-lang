@@ -1,0 +1,225 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+/// A constant as the VM's loader leaves it, without the parts that code generation doesn't look at.
+@derive(Copy)
+pub enum VmConstant {
+    Nil
+    Boolean(bool)
+    Number(f64)
+    Vector(f32, f32, f32)
+    /// An index into `Proto.strings`
+    String(u32)
+    Table
+    Closure
+    Class
+}
+
+pub fn VmConstant.tag(k: VmConstant) -> u8 {
+    match k {
+        .Nil => LUA_TNIL
+        .Boolean(_) => LUA_TBOOLEAN
+        .Number(_) => LUA_TNUMBER
+        .Vector(_, _, _) => LUA_TVECTOR
+        .String(_) => LUA_TSTRING
+        .Table => LUA_TTABLE
+        .Closure => LUA_TFUNCTION
+        .Class => LUA_TCLASS
+    }
+}
+
+pub fn VmConstant.number(k: VmConstant) -> f64 {
+    let .Number(value) = k else {
+        assert false
+        return 0.0
+    }
+    value
+}
+
+/// A boolean as 0 or 1.
+pub fn VmConstant.boolean(k: VmConstant) -> i32 {
+    let .Boolean(value) = k else {
+        assert false
+        return 0
+    }
+    if value { 1 } else { 0 }
+}
+
+pub struct LocVar {
+    pub name: Vec<u8>
+    pub reg: u32
+    /// First point where variable is active, and first point where variable is dead
+    pub startpc: u32
+    pub endpc: u32
+}
+
+/// What code generation reads of a function: upstream's `Proto` after `luau_load`.
+pub struct Proto {
+    pub bytecodeid: u32 = 0
+    pub maxstacksize: u32 = 0
+    pub numparams: u32 = 0
+    pub nups: u32 = 0
+    pub is_vararg: bool = false
+    /// LPF_*
+    pub flags: u32 = 0
+    pub code: Vec<u32> = []
+    pub k: Vec<VmConstant> = []
+    pub strings: Vec<Vec<u8>> = []
+    /// Child functions, as indices into the module, and how many upvalues each has
+    pub p: Vec<u32> = []
+    pub child_nups: Vec<u32> = []
+    pub linedefined: i32 = 0
+    /// Empty for anonymous functions
+    pub debugname: Vec<u8> = []
+    pub locvars: Vec<LocVar> = []
+    pub upvalue_names: Vec<Vec<u8>> = []
+    /// Type information, unless the module has none for this function
+    pub type_info: Option<BytecodeTypeInfo> = .None
+}
+
+@inline pub fn Proto.sizecode(p: Proto) -> i32 { p.code.len().to_i32() }
+
+/// The text of the string constant `index`.
+pub fn Proto.string(p: Proto, index: u32) -> [u8] from { p } {
+    let .String(id) = p.k[index] else {
+        assert false
+        return p.debugname
+    }
+    p.strings[id]
+}
+
+/// luaS_hash
+@overflow(wrap)
+pub fn string_hash(s: [u8]) -> u32 {
+    let a: u32 = 0
+    let b: u32 = 0
+    let h = s.len().to_u32()
+    let rest = s
+
+    // hash prefix in 12b chunks (using aligned reads) with ARX based hash (LuaJIT v2.1, lookup3)
+    // note that we stop at length<32 to maintain compatibility with Lua 5.1
+    while rest.len() >= 32 {
+        a += word_at(rest, 0)
+        b += word_at(rest, 4)
+        h += word_at(rest, 8)
+        a ^= h
+        a -= h.rotate_right(14)
+        b ^= a
+        b -= a.rotate_right(11)
+        h ^= b
+        h -= b.rotate_right(25)
+        rest = rest[12..]
+    }
+
+    // original Lua 5.1 hash for compatibility (exact match when len<32)
+    let i = rest.len()
+    while i > 0 {
+        h ^= (h << 5) + (h >> 2) + rest[i - 1].to_u32()
+        i -= 1
+    }
+    h
+}
+
+@inline priv fn word_at(s: [u8], at: u64) -> u32 {
+    s[at].to_u32() | (s[at + 1].to_u32() << 8) | (s[at + 2].to_u32() << 16) | (s[at + 3].to_u32() << 24)
+}
+
+/// Names in the bytecode are one-based indices into the string table, or zero.
+priv fn string_at(m: luau.bytecode.Module, id: u32) -> Vec<u8> { if id == 0 { [] } else { m.strings[id - 1].clone() } }
+
+/// Userdata types get the number the host has for their name. Ones that the host doesn't know become plain userdata.
+priv fn remap_type(m: luau.bytecode.Module, ty: u8, host_types: [str]) -> u8 {
+    let tag = ty & ~LBC_TYPE_OPTIONAL_BIT
+    if !is_custom_userdata_bytecode_type(tag) { return ty }
+    let index = tag - LBC_TYPE_TAGGED_USERDATA_BASE
+    let mapped = LBC_TYPE_USERDATA
+    if index < m.userdata.len() {
+        let name = string_at(m, m.userdata[index])
+        for i in 0..host_types.len() {
+            if name.view_of() == std.bytes.of_str(host_types[i]) { mapped = LBC_TYPE_TAGGED_USERDATA_BASE + i.to_u8() }
+        }
+    }
+    mapped | (ty & LBC_TYPE_OPTIONAL_BIT)
+}
+
+priv fn load_type_info(m: luau.bytecode.Module, f: luau.bytecode.FunctionBody, host_types: [str]) -> Option<BytecodeTypeInfo> {
+    if f.typeinfo.is_empty() && f.typed_upvals.is_empty() && f.typed_locals.is_empty() { return .None }
+    let info = BytecodeTypeInfo {}
+    // The function type is LBC_TYPE_FUNCTION, the parameter count and then the parameters
+    if !f.typeinfo.is_empty() {
+        for ty in f.typeinfo[2..] { info.argument_types.push(remap_type(m, ty, host_types)) }
+    }
+    for ty in f.typed_upvals { info.upvalue_types.push(remap_type(m, ty.to_u8(), host_types)) }
+    for l in f.typed_locals {
+        info.reg_types.push(BytecodeRegTypeInfo {
+            ty: remap_type(m, l.ty.to_u8(), host_types)
+            reg: l.reg.to_u8()
+            startpc: l.startpc.to_i32()
+            endpc: l.endpc.to_i32()
+        })
+    }
+    .Some(move info)
+}
+
+/// The function `id` of a module as the VM would load it into a state without globals, where imports are nil. `host` has the
+/// names of userdata types and of fields that the embedder knows.
+pub fn load_proto(m: luau.bytecode.Module, id: u32, host: CompilationOptions) -> Proto {
+    let f: view luau.bytecode.FunctionBody = m.functions[id]
+    let p = Proto {
+        bytecodeid: id
+        maxstacksize: f.maxstacksize
+        numparams: f.numparams
+        nups: f.numupvalues
+        is_vararg: f.isvararg
+        flags: f.flags
+        code: f.insns.clone()
+        p: f.protos.clone()
+        linedefined: f.debuglinedefined.to_i32()
+        debugname: string_at(m, f.debugname)
+        type_info: load_type_info(m, f, host.userdata_types)
+    }
+    for child in f.protos { p.child_nups.push(m.functions[child].numupvalues) }
+    for k in f.constants {
+        p.k.push(match k {
+            .Nil | .Import(_) => .Nil
+            .Boolean(v) => .Boolean(v)
+            .Number(v) => .Number(std.f64.from_bits(v))
+            .Vectorf(x, y, z, _) => .Vector(std.f32.from_bits(x), std.f32.from_bits(y), std.f32.from_bits(z))
+            .Vectord(x, y, z, _) => .Vector(std.f64.from_bits(x).to_f32(), std.f64.from_bits(y).to_f32(), std.f64.from_bits(z).to_f32())
+            .String(s) => {
+                p.strings.push(string_at(m, s))
+                .String(p.strings.len().to_u32() - 1)
+            }
+            .Table(_) => .Table
+            .Closure(_) => .Closure
+            .ClassShape(_) => .Class
+        })
+    }
+    for l in f.debug_locals { p.locvars.push(LocVar { name: string_at(m, l.name), reg: l.reg, startpc: l.startpc, endpc: l.endpc }) }
+    for name in f.debug_upvals { p.upvalue_names.push(string_at(m, name)) }
+    if !host.atoms.is_empty() { use_direct_access(mut p, host.atoms) }
+    p
+}
+
+/// Accesses by a name that has an atom become the instructions for direct access to userdata.
+priv fn use_direct_access(mut p: Proto, atoms: [str]) {
+    let i: u64 = 0
+    while i < p.code.len() {
+        let insn = p.code[i]
+        let op = luau.bytecode.insn_op(insn)
+        let target = match op {
+            luau.bytecode.LOP_GETTABLEKS => luau.bytecode.LOP_GETUDATAKS
+            luau.bytecode.LOP_SETTABLEKS => luau.bytecode.LOP_SETUDATAKS
+            luau.bytecode.LOP_NAMECALL => luau.bytecode.LOP_NAMECALLUDATA
+            _ => op
+        }
+
+        // The upper 16 bits of AUX are taken over - so no constants with big indices.
+        if target != op && p.code[i + 1] < 0x10000 {
+            let known = false
+            for atom in atoms { if p.string(p.code[i + 1]) == std.bytes.of_str(atom) { known = true } }
+            if known { p.code[i] = insn & 0xffff_ff00 | target }
+        }
+        i += get_op_length(op).to_u64()
+    }
+}

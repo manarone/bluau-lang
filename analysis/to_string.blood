@@ -1,0 +1,1102 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+// Text is bytes, `Vec<u8>`, because names and string singletons can hold any.
+
+/// `LuauTypeMaximumStringifierLength`
+pub const TYPE_MAXIMUM_STRINGIFIER_LENGTH: u64 = 500
+/// `LuauTableTypeMaximumStringifierLength`
+pub const TABLE_TYPE_MAXIMUM_STRINGIFIER_LENGTH: u64 = 0
+
+/// The names given to types without one. Pass the same options again to have them keep their names.
+pub struct ToStringNameMap {
+    pub types: Map<TypeId, Vec<u8>> = Map.new()
+    pub type_packs: Map<TypePackId, Vec<u8>> = Map.new()
+}
+
+pub struct ToStringOptions {
+    /// If true, we produce complete output rather than comprehensible output
+    pub exhaustive: bool = false
+    /// If true, we insert new lines to separate long results such as table entries/metatable.
+    pub use_line_breaks: bool = false
+    /// If true, output function type argument names when they are available
+    pub function_type_arguments: bool = false
+    /// If true, all tables will be surrounded with plain '{}'
+    pub hide_table_kind: bool = false
+    /// If true, type parameters of functions will be hidden at top-level.
+    pub hide_named_function_type_parameters: bool = false
+    /// If true, `self: X` will be omitted from the function signature if the function has self
+    pub hide_function_self_argument: bool = false
+    /// If true, all table aliases will not be expanded
+    pub hide_table_alias_expansions: bool = false
+    /// If true, use a postfix ? for options, else write them out as unions that include nil.
+    pub use_question_marks: bool = true
+    /// If true, ignore synthetic names on table types.
+    pub ignore_synthetic_name: bool = false
+    /// Only applied to TableTypes
+    pub max_table_length: u64 = TABLE_TYPE_MAXIMUM_STRINGIFIER_LENGTH
+    pub max_type_length: u64 = TYPE_MAXIMUM_STRINGIFIER_LENGTH
+    /// The number of type elements permitted on a single line when printing type unions/intersections
+    pub composite_types_single_line_limit: u64 = 5
+    pub name_map: ToStringNameMap = ToStringNameMap {}
+    /// If present, module names will be added and types that are not available in scope will be marked as 'invalid'
+    pub scope: Option<ScopeId> = .None
+    /// If present, named function argument names will be overridden
+    pub named_function_override_arg_names: Vec<Vec<u8>> = []
+}
+
+@derive(Copy, Eq) pub struct ToStringSpan { pub start_pos: u64, pub end_pos: u64, pub ty: TypeId }
+
+pub struct ToStringResult {
+    pub name: Vec<u8> = []
+    /// Records which TypeId produced each substring of the output. Only recorded for named types
+    pub type_spans: Vec<ToStringSpan> = []
+    pub invalid: bool = false
+    pub error: bool = false
+    pub cycle: bool = false
+    pub truncated: bool = false
+}
+
+// The entry points. They fail if a type is nested too deeply.
+
+/// `toString(ty)`
+pub fn TypeStore.to_string(types: TypeStore, ty: TypeId) -> Vec<u8> fails { InternalCompilerError } {
+    let opts = ToStringOptions { max_table_length: types.max_table_length }
+    types.to_string_with(ty, mut opts)?
+}
+
+/// `toString(tp)`
+pub fn TypeStore.pack_to_string(types: TypeStore, tp: TypePackId) -> Vec<u8> fails { InternalCompilerError } {
+    let opts = ToStringOptions { max_table_length: types.max_table_length }
+    types.pack_to_string_with(tp, mut opts)?
+}
+
+/// `toString(ty, opts)`
+pub fn TypeStore.to_string_with(types: TypeStore, ty: TypeId, mut opts: ToStringOptions) -> Vec<u8> fails { InternalCompilerError } {
+    let result = types.to_string_detailed(ty, mut opts)?
+    result.name
+}
+
+/// `toString(tp, opts)`
+pub fn TypeStore.pack_to_string_with(types: TypeStore, tp: TypePackId, mut opts: ToStringOptions) -> Vec<u8> fails { InternalCompilerError } {
+    let result = types.pack_to_string_detailed(tp, mut opts)?
+    result.name
+}
+
+pub fn TypeStore.type_or_pack_to_string(types: TypeStore, x: TypeOrPack, mut opts: ToStringOptions) -> Vec<u8> fails { InternalCompilerError } {
+    match x {
+        .Type(ty) => types.to_string_with(ty, mut opts)?
+        .Pack(tp) => types.pack_to_string_with(tp, mut opts)?
+    }
+}
+
+/// The options that upstream's `dump` prints with.
+pub fn ToStringOptions.for_dump() -> ToStringOptions {
+    ToStringOptions { exhaustive: true, function_type_arguments: true, max_table_length: 0, max_type_length: 0 }
+}
+
+/// Text for a person who is debugging, and for tests.
+pub fn TypeStore.dump(types: TypeStore, x: TypeOrPack) -> str {
+    let opts = ToStringOptions.for_dump()
+    try { std.text.from_utf8_lossy(types.type_or_pack_to_string(x, mut opts)?) } catch { InternalCompilerError { message, .. } => message }
+}
+
+/// Finds the types to name, because they contain themselves.
+priv struct FindCyclicTypes {
+    exhaustive: bool
+    visited: Set<TypeOrPack> = Set.new()
+    cycles: Set<TypeId> = Set.new()
+    cycle_tps: Set<TypePackId> = Set.new()
+}
+
+impl TypeVisitor for FindCyclicTypes {
+    fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit {
+        let content = types.get(ty)
+        if content is .Extern(_) | .PendingExpansion(_) || !v.visited.insert(.Type(ty)) { return .Skip }
+        match content {
+            .Free(f) => .Only([.Type(types.frees[f.raw].lower_bound), .Type(types.frees[f.raw].upper_bound)])
+            .Table(t) => {
+                if types.tables[t.raw].name.is_none() && types.tables[t.raw].synthetic_name.is_none() { return .Children }
+                let params: Vec<TypeOrPack> = []
+                for x in types.tables[t.raw].instantiated_type_params { params.push(.Type(x)) }
+                for x in types.tables[t.raw].instantiated_type_pack_params { params.push(.Pack(x)) }
+                if v.exhaustive { .First(move params) } else { .Only(move params) }
+            }
+            _ => .Children
+        }
+    }
+
+    fn visit_pack(mut v: Self, types: TypeStore, tp: TypePackId, walk: TypeWalk) -> Visit {
+        if v.visited.insert(.Pack(tp)) { .Children } else { .Skip }
+    }
+
+    fn cycle(mut v: Self, types: TypeStore, ty: TypeId) { let _ = v.cycles.insert(ty) }
+    fn cycle_pack(mut v: Self, types: TypeStore, tp: TypePackId) { let _ = v.cycle_tps.insert(tp) }
+}
+
+priv fn either_name(a: Option<Name>, b: Option<Name>) -> Option<Name> { if a.is_some() { a } else { b } }
+
+priv struct Stringifier {
+    opts: ToStringOptions
+    result: ToStringResult = ToStringResult {}
+    cycle_names: Map<TypeId, Vec<u8>> = Map.new()
+    cycle_tp_names: Map<TypePackId, Vec<u8>> = Map.new()
+    seen: Set<TypeOrPack> = Set.new()
+    used_names: Set<Vec<u8>> = Set.new()
+    previous_name_index: u64 = 0
+    indentation: u64 = 0
+    exhaustive: bool
+}
+
+/// Takes the options for the time of a call. `Stringifier.finish` gives them back.
+priv fn new_stringifier(mut opts: ToStringOptions) -> Stringifier {
+    let owned = std.mem.replace(mut opts, ToStringOptions {})
+    let s = Stringifier { exhaustive: owned.exhaustive, opts: move owned }
+    for name in s.opts.name_map.types.values_view() { s.used_names.insert(name.clone()) }
+    for name in s.opts.name_map.type_packs.values_view() { s.used_names.insert(name.clone()) }
+    s
+}
+
+priv fn Stringifier.finish(move s: Stringifier, mut opts: ToStringOptions) -> ToStringResult {
+    opts = s.opts
+    s.result
+}
+
+/// Names the types that contain themselves: t1, t2 and so on.
+priv fn Stringifier.assign_cycle_names(mut s: Stringifier, types: TypeStore, move found: FindCyclicTypes) {
+    // Upstream orders them by address, which nearly always is the order they were made in.
+    let cycles = found.cycles.items()
+    cycles.sort_by { a, b => types.cmp_age(a, b) }
+    let next_index: u64 = 1
+    for ty in cycles {
+        // TODO: use the stringified type list if there are no cycles
+        if !s.opts.exhaustive && types.followed(ty) is .Table(t) {
+            let table = types.tables[t.raw]
+            if either_name(table.name, table.synthetic_name) is .Some(name) {
+                // If we have a cycle type in type parameters, assign a cycle name for this named table
+                if table.instantiated_type_params.any({ el => found.cycles.contains(types.follow(el)) }) {
+                    s.cycle_names.insert(ty, types.names.bytes(name).to_vec())
+                }
+                continue
+            }
+        }
+        s.cycle_names.insert(ty, std.bytes.of_str("t${next_index}"))
+        next_index += 1
+    }
+    let cycle_tps = found.cycle_tps.items()
+    cycle_tps.sort_by { a, b => types.cmp_pack_age(a, b) }
+    for tp in cycle_tps {
+        s.cycle_tp_names.insert(tp, std.bytes.of_str("tp${next_index}"))
+        next_index += 1
+    }
+}
+
+/// 1. Walk the Type and track seen TypeIds.  When you reencounter a TypeId, add it to a set of seen cycles.
+/// 2. Generate some names for each cycle.  For a starting point, we can just call them t0, t1 and so on.
+/// 3. For each seen cycle, stringify it like we do now, but replace each known cycle with its name.
+/// 4. Print out the root of the type using the same algorithm as step 3.
+pub fn TypeStore.to_string_detailed(types: TypeStore, start: TypeId, mut opts: ToStringOptions) -> ToStringResult fails { InternalCompilerError } {
+    let ty = types.follow(start)
+    let found = find_cyclic_types(types, .Type(ty), opts.exhaustive)?
+    let s = new_stringifier(mut opts)
+    s.assign_cycle_names(types, move found)
+
+    if !s.opts.exhaustive {
+        match types.get(ty) {
+            .Table(t) => {
+                let table = types.tables[t.raw]
+                let synthetic = if s.opts.ignore_synthetic_name { Option<Name>.None } else { table.synthetic_name }
+                if either_name(table.name, synthetic) is .Some(name) {
+                    s.named_root(types, ty, t, name, synthetic.is_some())
+                    return s.finish(mut opts)
+                }
+            }
+            .Metatable(MetatableType { synthetic_name: .Some(name), .. }) => {
+                if !s.opts.ignore_synthetic_name {
+                    s.result.invalid = true
+                    s.result.name.push_bytes(types.names.bytes(name))
+                    return s.finish(mut opts)
+                }
+            }
+            _ => ()
+        }
+    }
+
+    // If the root itself is a cycle, we special case a little.
+    // We go out of our way to print the following:
+    //
+    // t1 where t1 = the_whole_root_type
+    s.ty(types, ty)
+    s.where_clause(types, false)
+    if s.opts.max_type_length > 0 && s.result.name.len() > s.opts.max_type_length {
+        s.result.truncated = true
+        s.result.name.push_str("... *TRUNCATED*")
+    }
+    s.finish(mut opts)
+}
+
+pub fn TypeStore.pack_to_string_detailed(types: TypeStore, tp: TypePackId, mut opts: ToStringOptions) -> ToStringResult fails { InternalCompilerError } {
+    let found = find_cyclic_types(types, .Pack(tp), opts.exhaustive)?
+    // Upstream asks for cycles here rather than for names, which named tables may not have.
+    let has_cycles = !found.cycles.is_empty() || !found.cycle_tps.is_empty()
+    let s = new_stringifier(mut opts)
+    s.assign_cycle_names(types, move found)
+    s.pack(types, tp)
+    if has_cycles && s.cycle_names.is_empty() && s.cycle_tp_names.is_empty() {
+        s.result.cycle = true
+        s.emit(" where ")
+    }
+    s.where_clause(types, true)
+    if s.opts.max_type_length > 0 && s.result.name.len() > s.opts.max_type_length { s.result.name.push_str("... *TRUNCATED*") }
+    s.finish(mut opts)
+}
+
+priv fn find_cyclic_types(types: TypeStore, root: TypeOrPack, exhaustive: bool) -> FindCyclicTypes fails { InternalCompilerError } {
+    let walk = TypeWalk.every("FindCyclicTypes", true)
+    let find = FindCyclicTypes { exhaustive }
+    types.traverse(mut walk, mut find, root)?
+    find
+}
+
+/// `tableTypeToStringDetailed`
+priv fn Stringifier.named_root(mut s: Stringifier, types: TypeStore, ty: TypeId, t: TableId, name: Name, is_synthetic: bool) {
+    let table = types.tables[t.raw]
+    if is_synthetic { s.result.invalid = true }
+    // If scope is provided, add module name and check visibility
+    if table.name is .Some(n) { s.qualify(types, n) }
+    let start_pos = s.result.name.len()
+    s.result.name.push_bytes(types.names.bytes(name))
+    let end_pos = s.result.name.len()
+    if end_pos > start_pos { s.result.type_spans.push(ToStringSpan { start_pos, end_pos, ty }) }
+    s.parameters(types, table.instantiated_type_params, table.instantiated_type_pack_params)
+}
+
+/// Adds the alias of the module that a type name comes from, if there is a scope to look it up in.
+priv fn Stringifier.qualify(mut s: Stringifier, types: TypeStore, name: Name) {
+    let current = s.opts.scope
+    if current.is_none() { return }
+    while current is .Some(scope) {
+        let imports = types.scopes[scope.raw].imported_type_bindings
+        for i in 0..imports.len() {
+            if imports.values_view()[i].contains(name) {
+                s.emit(types.names.bytes(imports.keys_view()[i]))
+                s.emit(".")
+                return
+            }
+        }
+        if types.scopes[scope.raw].exported_type_bindings.contains(name) { return }
+        current = scope.parent(types)
+    }
+    s.result.invalid = true
+}
+
+priv fn sorted_by_name<K: std.Clone>(names: Map<K, Vec<u8>>) -> Vec<(K, Vec<u8>)> {
+    let list = names.entries()
+    list.sort_by { a, b => std.bytes.cmp(a.1, b.1) }
+    list
+}
+
+/// Says what the names of cycles stand for.
+priv fn Stringifier.where_clause(mut s: Stringifier, types: TypeStore, of_pack: bool) {
+    if s.cycle_names.is_empty() && s.cycle_tp_names.is_empty() { return }
+    s.result.cycle = true
+    s.emit(" where ")
+    s.exhaustive = true
+    let semi = false
+    for (ty, name) in sorted_by_name(s.cycle_names) {
+        if semi { s.emit(" ; ") }
+        s.emit(name)
+        s.emit(" = ")
+        if of_pack && types.get(ty) is .Union(u) {
+            // Upstream copies the union here, so its iterator doesn't notice when it comes back to the original.
+            s.union(types, ty, union_options_of_copy(types, u))
+        } else {
+            s.content(types, ty)
+        }
+        semi = true
+    }
+    for (tp, name) in sorted_by_name(s.cycle_tp_names) {
+        if semi { s.emit(" ; ") }
+        s.emit(name)
+        s.emit(" = ")
+        let index: u64 = 0
+        s.pack_content(types, tp, [], mut index)
+        semi = true
+    }
+}
+
+priv fn Stringifier.is_full(s: Stringifier) -> bool { s.opts.max_type_length > 0 && s.result.name.len() > s.opts.max_type_length }
+
+/// Text that goes over the limit is still printed as a whole, so where upstream makes two calls, make two.
+priv fn Stringifier.emit(mut s: Stringifier, text: [u8]) { if !s.is_full() { s.result.name.push_bytes(text) } }
+
+priv fn Stringifier.numbered(mut s: Stringifier, prefix: str, index: u32) {
+    s.emit(prefix)
+    s.emit("$index")
+    s.emit("*")
+}
+
+priv fn Stringifier.name(mut s: Stringifier, types: TypeStore, name: Name) { s.emit(types.names.bytes(name)) }
+
+priv fn Stringifier.name_with_span(mut s: Stringifier, types: TypeStore, name: Name, ty: TypeId) {
+    let start_pos = s.result.name.len()
+    s.name(types, name)
+    let end_pos = s.result.name.len()
+    if end_pos > start_pos { s.result.type_spans.push(ToStringSpan { start_pos, end_pos, ty }) }
+}
+
+priv fn Stringifier.newline(mut s: Stringifier) {
+    if !s.opts.use_line_breaks {
+        s.emit(" ")
+        return
+    }
+    s.emit("\n")
+    let spaces: Vec<u8> = Vec.filled(s.indentation, ' ')
+    s.emit(spaces)
+}
+
+/// Answers whether we are inside of this type already.
+priv fn Stringifier.enter(mut s: Stringifier, item: TypeOrPack) -> bool {
+    if s.seen.insert(item) { return false }
+    s.result.cycle = true
+    s.emit(if item is .Type(_) { "*CYCLE*" } else { "*CYCLETP*" })
+    true
+}
+
+priv fn Stringifier.leave(mut s: Stringifier, item: TypeOrPack) { let _ = s.seen.remove(item) }
+
+/// `getName(TypeId)`
+priv fn Stringifier.name_type(mut s: Stringifier, types: TypeStore, ty: TypeId) {
+    if s.opts.name_map.types.get_cloned(ty) is .Some(name) && !name.is_empty() {
+        s.emit(name)
+        return
+    }
+    let is_for_generic = types.followed(ty) is .Generic(_)
+    for count in 0..256 {
+        let candidate = generate_name(s.used_names.len() + count, is_for_generic)
+        if s.used_names.insert(candidate.clone()) {
+            s.emit(candidate)
+            s.opts.name_map.types.insert(ty, move candidate)
+            return
+        }
+    }
+    s.emit(generate_name(s.opts.name_map.types.len(), is_for_generic))
+    // Upstream operator[] leaves an empty slot after exhausting the 256 candidates.
+    s.opts.name_map.types.insert(ty, [])
+}
+
+/// `getName(TypePackId)`
+priv fn Stringifier.name_pack(mut s: Stringifier, types: TypeStore, tp: TypePackId) {
+    if s.opts.name_map.type_packs.get_cloned(tp) is .Some(name) && !name.is_empty() {
+        s.emit(name)
+        return
+    }
+    let is_for_generic = types.followed_pack(tp) is .Generic(_)
+    for count in 0..256 {
+        let candidate = generate_name(s.previous_name_index + count, is_for_generic)
+        if s.used_names.insert(candidate.clone()) {
+            s.previous_name_index += count
+            s.emit(candidate)
+            s.opts.name_map.type_packs.insert(tp, move candidate)
+            return
+        }
+    }
+    s.emit(generate_name(s.opts.name_map.type_packs.len(), is_for_generic))
+    // Upstream operator[] leaves an empty slot after exhausting the 256 candidates.
+    s.opts.name_map.type_packs.insert(tp, [])
+}
+
+/// `generateName`: a, b, .. z, a1 for free types, and T, U, .. S, T1 for generics.
+pub fn generate_name(i: u64, is_for_generic: bool) -> Vec<u8> {
+    let letters: [u8] = if is_for_generic { "TUVWXYZABCDEFGHIJKLMNOPQRS" } else { "abcdefghijklmnopqrstuvwxyz" }
+    let name: Vec<u8> = [letters[i % 26]]
+    if i >= 26 { name.push_str("${i / 26}") }
+    name
+}
+
+/// `TypeStringifier::stringify`
+priv fn Stringifier.ty(mut s: Stringifier, types: TypeStore, ty: TypeId) {
+    if s.is_full() { return }
+    if s.cycle_names.get_cloned(ty) is .Some(name) { s.emit(name) } else { s.content(types, ty) }
+}
+
+priv fn Stringifier.content(mut s: Stringifier, types: TypeStore, ty: TypeId) {
+    match types.get(ty) {
+        .Bound(target) => s.ty(types, target)
+        .Free(f) => s.free(types, ty, f)
+        .Generic(g) => {
+            let gen = types.generics[g.raw]
+            if gen.explicit_name {
+                let name = types.names.bytes(gen.name)
+                s.used_names.insert(name.to_vec())
+                s.opts.name_map.types.insert(ty, name.to_vec())
+                s.emit(name)
+            } else {
+                s.name_type(types, ty)
+            }
+        }
+        .Blocked(b) => s.numbered("*blocked-", b.index)
+        .PendingExpansion(p) => s.numbered("*pending-expansion-", types.pending_expansions[p.raw].index)
+        .Primitive(p) => s.emit(p.kind.name())
+        .Singleton(.Bool(value)) => s.emit(if value { "true" } else { "false" })
+        .Singleton(.String(value)) => {
+            s.emit("\"")
+            s.emit(escape(types.names.bytes(value)))
+            s.emit("\"")
+        }
+        .Function(f) => s.function(types, ty, types.functions[f.raw])
+        .Table(t) => s.table(types, ty, types.tables[t.raw])
+        .Metatable(m) => {
+            if !s.exhaustive && m.synthetic_name is .Some(name) {
+                s.name_with_span(types, name, ty)
+                return
+            }
+            s.emit("setmetatable<")
+            s.ty(types, m.table)
+            s.emit(",")
+            s.newline()
+            s.ty(types, m.metatable)
+            s.emit(">")
+        }
+        .Extern(e) => s.name_with_span(types, types.externs[e.raw].name, ty)
+        .Any => s.emit("any")
+        .NoRefine => s.emit("*no-refine*")
+        .Unknown => s.emit("unknown")
+        .Never => s.emit("never")
+        .Union(u) => s.union(types, ty, types.union_options(u))
+        .Intersection(i) => s.intersection(types, ty, types.intersections[i.raw].parts)
+        .Error(e) => {
+            s.result.error = true
+            let .Some(synthetic) = e.synthetic else {
+                s.emit("*error-type*")
+                return
+            }
+            s.emit("*error-type<")
+            s.ty(types, synthetic)
+            s.emit(">*")
+        }
+        .Negation(inner) => {
+            // The precedence of `~` should be less than `|` and `&`.
+            let parens = types.followed(inner) is .Union(_) | .Intersection(_)
+            s.emit("~")
+            if parens { s.emit("(") }
+            s.ty(types, inner)
+            if parens { s.emit(")") }
+        }
+        .TypeFunctionInstance(t) => {
+            let instance = types.instances[t.raw]
+            // Special stringification for user-defined type functions
+            if instance.user_func_name is .Some(name) { s.name(types, name) } else { s.emit(instance.function.name()) }
+            s.arguments(types, instance.type_arguments, instance.pack_arguments)
+        }
+    }
+}
+
+pub fn Primitive.name(kind: Primitive) -> str {
+    match kind {
+        .Nil => "nil"
+        .Boolean => "boolean"
+        .Number => "number"
+        .String => "string"
+        .Thread => "thread"
+        .Buffer => "buffer"
+        .Function => "function"
+        .Table => "table"
+    }
+}
+
+/// `<T, U>` of a type function, which is there even if it has no arguments.
+priv fn Stringifier.arguments(mut s: Stringifier, types: TypeStore, tys: [TypeId], tps: [TypePackId]) {
+    s.emit("<")
+    s.list(types, tys, tps)
+    s.emit(">")
+}
+
+priv fn Stringifier.list(mut s: Stringifier, types: TypeStore, tys: [TypeId], tps: [TypePackId]) {
+    let comma = false
+    for ty in tys {
+        if comma { s.emit(", ") }
+        comma = true
+        s.ty(types, ty)
+    }
+    for tp in tps {
+        if comma { s.emit(", ") }
+        comma = true
+        s.pack(types, tp)
+    }
+}
+
+/// `<T, U>` of a named table or function, which is left out if it is empty.
+priv fn Stringifier.parameters(mut s: Stringifier, types: TypeStore, tys: [TypeId], tps: [TypePackId]) {
+    if tys.is_empty() && tps.is_empty() { return }
+    s.emit("<")
+    let first = true
+    for ty in tys {
+        if !first { s.emit(", ") }
+        first = false
+        s.ty(types, ty)
+    }
+    let single_tp = tps.len() == 1
+    for tp in tps {
+        let empty = types.is_empty_pack(tp)
+        if empty && single_tp { continue }
+        if !first { s.emit(", ") }
+        first = false
+        let wrap = !single_tp && types.followed_pack(tp) is .Pack(_) && !empty
+        if wrap { s.emit("(") }
+        s.pack(types, tp)
+        if wrap { s.emit(")") }
+    }
+    s.emit(">")
+}
+
+priv fn Stringifier.free(mut s: Stringifier, types: TypeStore, ty: TypeId, f: FreeId) {
+    s.result.invalid = true
+    let lower_bound = types.follow(types.frees[f.raw].lower_bound)
+    let upper_bound = types.follow(types.frees[f.raw].upper_bound)
+    let has_lower = !(types.get(lower_bound) is .Never)
+    let has_upper = !(types.get(upper_bound) is .Unknown)
+    if has_lower || has_upper { s.emit("(") }
+    if has_lower {
+        s.ty(types, lower_bound)
+        s.emit(" <: ")
+    }
+    s.emit("'")
+    s.name_type(types, ty)
+    if has_upper {
+        s.emit(" <: ")
+        s.ty(types, upper_bound)
+    }
+    if has_lower || has_upper { s.emit(")") }
+}
+
+priv fn Stringifier.function(mut s: Stringifier, types: TypeStore, ty: TypeId, f: FunctionType) {
+    if s.enter(.Type(ty)) { return }
+    // We should not be respecting opts.hide_named_function_type_parameters here.
+    if !f.generics.is_empty() || !f.generic_packs.is_empty() { s.arguments(types, f.generics, f.generic_packs) }
+    if f.is_checked_function { s.emit("@checked ") }
+    s.emit("(")
+    // if we've got an empty argument pack, we're done.
+    if !types.is_empty_pack(f.arg_types) {
+        let names: [Option<FunctionArgument>] = if s.opts.function_type_arguments { f.arg_names } else { [] }
+        s.pack_with_names(types, f.arg_types, names)
+    }
+    s.emit(") -> ")
+
+    let plural = !types.is_empty_pack(f.ret_types)
+    let it = types.iterate_pack(f.ret_types)
+    if it.next(types).is_some() && it.at_end() && it.tail().is_none() { plural = false }
+    if plural { s.emit("(") }
+    s.pack(types, f.ret_types)
+    if plural { s.emit(")") }
+    s.leave(.Type(ty))
+}
+
+priv fn Stringifier.key(mut s: Stringifier, name: [u8]) {
+    if is_identifier(name) {
+        s.emit(name)
+    } else {
+        s.emit("[\"")
+        s.emit(escape(name))
+        s.emit("\"]")
+    }
+    s.emit(": ")
+}
+
+priv fn Stringifier.property(mut s: Stringifier, types: TypeStore, name: [u8], p: Property) {
+    if p.is_shared() {
+        s.key(name)
+        if p.read_ty is .Some(ty) { s.ty(types, ty) }
+        return
+    }
+    if p.read_ty is .Some(ty) {
+        s.emit("read ")
+        s.key(name)
+        s.ty(types, ty)
+    }
+    if p.write_ty is .Some(ty) {
+        if p.read_ty.is_some() {
+            s.emit(",")
+            s.newline()
+        }
+        s.emit("write ")
+        s.key(name)
+        s.ty(types, ty)
+    }
+}
+
+priv fn Stringifier.table(mut s: Stringifier, types: TypeStore, ty: TypeId, t: TableType) {
+    if types.nodes[ty.raw].bound_to != NO_TYPE {
+        s.ty(types, types.nodes[ty.raw].bound_to)
+        return
+    }
+    // if hide table alias expansions are enabled and there is a name found for the table, use it
+    if t.name is .Some(name) && (!s.exhaustive || s.opts.hide_table_alias_expansions) {
+        // If scope if provided, add module name and check visibility
+        s.qualify(types, name)
+        s.name_with_span(types, name, ty)
+        s.parameters(types, t.instantiated_type_params, t.instantiated_type_pack_params)
+        return
+    }
+    if t.synthetic_name is .Some(name) && !s.exhaustive && !s.opts.ignore_synthetic_name {
+        s.result.invalid = true
+        s.name_with_span(types, name, ty)
+        s.parameters(types, t.instantiated_type_params, t.instantiated_type_pack_params)
+        return
+    }
+    if s.enter(.Type(ty)) { return }
+
+    let state = if s.opts.hide_table_kind { TableState.Sealed } else { t.state }
+    if state != .Sealed { s.result.invalid = true }
+    let (open_brace, closed_brace) = match state {
+        .Sealed => ("{", "}")
+        .Unsealed => ("{|", "|}")
+        .Free => ("{-", "-}")
+        .Generic => ("{+", "+}")
+    }
+
+    // If this appears to be an array, we want to stringify it using the {T} syntax.
+    if t.indexer is .Some(i) && t.props.is_empty() && types.is_number(i.index_type) {
+        s.emit("{")
+        if i.is_read_only { s.emit("read ") }
+        s.ty(types, i.index_result_type)
+        s.emit("}")
+        s.leave(.Type(ty))
+        return
+    }
+
+    s.emit(open_brace)
+    s.indentation += 4
+    let comma = false
+    if t.indexer is .Some(i) {
+        s.newline()
+        if i.is_read_only { s.emit("read ") }
+        s.emit("[")
+        s.ty(types, i.index_type)
+        s.emit("]: ")
+        s.ty(types, i.index_result_type)
+        comma = true
+    }
+
+    let old_length = s.result.name.len()
+    for index in 0..t.props.len() {
+        let p = t.props.entries[index]
+        if comma { s.emit(",") }
+        s.newline()
+        let length = s.result.name.len() - old_length
+        if s.opts.max_table_length > 0 && (length < 2 * index || length - 2 * index >= s.opts.max_table_length) {
+            s.emit("... ")
+            s.emit("${t.props.len() - index}")
+            s.emit(" more ...")
+            break
+        }
+        s.property(types, types.names.bytes(p.name), p.prop)
+        comma = true
+    }
+
+    s.indentation -= 4
+    if comma { s.newline() } else { s.emit("  ") }
+    s.emit(closed_brace)
+    s.leave(.Type(ty))
+}
+
+priv struct ElementResult { text: Vec<u8>, spans: Vec<ToStringSpan> }
+
+/// Prints one option or part on its own, so that they can be sorted.
+priv fn Stringifier.element(mut s: Stringifier, types: TypeStore, ty: TypeId, parens: bool) -> ElementResult {
+    let saved = std.mem.replace(mut s.result.name, [])
+    let saved_spans = std.mem.replace(mut s.result.type_spans, [])
+    if parens { s.emit("(") }
+    s.ty(types, ty)
+    if parens { s.emit(")") }
+    let text = std.mem.replace(mut s.result.name, move saved)
+    let spans = std.mem.replace(mut s.result.type_spans, move saved_spans)
+    ElementResult { text: move text, spans: move spans }
+}
+
+/// Prints the options or parts, sorted unless there were too many.
+priv fn Stringifier.elements(mut s: Stringifier, move results: Vec<ElementResult>, separator: [u8], sort: bool, on_newlines: bool) {
+    if sort { results.sort_by { a, b => std.bytes.cmp(a.text, b.text) } }
+    let first = true
+    for element in results {
+        if !first {
+            if on_newlines { s.newline() } else { s.emit(" ") }
+            s.emit(separator)
+        }
+        first = false
+        let base = s.result.name.len()
+        s.emit(element.text)
+        for span in element.spans {
+            s.result.type_spans.push(ToStringSpan { start_pos: base + span.start_pos, end_pos: base + span.end_pos, ty: span.ty })
+        }
+    }
+}
+
+priv fn Stringifier.union(mut s: Stringifier, types: TypeStore, ty: TypeId, options: [TypeId]) {
+    if s.enter(.Type(ty)) { return }
+    let optional = false
+    let has_non_nil_disjunct = false
+    let results: Vec<ElementResult> = []
+    let results_length: u64 = 0
+    let length_limit_hit = false
+    for option in options {
+        if s.opts.use_question_marks && types.is_nil(option) {
+            optional = true
+            continue
+        }
+        has_non_nil_disjunct = true
+        let parens = !s.cycle_names.contains(option) && types.get(option) is .Intersection(_) | .Function(_)
+        let element = s.element(types, option, parens)
+        results_length += element.text.len()
+        results.push(move element)
+        length_limit_hit = s.opts.max_type_length > 0 && results_length > s.opts.max_type_length
+        if length_limit_hit { break }
+    }
+    s.leave(.Type(ty))
+
+    let count = results.len()
+    if optional && count > 1 { s.emit("(") }
+    s.elements(move results, "| ", !length_limit_hit, count > s.opts.composite_types_single_line_limit)
+    if optional {
+        s.emit(if !has_non_nil_disjunct { "nil" } else if count > 1 { ")?" } else { "?" })
+    }
+}
+
+priv fn Stringifier.intersection(mut s: Stringifier, types: TypeStore, ty: TypeId, parts: [TypeId]) {
+    if s.enter(.Type(ty)) { return }
+    let results: Vec<ElementResult> = []
+    let results_length: u64 = 0
+    let length_limit_hit = false
+    for part in parts {
+        let el = types.follow(part)
+        let parens = !s.cycle_names.contains(el) && types.get(el) is .Union(_) | .Function(_)
+        let element = s.element(types, el, parens)
+        results_length += element.text.len()
+        results.push(move element)
+        length_limit_hit = s.opts.max_type_length > 0 && results_length > s.opts.max_type_length
+        if length_limit_hit { break }
+    }
+    s.leave(.Type(ty))
+    let on_newlines = results.len() > s.opts.composite_types_single_line_limit || types.is_overloaded_function(ty)
+    s.elements(move results, "& ", !length_limit_hit, on_newlines)
+}
+
+// Type packs
+
+priv fn Stringifier.pack(mut s: Stringifier, types: TypeStore, tp: TypePackId) { s.pack_with_names(types, tp, []) }
+
+priv fn Stringifier.pack_with_names(mut s: Stringifier, types: TypeStore, tp: TypePackId, names: [Option<FunctionArgument>]) {
+    let index: u64 = 0
+    s.pack_part(types, tp, names, mut index)
+}
+
+/// Goes on with the names from `index`: a pack can have a tail with more types.
+priv fn Stringifier.pack_part(mut s: Stringifier, types: TypeStore, tp: TypePackId, names: [Option<FunctionArgument>], mut index: u64) {
+    if s.is_full() { return }
+    if s.cycle_tp_names.get_cloned(tp) is .Some(name) { s.emit(name) } else { s.pack_content(types, tp, names, mut index) }
+}
+
+priv fn Stringifier.pack_content(mut s: Stringifier, types: TypeStore, tp: TypePackId, names: [Option<FunctionArgument>], mut index: u64) {
+    match types.get_pack(tp) {
+        .Pack(p) => s.head_and_tail(types, tp, types.packs[p.raw], names, mut index)
+        .Error(e) => {
+            s.result.error = true
+            let .Some(synthetic) = e.synthetic else {
+                s.emit("*error-type*")
+                return
+            }
+            s.emit("*")
+            s.pack_part(types, synthetic, names, mut index)
+            s.emit("*")
+        }
+        .Variadic(v) => {
+            s.emit("...")
+            s.ty(types, v.ty)
+        }
+        .Generic(g) => {
+            let gen = types.generic_packs[g.raw]
+            if gen.explicit_name {
+                let name = types.names.bytes(gen.name)
+                s.used_names.insert(name.to_vec())
+                s.opts.name_map.type_packs.insert(tp, name.to_vec())
+                s.emit(name)
+            } else {
+                s.name_pack(types, tp)
+            }
+            s.emit("...")
+        }
+        .Free(_) => {
+            s.result.invalid = true
+            s.name_pack(types, tp)
+            s.emit("...")
+        }
+        .Bound(target) => s.pack_part(types, target, names, mut index)
+        .Blocked(b) => s.numbered("*blocked-tp-", b.index)
+        .TypeFunctionInstance(t) => {
+            let instance = types.instance_packs[t.raw]
+            s.emit(instance.function.name())
+            s.arguments(types, instance.type_arguments, instance.pack_arguments)
+        }
+    }
+}
+
+priv fn Stringifier.head_and_tail(mut s: Stringifier, types: TypeStore, tp: TypePackId, pack: TypePack, names: [Option<FunctionArgument>], mut index: u64) {
+    if s.enter(.Pack(tp)) { return }
+    let tail: Option<TypePackId> = if pack.tail is .Some(t) && !types.is_empty_pack(t) { .Some(types.follow_pack(t)) } else { .None }
+    if pack.head.is_empty() && tail.is_none() {
+        s.emit("()")
+        s.leave(.Pack(tp))
+        return
+    }
+    let first = true
+    for ty in pack.head {
+        if !first { s.emit(", ") }
+        first = false
+        // Do not respect opts.named_function_override_arg_names here
+        if index < names.len() && names[index] is .Some(argument) {
+            s.name(types, argument.name)
+            s.emit(": ")
+        }
+        index += 1
+        s.ty(types, ty)
+    }
+    if tail is .Some(t) && !(types.get_pack(t) is .Variadic(VariadicTypePack { hidden: true, .. })) {
+        if !first { s.emit(", ") }
+        s.pack_part(types, t, names, mut index)
+    }
+    s.leave(.Pack(tp))
+}
+
+// Named functions
+
+/// `toStringNamedFunction`: a function as its declaration would look.
+pub fn TypeStore.to_string_named_function(types: TypeStore, name: [u8], id: FunctionId, mut opts: ToStringOptions) -> Vec<u8> {
+    let f = types.functions[id.raw]
+    let s = new_stringifier(mut opts)
+    s.emit(name)
+    if !s.opts.hide_named_function_type_parameters { s.parameters(types, f.generics, f.generic_packs) }
+    s.emit("(")
+
+    let first = true
+    let index: u64 = 0
+    let it = types.iterate_pack(f.arg_types)
+    while it.next(types) is .Some(ty) {
+        let i = index
+        index += 1
+        // f takes a self parameter as the first argument, skip it if specified in option
+        if i == 0 && f.has_self && s.opts.hide_function_self_argument { continue }
+        if !first { s.emit(", ") }
+        first = false
+        // We don't respect opts.function_type_arguments
+        let label: Vec<u8> = if i < s.opts.named_function_override_arg_names.len() {
+            s.opts.named_function_override_arg_names[i].clone()
+        } else if i < f.arg_names.len() && f.arg_names[i] is .Some(argument) {
+            types.names.bytes(argument.name).to_vec()
+        } else {
+            b"_"
+        }
+        label.push_str(": ")
+        s.emit(label)
+        s.ty(types, ty)
+    }
+
+    if it.tail() is .Some(tail) {
+        let variadic = types.get_pack(tail)
+        if !(variadic is .Variadic(VariadicTypePack { hidden: true, .. })) {
+            if !first { s.emit(", ") }
+            s.emit("...: ")
+            if variadic is .Variadic(v) { s.ty(types, v.ty) } else { s.pack(types, tail) }
+        }
+    }
+    s.emit("): ")
+
+    let size = types.pack_size(f.ret_types)
+    let wrap = types.followed_pack(f.ret_types) is .Pack(_) && (if types.is_finite_pack(f.ret_types) { size > 1 } else { size != 0 })
+    if wrap { s.emit("(") }
+    s.pack(types, f.ret_types)
+    if wrap { s.emit(")") }
+    let result = s.finish(mut opts)
+    result.name
+}
+
+/// `getFunctionNameAsString`: the text of an expression such as `a.b.c`.
+pub fn function_name_of_expr(tree: luau.ast.Ast, expr: luau.ast.ExprId) -> Option<Vec<u8>> {
+    match tree.expr_kind(expr) {
+        .Local { local, .. } => .Some(tree.names.bytes(tree.local(local).name).to_vec())
+        .Global(name) => .Some(tree.names.bytes(name).to_vec())
+        .Group(inner) => function_name_of_expr(tree, inner)
+        .IndexName { expr: inner, index, .. } => {
+            let text = function_name_of_expr(tree, inner)?
+            text.push('.')
+            text.push_bytes(tree.names.bytes(index))
+            .Some(text)
+        }
+        _ => .None
+    }
+}
+
+// Constraints
+
+/// `toStringVector`
+pub fn TypeStore.types_to_string(types: TypeStore, tys: [TypeId], mut opts: ToStringOptions) -> Vec<u8> fails { InternalCompilerError } {
+    let out: Vec<u8> = []
+    for ty in tys {
+        if !out.is_empty() { out.push_str(", ") }
+        out.push_bytes(types.to_string_with(ty, mut opts)?)
+    }
+    out
+}
+
+pub fn TypeStore.packs_to_string(types: TypeStore, tps: [TypePackId], mut opts: ToStringOptions) -> Vec<u8> fails { InternalCompilerError } {
+    let out: Vec<u8> = []
+    for tp in tps {
+        if !out.is_empty() { out.push_str(", ") }
+        out.push_bytes(types.pack_to_string_with(tp, mut opts)?)
+    }
+    out
+}
+
+/// A piece of a message about types.
+priv enum TextPart { Text(str), Bytes(Vec<u8>), Name(Name), Count(u64), Type(TypeId), Pack(TypePackId), Types(Vec<TypeId>) }
+
+/// Joins the parts, and prints all types with the same options, so that they share the names of free types.
+priv fn join_text(types: TypeStore, parts: Vec<TextPart>, mut opts: ToStringOptions) -> Vec<u8> fails { InternalCompilerError } {
+    let out: Vec<u8> = []
+    for part in parts {
+        match part {
+            .Text(text) => out.push_str(text)
+            .Bytes(bytes) => out.push_bytes(bytes)
+            .Name(name) => out.push_bytes(types.names.bytes(name))
+            .Count(n) => out.push_str("$n")
+            .Type(ty) => out.push_bytes(types.to_string_with(ty, mut opts)?)
+            .Pack(tp) => out.push_bytes(types.pack_to_string_with(tp, mut opts)?)
+            .Types(tys) => out.push_bytes(types.types_to_string(tys, mut opts)?)
+        }
+    }
+    out
+}
+
+/// `toString(const Constraint&, opts)`
+pub fn TypeStore.constraint_to_string(types: TypeStore, constraint: Constraint, mut opts: ToStringOptions) -> Vec<u8> fails { InternalCompilerError } {
+    let parts: Vec<TextPart> = match constraint.c {
+        .Subtype(c) => [.Type(c.sub_type), .Text(" <: "), .Type(c.super_type)]
+        .PackSubtype(c) => [.Pack(c.sub_pack), .Text(" <...: "), .Pack(c.super_pack)]
+        .Generalization(c) => [.Type(c.generalized_type), .Text(" ~ gen "), .Type(c.source_type)]
+        .Iterable(c) => {
+            // Upstream prints the iterator first, so it is the first to get names.
+            let iterator = types.pack_to_string_with(c.iterator, mut opts)?
+            let out = types.types_to_string(c.variables, mut opts)?
+            out.push_str(" ~ iterate ")
+            out.push_bytes(iterator)
+            return out
+        }
+        .Name(c) => [.Text("@name("), .Type(c.named_type), .Text(") = "), .Name(c.name)]
+        .TypeAliasExpansion(c) => [.Text("expand "), .Type(c.target)]
+        .FunctionCall(c) => [
+            .Text("call "), .Type(c.fn_type), .Text("( "), .Pack(c.args_pack), .Text(" ) with { result = "), .Pack(c.result), .Text(" }")
+        ]
+        .FunctionCheck(c) => [.Text("function_check "), .Type(c.fn_type), .Text(" "), .Pack(c.args_pack)]
+        .HasProp(c) => [
+            .Type(c.result_type), .Text(" ~ hasProp "), .Type(c.subject_type), .Text(", \""), .Name(c.prop), .Text("\" ")
+            .Text(if c.in_conditional { " (inConditional)" } else { "" })
+        ]
+        .HasIndexer(c) => [.Type(c.result_type), .Text(" ~ hasIndexer "), .Type(c.subject_type), .Text(" "), .Type(c.index_type)]
+        .AssignProp(c) => [
+            .Type(c.prop_type), .Text(" ~ assignProp "), .Type(c.lhs_type), .Text(" "), .Name(c.prop_name), .Text(" "), .Type(c.rhs_type)
+        ]
+        .AssignIndex(c) => [.Text("assignIndex "), .Type(c.lhs_type), .Text(" "), .Type(c.index_type), .Text(" "), .Type(c.rhs_type)]
+        .Unpack(c) => [.Types(c.result_pack.clone()), .Text(" ~ ...unpack "), .Pack(c.source_pack)]
+        .Reduce(c) => [.Text("reduce "), .Type(c.ty)]
+        .ReducePack(c) => [.Text("reduce "), .Pack(c.tp)]
+        .Equality(c) => [.Text("equality: "), .Type(c.result_type), .Text(" ~ "), .Type(c.assignment_type)]
+        .Simplify(c) => [.Text("simplify "), .Type(c.ty)]
+        .PushFunctionType(c) => [.Text("push_function_type "), .Type(c.expected_function_type), .Text(" => "), .Type(c.function_type)]
+        .TypeInstantiation(c) => {
+            let out: Vec<u8> = b"explicitly_specified_constraints "
+            out.push_bytes(types.to_string_with(c.function_type, mut opts)?)
+            let dump_opts = ToStringOptions.for_dump()
+            out.push_str(" (typeArguments = ")
+            out.push_bytes(types.types_to_string(c.type_arguments, mut dump_opts)?)
+            out.push_str("), (typePackArguments = ")
+            out.push_bytes(types.packs_to_string(c.type_pack_arguments, mut dump_opts)?)
+            out.push_str(")")
+            return out
+        }
+        .PushType(c) => [.Text("push_type "), .Type(c.expected_type), .Text(" => "), .Type(c.target_type)]
+    }
+    // The reference build evaluates chained operator+ calls right to left.
+    // The order matters because each printed operand reserves names in opts.
+    // Subtype and generalization use explicit temporaries in source order.
+    if constraint.c is .FunctionCall(_) | .FunctionCheck(_) | .HasProp(_) | .HasIndexer(_) | .AssignProp(_) |
+        .AssignIndex(_) | .Unpack(_) | .Equality(_) | .PushFunctionType(_) | .PushType(_) {
+        let i = parts.len()
+        while i > 0 {
+            i -= 1
+            let text = match parts[i] {
+                .Type(t) => types.to_string_with(t, mut opts)?
+                .Pack(p) => types.pack_to_string_with(p, mut opts)?
+                .Types(ts) => types.types_to_string(ts, mut opts)?
+                _ => continue
+            }
+            parts[i] = .Bytes(move text)
+        }
+    }
+    join_text(types, parts, mut opts)?
+}
+
+// Text helpers
+
+/// Converts the given number index into a human-readable string for that index to be used in errors.
+/// e.g. the index `0` becomes `1st`, `1` becomes `2nd`, `11` becomes `12th`, etc.
+pub fn to_human_readable_index(number: u64) -> str {
+    let human = number + 1
+    if human > 10 && human < 20 { return "${human}th" }
+    match human % 10 {
+        1 => "${human}st"
+        2 => "${human}nd"
+        3 => "${human}rd"
+        _ => "${human}th"
+    }
+}
+
+/// `toString(const Position&)`
+pub fn position_to_string(p: luau.ast.Position) -> str { "{ line = ${p.line}, col = ${p.column} }" }
+
+/// `toString(const Location&, offset)`
+pub fn location_to_string(l: luau.ast.Location, offset: u32) -> str {
+    "(${l.begin.line + offset}, ${l.begin.column + offset}) - (${l.end.line + offset}, ${l.end.column + offset})"
+}
+
+/// `isIdentifier`. Only looks at the characters: an empty string and one that starts with a digit are fine.
+pub fn is_identifier(s: [u8]) -> bool {
+    for c in s { if !((c | 32) >= 'a' && (c | 32) <= 'z' || c >= '0' && c <= '9' || c == '_') { return false } }
+    true
+}
+
+/// `escape`, for text between quotes.
+pub fn escape(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in s {
+        if c >= ' ' && !(c is '\\' | '\'' | '"' | '`' | '{') {
+            out.push(c)
+            continue
+        }
+        out.push('\\')
+        match c {
+            7 => out.push('a')
+            8 => out.push('b')
+            12 => out.push('f')
+            '\n' => out.push('n')
+            '\r' => out.push('r')
+            '\t' => out.push('t')
+            11 => out.push('v')
+            '\'' | '"' | '\\' => out.push(c)
+            _ => {
+                out.push('0' + c / 100)
+                out.push('0' + c / 10 % 10)
+                out.push('0' + c % 10)
+            }
+        }
+    }
+    out
+}

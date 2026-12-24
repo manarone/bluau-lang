@@ -1,0 +1,117 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+/// How far a load can be moved to its use.
+const MAX_INLINE_DISTANCE: u32 = 16
+
+@derive(Copy)
+struct DefinitionVisitor {
+    target_reg: u32
+    matched: bool = false
+}
+
+impl VmRegVisitor for DefinitionVisitor {
+    fn def_reg(mut v: DefinitionVisitor, mut f: IrFunction, op: IrOp, offset: u32) {
+        if vm_reg_op(op).to_u32() + offset == v.target_reg { v.matched = true }
+    }
+    fn maybe_def(mut v: DefinitionVisitor, mut f: IrFunction, op: IrOp) { if op.kind == .VmReg { v.def_reg(mut f, op, 0) } }
+    fn def_range(mut v: DefinitionVisitor, mut f: IrFunction, start: i32, count: i32) {
+        let reg = v.target_reg.to_i32()
+        if reg >= start && (count == -1 || reg < start + count) { v.matched = true }
+    }
+
+    // Required for a full visitor interface
+    fn use_reg(mut v: DefinitionVisitor, mut f: IrFunction, op: IrOp, offset: u32) {}
+    fn maybe_use(mut v: DefinitionVisitor, mut f: IrFunction, op: IrOp) {}
+    fn use_range(mut v: DefinitionVisitor, mut f: IrFunction, start: i32, count: i32) {}
+    fn use_varargs(mut v: DefinitionVisitor, mut f: IrFunction, start: u8) {}
+    fn capture(mut v: DefinitionVisitor, mut f: IrFunction, reg: i32) {}
+}
+
+priv fn has_definition_in_range(mut f: IrFunction, target_reg: i32, start: u32, end: u32) -> bool {
+    let visitor = DefinitionVisitor { target_reg: target_reg.to_u32() }
+    let inst_idx = start
+    while inst_idx < end && !visitor.matched {
+        if can_visit_registers(f.instructions[inst_idx].cmd) { visit_vm_reg_defs_uses(mut visitor, mut f, f.instructions[inst_idx]) }
+
+        // DSE hints can materialize to write to this register
+        if f.store_location_hints.lookup(inst_idx) is .Some(hint) { visitor.def_reg(mut f, hint.op, 0) }
+        inst_idx += 1
+    }
+    visitor.matched
+}
+
+/// Check that the operand value will be the same as it was at the load location
+priv fn can_inline_operand(mut f: IrFunction, source_inst_idx: u32, use_block_idx: u32, use_inst_idx: u32, op: IrOp) -> bool {
+    if op.kind != .VmReg { return true }
+
+    // Simple check if the definition is inside our block
+    let use_block = f.blocks[use_block_idx]
+    if source_inst_idx >= use_block.start && source_inst_idx < use_inst_idx {
+        if use_inst_idx - source_inst_idx > MAX_INLINE_DISTANCE { return false }
+        return !has_definition_in_range(mut f, vm_reg_op(op), source_inst_idx + 1, use_inst_idx)
+    }
+
+    // Check source values coming from a previous block if there's a 1:1 relationship
+    if use_block_idx >= f.cfg.predecessors_offsets.len() { return false }
+    let preds = predecessors(f.cfg, use_block_idx)
+    if preds.len() != 1 { return false }
+    let pred_block = f.blocks[preds[0]]
+    if source_inst_idx < pred_block.start || source_inst_idx > pred_block.finish { return false }
+    if pred_block.finish - source_inst_idx + (use_inst_idx - use_block.start) > MAX_INLINE_DISTANCE { return false }
+    !has_definition_in_range(mut f, vm_reg_op(op), source_inst_idx + 1, pred_block.finish + 1) &&
+        !has_definition_in_range(mut f, vm_reg_op(op), use_block.start, use_inst_idx)
+}
+
+/// Lets operand `op_idx` of the instruction at `index` read from the memory that a load with `load_cmd` used for nothing
+/// else takes it from. Returns whether there is such a load.
+priv fn inline_load(mut f: IrFunction, block_idx: u32, index: u32, op_idx: u64, load_cmd: IrCmd, target_op: u64) -> bool {
+    let op = f.instructions[index].ops[op_idx]
+    if op.kind != .Inst { return false }
+    let load = f.instructions[op.index]
+    if load.use_count != 1 || load.cmd != load_cmd { return false }
+    let source = load.ops[0]
+    if source.kind != .VmReg && source.kind != .VmConst { return false }
+
+    // An operand which moves to the front makes room by moving the front operand back
+    if op_idx != target_op {
+        f.instructions[index].ops[op_idx] = f.instructions[index].ops[target_op]
+        f.instructions[index].ops[target_op] = op
+    }
+    if can_inline_operand(mut f, op.index, block_idx, index, source) { replace_op(mut f, index, target_op, source) }
+    true
+}
+
+priv fn optimize_memory_operands_in_block(mut f: IrFunction, block_idx: u32) {
+    let block = f.blocks[block_idx]
+    for index in block.start..=block.finish {
+        let _ = match f.instructions[index].cmd {
+            .CHECK_TAG => inline_load(mut f, block_idx, index, 0, .LOAD_TAG, 0)
+            .CHECK_TRUTHY => {
+                let _ = inline_load(mut f, block_idx, index, 0, .LOAD_TAG, 0)
+                inline_load(mut f, block_idx, index, 1, .LOAD_INT, 1)
+            }
+            .ADD_NUM | .SUB_NUM | .MUL_NUM | .DIV_NUM | .IDIV_NUM | .MOD_NUM | .MIN_NUM | .MAX_NUM => {
+                inline_load(mut f, block_idx, index, 1, .LOAD_DOUBLE, 1)
+            }
+            .JUMP_EQ_TAG => {
+                inline_load(mut f, block_idx, index, 0, .LOAD_TAG, 0) || inline_load(mut f, block_idx, index, 1, .LOAD_TAG, 0)
+            }
+            .CHECK_CMP_NUM | .JUMP_CMP_NUM | .FLOOR_NUM | .CEIL_NUM | .ROUND_NUM | .SQRT_NUM | .ABS_NUM => {
+                inline_load(mut f, block_idx, index, 0, .LOAD_DOUBLE, 0)
+            }
+            _ => false
+        }
+    }
+}
+
+/// x64 assembly allows memory operands, but IR separates loads from uses
+/// To improve final x64 lowering, we try to 'inline' single-use register/constant loads into some of our instructions
+/// This pass might not be useful on different architectures
+pub fn optimize_memory_operands_x64(mut f: IrFunction) {
+    for block_idx in 0..f.blocks.len().to_u32() {
+        // Inlining a load into its consumer inside the ExitSync block would will kill the operands listed in VM exit sync info argOps
+        let kind = f.blocks[block_idx].kind
+        if kind != .Dead && kind != .ExitSync { optimize_memory_operands_in_block(mut f, block_idx) }
+    }
+}

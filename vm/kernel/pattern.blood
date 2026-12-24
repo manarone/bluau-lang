@@ -1,0 +1,742 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+// This code is based on Lua 5.x implementation licensed under MIT License; see LICENSE-lua.txt for details
+/// Pattern matching (upstream `lstrlib.cpp`): the matcher behind `string.find`, `match`, `gmatch` and `gsub`.
+///
+/// A `Matcher` holds the captures of the last match, so one can serve many calls. Positions are zero-based byte
+/// offsets. How the four functions use it:
+///
+/// - `find`: `find_start`, then `find_plain` if the call asks for it or `is_plain_pattern(p)`, else `search`.
+///   The results are `m.start + 1`, `m.end`, then `m.capture_count(false)` captures.
+/// - `match`: `find_start`, then `search`; the results are `m.capture_count(true)` captures.
+/// - `gmatch`: `search_next` with a position the iterator keeps, starting at 0 and going on at `m.next_start()`;
+///   results as for `match`.
+/// - `gsub`: see `Substitution`.
+///
+/// Upstream's matcher is a recursive function that calls the `interrupt` hook each time it is entered. Here the
+/// waiting calls are kept in the `Matcher`, so with `pausing` set a search can stop at each of these points and give
+/// `.Paused`. The caller runs the hook and goes on with `resume`.
+namespace luau.vm.kernel
+
+/// What the parts of the matcher return when there is no match.
+priv const NO_MATCH: u64 = std.u64.MAX
+
+// lengths of captures that have no text
+priv const CAP_UNFINISHED: u64 = std.u64.MAX
+priv const CAP_POSITION: u64 = std.u64.MAX - 1
+
+priv const ESC: u8 = '%'
+
+// character classes, as bits of `CTYPE`
+priv const ALPHA: u8 = 1
+priv const DIGIT: u8 = 2
+priv const LOWER: u8 = 4
+priv const UPPER: u8 = 8
+priv const SPACE: u8 = 16
+priv const CNTRL: u8 = 32
+priv const PUNCT: u8 = 64
+priv const XDIGIT: u8 = 128
+
+/// `<ctype.h>` in the C locale.
+priv const CTYPE: [u8; 256] = ctype_table()
+
+@overflow(wrap)
+priv fn ctype_table() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for c in 0..128u64 {
+        let bits: u8 = 0
+        if c - 'a' < 26 { bits |= ALPHA | LOWER }
+        if c - 'A' < 26 { bits |= ALPHA | UPPER }
+        if c - '0' < 10 { bits |= DIGIT | XDIGIT }
+        if (c | 0x20) - 'a' < 6 { bits |= XDIGIT }
+        if c == ' ' || c - 9 < 5 { bits |= SPACE }
+        if c < 32 || c == 127 { bits |= CNTRL }
+        if c > 32 && c < 127 && bits & (ALPHA | DIGIT) == 0 { bits |= PUNCT }
+        t[c] = bits
+    }
+    t
+}
+
+@derive(Copy) priv enum PatternError {
+    TooComplex
+    EndsWithEscape
+    MissingBracket
+    MissingBalance
+    MissingFrontier
+    TooManyCaptures
+    PatternCapture
+    CaptureIndex { digit: u8 }
+    ReplacementIndex
+    Unfinished
+    Replacement
+}
+
+@cold
+priv fn PatternError.to_fault(e: PatternError) -> Fault {
+    match e {
+        .TooComplex => Fault.error("pattern too complex")
+        .EndsWithEscape => Fault.error("malformed pattern (ends with '%')")
+        .MissingBracket => Fault.error("malformed pattern (missing ']')")
+        .MissingBalance => Fault.error("malformed pattern (missing arguments to '%b')")
+        .MissingFrontier => Fault.error("missing '[' after '%f' in pattern")
+        .TooManyCaptures => Fault.error("too many captures")
+        .PatternCapture => Fault.error("invalid pattern capture")
+        .CaptureIndex { digit } => fault_quoting("invalid capture index %", digit, "")
+        .ReplacementIndex => Fault.error("invalid capture index")
+        .Unfinished => Fault.error("unfinished capture")
+        .Replacement => Fault.error("invalid use of '%' in replacement string")
+    }
+}
+
+@derive(Copy) priv struct CaptureSpan { init: u64, len: u64 }
+
+/// One captured value.
+@derive(Copy, Eq) pub enum Capture {
+    /// The text between two offsets of the subject.
+    Text { from: u64, to: u64 }
+    /// The one-based position a `()` captured.
+    Position { at: u64 }
+}
+
+// What a call of upstream's `match` waits for the call it made to tell.
+/// `start_capture`: if there is no match, the capture is undone.
+priv const WAIT_START: u32 = 0
+/// `end_capture`: if there is no match, the capture is open again.
+priv const WAIT_END: u32 = 1
+/// `?`: if there is no match, go on without the optional character.
+priv const WAIT_OPTIONAL: u32 = 2
+/// `max_expand`: if there is no match, try one repetition less.
+priv const WAIT_MAX: u32 = 3
+/// `min_expand`: if there is no match, try one more repetition.
+priv const WAIT_MIN: u32 = 4
+
+/// A call of upstream's `match` that waits for another one. Offsets are 32 bits wide, as strings are shorter.
+@derive(Copy) priv struct Waiting {
+    kind: u32
+    /// The subject up to which the class at `class` has matched; for `WAIT_END` the capture.
+    at: u32
+    /// Where the repetitions start.
+    from: u32
+    class: u32
+    /// The pattern after the class and its suffix.
+    next: u32
+}
+
+/// What a search came to.
+@derive(Copy, Eq) pub enum Found { No, Yes, Paused }
+
+/// The state of a match (upstream `MatchState`), and its result.
+pub struct Matcher {
+    /// Where the last match starts.
+    pub start: u64
+    /// Where the last match ends.
+    pub end: u64
+    /// Stop wherever upstream calls its `interrupt` hook.
+    pub pausing: bool
+    /// Whether the last search stopped, and `resume` continues it.
+    priv paused: bool
+    /// Whether to try only one position.
+    priv anchored: bool
+    /// The character every match starts with, or 256 if that isn't known.
+    priv first: u32
+    /// Where the pattern starts.
+    priv pattern_from: u64
+    // where a paused search goes on
+    priv si: u64
+    priv pi: u64
+    /// The captures, finished or unfinished.
+    priv spans: Vec<CaptureSpan>
+    priv waiting: Vec<Waiting>
+}
+
+pub fn Matcher.new() -> Matcher {
+    Matcher {
+        start: 0, end: 0, pausing: false, paused: false, anchored: false, first: 256, pattern_from: 0, si: 0, pi: 0,
+        spans: [], waiting: [],
+    }
+}
+
+@inline
+priv fn check_capture(ms: Matcher, digit: u8) -> u64 fails { PatternError } {
+    if digit > '0' {
+        let l: u64 = (digit - '1').to_u64()
+        if l < ms.spans.len() && ms.spans[l].len != CAP_UNFINISHED { return l }
+    }
+    fail PatternError.CaptureIndex { digit }
+}
+
+priv fn capture_to_close(ms: Matcher) -> u64 fails { PatternError } {
+    let level: u64 = ms.spans.len()
+    while level > 0 {
+        level -= 1
+        if ms.spans[level].len == CAP_UNFINISHED { return level }
+    }
+    fail PatternError.PatternCapture
+}
+
+/// Where the single-character class at `at` ends.
+@inline
+@overflow(wrap)
+priv fn class_end(p: [u8], at: u64) -> u64 fails { PatternError } {
+    let c: u8 = p[at]
+    if c != ESC && c != '[' { return at + 1 }
+    if c == ESC {
+        if at + 1 >= p.len() { fail PatternError.EndsWithEscape }
+        return at + 2
+    }
+    set_end(p, at + 1)?
+}
+
+@overflow(wrap)
+priv fn set_end(p: [u8], from: u64) -> u64 fails { PatternError } {
+    let at: u64 = from
+    if byte_or_nul(p, at) == '^' { at += 1 }
+    loop {
+        // look for a `]'
+        if at >= p.len() { fail PatternError.MissingBracket }
+        let c: u8 = p[at]
+        at += 1
+        if c == ESC && at < p.len() { at += 1 } // skip escapes (e.g. `%]')
+        if at < p.len() && p[at] == ']' { return at + 1 }
+    }
+}
+
+/// The `CTYPE` bits a class letter stands for in lower case, or 0 when it is not a class.
+@inline
+priv fn class_bits(lower: u8) -> u8 {
+    match lower {
+        'a' => ALPHA
+        'c' => CNTRL
+        'd' => DIGIT
+        'g' => ALPHA | DIGIT | PUNCT
+        'l' => LOWER
+        'p' => PUNCT
+        's' => SPACE
+        'u' => UPPER
+        'w' => ALPHA | DIGIT
+        'x' => XDIGIT
+        _ => 0
+    }
+}
+
+@inline
+priv fn match_class(c: u8, cl: u8) -> bool {
+    if CTYPE[cl] & ALPHA == 0 { return cl == c }
+    let lower: u8 = cl | 0x20
+    let bits: u8 = class_bits(lower)
+    let res: bool = if bits != 0 {
+        CTYPE[c] & bits != 0
+    } else if lower == 'z' {
+        c == 0 // deprecated option
+    } else {
+        return cl == c
+    }
+    res == (cl == lower)
+}
+
+/// Whether the set `p[at..=ec]` holds `c`; `at` is its `[` and `ec` its `]`.
+@overflow(wrap)
+priv fn match_bracket_class(c: u8, p: [u8], from: u64, ec: u64) -> bool {
+    let at: u64 = from + 1
+    let sig: bool = true
+    if byte_or_nul(p, at) == '^' {
+        sig = false
+        at += 1 // skip the `^'
+    }
+    while at < ec && at < p.len() {
+        let x: u8 = p[at]
+        if x == ESC {
+            at += 1
+            if match_class(c, byte_or_nul(p, at)) { return sig }
+        } else if at + 2 < ec && at + 2 < p.len() && p[at + 1] == '-' {
+            if x <= c && c <= p[at + 2] { return sig }
+            at += 2
+        } else if x == c {
+            return sig
+        }
+        at += 1
+    }
+    !sig
+}
+
+/// Whether `c` matches the single-character class `p[at..ep]`.
+@inline
+@overflow(wrap)
+priv fn single_match(c: u8, p: [u8], at: u64, ep: u64) -> bool {
+    match p[at] {
+        '.' => true // matches any char
+        '%' => match_class(c, byte_or_nul(p, at + 1))
+        '[' => match_bracket_class(c, p, at, ep - 1)
+        x => x == c
+    }
+}
+
+/// `%bxy`: `at` is the offset of `x`.
+@overflow(wrap)
+priv fn match_balance(s: [u8], p: [u8], from: u64, at: u64) -> u64 fails { PatternError } {
+    if at + 1 >= p.len() { fail PatternError.MissingBalance }
+    let b: u8 = p[at]
+    let e: u8 = p[at + 1]
+    if from >= s.len() || s[from] != b { return NO_MATCH }
+    let cont: u64 = 1
+    let i: u64 = from + 1
+    while i < s.len() {
+        let c: u8 = s[i]
+        i += 1
+        if c == e {
+            cont -= 1
+            if cont == 0 { return i }
+        } else if c == b {
+            cont += 1
+        }
+    }
+    NO_MATCH // string ends out of balance
+}
+
+/// How far the class `p[at..ep]` matches from `from` on. Upstream asks `singlematch` once per character; telling
+/// the kinds of class apart first does the same with less work.
+@overflow(wrap)
+priv fn span_of_class(s: [u8], p: [u8], from: u64, at: u64, ep: u64) -> u64 {
+    let i: u64 = from
+    let c: u8 = p[at]
+    if c == '.' { return s.len() }
+    if c == '[' {
+        while i < s.len() && match_bracket_class(s[i], p, at, ep - 1) { i += 1 }
+        return i
+    }
+    if c == ESC {
+        let cl: u8 = byte_or_nul(p, at + 1)
+        let bits: u8 = if CTYPE[cl] & ALPHA != 0 { class_bits(cl | 0x20) } else { 0 }
+        if bits == 0 {
+            while i < s.len() && match_class(s[i], cl) { i += 1 }
+        } else if cl & 0x20 != 0 {
+            while i < s.len() && CTYPE[s[i]] & bits != 0 { i += 1 }
+        } else {
+            while i < s.len() && CTYPE[s[i]] & bits == 0 { i += 1 }
+        }
+        return i
+    }
+    while i < s.len() && s[i] == c { i += 1 }
+    i
+}
+
+/// `%1` to `%9`
+@overflow(wrap)
+priv fn match_capture(ms: Matcher, s: [u8], from: u64, digit: u8) -> u64 fails { PatternError } {
+    let span: CaptureSpan = ms.spans[check_capture(ms, digit)?]
+    // the length of a position capture is larger than any string
+    if span.len > s.len() - from { return NO_MATCH }
+    if s[span.init..span.init + span.len] == s[from..from + span.len] { from + span.len } else { NO_MATCH }
+}
+
+/// Tries the positions from `ms.start` on. Upstream's `match` calls itself for some items of a pattern and then waits
+/// for the result. As a match ends all of these calls, only the way back from a failure has to be kept: `ms.waiting`.
+@overflow(wrap)
+priv fn run(mut ms: Matcher, s: [u8], p: [u8]) -> Found fails { PatternError } {
+    let si: u64 = ms.si
+    let pi: u64 = ms.pi
+    let entering: bool = !ms.paused
+    ms.paused = false
+    loop {
+        if entering {
+            if ms.waiting.len() >= MAX_C_CALLS { fail PatternError.TooComplex }
+            if ms.pausing {
+                ms.si = si
+                ms.pi = pi
+                ms.paused = true
+                return .Paused
+            }
+        }
+        entering = true
+
+        // whether another call was entered, or the pattern doesn't match here
+        let failed: bool = false
+        loop {
+            if pi >= p.len() {
+                // end of pattern
+                ms.end = si
+                return .Yes
+            }
+            let c: u8 = p[pi]
+            if c == '(' {
+                // start capture
+                let position: bool = byte_or_nul(p, pi + 1) == ')' // position capture?
+                if ms.spans.len() >= MAX_CAPTURES { fail PatternError.TooManyCaptures }
+                ms.spans.push(CaptureSpan { init: si, len: if position { CAP_POSITION } else { CAP_UNFINISHED } })
+                ms.waiting.push(Waiting { kind: WAIT_START, at: 0, from: 0, class: 0, next: 0 })
+                pi += if position { 2 } else { 1 }
+                break
+            }
+            if c == ')' {
+                // end capture
+                let l: u64 = capture_to_close(ms)?
+                ms.spans[l].len = si - ms.spans[l].init // close capture
+                ms.waiting.push(Waiting { kind: WAIT_END, at: l.to_u32(), from: 0, class: 0, next: 0 })
+                pi += 1
+                break
+            }
+            if c == '$' && pi + 1 == p.len() { // is the `$' the last char in pattern?
+                if si == s.len() { // check end of string
+                    pi += 1
+                    continue
+                }
+                failed = true
+                break
+            }
+            if c == ESC {
+                // escaped sequences not in the format class[*+?-]?
+                let e: u8 = byte_or_nul(p, pi + 1)
+                if e == 'b' {
+                    // balanced string?
+                    si = match_balance(s, p, si, pi + 2)?
+                    if si == NO_MATCH {
+                        failed = true
+                        break
+                    }
+                    pi += 4
+                    continue
+                }
+                if e == 'f' {
+                    // frontier?
+                    pi += 2
+                    if byte_or_nul(p, pi) != '[' { fail PatternError.MissingFrontier }
+                    let ep: u64 = set_end(p, pi + 1)? // points to what is next
+                    let previous: u8 = if si == 0 { 0 } else { s[si - 1] }
+                    if match_bracket_class(previous, p, pi, ep - 1) || !match_bracket_class(byte_or_nul(s, si), p, pi, ep - 1) {
+                        failed = true
+                        break
+                    }
+                    pi = ep
+                    continue
+                }
+                if e - '0' < 10 {
+                    // capture results (%0-%9)?
+                    si = match_capture(ms, s, si, e)?
+                    if si == NO_MATCH {
+                        failed = true
+                        break
+                    }
+                    pi += 2
+                    continue
+                }
+            }
+            // pattern class plus optional suffix
+            let ep: u64 = class_end(p, pi)? // points to optional suffix
+            let suffix: u8 = byte_or_nul(p, ep)
+            if suffix == '*' || suffix == '+' {
+                // 0 or more repetitions, or 1 or more
+                let from: u64 = si
+                si = span_of_class(s, p, si, pi, ep)
+                if suffix == '+' {
+                    if si == from {
+                        failed = true
+                        break
+                    }
+                    from += 1 // 1 match already done
+                } else if si == from {
+                    // accept empty
+                    pi = ep + 1
+                    continue
+                }
+                // tries to match with the maximum repetitions
+                ms.waiting.push(Waiting { kind: WAIT_MAX, at: si.to_u32(), from: from.to_u32(), class: pi.to_u32(), next: (ep + 1).to_u32() })
+                pi = ep + 1
+                break
+            }
+            // does not match at least once?
+            if si >= s.len() || !single_match(s[si], p, pi, ep) {
+                if suffix == '?' || suffix == '-' { // accept empty?
+                    pi = ep + 1
+                    continue
+                }
+                failed = true // no suffix
+                break
+            }
+            // matched once; handle optional suffix
+            if suffix == '?' {
+                // optional
+                ms.waiting.push(Waiting { kind: WAIT_OPTIONAL, at: si.to_u32(), from: 0, class: 0, next: (ep + 1).to_u32() })
+                si += 1
+                pi = ep + 1
+                break
+            }
+            if suffix == '-' {
+                // 0 or more repetitions (minimum)
+                ms.waiting.push(Waiting { kind: WAIT_MIN, at: si.to_u32(), from: 0, class: pi.to_u32(), next: (ep + 1).to_u32() })
+                pi = ep + 1
+                break
+            }
+            // no suffix
+            si += 1
+            pi = ep
+        }
+        if !failed { continue }
+
+        // tell the waiting calls that there was no match, until one has something else to try
+        loop {
+            let depth: u64 = ms.waiting.len()
+            if depth == 0 {
+                // no match at this position
+                if ms.anchored || ms.start >= s.len() { return .No }
+                ms.start += 1
+                if ms.first < 256 {
+                    ms.start = std.bytes.find_byte(s, ms.start, s.len(), ms.first.to_u8())
+                    if ms.start == s.len() { return .No }
+                }
+                ms.spans.clear()
+                si = ms.start
+                pi = ms.pattern_from
+                break
+            }
+            let w: Waiting = ms.waiting[depth - 1]
+            if w.kind == WAIT_MAX {
+                if w.at > w.from {
+                    // reduce 1 repetition to try again
+                    ms.waiting[depth - 1].at = w.at - 1
+                    si = (w.at - 1).to_u64()
+                    pi = w.next.to_u64()
+                    break
+                }
+            } else if w.kind == WAIT_MIN {
+                let at: u64 = w.at.to_u64()
+                if at < s.len() && single_match(s[at], p, w.class.to_u64(), w.next.to_u64() - 1) {
+                    // try with one more repetition
+                    ms.waiting[depth - 1].at = w.at + 1
+                    si = at + 1
+                    pi = w.next.to_u64()
+                    break
+                }
+            } else if w.kind == WAIT_OPTIONAL {
+                // the waiting call goes on by itself
+                ms.waiting.truncate(depth - 1)
+                entering = false
+                si = w.at.to_u64()
+                pi = w.next.to_u64()
+                break
+            } else if w.kind == WAIT_START {
+                ms.spans.truncate(ms.spans.len() - 1) // undo capture
+            } else {
+                ms.spans[w.at].len = CAP_UNFINISHED // undo capture
+            }
+            ms.waiting.truncate(depth - 1)
+        }
+    }
+}
+
+/// Sets up a search from `from` on. Only `caret` gives a `^` at the start its meaning.
+@overflow(wrap)
+priv fn begin(mut ms: Matcher, s: [u8], p: [u8], from: u64, caret: bool) -> bool {
+    ms.anchored = caret && byte_or_nul(p, 0) == '^'
+    ms.pattern_from = if ms.anchored { 1 } else { 0 }
+    ms.start = from
+    ms.spans.clear()
+    ms.waiting.clear()
+    ms.paused = false
+    ms.first = 256
+    // A match has to start with an ordinary character that isn't optional, so positions without it need no try.
+    if !ms.anchored && !ms.pausing && p.len() > 0 && !SPECIALS[p[0]] && p[0] != ')' {
+        let suffix: u8 = byte_or_nul(p, 1)
+        if suffix != '*' && suffix != '?' && suffix != '-' {
+            ms.first = p[0].to_u32()
+            ms.start = std.bytes.find_byte(s, from, s.len(), p[0])
+            if ms.start == s.len() { return false }
+        }
+    }
+    ms.si = ms.start
+    ms.pi = ms.pattern_from
+    true
+}
+
+/// Finds the first match of `p` at `from` or after it, or only at `from` when `p` starts with `^`. After a match, `ms`
+/// has its place and its captures.
+pub fn Matcher.search(mut ms: Matcher, s: [u8], p: [u8], from: u64) -> Found fails { Fault } {
+    if !begin(mut ms, s, p, from, true) { return .No }
+    ms.resume(s, p)?
+}
+
+/// Goes on with a paused search in the same strings.
+pub fn Matcher.resume(mut ms: Matcher, s: [u8], p: [u8]) -> Found fails { Fault } {
+    try { run(mut ms, s, p)? } catch { e => fail e.to_fault() }
+}
+
+/// The step of a `gmatch` iterator: finds the first match at `at` or after it. A `^` has no special meaning here.
+pub fn Matcher.search_next(mut ms: Matcher, s: [u8], p: [u8], at: u64) -> Found fails { Fault } {
+    if at > s.len() || !begin(mut ms, s, p, at, false) { return .No }
+    ms.resume(s, p)?
+}
+
+/// Where the next step of the iterator has to start.
+@inline
+@overflow(wrap)
+pub fn Matcher.next_start(ms: Matcher) -> u64 {
+    if ms.end == ms.start { ms.end + 1 } else { ms.end } // empty match? go at least one position
+}
+
+/// How many values the last match gives: its captures, or the whole match if there are none and `whole` is set.
+@inline
+pub fn Matcher.capture_count(ms: Matcher, whole: bool) -> u64 {
+    if ms.spans.len() == 0 && whole { 1 } else { ms.spans.len() }
+}
+
+/// Capture `i`, counting from 0; the whole match for 0 when the pattern has no captures.
+pub fn Matcher.capture(ms: Matcher, i: u64) -> Capture fails { Fault } {
+    try { one_capture(ms, i)? } catch { e => fail e.to_fault() }
+}
+
+@inline
+@overflow(wrap)
+priv fn one_capture(ms: Matcher, i: u64) -> Capture fails { PatternError } {
+    if i >= ms.spans.len() {
+        if i == 0 { return .Text { from: ms.start, to: ms.end } } // add whole match
+        fail PatternError.ReplacementIndex
+    }
+    let span: CaptureSpan = ms.spans[i]
+    if span.len == CAP_UNFINISHED { fail PatternError.Unfinished }
+    if span.len == CAP_POSITION { return .Position { at: span.init + 1 } }
+    .Text { from: span.init, to: span.init + span.len }
+}
+
+// characters with a meaning in a pattern
+priv const SPECIALS: [bool; 256] = specials_table()
+
+priv fn specials_table() -> [bool; 256] {
+    let t: [bool; 256] = [false; 256]
+    for c in b"^$*+?.([%-" { t[c] = true }
+    t
+}
+
+/// Whether `p` has no special characters, so that `find` can search for it as plain text (upstream `nospecials`).
+pub fn is_plain_pattern(p: [u8]) -> bool {
+    for c in p {
+        if SPECIALS[c] { return false }
+    }
+    true
+}
+
+/// The first occurrence of the text `p` at `from` or after it (upstream `lmemfind`).
+pub fn find_plain(s: [u8], p: [u8], from: u64) -> Option<u64> {
+    if p.len() == 0 { return .Some(from) } // empty strings are everywhere
+    let at: u64 = std.bytes.find(s, from, s.len(), p)
+    if at == s.len() { .None } else { .Some(at) }
+}
+
+/// Where `find` and `match` start for their third argument (1 when it is missing), or `.None` when that is after
+/// the end of a string of `len` bytes: nothing can be found.
+pub fn find_start(init: i32, len: u64) -> Option<u64> {
+    let at: i32 = relative_position(init, len)
+    if at < 1 { return .Some(0) }
+    let from: u64 = at.to_u64() - 1
+    if from > len { .None } else { .Some(from) }
+}
+
+/// The state of a `gsub`. The replacement can be a function that runs any script, so the caller drives it:
+///
+/// ```blood
+/// let g = Substitution.new(p, max_s) // max_s is len + 1 when missing
+/// while g.search(mut m, s, p)? is .Yes { // or `m.resume(s, p)` until it isn't .Paused
+///     g.accept(m, s, mut out)
+///     // append the replacement for the match in `m` to `out`: `m.push_template` for a string or a number,
+///     // else what the table or function gives for its captures, else `s[m.start..m.end]`
+/// }
+/// g.finish(s, mut out)
+/// ```
+///
+/// The results are `out` and `g.count`.
+@derive(Copy) pub struct Substitution {
+    /// How many matches there were so far.
+    pub count: i32
+    priv limit: i32
+    /// Where the next match is tried.
+    priv src: u64
+    /// How much of the subject is in the output, or replaced.
+    priv copied: u64
+    priv anchored: bool
+    priv literal: bool
+    priv done: bool
+}
+
+/// `limit` is the fourth argument of `gsub`.
+pub fn Substitution.new(p: [u8], limit: i32) -> Substitution {
+    let anchored: bool = byte_or_nul(p, 0) == '^'
+    // A non-empty pattern without special characters can only match its own text, so we can search for it
+    // directly. ')' is not special, but it is still an error in a pattern, so it has to take the regular path.
+    let literal: bool = p.len() > 0 && is_plain_pattern(p) && std.bytes.find_byte(p, 0, p.len(), ')') == p.len()
+    Substitution { count: 0, limit, src: 0, copied: 0, anchored, literal, done: false }
+}
+
+/// Finds the next match.
+pub fn Substitution.search(g: Substitution, mut ms: Matcher, s: [u8], p: [u8]) -> Found fails { Fault } {
+    if g.done || g.count >= g.limit { return .No }
+    if g.literal {
+        let at: u64 = std.bytes.find(s, g.src, s.len(), p)
+        if at == s.len() { return .No }
+        ms.spans.clear()
+        ms.start = at
+        ms.end = at + p.len()
+        return .Yes
+    }
+    ms.search(s, p, g.src)?
+}
+
+/// Counts the match that was found and appends the text before it to `out`.
+@overflow(wrap)
+pub fn Substitution.accept(mut g: Substitution, ms: Matcher, s: [u8], mut out: std.bytes.Bytes) {
+    out.push_bytes(s[g.copied..ms.start])
+    g.copied = ms.end
+    g.count += 1
+    g.src = ms.next_start()
+    g.done = g.anchored || g.src > s.len()
+}
+
+/// Replaces every match at once if neither the pattern nor the replacement string `news` has special characters. Returns
+/// false without doing anything if one of them does. Stops as soon as `out` is longer than `max`.
+@overflow(wrap)
+pub fn Substitution.replace_text(mut g: Substitution, s: [u8], p: [u8], news: [u8], max: u64, mut out: std.bytes.Bytes) -> bool {
+    if !g.literal || std.bytes.find_byte(news, 0, news.len(), ESC) < news.len() { return false }
+    let at: u64 = g.src
+    while g.count < g.limit && out.len() <= max {
+        let next: u64 = if p.len() == 1 { std.bytes.find_byte(s, at, s.len(), p[0]) } else { std.bytes.find(s, at, s.len(), p) }
+        if next == s.len() { break }
+        out.push_bytes(s[at..next])
+        out.push_bytes(news)
+        at = next + p.len()
+        g.count += 1
+    }
+    g.src = at
+    g.copied = at
+    true
+}
+
+/// Appends what is left of the subject after the last match.
+pub fn Substitution.finish(g: Substitution, s: [u8], mut out: std.bytes.Bytes) {
+    out.push_bytes(s[g.copied..])
+}
+
+/// Appends the replacement string `news` for the last match, with `%0` to `%9` and `%%` replaced (upstream
+/// `add_s`).
+pub fn Matcher.push_template(ms: Matcher, s: [u8], news: [u8], mut out: std.bytes.Bytes) fails { Fault } {
+    try { expand_template(ms, s, news, mut out)? } catch { e => fail e.to_fault() }
+}
+
+@overflow(wrap)
+priv fn expand_template(ms: Matcher, s: [u8], news: [u8], mut out: std.bytes.Bytes) fails { PatternError } {
+    let i: u64 = 0
+    loop {
+        let esc: u64 = std.bytes.find_byte(news, i, news.len(), ESC)
+        out.push_bytes(news[i..esc])
+        if esc == news.len() { return }
+        let c: u8 = byte_or_nul(news, esc + 1) // skip ESC
+        i = esc + 2
+        if c == ESC {
+            out.push_byte(ESC)
+        } else if c == '0' {
+            out.push_bytes(s[ms.start..ms.end])
+        } else if c - '1' < 9 {
+            match one_capture(ms, (c - '1').to_u64())? {
+                .Text { from, to } => out.push_bytes(s[from..to])
+                .Position { at } => out.push_u64(at)
+            }
+        } else {
+            fail PatternError.Replacement
+        }
+    }
+}

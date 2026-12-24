@@ -1,0 +1,166 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+@derive(Copy, Eq) priv enum PropIndexType { Point, Colon, Key }
+
+priv fn ac_property(c: Completion, mut t: TypeStore, mut r: Matcher, root: TypeId, ty: TypeId, index: PropIndexType,
+    container: Option<ExternId>, prop: Option<Property>) -> AutocompleteEntry fails { InternalCompilerError } {
+    let entry = AutocompleteEntry { ty: .Some(ty), containing_extern_type: container, prop }
+    if prop is .Some(p) {
+        entry.deprecated = p.deprecated || ac_deprecated(t, ty)
+        entry.documentation_symbol = p.documentation_symbol
+    } else { entry.kind = .String }
+    if index == .Key {
+        entry.type_correct = .Correct
+        return entry
+    }
+    entry.type_correct = ac_correct(c, mut t, mut r, ty, ac_expected(c, t, luau.ast.Position {}))?
+    entry.parens = ac_parens(c, t, ty, entry.type_correct)
+    let dot = false
+    let colon = false
+    for id in ac_functions(t, ty) {
+        let has_self = t.functions[id.raw].has_self
+        if has_self { colon = true } else { dot = true }
+        if t.get(root) is .Extern(_) { continue }
+        let first = t.first_of_pack(t.functions[id.raw].arg_types, true)
+        if first is .Some(arg) && ac_matches(c, mut t, mut r, root, arg)? { colon = true } else { dot = true }
+    }
+    entry.replace_dot_with_colon = index == .Point && !dot && colon
+    entry.indexed_with_self = index == .Colon || entry.replace_dot_with_colon
+    entry.wrong_index_type = index == .Colon && !colon
+    entry
+}
+
+priv fn ac_fill_props(c: Completion, mut t: TypeStore, mut r: Matcher, root: TypeId, ty: TypeId, index: PropIndexType,
+    container: Option<ExternId>, mut result: Map<str, AutocompleteEntry>) fails { InternalCompilerError } {
+    let i: u64 = 0
+    while true {
+        let item = match t.get(ty) {
+            .Extern(id) => t.externs[id.raw].props.entries.get_cloned(i)
+            .Table(id) => t.tables[id.raw].props.entries.get_cloned(i)
+            _ => break
+        }
+        let .Some(p) = item else { break }
+        i += 1
+        let name = t.names.text(p.name)
+        if result.contains(name) || name == luau.ast.PARSE_NAME_ERROR { continue }
+        let .Some(read) = p.prop.read_ty else { continue }
+        let id = t.follow(read)
+        result.insert(name, ac_property(c, mut t, mut r, root, id, index, container, .Some(p.prop))?)
+    }
+}
+
+// Edits may move the end of a class. Its start and defining module still
+// identify which private members are visible in the replacement body.
+priv fn ac_in_class(c: Completion, cls: ExternType) -> bool {
+    if cls.definition_module_name != c.m.name { return false }
+    let .Some(loc) = cls.definition_location else { return false }
+    for node in c.nodes {
+        if node is .Stat(s) && c.tree.stat_kind(s) is .Class { .. } && c.tree.stat(s).loc.begin == loc.begin { return true }
+    }
+    false
+}
+
+priv fn ac_private_props(c: Completion, mut t: TypeStore, mut r: Matcher, root: TypeId, cls: ExternId, index: PropIndexType,
+    container: ExternId, mut result: Map<str, AutocompleteEntry>) fails { InternalCompilerError } {
+    for i in 0..t.externs[cls.raw].private_props.len() {
+        let key = t.externs[cls.raw].private_props.keys_view()[i]
+        let name = t.names.text(key)
+        if name == luau.ast.PARSE_NAME_ERROR { continue }
+        let raw = t.externs[cls.raw].private_props.values_view()[i]
+        let ty = t.follow(raw)
+        let entry = ac_property(c, mut t, mut r, root, ty, index, .Some(container), .None)?
+        entry.kind = .Property
+        result.insert(name, move entry)
+    }
+}
+
+priv fn ac_metatable(t: TypeStore, table: TableId) -> Option<TypeId> {
+    let n = t.names.find("__index")?
+    let ty = t.follow(t.tables[table.raw].props.get(t.names, n)?.read_ty?)
+    match t.get(ty) {
+        .Table(_) | .Metatable(_) => .Some(ty)
+        .Function(f) => t.first_of_pack(t.functions[f.raw].ret_types, true)
+        _ => .None
+    }
+}
+
+priv fn ac_props(c: Completion, mut t: TypeStore, mut r: Matcher, ty: TypeId, index: PropIndexType, mut result: Map<str, AutocompleteEntry>) fails { InternalCompilerError } {
+    let seen: Set<TypeId> = Set.new()
+    let root = t.follow(ty)
+    ac_collect_props(c, mut t, mut r, root, root, index, .None, mut seen, mut result)?
+}
+
+priv fn ac_collect_props(c: Completion, mut t: TypeStore, mut r: Matcher, root: TypeId, raw: TypeId, index: PropIndexType,
+    owner: Option<ExternId>, mut seen: Set<TypeId>, mut result: Map<str, AutocompleteEntry>) fails { InternalCompilerError } {
+    let ty = t.follow(raw)
+    if !seen.insert(ty) { return }
+    match t.get(ty) {
+        .Extern(e) => {
+            let container = owner ?? e
+            ac_fill_props(c, mut t, mut r, root, ty, index, .Some(container), mut result)?
+            if t.get_class_parent(e) is .Some(parent) {
+                ac_collect_props(c, mut t, mut r, root, parent, index, .Some(container), mut seen, mut result)?
+            }
+            if t.externs[e.raw].relation is .Some(relation) && ac_in_class(c, t.externs[e.raw]) {
+                if relation is .Klass(class_ty) && t.followed(class_ty) is .Extern(cls) {
+                    ac_private_props(c, mut t, mut r, root, cls, index, container, mut result)?
+                }
+                ac_private_props(c, mut t, mut r, root, e, index, container, mut result)?
+            }
+        }
+        .Table(table) => {
+            ac_fill_props(c, mut t, mut r, root, ty, index, owner, mut result)?
+            if index == .Point && t.tables[table.raw].indexer is .Some(idx) {
+                let key = t.follow(idx.index_type)
+                let keys: Vec<TypeId> = if t.get(key) is .Union(u) { t.union_options(u) } else { [key] }
+                for k in keys {
+                    if t.get(k) is .Singleton(.String(s)) {
+                        let name = t.names.text(s)
+                        result.insert(name, ac_property(c, mut t, mut r, root, k, index, owner, .None)?)
+                    }
+                }
+            }
+        }
+        .Metatable(mt) => {
+            ac_collect_props(c, mut t, mut r, root, mt.table, index, .None, mut seen, mut result)?
+            if t.get_table_type(t.follow(mt.metatable)) is .Some(table) && ac_metatable(t, table) is .Some(id) {
+                ac_collect_props(c, mut t, mut r, root, id, index, .None, mut seen, mut result)?
+            }
+        }
+        .Intersection(i) => {
+            let parts = t.intersections[i.raw].parts.clone()
+            for part in parts {
+                let inner: Map<str, AutocompleteEntry> = Map.new()
+                let visited = seen.clone()
+                ac_collect_props(c, mut t, mut r, root, part, index, .None, mut visited, mut inner)?
+                inner.for_each { name, entry => if !result.contains(name) { result.insert(name.clone(), entry.clone()) } }
+            }
+        }
+        .Union(u) => {
+            let first = true
+            for option in t.union_options(u) {
+                if t.is_nil(option) || t.followed(option) is .Error(_) | .Never { continue }
+                if first {
+                    ac_collect_props(c, mut t, mut r, root, option, index, .None, mut seen, mut result)?
+                    first = false
+                    continue
+                }
+                let visited: Set<TypeId> = Set.new()
+                for id in seen.items_view() { if t.get(id) is .Union(_) | .Intersection(_) { let _ = visited.insert(id) } }
+                let inner: Map<str, AutocompleteEntry> = Map.new()
+                ac_collect_props(c, mut t, mut r, root, option, index, .None, mut visited, mut inner)?
+                let remove: Vec<str> = []
+                for key in result.keys_view() { if !inner.contains(key) { remove.push(key.clone()) } }
+                for key in remove { let _ = result.remove(key) }
+            }
+        }
+        .Primitive(p) => {
+            if p.metatable is .Some(meta) && t.get(meta) is .Table(table) && ac_metatable(t, table) is .Some(id) {
+                ac_collect_props(c, mut t, mut r, root, id, index, .None, mut seen, mut result)?
+            }
+        }
+        .Singleton(.String(_)) => ac_collect_props(c, mut t, mut r, root, STRING_TYPE, index, .None, mut seen, mut result)?
+        _ => ()
+    }
+}

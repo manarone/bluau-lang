@@ -1,0 +1,288 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// Memory for the walks that look for type function instances: upstream's `InstanceCollector` and
+/// `UnscopedGenericFinder`. There is a walk for nearly every reduction, and most of them see very few types.
+///
+/// Each type and pack has a mark with the number of the last walk that saw it. So a new walk only takes the next number,
+/// where a set would have to be made and thrown away.
+priv struct InstanceWalk {
+    number: u32 = 0
+    types: Vec<u32> = []
+    packs: Vec<u32> = []
+    /// What is left to visit, the next one last. See WALK_PACK.
+    todo: Vec<u64> = []
+    children: Vec<TypeOrPack> = []
+    /// The instances that the walk is inside of.
+    active: Vec<TypeId> = []
+    /// Whether the walk came to VISIT_RECURSION_LIMIT.
+    too_deep: bool = false
+
+    // What `collect_instances` found: the instances, the deepest ones first, and those that contain themselves.
+    found: Vec<TypeId> = []
+    found_packs: Vec<TypePackId> = []
+    cyclic: TypeIds = TypeIds {}
+
+    /// The types and packs that don't lead to an instance: those with the number of the `TypeFunctionAbsenceCache` that
+    /// is asked for. They are only as long as walks with a cache need them.
+    absent_types: Vec<u32> = []
+    absent_packs: Vec<u32> = []
+    caches: u32 = 0
+    /// What a walk with a cache saw.
+    visited: Vec<u64> = []
+}
+
+// An item to visit has the id in its lower half, one of these flags, and from WALK_DEPTH on how many types it is inside of.
+priv const WALK_ID: u64 = 0xffff_ffff
+priv const WALK_PACK: u64 = 0x1_0000_0000
+/// The end of an instance, or of a function.
+priv const WALK_LEAVE: u64 = 0x2_0000_0000
+priv const WALK_DEPTH: u64 = 40
+
+priv fn grow_marks(mut marks: Vec<u32>, count: u64) {
+    let n = marks.len()
+    if n < count { marks.append_move(Vec.filled(count - n + count / 4 + 64, 0)) }
+}
+
+priv fn InstanceWalk.begin(mut w: InstanceWalk, types: TypeStore) {
+    if w.number == std.u32.MAX {
+        w.types.clear()
+        w.packs.clear()
+        w.number = 0
+    }
+    w.number += 1
+    grow_marks(mut w.types, types.nodes.len())
+    grow_marks(mut w.packs, types.pack_nodes.len())
+    w.todo.clear()
+    w.children.clear()
+    w.active.clear()
+    w.too_deep = false
+}
+
+/// Whether nothing can be reached from the type, so that it doesn't have to be visited.
+@inline
+priv fn is_walk_leaf(ty: Type) -> bool {
+    ty is .Primitive(_) | .Singleton(_) | .Generic(_) | .Blocked(_) | .Any | .Unknown | .Never | .NoRefine | .Extern(_)
+}
+
+/// Whether the walk from an instance obviously finds no other: its arguments are leaves, or have nothing but leaves.
+priv fn is_flat_instance(types: TypeStore, i: InstanceId) -> bool {
+    if !types.instances[i.raw].pack_arguments.is_empty() { return false }
+    for arg in types.instances[i.raw].type_arguments {
+        let flat = match types.followed(arg) {
+            .Negation(x) => is_walk_leaf(types.followed(x))
+            .Free(f) => types.frees[f.raw].primitive_type.is_none() && is_walk_leaf(types.followed(types.frees[f.raw].lower_bound))
+                && is_walk_leaf(types.followed(types.frees[f.raw].upper_bound))
+            ty => is_walk_leaf(ty)
+        }
+        if !flat { return false }
+    }
+    true
+}
+
+/// Finds the instances in a type or pack. Answers false if there are none, or if the type is nested too deeply.
+///
+/// With the number of an absence cache, it leaves out what earlier walks for that cache went through in vain.
+priv fn collect_instances(mut w: InstanceWalk, types: TypeStore, entry: TypeOrPack, absent: u32) -> bool {
+    w.found.clear()
+    w.found_packs.clear()
+    w.cyclic.clear()
+    let item = match entry {
+        .Type(start) => {
+            let ty = if types.get(start) is .Bound(_) { types.follow(start) } else { start }
+            if is_walk_leaf(types.get(ty)) { return false }
+            if types.get(ty) is .TypeFunctionInstance(i) && is_flat_instance(types, i) {
+                w.found.push(ty)
+                return true
+            }
+            ty.raw.to_u64()
+        }
+        .Pack(tp) => tp.raw.to_u64() | WALK_PACK
+    }
+    w.begin(types)
+    w.visited.clear()
+    if absent != 0 {
+        grow_marks(mut w.absent_types, types.nodes.len())
+        grow_marks(mut w.absent_packs, types.pack_nodes.len())
+    }
+    w.todo.push(item)
+    let marks = std.mem.take(mut w.types)
+    let pack_marks = std.mem.take(mut w.packs)
+    walk_to_instances(mut w, types, mut marks, mut pack_marks, absent)
+    w.types = move marks
+    w.packs = move pack_marks
+    if w.too_deep { return false }
+    if w.found.is_empty() && w.found_packs.is_empty() {
+        for x in w.visited {
+            if x & WALK_PACK != 0 { w.absent_packs[x & WALK_ID] = absent } else { w.absent_types[x & WALK_ID] = absent }
+        }
+        return false
+    }
+    // Push-front during preorder traversal makes the deepest instances run first.
+    w.found.reverse()
+    w.found_packs.reverse()
+    true
+}
+
+priv fn walk_to_instances(mut w: InstanceWalk, types: TypeStore, mut type_marks: Vec<u32>, mut all_pack_marks: Vec<u32>, absent: u32) {
+    let number = w.number
+    let marks = type_marks.slice_mut(0, types.nodes.len())
+    let pack_marks = all_pack_marks.slice_mut(0, types.pack_nodes.len())
+    while w.todo.try_pop() is .Some(item) {
+        let raw = (item & WALK_ID).to_u32()
+        // How many types the children are inside of. Packs don't count.
+        let depth = item >> WALK_DEPTH
+        if item & WALK_PACK != 0 {
+            if pack_marks[raw] == number { continue }
+            pack_marks[raw] = number
+            if absent != 0 {
+                if w.absent_packs[raw] == absent { continue }
+                w.visited.push(item)
+            }
+            if types.pack_nodes[raw].tp is .TypeFunctionInstance(_) { w.found_packs.push(TypePackId { raw }) }
+            types.pack_children(TypePackId { raw }, mut w.children)
+        } else {
+            if item & WALK_LEAVE != 0 {
+                let _ = w.active.try_pop()
+                continue
+            }
+            if marks[raw] == number { continue }
+            marks[raw] = number
+            if absent != 0 {
+                if w.absent_types[raw] == absent { continue }
+                w.visited.push(item)
+            }
+            depth += 1
+            match types.nodes[raw].ty {
+                // Large unions have mostly members that were seen before.
+                .Union(u) => {
+                    let options = types.unions[u.raw].options.view_of()
+                    let i = options.len()
+                    while i > 0 {
+                        i -= 1
+                        queue_walk_type(mut w, types, marks, number, options[i], depth)
+                    }
+                }
+                .TypeFunctionInstance(_) => {
+                    w.found.push(TypeId { raw })
+                    w.active.push(TypeId { raw })
+                    w.todo.push(item | WALK_LEAVE)
+                    types.children(TypeId { raw }, mut w.children)
+                }
+                _ => types.children(TypeId { raw }, mut w.children)
+            }
+        }
+        // The first child is the next to visit.
+        while w.children.try_pop() is .Some(child) {
+            match child {
+                .Type(ty) => queue_walk_type(mut w, types, marks, number, ty, depth)
+                .Pack(tp) => if pack_marks[tp.raw] != number { w.todo.push(tp.raw.to_u64() | WALK_PACK | (depth << WALK_DEPTH)) }
+            }
+        }
+        if w.too_deep { return }
+    }
+}
+
+/// Queues a type, unless there is no point in visiting it.
+@inline
+priv fn queue_walk_type(mut w: InstanceWalk, types: TypeStore, marks: [u32], number: u32, child: TypeId, depth: u64) {
+    if depth >= VISIT_RECURSION_LIMIT.to_u64() { w.too_deep = true }
+    let ty = if types.nodes[child.raw].ty is .Bound(_) { types.follow(child) } else { child }
+    if is_walk_leaf(types.nodes[ty.raw].ty) { return }
+    if marks[ty.raw] != number {
+        w.todo.push(ty.raw.to_u64() | (depth << WALK_DEPTH))
+    } else if types.nodes[ty.raw].ty is .TypeFunctionInstance(_) && w.active.contains(ty) {
+        // It was seen before, and the walk is still inside of it.
+        let _ = w.cyclic.insert_raw(ty)
+    }
+}
+
+/// `UnscopedGenericFinder`: whether a type refers to a generic that no function around it introduces.
+priv fn has_unscoped_generic(types: TypeStore, mut w: InstanceWalk, start: TypeId) -> bool fails { InternalCompilerError } {
+    w.begin(types)
+    let number = w.number
+    let generics: Vec<TypeOrPack> = []
+    // How many generics there were in front of each function that the walk is inside of.
+    let scopes: Vec<u64> = []
+    w.todo.push(start.raw.to_u64())
+    while w.todo.try_pop() is .Some(item) {
+        let depth = item >> WALK_DEPTH
+        let raw = (item & WALK_ID).to_u32()
+        if item & WALK_LEAVE != 0 {
+            generics.truncate(scopes.try_pop() ?? 0)
+            continue
+        }
+        if item & WALK_PACK != 0 {
+            let tp = TypePackId { raw }
+            if w.packs[raw] == number { continue }
+            w.packs[raw] = number
+            if types.get_pack(tp) is .Generic(_) && !generics.contains(.Pack(tp)) { return true }
+            types.pack_children(tp, mut w.children)
+        } else {
+            let ty = TypeId { raw }
+            if types.get(ty) is .Bound(_) { ty = types.follow(ty) }
+            if depth >= VISIT_RECURSION_LIMIT.to_u64() { fail InternalCompilerError.recursion_limit("UnscopedGenericFinder") }
+            if w.types[ty.raw] == number { continue }
+            w.types[ty.raw] = number
+            depth += 1
+            match types.get(ty) {
+                .Extern(_) => continue
+                .Generic(_) if !generics.contains(.Type(ty)) => return true
+                .Function(f) => {
+                    w.todo.push(WALK_LEAVE)
+                    scopes.push(generics.len())
+                    for t in types.functions[f.raw].generics { generics.push(.Type(t)) }
+                    for p in types.functions[f.raw].generic_packs { generics.push(.Pack(p)) }
+                }
+                _ => ()
+            }
+            types.children(ty, mut w.children)
+        }
+        while w.children.try_pop() is .Some(child) {
+            w.todo.push(match child {
+                .Type(t) => t.raw.to_u64() | (depth << WALK_DEPTH)
+                .Pack(p) => p.raw.to_u64() | WALK_PACK | (depth << WALK_DEPTH)
+            })
+        }
+    }
+    false
+}
+
+/// `FindUserTypeFunctionBlockers`: what constraints could still change in the types that a user-defined type function can
+/// see, which has to wait for that.
+priv fn find_pending_types(types: TypeStore, graph: ConstraintGraph, mut w: InstanceWalk, roots: [TypeId]) -> Vec<TypeId> fails { InternalCompilerError } {
+    let pending: Vec<TypeId> = []
+    w.begin(types)
+    let number = w.number
+    for root in roots {
+        w.todo.push(types.follow(root).raw.to_u64())
+        while w.todo.try_pop() is .Some(item) {
+            let raw = (item & WALK_ID).to_u32()
+            let depth = item >> WALK_DEPTH
+            if item & WALK_PACK != 0 {
+                if w.packs[raw] == number { continue }
+                w.packs[raw] = number
+                types.pack_children(TypePackId { raw }, mut w.children)
+            } else {
+                if w.types[raw] == number { continue }
+                w.types[raw] = number
+                let ty = types.nodes[raw].ty
+                if graph.is_pending(types, TypeId { raw }) { pending.push(TypeId { raw }) }
+                if is_walk_leaf(ty) { continue }
+                depth += 1
+                types.children(TypeId { raw }, mut w.children)
+            }
+            while w.children.try_pop() is .Some(child) {
+                match child {
+                    .Type(start) => {
+                        if depth >= VISIT_RECURSION_LIMIT.to_u64() { fail InternalCompilerError.recursion_limit("FindUserTypeFunctionBlockers") }
+                        let ty = types.follow(start)
+                        if w.types[ty.raw] != number { w.todo.push(ty.raw.to_u64() | (depth << WALK_DEPTH)) }
+                    }
+                    .Pack(tp) => if w.packs[tp.raw] != number { w.todo.push(tp.raw.to_u64() | WALK_PACK | (depth << WALK_DEPTH)) }
+                }
+            }
+        }
+    }
+    pending
+}

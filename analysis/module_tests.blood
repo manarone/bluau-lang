@@ -1,0 +1,115 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn parsed_module(source: str) -> luau.ast.ParseResult<luau.ast.StatId> { luau.ast.parse(source, luau.ast.ParseOptions { capture_comments: true }) }
+
+// Stands for is_within_comment and is_within_comment_parse_result.
+test "position_is_within_comment" {
+    let source = "\n        --!strict\n        local foo = {}\n        function foo:bar() end\n\n        --[[\n            foo:\n        ]] foo:bar()\n\n        --[[]]--[[]] -- Two distinct comments that have zero characters of space between them.\n    "
+    let comments = parsed_module(source).comment_locations
+    assert comments.len() == 5
+    let within: Vec<(u32, u32)> = [(1, 15), (6, 16), (9, 13), (9, 14)]
+    let outside: Vec<(u32, u32)> = [(2, 15), (7, 10), (7, 11)]
+    for p in within { assert is_within_comment(comments, luau.ast.Position { line: p.0, column: p.1 }) }
+    for p in outside { assert !is_within_comment(comments, luau.ast.Position { line: p.0, column: p.1 }) }
+}
+
+test "position_is_within_hot_comment" {
+    let hot = parsed_module("--!strict\nlocal x = 1").hotcomments
+    assert is_within_hot_comment(hot, luau.ast.Position { line: 0, column: 9 })
+    assert !is_within_hot_comment(hot, luau.ast.Position { line: 1, column: 0 })
+}
+
+test "the end of the file is within an unfinished comment" {
+    let comments = parsed_module("local x = 1 --[[ foo").comment_locations
+    assert is_within_comment(comments, luau.ast.Position { line: 0, column: 20 })
+    assert !is_within_comment(comments, luau.ast.Position { line: 0, column: 5 })
+}
+
+/// A module whose scope returns nothing yet.
+priv fn a_module(mut types: TypeStore) -> Module {
+    let scope = types.new_root_scope(EMPTY_TYPE_PACK)
+    Module {
+        name: types.names.intern("Main"), internal_types: types.new_arena(), interface_types: types.new_arena()
+        scopes: [(luau.ast.Location {}, scope)]
+    }
+}
+
+test "the public interface has no types of the module" {
+    let types = TypeStore.new()
+    let m = a_module(mut types)
+    let scope = m.module_scope()
+    let table = types.add_table(m.internal_types, TableType { state: .Unsealed, scope: .Some(scope), level: TypeLevel { level: 3 } })
+    let array = types.add_table(m.internal_types, TableType { state: .Sealed, indexer: .Some(TableIndexer { index_type: NUMBER_TYPE, index_result_type: table }) })
+    types.scopes[scope.raw].return_type = types.add_type_pack(m.internal_types, [array, NUMBER_TYPE], .None)
+    let name = types.names.intern("T")
+    types.scopes[scope.raw].exported_type_bindings.insert(name, TypeFun { ty: table })
+    m.clone_public_interface(mut types, .New)?
+
+    assert m.errors.is_empty() && m.return_type is .Some(tp) && show_pack(types, tp) == "{{  }}, number"
+    let exported = types.scopes[scope.raw].exported_type_bindings.get_cloned(name)
+    assert exported == m.exported_type_bindings.get_cloned(name)
+    let ty = if exported is .Some(f) { f.ty } else { table }
+    assert types.arena_of(ty) == m.interface_types
+    let t = table_of(types, ty)
+    assert types.tables[t].state is .Sealed && types.tables[t].scope.is_none() && types.tables[t].level == TypeLevel {}
+    // The array and the exported type share one copy of the table.
+    assert types.traverse_for_type(BUILTIN_ARENA, .Pack(m.return_type ?? EMPTY_TYPE_PACK), TypePath.of([PathComponent.index(0), .Type(.IndexResult)])) == .Some(ty)
+}
+
+test "an internal type that escapes is an error" {
+    let types = TypeStore.new()
+    let m = a_module(mut types)
+    let scope = m.module_scope()
+    let free = types.fresh_type(m.internal_types, .Some(scope), Polarity.UNKNOWN)
+    types.scopes[scope.raw].return_type = types.add_type_pack(m.internal_types, [free], .None)
+    m.clone_public_interface(mut types, .New)?
+    assert m.return_type is .Some(tp) && show_pack(types, tp) == "*error-type*"
+    assert m.errors.len() == 1 && m.errors[0].module_name == m.name && m.errors[0].data is .InternalError { .. }
+}
+
+test "a stuck type function is an error outside its module" {
+    let types = TypeStore.new()
+    let m = a_module(mut types)
+    let scope = m.module_scope()
+    let stuck = types.add_type_function(m.internal_types, .Add, [NIL_TYPE, NIL_TYPE], [])
+    if types.get(stuck) is .TypeFunctionInstance(i) { types.instances[i.raw].state = .Stuck }
+    let solved = types.add_type_function(m.internal_types, .Add, [NIL_TYPE, NIL_TYPE], [])
+    if types.get(solved) is .TypeFunctionInstance(i) { types.instances[i.raw].state = .Solved }
+    types.scopes[scope.raw].return_type = types.add_type_pack(m.internal_types, [stuck, solved], .None)
+    m.clone_public_interface(mut types, .New)?
+    let (head, _) = types.flatten(m.return_type ?? EMPTY_TYPE_PACK)
+    assert head.len() == 2 && head[0] == ERROR_TYPE && head[1] != solved
+    assert types.get(head[1]) is .TypeFunctionInstance(i) && types.instances[i.raw].state is .Solved
+}
+
+test "exports make the return type" {
+    let parsed = parsed_module("export local a, b = 1, 'x'\nexport local c: number = 2\nlocal d = 3\nb = nil\nexport function f() end")
+    assert parsed.errors.is_empty()
+    let types = TypeStore.new()
+    let m = a_module(mut types)
+    let scope = m.module_scope()
+    // What constraint generation would find out: numbers for numerals, and so on.
+    for i in 0..parsed.ast.exprs.len() {
+        let id = luau.ast.ExprId { raw: i.to_u32() }
+        let ty = match parsed.ast.expr_kind(id) { .ConstantNumber { .. } => NUMBER_TYPE, .ConstantString { .. } => STRING_TYPE, .ConstantNil => NIL_TYPE, _ => continue }
+        m.types.ast_types.insert(id, ty)
+    }
+    for i in 0..parsed.ast.locals.len() {
+        let sym = types.symbol_of_local(parsed.ast, luau.ast.LocalId { raw: i.to_u32() })
+        types.scopes[scope.raw].bindings.insert(sym, Binding { type_id: FUNCTION_TYPE })
+    }
+    let root = parsed.root ?? luau.ast.StatId { raw: 0 }
+    m.synthesize_export_return(mut types, parsed.ast, root)
+    let returned = types.scopes[scope.raw].return_type
+    assert show_pack(types, returned) == "{ read a: number, read b: nil, read c: function, read f: function }"
+    assert types.first_of_pack(returned, true) is .Some(ty) && types.arena_of(ty) == m.internal_types
+}
+
+test "a module without exports keeps its return type" {
+    let parsed = parsed_module("local a = 1\nreturn a")
+    let types = TypeStore.new()
+    let m = a_module(mut types)
+    m.synthesize_export_return(mut types, parsed.ast, parsed.root ?? luau.ast.StatId { raw: 0 })
+    assert types.scopes[m.module_scope().raw].return_type == EMPTY_TYPE_PACK
+}

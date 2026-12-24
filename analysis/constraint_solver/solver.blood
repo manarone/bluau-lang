@@ -1,0 +1,419 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// `LuauSolverConstraintLimit`: how many constraints the solver may add to those it was given.
+priv const SOLVER_CONSTRAINT_LIMIT: u32 = 1000
+priv const SOLVER_RECURSION_LIMIT: u32 = 500
+
+@derive(Copy, Eq, Hash) priv enum RelationVariance { Covariant, Invariant }
+
+@derive(Copy, Eq, Hash)
+priv struct SubtypeConstraintRecord { sub: TypeId, super: TypeId, variance: RelationVariance }
+
+/// Solves the constraints that the generator made: it finds types for all that they mention, such that they hold.
+///
+/// ```
+/// let solver = ConstraintSolver.of_generator(mut generator, types)
+/// let modules = [SolverModule.take(mut generator)]
+/// solver.run(mut types, mut type_functions, mut modules, tree)?
+/// ```
+///
+/// The type functions are a parameter of nearly everything here, like the store: see `TypeFunctionReducer`.
+///
+/// Where upstream tells its `DcrLogger` something, a comment here starts with "Logger:".
+pub struct ConstraintSolver {
+    pub arena: ArenaId
+    pub normalizer: Normalizer
+    pub subtyping: Subtyping
+    pub root_scope: ScopeId
+    /// Used for solver-scoped errors not attributable to a specific constraint
+    /// (e.g. ConstraintSolvingIncompleteError, time limits).
+    pub representative_module_name: Name
+    /// Has every constraint, including those that the solver generated, rather than sourcing from the
+    /// scope tree.
+    pub graph: ConstraintGraph
+    pub deferred_constraints: Vec<ConstraintId> = []
+    /// Ticks downward toward zero each time a new constraint is pushed.
+    /// When this counter reaches zero, the type inference
+    /// engine reports a CodeTooComplex error and aborts. Use `std.u32.MAX` for no limit.
+    pub solver_constraint_limit: u32 = SOLVER_CONSTRAINT_LIMIT
+    /// `solverConstraints.size()`
+    pub dynamic_constraints_created: u64 = 0
+    /// Breadcrumbs for where a free type's upper bound was expanded. We use
+    /// these to provide more helpful error messages when a free type is solved
+    /// as never unexpectedly.
+    pub upper_bound_contributors: Map<TypeId, Vec<(luau.ast.Location, TypeId)>> = Map.new()
+    /// Recorded errors that take place within the solver.
+    pub errors: Vec<TypeError> = []
+    pub require_cycles: Vec<RequireCycle> = []
+    pub limits: TypeCheckLimits = TypeCheckLimits {}
+
+    /// Memoized instantiations of type aliases.
+    priv instantiated_aliases: Map<Vec<u32>, TypeId> = Map.new()
+    /// Irreducible/uninhabited type functions or type pack functions.
+    priv uninhabited_type_functions: Set<TypeOrPack> = Set.new()
+    priv seen_constraints: Map<SubtypeConstraintRecord, ConstraintId> = Map.new()
+    priv type_functions_to_finalize: Map<TypeId, ConstraintId> = Map.new()
+    priv type_aliases_to_expand: Map<TypeId, ConstraintId> = Map.new()
+    /// The unifier that `push_type_into` works with, as long as it runs.
+    priv pusher: Unifier2
+    /// The module that the `require` being dispatched refers to, for `resolve_module` of `MagicCallSolver`.
+    priv required_info: Option<ModuleInfo> = .None
+    priv required_module: Option<RequiredModule> = .None
+    /// What to call that module, if there is no such thing.
+    priv required_name: Option<str> = .None
+}
+
+/// The constraint that is being dispatched: what most of its handlers need of it.
+@derive(Copy) pub struct Dispatch { id: ConstraintId, scope: ScopeId, location: luau.ast.Location, module_name: Name }
+
+/// The solver for a module that isn't in a require cycle. It moves the constraints and the normalizer out of the
+/// generator. The solver runs with `SolverModule.take(mut c)` as its only module.
+pub fn ConstraintSolver.of_generator(mut c: ConstraintGenerator, types: TypeStore) -> ConstraintSolver {
+    let normalizer = std.mem.replace(mut c.normalizer, Normalizer.new(c.arena, .New, false))
+    let graph = std.mem.replace(mut c.graph, ConstraintGraph {})
+    let deferred = std.mem.replace(mut c.deferred_constraints, [])
+    ConstraintSolver.new(types, move normalizer, Subtyping.new(c.arena), c.root_scope, c.module_name, move graph, move deferred)
+}
+
+/// Takes over the constraints of the graph. `normalizer` and `subtyping` must use the arena of the modules.
+pub fn ConstraintSolver.new(types: TypeStore, move normalizer: Normalizer, move subtyping: Subtyping, root_scope: ScopeId,
+    representative_module_name: Name, move graph: ConstraintGraph, move deferred_constraints: Vec<ConstraintId>) -> ConstraintSolver {
+    let arena = normalizer.arena
+    let s = ConstraintSolver {
+        arena, normalizer: move normalizer, subtyping: move subtyping, root_scope, representative_module_name
+        graph: move graph, deferred_constraints: move deferred_constraints, pusher: Unifier2.new(arena, root_scope)
+    }
+    init_free_type_tracking(mut s, types)
+    s
+}
+
+priv fn init_free_type_tracking(mut s: ConstraintSolver, types: TypeStore) {
+    for i in 0..s.graph.constraints.len() {
+        let id = s.graph.constraints[i]
+        s.graph.enqueue(id)
+        s.graph.track_mutated_types(types, s.arena, id)
+    }
+}
+
+/// Randomize the order in which to dispatch constraints
+pub fn ConstraintSolver.randomize(mut s: ConstraintSolver, seed: u32) { s.graph.shuffle_queue(seed) }
+
+pub fn ConstraintSolver.is_done(s: ConstraintSolver) -> bool { s.graph.unsolved_count() == 0 }
+
+/// Attempts to dispatch all pending constraints and reach a type solution
+/// that satisfies all of the constraints.
+///
+/// `modules` are those that the constraints come from, in the order of their generation.
+pub fn ConstraintSolver.run<R: TypeFunctionSolver + TypeFunctionReducer, E: SolverEnvironment>(
+    mut s: ConstraintSolver, mut types: TypeStore, mut r: R, mut modules: [SolverModule], env: E
+) needs { TypeCheckInterrupt } fails { InternalCompilerError } {
+    if s.is_done() { return }
+    // Logger: captureInitialSolverState
+
+    // Free types that have no constraints at all can be generalized right away.
+    for i in 0..s.graph.free_types.len() {
+        let ty = s.graph.free_types.at(i)
+        if !s.graph.has_unsolved_dependencies(.Type(ty)) { generalize_one_type(s, mut types, ty) }
+    }
+    s.graph.free_types.clear()
+
+    if s.deferred_constraints.len() == 1 { s.graph.enqueue(s.deferred_constraints[0]) }
+
+    let progress = true
+    while progress {
+        progress = run_solver_pass(mut s, mut types, mut r, mut modules, env, false)?
+        if !progress { progress = run_solver_pass(mut s, mut types, mut r, mut modules, env, true)? }
+    }
+
+    if !s.is_done() {
+        s.report(.ConstraintSolvingIncompleteError, luau.ast.Location {}, s.representative_module_name)
+    }
+
+    for i in 0..s.deferred_constraints.len() {
+        let id = s.deferred_constraints[i]
+        if s.graph.nodes[id.raw].c is .Generalization(c) && types.followed(c.generalized_type) is .Blocked(_) {
+            let _ = try_dispatch(mut s, mut types, mut r, mut modules, env, id, true)?
+        }
+    }
+
+    // After we have run all the constraints, type functions should be generalized
+    // At this point, we can try to perform one final simplification to suss out
+    // whether type functions are truly uninhabited or if they can reduce
+    s.finalize_type_functions(mut types, mut r)?
+    // Logger: captureFinalSolverState
+}
+
+/// Goes through the unsolved constraints once, and answers whether any was dispatched. With `force`, it also dispatches
+/// what is blocked, but stops at the first that works.
+priv fn run_solver_pass<R: TypeFunctionSolver + TypeFunctionReducer, E: SolverEnvironment>(
+    mut s: ConstraintSolver, mut types: TypeStore, mut r: R, mut modules: [SolverModule], env: E, force: bool
+) -> bool needs { TypeCheckInterrupt } fails { InternalCompilerError } {
+    let progress = false
+    // Where the queue goes on
+    let next: u64 = 0
+    while s.graph.next_unsolved(next, force) is .Some((position, id)) {
+        next = position + 1
+        if TypeCheckInterrupt.poll(s.limits) is .Some(kind) { fail solver_interrupted(s, kind) }
+
+        // If we were _given_ a limit, and the current limit has hit zero,
+        // then early exit from constraint solving.
+        if s.solver_constraint_limit == 0 { break }
+
+        // Logger: prepareStepSnapshot
+        if !try_dispatch(mut s, mut types, mut r, mut modules, env, id, force)? { continue }
+        progress = true
+
+        // Logger: commitStepSnapshot
+        let unblocked = s.graph.unblock_constraint(types, id)
+        // Logger: popBlock
+        s.graph.dequeue(position)
+
+        for ty in unblocked.types.items() {
+            if s.graph.has_unsolved_dependencies(.Type(ty)) { continue }
+            // Logger: prepareGeneralizationSnapshot
+            generalize_one_type(s, mut types, ty)
+            // Logger: commitStepSnapshot
+            s.unblock(types, ty)
+        }
+        // TODO CLI-206534: We never eagerly generalize free type
+        // packs. Maybe we should.
+
+        if force { return true }
+    }
+    progress
+}
+
+/// `throwTimeLimitError` and `throwUserCancelError`
+@cold
+priv fn solver_interrupted(s: ConstraintSolver, kind: InternalErrorKind) -> InternalCompilerError {
+    let message = if kind is .UserCancel { "Analysis has been cancelled by user" } else { "Typeinfer failed to complete in allotted time" }
+    InternalCompilerError { kind, message, module_name: .Some(s.representative_module_name) }
+}
+
+/// Attempts to perform one final reduction on type functions after every constraint has been completed
+pub fn ConstraintSolver.finalize_type_functions<R: TypeFunctionSolver + TypeFunctionReducer>(mut s: ConstraintSolver, mut types: TypeStore, mut r: R) fails { InternalCompilerError } {
+    // At this point, we've generalized. Let's try to finish reducing as much as we can, we'll leave warning to the typechecker
+    for i in 0..s.type_functions_to_finalize.len() {
+        let ty = s.type_functions_to_finalize.keys_view()[i]
+        let at = s.dispatch_of(s.type_functions_to_finalize.values_view()[i])
+        if !(types.followed(ty) is .TypeFunctionInstance(_)) { continue }
+        let result = reduce_in_solver(mut s, mut types, mut r, at, .Type(ty), true)?
+        for t in result.reduced_types.items_view() { s.unblock(types, t) }
+        for tp in result.reduced_packs.items_view() { s.unblock_pack(types, tp) }
+    }
+}
+
+priv fn resolve_primitive_literal(types: TypeStore, free: FreeType) -> Option<TypeId> {
+    let bind_to = free.primitive_type?
+    let upper = types.follow(free.upper_bound)
+    if upper != bind_to && types.maybe_singleton(upper) { .Some(types.follow(free.lower_bound)) } else { .Some(bind_to) }
+}
+
+priv fn generalize_one_type(s: ConstraintSolver, mut types: TypeStore, start: TypeId) {
+    let ty = types.follow(start)
+    // Some constraints (like prim) will also replace a free type with something
+    // concrete. If so, our work is already done.
+    let .Free(f) = types.get(ty) else { return }
+    let free = types.frees[f.raw]
+    if resolve_primitive_literal(types, free) is .Some(bind_to) && ty != bind_to {
+        types.bind(ty, bind_to)
+        return
+    }
+    let scope = free.scope
+    while scope is .Some(id) {
+        if s.graph.scope_to_function.get_cloned(id) is .Some(function_type) {
+            let _ = types.generalize(s.arena, free.scope ?? id, function_type, .Some(ty))
+            return
+        }
+        scope = id.parent(types)
+    }
+}
+
+// Changing types
+
+/// Bind a type variable to another type.
+///
+/// A constraint is required, and must own the type if it is blocked. This prevents one constraint from interfering with
+/// another's blocked types.
+///
+/// Bind will also unblock the type variable for you.
+pub fn ConstraintSolver.bind(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, ty: TypeId, bound_to: TypeId) {
+    let target = types.follow(bound_to)
+    // This follow shouldn't be needed, but if for some reason we end up
+    // with a bound type, we want to also follow it when doing this
+    // occurrence check.
+    if types.follow(ty) == target {
+        target = types.fresh_type(s.arena, .Some(at.scope), Polarity.MIXED)
+        types.bind(ty, target)
+        types.track_interior_free_type(.Some(at.scope), target)
+    } else {
+        types.bind(ty, target)
+    }
+    s.unblock(types, ty)
+}
+
+pub fn ConstraintSolver.bind_type_pack(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, tp: TypePackId, bound_to: TypePackId) {
+    let target = types.follow_pack(bound_to)
+    if types.occurs_in_pack(tp, target) {
+        s.report(.InternalError(b"Attempted to create a type pack cycle"), at.location, at.module_name)
+        target = ERROR_TYPE_PACK
+    }
+    types.bind_pack(tp, target)
+    s.unblock_pack(types, tp)
+}
+
+/// Attempts to unify sub with super.  If doing so would require unifying
+/// BlockedTypes, adds constraints for them, which whatever waits for the current one then waits for too.
+///
+/// @returns true if the unification succeeded.  False if the unification was
+/// too complex.
+pub fn ConstraintSolver.unify_types(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, sub: TypeId, super: TypeId) -> bool fails { InternalCompilerError } {
+    let u = begin_unifier(mut s, at.scope)
+    let result = u.unify(mut types, sub, super)?
+    finish_unifier(mut s, at, mut u, result)
+}
+
+pub fn ConstraintSolver.unify_packs(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, sub: TypePackId, super: TypePackId) -> bool fails { InternalCompilerError } {
+    let u = begin_unifier(mut s, at.scope)
+    let result = u.unify_packs(mut types, sub, super)?
+    finish_unifier(mut s, at, mut u, result)
+}
+
+/// A unifier that knows the uninhabited type functions. It borrows the solver's set, so call `end_unifier` when done.
+priv fn begin_unifier(mut s: ConstraintSolver, scope: ScopeId) -> Unifier2 {
+    let u = Unifier2.new(s.arena, scope)
+    u.uninhabited_type_functions = std.mem.replace(mut s.uninhabited_type_functions, Set.new())
+    u
+}
+
+priv fn end_unifier(mut s: ConstraintSolver, mut u: Unifier2) {
+    s.uninhabited_type_functions = std.mem.replace(mut u.uninhabited_type_functions, Set.new())
+}
+
+priv fn finish_unifier(mut s: ConstraintSolver, at: Dispatch, mut u: Unifier2, result: UnifyResult) -> bool {
+    end_unifier(mut s, mut u)
+    s.push_incomplete_subtypes(at, mut u)
+    s.record_upper_bounds(at, u)
+    match result {
+        .Ok => return true
+        .OccursCheckFailed => s.report(.OccursCheckFailed, at.location, at.module_name)
+        .TooComplex => s.report(.UnificationTooComplex, at.location, at.module_name)
+    }
+    false
+}
+
+pub fn ConstraintSolver.push_incomplete_subtypes(mut s: ConstraintSolver, at: Dispatch, mut u: Unifier2) {
+    for c in move std.mem.replace(mut u.incomplete_subtypes, []) {
+        let addition = s.push_constraint(at.scope, at.location, move c, at.module_name)
+        s.graph.inherit_blocks(at.id, addition)
+    }
+}
+
+pub fn ConstraintSolver.record_upper_bounds(mut s: ConstraintSolver, at: Dispatch, u: Unifier2) {
+    for i in 0..u.expanded_free_types.len() {
+        let ty = u.expanded_free_types.keys_view()[i]
+        if !s.upper_bound_contributors.contains(ty) { s.upper_bound_contributors.insert(ty, []) }
+        for bound in u.expanded_free_types.values_view()[i] { s.upper_bound_contributors.push_entry(ty, (at.location, bound)) }
+    }
+}
+
+// Blocking
+
+/// Block a constraint on the resolution of a Type.
+/// @returns false always.  This is just to allow dispatching to return the result of block()
+pub fn ConstraintSolver.block(mut s: ConstraintSolver, types: TypeStore, at: Dispatch, target: TypeId) -> bool {
+    let _ = s.graph.add_dependency(.Type(types.follow(target)), .Constraint(at.id))
+    // Logger: pushBlock, if that is new
+    false
+}
+
+pub fn ConstraintSolver.block_on_pack(mut s: ConstraintSolver, types: TypeStore, at: Dispatch, target: TypePackId) -> bool {
+    let _ = s.graph.add_dependency(.Pack(types.follow_pack(target)), .Constraint(at.id))
+    // Logger: pushBlock, if that is new
+    false
+}
+
+/// WARNING: It is critical that we pass the unfollowed type here: `unblock_type`
+/// repairs all of the references from `ty` to its followed type.
+///
+/// Upstream first looks for a type that is bound to itself. Here following such a type traps.
+pub fn ConstraintSolver.unblock(mut s: ConstraintSolver, types: TypeStore, ty: TypeId) {
+    // Logger: popBlock, for each type of the chain
+    s.graph.unblock_type(types, ty)
+}
+
+pub fn ConstraintSolver.unblock_pack(mut s: ConstraintSolver, types: TypeStore, tp: TypePackId) {
+    // Logger: popBlock
+    s.graph.unblock_pack(types, tp)
+}
+
+/// @returns true if the type is in a blocked state.
+pub fn ConstraintSolver.is_blocked(s: ConstraintSolver, types: TypeStore, start: TypeId) -> bool {
+    // FIXME CLI-180636: Eventually this should use the same logic as
+    // `SubtypingUnifier`, which is that blocked types are only based
+    // on their type and any additional state, rather than looking at
+    // `uninhabited_type_functions`.
+    let ty = types.follow(start)
+    match types.get(ty) {
+        .TypeFunctionInstance(t) => types.instances[t.raw].state == .Unsolved && !s.uninhabited_type_functions.contains(.Type(ty))
+        .Blocked(_) | .PendingExpansion(_) => true
+        _ => false
+    }
+}
+
+/// @returns true if the type pack is in a blocked state.
+pub fn ConstraintSolver.is_pack_blocked(s: ConstraintSolver, types: TypeStore, start: TypePackId) -> bool {
+    let tp = types.follow_pack(start)
+    match types.get_pack(tp) {
+        .TypeFunctionInstance(_) => !s.uninhabited_type_functions.contains(.Pack(tp))
+        .Blocked(_) => true
+        _ => false
+    }
+}
+
+// Constraints and errors
+
+pub fn ConstraintSolver.dispatch_of(s: ConstraintSolver, id: ConstraintId) -> Dispatch {
+    Dispatch {
+        id, scope: s.graph.nodes[id.raw].scope, location: s.graph.nodes[id.raw].location, module_name: s.graph.nodes[id.raw].module_name
+    }
+}
+
+/// Pushes a new solver constraint to the solver.
+pub fn ConstraintSolver.push_constraint(mut s: ConstraintSolver, scope: ScopeId, location: luau.ast.Location, move c: ConstraintKind, module_name: Name) -> ConstraintId {
+    let record: Option<SubtypeConstraintRecord> = match c {
+        .Subtype(t) => .Some(SubtypeConstraintRecord { sub: t.sub_type, super: t.super_type, variance: .Covariant })
+        .Equality(t) => .Some(SubtypeConstraintRecord { sub: t.assignment_type, super: t.result_type, variance: .Invariant })
+        _ => .None
+    }
+    if record is .Some(key) && s.seen_constraints.get_cloned(key) is .Some(id) { return id }
+
+    let id = s.graph.insert(Constraint { scope, location, c: move c, module_name }, true)
+    if record is .Some(key) { s.seen_constraints.insert(key, id) }
+    s.graph.enqueue(id)
+    s.dynamic_constraints_created += 1
+    if s.solver_constraint_limit > 0 {
+        s.solver_constraint_limit -= 1
+        if s.solver_constraint_limit == 0 { s.report(.CodeTooComplex, location, module_name) }
+    }
+    id
+}
+
+pub fn ConstraintSolver.report(mut s: ConstraintSolver, move data: TypeErrorData, location: luau.ast.Location, module_name: Name) {
+    let name = if module_name == EMPTY_NAME { s.representative_module_name } else { module_name }
+    s.errors.push(TypeError { location, module_name: name, data: move data })
+}
+
+/// Reduces type functions for a constraint, and queues what the reduction needs to be solved.
+priv fn reduce_in_solver<R: TypeFunctionSolver + TypeFunctionReducer>(mut s: ConstraintSolver, mut types: TypeStore, mut r: R, at: Dispatch, entrypoint: TypeOrPack, force: bool) -> FunctionGraphReductionResult fails { InternalCompilerError } {
+    let context = TypeFunctionContext { arena: s.arena, scope: at.scope, constraint: .Some(at.id), constraint_location: at.location, limits: s.limits }
+    let result = r.reduce_functions(mut types, mut s.normalizer, mut s.subtyping, s.graph, context, entrypoint, force)?
+    for ty in result.fresh_instances {
+        let new = s.push_constraint(at.scope, at.location, .Reduce(ReduceConstraint { ty }), at.module_name)
+        // Every constraint that is blocked on the current constraint must also be
+        // blocked on this new one.
+        s.graph.inherit_blocks(at.id, new)
+    }
+    result
+}

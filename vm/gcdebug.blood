@@ -1,0 +1,192 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// Checks of the heap's invariants, for tests (the validation part of upstream `lgcdebug.cpp`).
+namespace luau.vm
+
+/// Checks a reference from an object with the mark bits `from`.
+fn Heap.validate_ref(h: Heap, from: u8, tag: u32, raw: u64) {
+    if tag < LUA_TSTRING { return }
+    let to = h.marked_of(tag, raw)
+    assert to & FREEBIT == 0
+    assert !h.is_dead(to)
+    // basic incremental invariant: black can't point to white
+    if h.keep_invariant() { assert !(is_black(from) && is_white(to)) }
+}
+
+fn Heap.validate_value(h: Heap, from: u8, v: Value) { h.validate_ref(from, v.tag, v.bits) }
+fn Heap.validate_str(h: Heap, from: u8, s: StrId) { if !s.is_none() { h.validate_ref(from, LUA_TSTRING, s.raw.to_u64()) } }
+fn Heap.validate_table_ref(h: Heap, from: u8, t: TableId) { if !t.is_none() { h.validate_ref(from, LUA_TTABLE, t.raw.to_u64()) } }
+
+fn Heap.validate_table(h: Heap, i: u64) {
+    let t = h.tables[i]
+    let m = h.table_slots.marks[i]
+    assert t.lastfree <= t.size_node().to_i32()
+    assert t.node.len() == 0 || t.node.len() == t.size_node()
+    h.validate_table_ref(m, t.metatable)
+    for v in t.array { h.validate_value(m, v) }
+    for at in 0..t.node.len() {
+        let n = t.node[at]
+        assert n.ktag() != LUA_TDEADKEY || n.val.is_nil()
+        let next = at.to_i64() + n.next().to_i64()
+        assert next >= 0 && next < t.node.len().to_i64()
+        if !n.val.is_nil() {
+            h.validate_value(m, n.key())
+            h.validate_value(m, n.val)
+        }
+    }
+}
+
+fn Vm.validate_thread(vm: Vm, id: ThreadId) {
+    let m = vm.heap.threads[id.raw].marked
+    let l = vm.thread(id)
+    vm.heap.validate_table_ref(m, l.gt)
+    assert l.stack.len() >= l.stacksize && l.stacksize >= EXTRA_STACK
+    for i in 0..=l.ci {
+        let ci = l.base_ci[i]
+        assert ci.func <= ci.base && ci.base <= ci.top
+        assert ci.top.to_u64() <= l.stacksize - EXTRA_STACK
+    }
+    // note: stack refs can violate gc invariant so we only check for liveness
+    for i in 0..l.top { vm.heap.validate_value(0, l.stack[i]) }
+    vm.heap.validate_str(m, l.namecall)
+    vm.heap.validate_table_ref(m, l.finalizers)
+    let uv = l.openupval
+    let last: u32 = std.u32.MAX
+    while !uv.is_none() {
+        let u = vm.heap.upvals[uv.raw]
+        assert u.open
+        assert u.thread.raw == id.raw
+        assert u.index < last
+        last = u.index
+        assert !is_black(u.marked) // open upvalues are never black
+        uv = u.threadnext
+    }
+}
+
+/// Checks every object that isn't about to be swept, and that `totalbytes` adds up: `luaC_validate`.
+pub fn Vm.validate_heap(vm: Vm) {
+    let h = vm.heap
+    let bytes: u64 = SIZEOF_LG + h.strt.len() * 8
+    // dead objects can only occur during sweep
+    let sweeping = h.gcstate == GCS_SWEEP
+    h.validate_table_ref(0, vm.registry)
+    h.validate_table_ref(0, vm.weakregistry)
+    for t in vm.mt { h.validate_table_ref(0, t) }
+    for t in vm.udatamt { h.validate_table_ref(0, t) }
+    for t in vm.udatadirectfields { h.validate_table_ref(0, t) }
+    for d in vm.udatadirect {
+        h.validate_value(0, d.indextm)
+        h.validate_value(0, d.newindextm)
+        h.validate_value(0, d.namecalltm)
+    }
+    if h.keep_invariant() {
+        for o in h.gray { assert is_gray(h.marked_of(o.tag, o.raw.to_u64())) }
+        for o in h.grayagain { assert is_gray(h.marked_of(o.tag, o.raw.to_u64())) }
+        for t in h.weak { assert is_gray(h.table_slots.marks[t.raw]) }
+    }
+    let nstrings: u64 = 0
+    for i in 0..h.strings.len() {
+        let m = h.string_slots.marks[i]
+        if m & FREEBIT != 0 { continue }
+        nstrings += 1
+        bytes += size_string(h.strings[i].len.to_u64())
+        assert sweeping || !h.is_dead(m)
+    }
+    assert nstrings == h.strt_nuse
+    for i in 0..h.tables.len() {
+        let m = h.table_slots.marks[i]
+        if m & FREEBIT != 0 { continue }
+        bytes += SIZEOF_TABLE + h.tables[i].mem_bytes()
+        if h.is_dead(m) { assert sweeping } else { h.validate_table(i) }
+    }
+    for i in 0..h.closures.len() {
+        let m = h.closure_slots.marks[i]
+        if m & FREEBIT != 0 { continue }
+        let c = h.closures[i]
+        bytes += c.mem_bytes()
+        if h.is_dead(m) {
+            assert sweeping
+            continue
+        }
+        h.validate_table_ref(m, c.env)
+        if !c.is_c { h.validate_ref(m, LUA_TPROTO, c.p.raw.to_u64()) }
+        assert c.upvals.len() == c.nupvalues.to_u64()
+        for v in c.upvals { h.validate_value(m, v) }
+    }
+    for p in h.protos {
+        if p.marked & FREEBIT != 0 { continue }
+        bytes += SIZEOF_PROTO + p.array_bytes()
+        if h.is_dead(p.marked) {
+            assert sweeping
+            continue
+        }
+        h.validate_str(p.marked, p.source)
+        h.validate_str(p.marked, p.debugname)
+        for v in p.k { h.validate_value(p.marked, v) }
+        for s in p.upvalues { h.validate_str(p.marked, s) }
+        for q in p.p { h.validate_ref(p.marked, LUA_TPROTO, q.raw.to_u64()) }
+        if !p.optimized.is_none() { h.validate_ref(p.marked, LUA_TPROTO, p.optimized.raw.to_u64()) }
+        if !p.deoptimized.is_none() { h.validate_ref(p.marked, LUA_TPROTO, p.deoptimized.raw.to_u64()) }
+        for v in p.locvars { h.validate_str(p.marked, v.varname) }
+    }
+    for i in 0..h.upvals.len() {
+        let u = h.upvals[i]
+        if u.marked & FREEBIT != 0 { continue }
+        bytes += SIZEOF_UPVAL
+        if h.is_dead(u.marked) { assert sweeping } else { h.validate_value(u.marked, vm.upval_value(UpvalId { raw: i.to_u32() })) }
+    }
+    for i in 0..h.threads.len() {
+        let m = h.threads[i].marked
+        if m & FREEBIT != 0 { continue }
+        let id = ThreadId { raw: i.to_u32() }
+        if i != vm.mainthread.raw.to_u64() { bytes += SIZEOF_THREAD }
+        bytes += vm.thread(id).stacksize * 16 + vm.thread(id).base_ci.len() * SIZEOF_CALLINFO
+        if h.is_dead(m) { assert sweeping } else { vm.validate_thread(id) }
+    }
+    for u in h.udata {
+        if u.marked & FREEBIT != 0 { continue }
+        bytes += size_udata(u.data.len())
+        if h.is_dead(u.marked) { assert sweeping } else { h.validate_table_ref(u.marked, u.metatable) }
+    }
+    for b in h.buffers {
+        if b.marked & FREEBIT != 0 { continue }
+        bytes += size_buffer(b.data.len())
+        assert sweeping || !h.is_dead(b.marked)
+    }
+    for c in h.classes {
+        if c.marked & FREEBIT != 0 { continue }
+        bytes += SIZEOF_CLASS + c.staticmembers.len() * 16 + c.offsettomember.len() * 8
+        if h.is_dead(c.marked) {
+            assert sweeping
+            continue
+        }
+        h.validate_str(c.marked, c.name)
+        if !c.super.is_none() { h.validate_ref(c.marked, LUA_TCLASS, c.super.raw.to_u64()) }
+        h.validate_table_ref(c.marked, c.memberstooffset)
+        for s in c.offsettomember { h.validate_str(c.marked, s) }
+        for v in c.staticmembers { h.validate_value(c.marked, v) }
+        h.validate_table_ref(c.marked, c.metatable)
+        h.validate_table_ref(c.marked, c.instancemetatable)
+    }
+    for o in h.objects {
+        if o.marked & FREEBIT != 0 { continue }
+        bytes += SIZEOF_OBJECT + o.members.len() * 16
+        if h.is_dead(o.marked) {
+            assert sweeping
+            continue
+        }
+        h.validate_ref(o.marked, LUA_TCLASS, o.class.raw.to_u64())
+        for v in o.members { h.validate_value(o.marked, v) }
+    }
+    for i in 0..h.lazychunks.len() { bytes += h.lazy_chunk_bytes(i) }
+    let uv = h.uvhead
+    let prev = NO_UPVAL
+    while !uv.is_none() {
+        let u = h.upvals[uv.raw]
+        assert u.open
+        assert u.prev.raw == prev.raw
+        assert !is_black(u.marked) // open upvalues are never black
+        prev = uv
+        uv = u.next
+    }
+    assert bytes == h.totalbytes
+}

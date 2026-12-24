@@ -1,0 +1,179 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.cli.run
+
+priv struct Options {
+    compile: luau.compiler.CompileOptions = luau.compiler.CompileOptions { type_info_level: 1 }
+    profile: i32 = 0
+    counters: bool = false
+    jit_inliner: bool = false
+    interactive: bool = false
+    first_arg: u64 = 0
+    codegen: Codegen = .Off
+    /// Compile functions that the compiler deems not worth it too.
+    codegen_cold: bool = false
+    /// Write down for `perf` where the machine code of each function is.
+    codegen_perf: bool = false
+    /// Print when functions are compiled while the script runs.
+    dump_promotion: bool = false
+}
+
+/// `--codegen` and `--codegen-lazy`
+@derive(Copy, Eq) priv enum Codegen { Off, On, Lazy }
+
+priv fn compile(source: [u8], options: Options) -> Vec<u8> {
+    luau.compiler.compile(source, options.compile, luau.ast.ParseOptions { user_defined_classes: options.compile.user_defined_classes })
+}
+
+priv fn parse_args(mut options: Options, args: [str]) -> Option<u8> needs { std.sys.Stdio, std.sys.Env } {
+    let trace = false
+    options.first_arg = args.len()
+    for i in 0..args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            help()
+            return .Some(0)
+        } else if arg == "-i" || arg == "--interactive" { options.interactive = true }
+        else if arg.starts_with("-O") || arg.starts_with("-g") {
+            let level = luau.cli.common.atoi(arg[2..])
+            if level < 0 || level > 2 {
+                let kind = if arg.byte(1) == 'g' { "Debug" } else { "Optimization" }
+                std.sys.Stdio.eprintln("Error: $kind level must be between 0 and 2 inclusive.")
+                return .Some(1)
+            }
+            if arg.byte(1) == 'g' { options.compile.debug_level = level.to_u32() }
+            else { options.compile.optimization_level = level.to_u32() }
+        } else if arg == "--coverage" { options.compile.coverage_level = 2 }
+        else if arg == "--counters" { options.counters = true }
+        else if arg == "--profile" { options.profile = 10000 }
+        else if arg.starts_with("--profile=") { options.profile = luau.cli.common.atoi(arg[10..]) }
+        else if arg == "--codegen" || arg == "--codegen-perf" {
+            if options.codegen == .Off { options.codegen = .On }
+            if arg == "--codegen-perf" { options.codegen_perf = true }
+        }
+        else if arg == "--codegen-cold" {
+            if options.codegen == .Off { options.codegen = .On }
+            options.codegen_cold = true
+        } else if arg == "--codegen-lazy" { options.codegen = .Lazy }
+        else if arg == "--dump-promotion" { options.dump_promotion = true }
+        else if arg == "--jit-inliner" { options.jit_inliner = true }
+        else if arg == "--timetrace" { trace = true }
+        else if arg.starts_with("--fflags=") { luau.cli.common.validate_flags(arg[9..], true) }
+        else if arg == "-a" || arg == "--program-args" {
+            options.first_arg = i + 1
+            break
+        } else if arg.starts_with("-") {
+            std.sys.Stdio.eprintln("Error: Unrecognized option '$arg'.\n")
+            help()
+            return .Some(1)
+        }
+    }
+    if trace {
+        std.sys.Stdio.eprintln("To run with --timetrace, Luau has to be built with LUAU_ENABLE_TIME_TRACE enabled")
+        return .Some(1)
+    }
+    if options.codegen_perf && !std.os.linux() {
+        std.sys.Stdio.eprintln("--codegen-perf option is only supported on Linux")
+        return .Some(1)
+    }
+    if options.codegen != .Off && !luau.native.is_supported() {
+        std.sys.Stdio.eprintln("Warning: Native code generation is not supported in current configuration")
+        options.codegen = .Off
+    }
+    .None
+}
+
+priv fn read_script(name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    for extension in ["", ".luau", ".lua"] {
+        let path = "$name$extension"
+        if luau.cli.common.is_file(path) { return luau.cli.common.read_file(path) }
+    }
+    .None
+}
+
+priv fn run(mut vm: luau.vm.Vm, options: Options, log: Mutex<Recording>, files: [str], args: [str]) -> u8
+    needs { luau.vm.Host, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Signals }
+    fails { luau.vm.LuaError }
+{
+    if options.jit_inliner { vm.enable_jit_inliner() }
+    setup_state(mut vm)?
+    if files.is_empty() {
+        vm.sandbox_thread()?
+        run_repl(mut vm, options)?
+        return 0
+    }
+    if options.profile != 0 {
+        log.with { r => r.last = std.perf.now_ns() }
+        vm.hooks.interrupt = true
+    }
+    let failed: u8 = 0
+    for i in 0..files.len() {
+        let name = files[i]
+        let .Some(source) = read_script(name) else {
+            std.sys.Stdio.eprintln("Error opening $name")
+            failed = 1
+            continue
+        }
+        let chunk = "@${luau.cli.common.normalize_path(name)}"
+        let code = compile(source, options)
+        if !run_chunk(mut vm, chunk, code, args, options, log, options.interactive && i + 1 == files.len())? { failed = 1 }
+    }
+    vm.hooks.interrupt = false
+    dump(mut vm, options, log)?
+    failed
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Tty, std.sys.Signals } {
+    let args = std.os.args()
+    let options = Options {}
+    if parse_args(mut options, args) is .Some(status) { return status }
+    let files = luau.cli.common.get_source_files(args)
+    if files.is_empty() {
+        // Even with -i this is a standalone REPL, with its own SIGINT handler.
+        options.interactive = false
+        options.compile.coverage_level = 0
+        options.counters = false
+        options.profile = 0
+    }
+    let log = Mutex.new(Recording {})
+    defer Mutex.into_inner(move log)
+    if options.codegen == .Off { return start_main(options, log, files, args) }
+
+    // the right to execute machine code, which luau.native uses
+    let promotion = Mutex.new(new_promotion(options))
+    defer Mutex.into_inner(move promotion)
+    provide { std.Unsafe } { provide { luau.native.Machine } { provide { luau.native.Engine.X64 } { start_native(options, log, promotion, files, args) } } }
+}
+
+priv fn start_main(options: Options, log: Mutex<Recording>, files: [str], args: [str]) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Tty, std.sys.Signals }
+{
+    provide { CliHost(options, log) } {
+        let vm = luau.vm.Vm.new()
+        run(mut vm, options, log, files, args[options.first_arg..]) catch {
+            luau.vm.LuaError { status } => {
+                std.sys.Stdio.eprintln("bluau: error outside of the script (status $status)")
+                1
+            }
+        }
+    }
+}
+
+/// The same with machine code. This is a VM of its own, so that the other one is as if there was no machine code.
+priv fn start_native(options: Options, log: Mutex<Recording>, promotion: Mutex<luau.native.Promotion>, files: [str], args: [str]) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Tty, std.sys.Signals, luau.native.Engine }
+{
+    provide { NativeHost(options, log, promotion) } {
+        let vm = luau.vm.Vm.new()
+        if !luau.native.create(mut vm) {
+            std.sys.Stdio.eprintln("Warning: Native code generation is not supported in current configuration")
+        }
+        let status = run(mut vm, options, log, files, args[options.first_arg..]) catch {
+            luau.vm.LuaError { status } => {
+                std.sys.Stdio.eprintln("bluau: error outside of the script (status $status)")
+                1
+            }
+        }
+        luau.native.close(mut vm)
+        status
+    }
+}

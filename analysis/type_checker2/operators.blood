@@ -1,0 +1,333 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// Where the type of a binary operation is.
+@derive(Copy)
+priv enum BinaryResult {
+    /// The type that was inferred for this expression
+    Expr(luau.ast.ExprId)
+    /// The type that a compound assignment makes
+    Compound(TypeId)
+}
+
+/// `kBinaryOpMetamethods`
+priv fn binary_metamethod(op: luau.ast.BinaryOp) -> Option<Name> {
+    match op {
+        .CompareEq | .CompareNe => .Some(META_EQ)
+        // Upstream has these two so. They only decide which metamethod an error is about.
+        .CompareGe => .Some(META_LT)
+        .CompareGt => .Some(META_LE)
+        .CompareLe => .Some(META_LE)
+        .CompareLt => .Some(META_LT)
+        .Add => .Some(META_ADD)
+        .Sub => .Some(META_SUB)
+        .Mul => .Some(META_MUL)
+        .Div => .Some(META_DIV)
+        .FloorDiv => .Some(META_IDIV)
+        .Pow => .Some(META_POW)
+        .Mod => .Some(META_MOD)
+        .Concat => .Some(META_CONCAT)
+        .And | .Or => .None
+    }
+}
+
+priv fn is_comparison(op: luau.ast.BinaryOp) -> bool { op is .CompareNe | .CompareEq | .CompareGe | .CompareGt | .CompareLe | .CompareLt }
+
+/// `visit(AstExprUnary*)`
+priv fn tc_unary(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, id: luau.ast.ExprId, op: luau.ast.UnaryOp, expr: luau.ast.ExprId) fails { InternalCompilerError } {
+    let loc = tree.expr(id).loc
+    tc_expr(mut c, mut types, tree, expr, .RValue)?
+    let operand = tc_lookup(mut c, mut types, tree, expr)?
+    let result = tc_lookup(mut c, mut types, tree, id)?
+    if tc_suppresses(mut c, mut types, tree.expr(expr).loc, operand)? { return }
+
+    let metamethod: Name = match op {
+        .Not => return
+        .Minus => META_UNM
+        .Len => META_LEN
+    }
+    if types.find_metatable_entry(mut c.module.errors, operand, metamethod, loc) is .Some(mm) {
+        let .Function(f) = types.followed(mm) else { return }
+        if types.first_of_pack(types.functions[f.raw].ret_types, true) is .Some(ret) {
+            if op is .Len { let _ = tc_test_subtype(mut c, mut types, types.follow(ret), NUMBER_TYPE, loc)? }
+        } else {
+            tc_generic_error(mut c, types, loc, tc_text(["Metamethod '", types.names.bytes(metamethod), "' must return a value"]))
+        }
+        if types.first_of_pack(types.functions[f.raw].arg_types, true).is_none() {
+            tc_generic_error(mut c, types, loc, "__unm metamethod must accept one argument")
+            return
+        }
+        let arg_types = types.add_type_pack(c.arena, [operand], .None)
+        let ret_types = types.add_type_pack(c.arena, [result], .None)
+        let expected = types.add_function(c.arena, FunctionType { arg_types, ret_types })
+        let _ = tc_test_subtype(mut c, mut types, mm, expected, loc)?
+        return
+    }
+
+    if op is .Minus {
+        let _ = tc_test_subtype(mut c, mut types, operand, NUMBER_TYPE, loc)?
+        return
+    }
+    match c.normalizer.is_inhabited(mut types, operand)? {
+        .False => return
+        .HitLimits => {
+            tc_report(mut c, types, loc, .NormalizationTooComplex)
+            return
+        }
+        .True => ()
+    }
+    let seen: Set<TypeId> = Set.new()
+    if !types.has_length(operand, mut seen, 0)? {
+        tc_report(mut c, types, loc, if types.is_optional(operand) { .OptionalValueAccess(operand) } else { .NotATable(operand) })
+    }
+}
+
+/// Visits the operands of a binary operation. A compound assignment both reads and writes its left side, so that is
+/// visited in both contexts.
+priv fn tc_operands(
+    mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, op: luau.ast.BinaryOp, left: luau.ast.ExprId, right: luau.ast.ExprId, is_compound: bool
+) fails { InternalCompilerError } {
+    let outer = c.context
+    if !(op is .And | .Or | .CompareEq | .CompareNe) { c.context = .Default }
+    if is_compound { tc_expr(mut c, mut types, tree, left, .LValue)? }
+    tc_expr(mut c, mut types, tree, left, .RValue)?
+    tc_expr(mut c, mut types, tree, right, .RValue)?
+    c.context = outer
+}
+
+/// `isOkToCompare`: comparisons between disjoint types is usually something we warn on, but there are some special
+/// exceptions. The types are disjoint.
+priv fn tc_ok_to_compare_disjoint(mut c: TypeChecker2, mut types: TypeStore, left: NormalId, right: NormalId) -> bool fails { InternalCompilerError } {
+    // We allow anything to be compared to nil.
+    if c.normalizer.normal(left).is_nil(types) || c.normalizer.normal(right).is_nil(types) { return true }
+    // Comparison with never is always ok.
+    if c.normalizer.is_normal_inhabited(mut types, left)? != .True || c.normalizer.is_normal_inhabited(mut types, right)? != .True { return true }
+    // Comparisons between different string singleton types is allowed even
+    // if their intersection is technically uninhabited.
+    !c.normalizer.normal(left).strings.is_never() && !c.normalizer.normal(right).strings.is_never()
+}
+
+/// `visit(AstExprBinary*)` after the operands. Upstream also answers a type, but nothing reads it.
+priv fn tc_binary(
+    mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, loc: luau.ast.Location, op: luau.ast.BinaryOp, left: luau.ast.ExprId, right: luau.ast.ExprId, result: BinaryResult
+) fails { InternalCompilerError } {
+    let left_type = types.follow(tc_lookup(mut c, mut types, tree, left)?)
+    let right_type = types.follow(tc_lookup(mut c, mut types, tree, right)?)
+    let expected = types.follow(match result {
+        .Expr(id) => tc_lookup(mut c, mut types, tree, id)?
+        .Compound(ty) => tc_reduce(mut c, mut types, types.follow(ty), loc)?
+    })
+    if types.get(expected) is .TypeFunctionInstance(_) {
+        tc_internal_type_functions(mut c, mut types, expected, loc)?
+        return
+    }
+    if op is .Or { left_type = types.follow(types.strip_nil(c.arena, left_type)) }
+
+    let norm_left = c.normalizer.normalize(mut types, left_type)?
+    let norm_right = c.normalizer.normalize(mut types, right_type)?
+    tc_binary_types(mut c, mut types, tree, loc, op, left, right, left_type, right_type, norm_left, norm_right)?
+    if norm_left is .Some(id) { c.normalizer.release(id) }
+    if norm_right is .Some(id) { c.normalizer.release(id) }
+}
+
+/// Whether the option has the metatable `metatable`.
+priv fn has_same_metatable(types: TypeStore, option: TypeId, metatable: Option<TypeId>) -> bool { types.get_metatable(types.follow(option)) == metatable }
+
+/// Whether any value could be compared to a value of the other type by the same metamethod.
+priv fn metatables_match(types: TypeStore, op: luau.ast.BinaryOp, left: TypeId, right: TypeId, are_related: bool) -> bool {
+    let left_mt = types.get_metatable(left)
+    let right_mt = types.get_metatable(right)
+    if left_mt == right_mt { return true }
+    if op is .CompareEq | .CompareNe {
+        if right_mt.is_some() && types.get(left) is .Union(u) && types.union_options(u).any({ option => has_same_metatable(types, option, right_mt) }) { return true }
+        if left_mt.is_some() && types.get(right) is .Union(u) && types.union_options(u).any({ option => has_same_metatable(types, option, left_mt) }) { return true }
+    }
+    // If we're working with things that are not tables, the metatable comparisons above are a little excessive
+    // It's ok for one type to have a meta table and the other to not. In that case, we should fall back on
+    // checking if the intersection of the types is inhabited. If that failed due to limits,
+    // TODO: Maybe add more checks here (e.g. for functions, extern types, etc)
+    if types.get(left) is .Table(_) || types.get(right) is .Table(_) { return false }
+    (left_mt.is_none() || right_mt.is_none()) && are_related
+}
+
+/// The rest of `tc_binary`, with the normalized types of the operands. A type that was too complex has none.
+priv fn tc_binary_types(
+    mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, loc: luau.ast.Location, op: luau.ast.BinaryOp, left_expr: luau.ast.ExprId, right_expr: luau.ast.ExprId,
+    left: TypeId, right: TypeId, norm_left: Option<NormalId>, norm_right: Option<NormalId>
+) fails { InternalCompilerError } {
+    let is_left_string = if norm_left is .Some(id) { c.normalizer.normal(id).is_subtype_of_string(types) } else { types.is_string(left) }
+    let is_right_string = if norm_right is .Some(id) { c.normalizer.normal(id).is_subtype_of_string(types) } else { types.is_string(right) }
+    if types.get(left) is .Any | .Error(_) | .Never { return }
+    if types.get(right) is .Any | .Error(_) | .Never { return }
+    // we can't say anything better if it's error suppressing but not any or error alone.
+    if norm_left is .Some(id) && c.normalizer.normal(id).should_suppress_errors(types) { return }
+    if norm_right is .Some(id) && c.normalizer.normal(id).should_suppress_errors(types) { return }
+
+    let is_equality = op is .CompareEq | .CompareNe
+    if types.get(left) is .Blocked(_) | .Free(_) | .Generic(_) && !is_equality && !(op is .And | .Or) {
+        let suggested_to_annotate = identifier_of_base_var(tree, left_expr)
+        tc_report(mut c, types, loc, .CannotInferBinaryOperation { op, suggested_to_annotate, kind: if is_comparison(op) { .Comparison } else { .Operation } })
+        return
+    }
+
+    let have_intersection = c.normalizer.is_intersection_inhabited(mut types, left, right)?
+    if is_comparison(op) {
+        // We only consider warning if we know that the types are disjoint. If
+        // normalization fails here, it should have also failed elsewhere and will
+        // already have been reported.
+        if have_intersection == .False && norm_left is .Some(l) && norm_right is .Some(r) {
+            if !tc_ok_to_compare_disjoint(mut c, mut types, l, r)? {
+                tc_report(mut c, types, loc, .CannotCompareUnrelatedTypes { left, right, op })
+                return
+            }
+        }
+        // For equality operations, if either operand is nil, we should allow this comparison through
+        if is_equality && norm_left is .Some(id) && c.normalizer.normal(id).is_nil(types) { return }
+        if is_equality && norm_right is .Some(id) && c.normalizer.normal(id).is_nil(types) { return }
+    }
+
+    // `and` and `or` take anything.
+    let .Some(metamethod) = binary_metamethod(op) else { return }
+    if is_comparison(op) && !metatables_match(types, op, left, right, have_intersection != .False) {
+        let (a, b) = (types.to_string(left)?, types.to_string(right)?)
+        let message = tc_text([
+            "Types ", a, " and ", b, " cannot be compared with ", op.spelling(),
+            " because they do not have the same metatable",
+        ])
+        tc_generic_error(mut c, types, loc, message)
+        return
+    }
+
+    // If there is a metamethod, a type function has dealt with it. Upstream has more code here, for when a constraint
+    // selected an overload of the metamethod, but only calls have such a constraint now.
+    if types.find_metatable_entry(mut c.module.errors, left, metamethod, tree.expr(left_expr).loc).is_some() { return }
+    if types.find_metatable_entry(mut c.module.errors, right, metamethod, tree.expr(right_expr).loc).is_some() { return }
+
+    // If this is a string comparison, or a concatenation of strings, we
+    // want to fall through to primitive behavior.
+    let is_string_operation = is_left_string && is_right_string && (op is .Concat || is_comparison(op))
+    if !is_equality && !is_string_operation {
+        let has_left = types.get_metatable(left).is_some()
+        let has_right = types.get_metatable(right).is_some()
+        let reason: Vec<u8> = []
+        if has_left && !types.is_string(left) || has_right && !types.is_string(right) {
+            reason = tc_text(["neither type's metatable has a '", types.names.bytes(metamethod), "' metamethod"])
+        } else if !has_left && !has_right && (types.get(left) is .Table(_) || types.get(right) is .Table(_)) {
+            reason = text_bytes("neither type has a metatable")
+        }
+        if !reason.is_empty() {
+            if is_comparison(op) {
+                tc_report(mut c, types, loc, .CannotCompareUnrelatedTypes { left, right, op })
+            } else {
+                let (a, b) = (types.to_string(left)?, types.to_string(right)?)
+                let message = tc_text(["Operator ", op.spelling(), " is not applicable for '", a, "' and '", b, "' because ", reason])
+                tc_generic_error(mut c, types, loc, message)
+            }
+            return
+        }
+    }
+    tc_primitive_operation(mut c, mut types, tree, loc, op, left_expr, right_expr, left, right, norm_left)?
+}
+
+/// Operations that need no metamethod: both operands must be numbers, or strings.
+priv fn tc_primitive_operation(
+    mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, loc: luau.ast.Location, op: luau.ast.BinaryOp, left_expr: luau.ast.ExprId, right_expr: luau.ast.ExprId,
+    left: TypeId, right: TypeId, norm_left: Option<NormalId>
+) fails { InternalCompilerError } {
+    let left_loc = tree.expr(left_expr).loc
+    let right_loc = tree.expr(right_expr).loc
+    match op {
+        .Add | .Sub | .Mul | .Div | .FloorDiv | .Pow | .Mod | .Concat => {
+            let operand = if op is .Concat { types.add_union(c.arena, [NUMBER_TYPE, STRING_TYPE]) } else { NUMBER_TYPE }
+            let _ = tc_test_subtype(mut c, mut types, left, operand, left_loc)?
+            let _ = tc_test_subtype(mut c, mut types, right, operand, right_loc)?
+        }
+        .CompareGe | .CompareGt | .CompareLe | .CompareLt => {
+            // if we're comparing against an uninhabited type, it's unobservable that the comparison did not run
+            if norm_left is .Some(id) && c.normalizer.is_normal_inhabited(mut types, id)? == .False { return }
+            // This could be a little wasteful, as we already have normalized
+            // types, but correctly handles cases like `_: (T & number) <= _: (T & number)`.
+            let scope = tc_scope(c)
+            for operand in [NUMBER_TYPE, STRING_TYPE] {
+                if c.subtyping.is_subtype(mut types, mut c.normalizer, mut c.runtime, left, operand, scope)?.is_subtype {
+                    let _ = tc_test_subtype(mut c, mut types, right, operand, right_loc)?
+                    return
+                }
+            }
+            let (a, b) = (types.to_string(left)?, types.to_string(right)?)
+            let message = tc_text(["Types '", a, "' and '", b, "' cannot be compared with relational operator ", op.spelling()])
+            tc_generic_error(mut c, types, loc, message)
+        }
+        .CompareEq | .CompareNe | .And | .Or => ()
+    }
+}
+
+// Type functions in the result
+
+/// `TypeFunctionFinder` and the visitor part of `InternalTypeFunctionFinder`: the type functions in a type.
+priv struct TypeFunctionFinder { functions: Set<TypeId> = Set.new(), packs: Set<TypePackId> = Set.new() }
+
+impl TypeVisitor for TypeFunctionFinder {
+    fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit {
+        if types.get(ty) is .TypeFunctionInstance(_) { let _ = v.functions.insert(ty) }
+        .Children
+    }
+
+    fn visit_pack(mut v: Self, types: TypeStore, tp: TypePackId, walk: TypeWalk) -> Visit {
+        if types.get_pack(tp) is .TypeFunctionInstance(_) { let _ = v.packs.insert(tp) }
+        .Children
+    }
+}
+
+priv fn has_generic_argument(types: TypeStore, type_arguments: [TypeId], pack_arguments: [TypePackId]) -> bool {
+    for ty in type_arguments { if types.followed(ty) is .Generic(_) { return true } }
+    for tp in pack_arguments { if types.followed_pack(tp) is .Generic(_) { return true } }
+    false
+}
+
+priv fn are_same_arguments(types: TypeStore, a: [TypeId], b: [TypeId], packs_a: [TypePackId], packs_b: [TypePackId]) -> bool {
+    if a.len() != b.len() || packs_a.len() != packs_b.len() { return false }
+    for i in 0..a.len() { if types.follow(a[i]) != types.follow(b[i]) { return false } }
+    for i in 0..packs_a.len() { if types.follow_pack(packs_a[i]) != types.follow_pack(packs_b[i]) { return false } }
+    true
+}
+
+/// `checkForInternalTypeFunction`: reports the type functions with a generic argument in the type of an expression,
+/// unless one of the functions around the expression mentions the same type function.
+///
+/// Upstream reports several of them in the order of a hash set of addresses, which changes from run to run. Here it is
+/// the order in which they are found.
+priv fn tc_internal_type_functions(mut c: TypeChecker2, mut types: TypeStore, ty: TypeId, loc: luau.ast.Location) fails { InternalCompilerError } {
+    let found = TypeFunctionFinder {}
+    let walk = TypeWalk.once("InternalTypeFunctionFinder", true)
+    types.traverse(mut walk, mut found, .Type(ty))?
+
+    let mentioned = TypeFunctionFinder {}
+    let declared = TypeWalk.once("TypeFunctionFinder", true)
+    for f in c.function_decl_stack { types.traverse(mut declared, mut mentioned, .Type(f))? }
+
+    for f in found.functions.items_view() {
+        let .TypeFunctionInstance(i) = types.get(f) else { continue }
+        let a = types.instances[i.raw]
+        if !has_generic_argument(types, a.type_arguments, a.pack_arguments) { continue }
+        let is_mentioned = false
+        for m in mentioned.functions.items_view() {
+            let .TypeFunctionInstance(j) = types.get(m) else { continue }
+            let b = types.instances[j.raw]
+            if a.function == b.function && are_same_arguments(types, a.type_arguments, b.type_arguments, a.pack_arguments, b.pack_arguments) { is_mentioned = true }
+        }
+        if !is_mentioned { tc_report(mut c, types, loc, .WhereClauseNeeded(f)) }
+    }
+    for f in found.packs.items_view() {
+        let .TypeFunctionInstance(i) = types.get_pack(f) else { continue }
+        let a = types.instance_packs[i.raw]
+        if !has_generic_argument(types, a.type_arguments, a.pack_arguments) { continue }
+        let is_mentioned = false
+        for m in mentioned.packs.items_view() {
+            let .TypeFunctionInstance(j) = types.get_pack(m) else { continue }
+            let b = types.instance_packs[j.raw]
+            if a.function == b.function && are_same_arguments(types, a.type_arguments, b.type_arguments, a.pack_arguments, b.pack_arguments) { is_mentioned = true }
+        }
+        if !is_mentioned { tc_report(mut c, types, loc, .PackWhereClauseNeeded(f)) }
+    }
+}

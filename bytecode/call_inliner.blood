@@ -1,0 +1,391 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.bytecode
+
+// Leave headroom for NAMECALL's implicit R(A+1) and counts encoded as count + 1.
+pub const MAX_INLINER_COMBINED_STACK_SIZE: u32 = 250
+
+priv struct CallInliner {
+    call: BcOp
+    params: Vec<BcOp>
+    target_reg: u32
+    base: u32
+    block_base: u32
+    inst_base: u32
+    const_base: u32
+    proto_base: u32
+    upval_base: u32
+    slot_base: u32
+    returns: Vec<BcOp> = []
+    sites: Vec<(BcOp, BcOp)> = []
+    varargs: Map<BcOp, Vec<BcOp>> = Map.new()
+    phis: Map<BcOp, BcOp> = Map.new()
+}
+
+// Keep the original block for incoming edges, isolate CALLFB in a fallback
+// block, and move the rest of the block (including its outgoing edges) to next.
+priv fn split_block(mut f: BcFunction, call: BcOp) -> (BcOp, BcOp, BcOp) {
+    let prev = f.instructions[call.index()].block
+    let idx = prev.index()
+    let fallback = f.add_block()
+    let next = f.add_block()
+    let sortkey = f.blocks[idx].sortkey
+    let chainkey = f.blocks[idx].chainkey
+    f.blocks[fallback.index()].sortkey = sortkey
+    f.blocks[fallback.index()].chainkey = chainkey + 1
+    f.blocks[next.index()].sortkey = sortkey
+    f.blocks[next.index()].chainkey = chainkey + 2
+    let pos = f.blocks[idx].ops.find_index { v => v == call } ?? f.blocks[idx].ops.len()
+    let tail = f.blocks[idx].ops.slice(pos + 1, f.blocks[idx].ops.len())
+    f.blocks[idx].ops.truncate(pos)
+    for node in tail { f.instructions[node.index()].block = next }
+    f.blocks[next.index()].ops = move tail
+    let edges = std.mem.replace(mut f.blocks[idx].successors, [])
+    for edge in edges {
+        for pred in mut f.blocks[edge.target.index()].predecessors {
+            if pred.target == prev { pred.target = next }
+        }
+    }
+    f.blocks[next.index()].successors = move edges
+    f.add_edge(prev, fallback, .Fallthrough)
+    f.add_edge(fallback, next, .Fallthrough)
+    f.append_to(call, fallback)
+    (prev, fallback, next)
+}
+
+priv fn replace_namecall(mut f: BcFunction, namecall: BcOp, prev: BcOp, fallback: BcOp, reg: u32,
+    mut params: Vec<BcOp>) -> BcOp {
+    f.detach(namecall)
+    f.prepend_to(namecall, fallback)
+    let ops = f.operands(namecall).to_vec()
+    let copy = f.add_inst(LOP_MOVE, prev, [ops[0]], reg + 1)
+    // The fallback's self projection no longer dominates the inlined body.
+    params[0] = copy
+    f.set_ops(namecall, [copy, ops[1], ops[2]])
+    let hint = f.add_imm(f.immediates[ops[1].index()])
+    f.add_inst(LOP_GETTABLEKS, prev, [copy, hint, ops[2]], reg)
+}
+
+priv fn CallInliner.block(m: CallInliner, id: BcOp) -> BcOp { .Block(m.block_base + id.index()) }
+
+priv fn CallInliner.allocate(m: CallInliner, mut f: BcFunction, t: BcFunction) {
+    for _ in t.blocks { let _ = f.add_block() }
+    for _ in t.instructions { f.instructions.push(BcInst {}) }
+    let string_base = f.strings.len().to_u32()
+    let table_base = f.meta.table_shapes.len().to_u32()
+    let class_base = f.meta.class_shapes.len().to_u32()
+    for s in t.strings { f.strings.push(s.clone()) }
+    for shape in t.meta.table_shapes {
+        let mapped = shape.clone()
+        for key in mut mapped.keys { key += m.const_base }
+        for k in mut mapped.constants {
+            if k != -1 { k += m.const_base.to_i32() }
+        }
+        f.meta.table_shapes.push(move mapped)
+    }
+    for shape in t.meta.class_shapes {
+        let mapped = shape.clone()
+        mapped.class_name += m.const_base
+        for key in mut mapped.property_names { key += m.const_base }
+        for key in mut mapped.method_names { key += m.const_base }
+        f.meta.class_shapes.push(move mapped)
+    }
+    for k in t.meta.constants {
+        f.meta.constants.push(match k {
+            .String(id) => .String(string_base + id)
+            .Table(id) => .Table(table_base + id)
+            .ClassShape(id) => .ClassShape(class_base + id)
+            _ => k
+        })
+    }
+    for slot in t.meta.fb_slots {
+        f.meta.fb_slots.push(match slot {
+            .CallTarget(i) => .CallTarget(if i == INVALID_INST_IDX { i } else { m.inst_base + i })
+            .Construct(k) => .Construct(m.const_base + k)
+        })
+    }
+    f.meta.protos.append_copy(t.meta.protos)
+    f.meta.numupvalues += t.meta.numupvalues
+}
+
+priv fn CallInliner.arguments(mut m: CallInliner, mut f: BcFunction, t: BcFunction) {
+    let entry = m.block(t.entry_block)
+    let supplied = m.params.len()
+    for _ in supplied..t.meta.numparams.to_u64() { m.params.push(.None) }
+    let n = t.meta.numparams
+    while n > supplied {
+        let nil = f.add_inst(LOP_LOADNIL, .None, [], m.target_reg + n)
+        f.prepend_to(nil, entry)
+        n -= 1
+        m.params[n] = nil
+    }
+    if t.meta.isvararg {
+        // PREPVARARGS relocates fixed parameters, but loop phis keep the callee registers.
+        for i in 0..t.meta.numparams {
+            let copy = f.add_inst(LOP_MOVE, entry, [m.params[i]], m.base + i)
+            m.params[i] = copy
+        }
+    }
+}
+
+priv fn new_merge(mut f: BcFunction, block: BcOp, values: [BcOp]) -> BcOp {
+    let phi = BcOp.Phi(f.phis.len().to_u32())
+    f.phis.push(BcPhi { block, ops: values.to_vec() })
+    for value in values { f.record_use(value, phi) }
+    phi
+}
+
+priv fn CallInliner.find_projections(mut m: CallInliner, mut f: BcFunction, next: BcOp) {
+    for i in 0..f.projections.len() {
+        let proj = f.projections[i]
+        if proj.op == m.call {
+            for _ in m.returns.len()..=proj.index.to_u64() { m.returns.push(.None) }
+            m.returns[proj.index] = new_merge(mut f, next, [.Proj(i.to_u32())])
+        }
+    }
+}
+
+priv fn CallInliner.replace_varargs(mut m: CallInliner, mut f: BcFunction, t: BcFunction, block: BcOp, node: BcOp) {
+    let inputs = t.operands(node)
+    let count = t.return_count(node)
+    if count < 0 { count = std.num.max(m.params.len().to_i32() - t.meta.numparams.to_i32(), 0) }
+    let moves: Vec<BcOp> = []
+    for i in 0..count.to_u32() {
+        let src = t.meta.numparams + i
+        let reg = m.base + inputs[0].index() + i
+        let op = if src < m.params.len() { f.add_inst(LOP_MOVE, block, [m.params[src]], reg) }
+            else { f.add_inst(LOP_LOADNIL, block, [], reg) }
+        moves.push(op)
+    }
+    m.varargs.insert(node, move moves)
+}
+
+@overflow(wrap)
+priv fn CallInliner.migrate_blocks(mut m: CallInliner, mut f: BcFunction, t: BcFunction, fallback: BcOp, next: BcOp) -> bool {
+    let sortkey = f.blocks[fallback.index()].sortkey
+    let chainkey = f.blocks[fallback.index()].chainkey
+    let last: u32 = 0
+    for i in 0..t.blocks.len() {
+        let src: view BcBlock = t.blocks[i]
+        let idx = m.block_base + i.to_u32()
+        let block = BcOp.Block(idx)
+        if i == t.exit_block.index() {
+            f.blocks[idx].dead = true
+            continue
+        }
+        f.blocks[idx].sortkey = sortkey
+        f.blocks[idx].chainkey = chainkey + src.sortkey
+        last = std.num.max(last, f.blocks[idx].chainkey)
+        for e in src.successors {
+            if e.target != t.exit_block {
+                f.blocks[idx].successors.push(BcBlockEdge { kind: e.kind, target: m.block(e.target) })
+            }
+        }
+        for e in src.predecessors {
+            f.blocks[idx].predecessors.push(BcBlockEdge { kind: e.kind, target: m.block(e.target) })
+        }
+        for node in src.ops {
+            match t.instructions[node.index()].op {
+                LOP_GETVARARGS => m.replace_varargs(mut f, t, block, node)
+                LOP_RETURN => {
+                    if t.return_count(node) < 0 { return false }
+                    m.sites.push((block, node))
+                }
+                LOP_PREPVARARGS => ()
+                _ => f.append_to(.Inst(m.inst_base + node.index()), block)
+            }
+        }
+    }
+    f.blocks[fallback.index()].chainkey = last + 1
+    f.blocks[next.index()].chainkey = last + 2
+    true
+}
+
+priv fn CallInliner.map_value(mut m: CallInliner, mut f: BcFunction, t: BcFunction, value: BcOp) -> BcOp {
+    match value {
+        .None => .None
+        .Inst(i) => .Inst(m.inst_base + i)
+        .Block(_) => m.block(value)
+        .Imm(i) => f.add_imm(t.immediates[i])
+        .VmReg(r) => if r < t.meta.numparams { m.params[r] } else { .VmReg(m.base + r) }
+        .VmConst(k) => .VmConst(m.const_base + k)
+        .VmProto(i) => .VmProto(m.proto_base + i)
+        .VmUpvalue(i) => .VmUpvalue(m.upval_base + i)
+        .Phi(i) => {
+            // Memoize first: nested loop phis can be mutual operands.
+            if m.phis.lookup(value) is .Some(id) { return id }
+            let phi = new_merge(mut f, m.block(t.phis[i].block), [])
+            m.phis.insert(value, phi)
+            if t.regs.lookup(value) is .Some(reg) { f.regs.insert(phi, m.base + reg) }
+            for v in t.phis[i].ops {
+                let mapped = m.map_value(mut f, t, v)
+                f.add_use(phi, mapped)
+            }
+            phi
+        }
+        .Proj(i) => {
+            let proj = t.projections[i]
+            if t.meta.isvararg && m.varargs.get_view(proj.op) is .Some(moves) { return moves[proj.index] }
+            let base = m.map_value(mut f, t, proj.op)
+            f.add_proj(base, proj.index)
+        }
+    }
+}
+
+priv fn CallInliner.replace_returns(mut m: CallInliner, mut f: BcFunction, t: BcFunction, next: BcOp) {
+    let wanted = f.return_count(m.call).to_u32()
+    for i in 0..m.sites.len() {
+        let (block, node) = m.sites[i]
+        let values = t.return_values(node)
+        let n = values.len().to_u32()
+        for j in 0..std.num.max(n, wanted) {
+            let reg = m.target_reg + j
+            let result = if j < n {
+                let v = m.map_value(mut f, t, values[j])
+                f.add_inst(LOP_MOVE, block, [v], reg)
+            } else { f.add_inst(LOP_LOADNIL, block, [], reg) }
+            for _ in m.returns.len()..=j.to_u64() { m.returns.push(.None) }
+            let old = m.returns[j]
+            if old == .None { m.returns[j] = result }
+            else if old is .Phi(_) {
+                if !f.phis[old.index()].ops.contains(result) { f.add_use(old, result) }
+            } else { m.returns[j] = new_merge(mut f, next, [old]) }
+        }
+        f.add_edge(block, next, .Fallthrough)
+    }
+}
+
+priv fn CallInliner.migrate_instructions(mut m: CallInliner, mut f: BcFunction, t: BcFunction) {
+    let line = f.instructions[m.call.index()].line
+    for i in 0..t.instructions.len() {
+        let src: view BcInst = t.instructions[i]
+        let op = src.op
+        if op is LOP_RETURN | LOP_GETVARARGS | LOP_PREPVARARGS { continue }
+        let idx = m.inst_base + i.to_u32()
+        let node = BcOp.Inst(idx)
+        f.instructions[idx].op = op
+        f.instructions[idx].block = m.block(src.block)
+        f.instructions[idx].line = line
+        let variable = t.meta.isvararg && (op is LOP_CALL | LOP_CALLFB | LOP_SETLIST) &&
+            t.param_count(.Inst(i.to_u32())) < 0
+        let fixed = variable && m.varargs.contains(src.ops[src.ops.len() - 1])
+        for v in src.ops {
+            if fixed && v == src.ops[src.ops.len() - 1] && m.varargs.get_view(v) is .Some(moves) {
+                for item in moves.view_of() { f.add_use(node, item) }
+            } else {
+                let mapped = m.map_value(mut f, t, v)
+                f.add_use(node, mapped)
+            }
+        }
+        if fixed {
+            let count = f.params(node).len().to_i32()
+            if op == LOP_SETLIST && count == 0 { f.detach(node) }
+            else { f.set_imm_input(node, if op == LOP_SETLIST { 1 } else { 0 }, count) }
+        }
+        if t.regs.lookup(.Inst(i.to_u32())) is .Some(r) { f.regs.insert(node, m.base + r) }
+        if op == LOP_CALLFB || op == LOP_CONSTRUCT {
+            let n = f.fb_slot(node)
+            if n != -1 { f.set_fb_slot(node, n + m.slot_base.to_i32()) }
+        }
+    }
+}
+
+priv fn CallInliner.replace_usages(m: CallInliner, mut f: BcFunction, user: BcOp) {
+    for i in 0..f.operands(user).len() {
+        let op = f.operands(user)[i]
+        if op is .Proj(idx) && f.projections[idx].op == m.call {
+            let replacement = m.returns[f.projections[idx].index]
+            f.replace_operand(user, op, replacement)
+        }
+    }
+}
+
+priv fn set_fallthrough(mut edges: Vec<BcBlockEdge>, target: BcOp) {
+    for e in mut edges {
+        if e.kind == .Fallthrough {
+            e.target = target
+            return
+        }
+    }
+    edges.push(BcBlockEdge { kind: .Fallthrough, target })
+}
+
+pub fn validate_cfg(f: BcFunction) -> bool {
+    for i in 0..f.blocks.len() {
+        if f.blocks[i].dead { continue }
+        let src = BcOp.Block(i.to_u32())
+        for e in f.blocks[i].successors {
+            let .Block(j) = e.target else { return false }
+            if j >= f.blocks.len() || f.blocks[j].dead ||
+                !f.blocks[j].predecessors.contains(BcBlockEdge { kind: e.kind, target: src }) { return false }
+        }
+        for e in f.blocks[i].predecessors {
+            let .Block(j) = e.target else { return false }
+            if j >= f.blocks.len() || f.blocks[j].dead ||
+                !f.blocks[j].successors.contains(BcBlockEdge { kind: e.kind, target: src }) { return false }
+        }
+    }
+    for phi in f.phis {
+        for op in phi.ops {
+            if !(op is .Inst(_) | .VmReg(_) | .Proj(_) | .Phi(_)) { return false }
+        }
+    }
+    true
+}
+
+pub fn inline_call(mut caller: BcFunction, target: BcFunction, call: BcOp, target_proto_id: u32) -> bool {
+    let .Inst(id) = call else { return false }
+    if caller.instructions[id].op != LOP_CALLFB || target.meta.numupvalues != 0 { return false }
+    if caller.param_count(call) < 0 || caller.return_count(call) < 0 { return false }
+    let params = caller.params(call).to_vec()
+    let extra = if target.meta.isvararg { std.num.max(params.len().to_u32(), target.meta.numparams) } else { 0 }
+    let stack = caller.meta.maxstacksize + target.meta.maxstacksize + extra
+    if stack >= MAX_INLINER_COMBINED_STACK_SIZE { return false }
+    let reg = caller.regs.lookup(call) ?? return false
+    caller.meta.maxstacksize = stack
+    let (prev, fallback, next) = split_block(mut caller, call)
+    let closure = caller.operands(call)[3]
+    let n = caller.blocks[prev.index()].ops.len()
+    if n > 0 {
+        let last = caller.blocks[prev.index()].ops[n - 1]
+        if caller.instructions[last.index()].op == LOP_NAMECALL {
+            closure = replace_namecall(mut caller, last, prev, fallback, reg, mut params)
+        }
+    }
+    let proto = caller.add_imm_int(target_proto_id.to_i32())
+    let _ = caller.add_inst(LOP_CMPPROTO, prev, [closure, proto, fallback], INVALID_REG)
+    caller.add_edge(prev, fallback, .Branch)
+    caller.set_fb_slot(call, -1)
+    let m = CallInliner {
+        call, params, target_reg: reg, base: reg + 1 + extra,
+        block_base: caller.blocks.len().to_u32(), inst_base: caller.instructions.len().to_u32(),
+        const_base: caller.meta.constants.len().to_u32(), proto_base: caller.meta.protos.len().to_u32(),
+        upval_base: caller.meta.numupvalues, slot_base: caller.meta.fb_slots.len().to_u32()
+    }
+    m.allocate(mut caller, target)
+    m.arguments(mut caller, target)
+    m.find_projections(mut caller, next)
+    if !m.migrate_blocks(mut caller, target, fallback, next) { return false }
+    let entry = m.block(target.entry_block)
+    caller.blocks[fallback.index()].predecessors = [BcBlockEdge { kind: .Branch, target: prev }]
+    set_fallthrough(mut caller.blocks[prev.index()].successors, entry)
+    set_fallthrough(mut caller.blocks[entry.index()].predecessors, prev)
+
+    // Phis can reference GETVARARGS projections. Materialize all moves first.
+    for i in 0..target.blocks.len() {
+        for phi in target.blocks[i].phis {
+            let mapped = m.map_value(mut caller, target, phi)
+            caller.blocks[m.block_base + i.to_u32()].phis.push(mapped)
+        }
+    }
+    m.replace_returns(mut caller, target, next)
+    m.migrate_instructions(mut caller, target)
+    for i in 0..m.inst_base { m.replace_usages(mut caller, .Inst(i)) }
+    for i in 0..caller.phis.len() {
+        let phi = BcOp.Phi(i.to_u32())
+        if !m.returns.contains(phi) { m.replace_usages(mut caller, phi) }
+    }
+    for phi in m.returns {
+        if phi is .Phi(_) { caller.blocks[next.index()].phis.push(phi) }
+    }
+    validate_cfg(caller)
+}

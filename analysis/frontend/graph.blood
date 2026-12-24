@@ -1,0 +1,330 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv struct BuildItem {
+    members: Vec<ModuleId> = []
+    shared: bool = false
+    cyclic: bool = false
+}
+
+priv fn top_level_return(source: SourceModule) -> bool {
+    let .Some(root) = source.parsed.root else { return false }
+    let .Block { body, .. } = source.parsed.ast.stat_kind(root) else { return false }
+    for id in source.parsed.ast.list(body) { if source.parsed.ast.stat_kind(id) is .Return { .. } { return true } }
+    false
+}
+
+/// parse_graph already produced finishing order. DFS of the transpose in reverse
+/// order gives the same SCCs as upstream's iterative Tarjan, without another stack
+/// of recursion frames. Keep the original build order within each component.
+priv fn build_items(f: Frontend, queue: [ModuleId]) -> Vec<BuildItem> {
+    let pending: Set<ModuleId> = Set.new()
+    for id in queue { let _ = pending.insert(id) }
+    let group: Map<ModuleId, ModuleId> = Map.new()
+    let cyclic: Set<ModuleId> = Set.new()
+    let n = queue.len()
+    while n > 0 {
+        n -= 1
+        let root = queue[n]
+        if !pending.remove(root) { continue }
+        let stack: Vec<ModuleId> = [root]
+        let members: Vec<ModuleId> = []
+        let valid = f.solver is .New
+        let loopback = false
+        while (try stack.pop()).ok() is .Some(id) {
+            let .Some(node) = f.modules[id.raw] else { continue }
+            members.push(id)
+            if top_level_return(node.source) { valid = false }
+            if node.require_set.contains(node.source.name) { loopback = true }
+            for parent in node.dependents.items_view() {
+                if f.nodes.lookup(parent) is .Some(p) && pending.remove(p) { stack.push(p) }
+            }
+        }
+        if members.len() > 1 || loopback {
+            for id in members {
+                let _ = cyclic.insert(id)
+                if valid { group.insert(id, root) }
+            }
+        }
+    }
+    let index: Map<ModuleId, u64> = Map.new()
+    let items: Vec<BuildItem> = []
+    for id in queue {
+        let key = group.lookup(id) ?? id
+        if index.lookup(key) is .Some(i) { items[i].members.push(id) }
+        else {
+            index.insert(key, items.len())
+            items.push(BuildItem { members: [id], shared: group.contains(id), cyclic: cyclic.contains(id) })
+        }
+    }
+    items
+}
+
+/// For each require that leads back to start, report the first path in source order.
+priv fn require_cycles(f: Frontend, start: ModuleId) -> Vec<RequireCycle> {
+    let .Some(node) = f.modules[start.raw] else { return [] }
+    let cycles: Vec<RequireCycle> = []
+    let seen: Set<ModuleId> = Set.new()
+    for edge in node.trace.require_list {
+        let .Some(first) = f.nodes.lookup(edge.0) else { continue }
+        let stack: Vec<(ModuleId, bool)> = [(first, false)]
+        let path: Vec<Name> = []
+        while (try stack.pop()).ok() is .Some(frame) {
+            let (id, post) = frame
+            if post { path.truncate(path.len() - 1); continue }
+            if !seen.insert(id) { continue }
+            let .Some(next) = f.modules[id.raw] else { continue }
+            path.push(next.name)
+            if id == start {
+                cycles.push(RequireCycle { location: edge.1, path: move path })
+                // Only a successful search visits vertices on a cycle.
+                seen.clear()
+                break
+            }
+            stack.push((id, true))
+            let i = next.trace.require_list.len()
+            while i > 0 {
+                i -= 1
+                if f.nodes.lookup(next.trace.require_list[i].0) is .Some(dep) { stack.push((dep, false)) }
+            }
+        }
+    }
+    cycles
+}
+
+priv fn accumulate_errors(f: Frontend, name: str, slot: u64) -> Vec<TypeError> {
+    let seen: Set<ModuleId> = Set.new()
+    let stack: Vec<str> = [name.clone()]
+    let order: Vec<ModuleId> = []
+    while (try stack.pop()).ok() is .Some(next) {
+        let .Some(node) = f.node(next) else { continue }
+        if !seen.insert(node.id) { continue }
+        order.push(node.id)
+        for dep in node.require_set.items_view() { stack.push(dep.clone()) }
+    }
+    let errors: Vec<TypeError> = []
+    while (try order.pop()).ok() is .Some(id) {
+        let .Some(node) = f.modules[id.raw] else { continue }
+        let .Some(checked) = node.checked[slot] else { continue }
+        // Include original indices in the sort key to preserve ties.
+        let indices: Vec<(luau.ast.Position, u64)> = []
+        for i in 0..checked.module.errors.len() { indices.push((checked.module.errors[i].location.begin, i)) }
+        indices.sort_by { a, b =>
+            if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { .Less }
+            else if a.0 == b.0 && a.1 == b.1 { .Equal } else { .Greater }
+        }
+        for entry in indices { errors.push(checked.module.errors[entry.1].clone()) }
+    }
+    errors
+}
+
+@derive(Copy)
+pub struct CheckResultOptions {
+    pub accumulate_nested: bool = false
+    pub for_autocomplete: bool = false
+}
+
+priv fn cached_result(node: SourceNode, slot: u64) -> Option<view CheckedModule> from node {
+    let entry = node.checked.get_view(slot)?
+    if entry is .Some(result) { .Some(result) } else { .None }
+}
+
+pub fn Frontend.get_check_result(f: Frontend, name: str, options: CheckResultOptions = CheckResultOptions {}) -> Option<CheckResult> from {} {
+    let slot = check_slot(options.for_autocomplete && f.solver is .Old)
+    let node = f.node(name)?
+    if node.dirty[slot] { return .None }
+    let checked = cached_result(node, slot)?
+    let result = CheckResult { lint_result: checked.lint.clone() }
+    if checked.module.timeout { result.timeout_hits.push(name.clone()) }
+    result.errors = if options.accumulate_nested { accumulate_errors(f, name, slot) } else { checked.module.errors.clone() }
+    .Some(move result)
+}
+
+priv fn record_result(mut f: Frontend, id: ModuleId, slot: u64, move result: CheckedModule) {
+    // Invalidate dependents while the node is still in the graph. The walk
+    // starts at this node, whose flag is cleared once its new result is stored.
+    let .Some(entry) = f.modules[id.raw] else { return }
+    if entry.checked[slot].is_some() {
+        let name = entry.source.name.clone()
+        f.traverse_dependents(name) { parent =>
+            let invalid = parent.invalid_dependency[slot]
+            parent.invalid_dependency[slot] = true
+            !invalid
+        }
+    }
+    let .Some(node) = std.mem.take(mut f.modules[id.raw]) else { return }
+    node.checked[slot] = .Some(move result)
+    node.dirty[slot] = false
+    node.invalid_dependency[slot] = false
+    f.modules[id.raw] = .Some(move node)
+}
+
+pub fn Frontend.queue_module_check(mut f: Frontend, name: str) { f.module_queue.push(name.clone()) }
+
+priv fn frontend_limits(options: FrontendOptions, multiplier: f64) -> TypeCheckLimits {
+    let limits = TypeCheckLimits {}
+    if options.module_time_limit_sec is .Some(seconds) { limits.finish_time = .Some(frontend_clock() + seconds) }
+    if options.apply_internal_limit_scaling {
+        limits.instantiation_child_limit = .Some(std.num.max(1, (10000.0 * multiplier).to_u32()))
+        limits.unifier_iteration_limit = .Some(std.num.max(1, (20000.0 * multiplier).to_u32()))
+    }
+    limits
+}
+
+/// Reads what changed and answers the items to check, in the order of upstream's build queue.
+priv fn queue_items(mut f: Frontend, names: [str], options: FrontendOptions) -> Vec<BuildItem> needs { FileResolver, ConfigResolver } {
+    let seen: Set<ModuleId> = Set.new()
+    let queue: Vec<ModuleId> = []
+    let ac = options.for_autocomplete && f.solver is .Old
+    for name in names {
+        if !f.is_dirty(name, ac) { continue }
+        queue.append_move(parse_graph(mut f, name, frontend_limits(options, 1.0), ac, mut seen))
+    }
+    build_items(f, queue)
+}
+
+priv fn checked_names(f: Frontend, items: [BuildItem]) -> Vec<str> {
+    let checked: Vec<str> = []
+    for item in items {
+        for id in item.members {
+            if f.modules[id.raw] is .Some(node) { checked.push(node.source.name.clone()) }
+        }
+    }
+    checked
+}
+
+priv fn run_queue(mut f: Frontend, names: [str], options: FrontendOptions, progress: bool) -> Vec<str>
+    needs { FileResolver, ConfigResolver, FrontendCallbacks } fails { InternalCompilerError } {
+    let items = queue_items(mut f, names, options)
+    let ac = options.for_autocomplete && f.solver is .Old
+    let order = schedule_items(f, items, progress)
+    for position in 0..order.len() {
+        if FrontendCallbacks.cancelled() { return [] }
+        let item = items[order[position]]
+        let results = check_build_item(mut f, item, options) catch {
+            InternalCompilerError { kind, message, module_name, location } => {
+                let name: Option<Name> = if f.modules[item.members[0].raw] is .Some(node) { .Some(node.name) } else { module_name }
+                let error = InternalCompilerError { kind, message, module_name: name, location }
+                FrontendCallbacks.on_internal_error(error)
+                fail error
+            }
+        }
+        if (results.any { result => result.module.cancelled }) { return [] }
+        results.reverse()
+        for id in item.members {
+            let .Some(result) = (try results.pop()).ok() else { break }
+            record_result(mut f, id, check_slot(ac), move result)
+        }
+        if progress && !FrontendCallbacks.progress(position + 1, items.len()) { return [] }
+    }
+    checked_names(f, items)
+}
+
+/// `checkQueuedModules` with a scheduler: checks modules that don't depend on each other at the same time, on up to
+/// `workers` threads. The results are the same for every number of them. Full type graphs stay in the store they were made
+/// in, so with `retain_full_type_graphs` this checks one module after the other.
+pub fn Frontend.check_queued_modules_on(mut f: Frontend, options: Option<FrontendOptions>, workers: u64) -> Vec<str>
+    needs { FileResolver, ConfigResolver, FrontendCallbacks, SourceReader, std.tasks.Tasks } fails { InternalCompilerError } {
+    let opts = options ?? f.options
+    if f.solver is .New { opts.for_autocomplete = false }
+    if opts.retain_full_type_graphs || opts.for_autocomplete { return f.check_queued_modules(.Some(opts))? }
+    let queue = std.mem.take(mut f.module_queue)
+    load_sources(mut f, queue, workers)
+    let items = queue_items(mut f, queue, opts)
+    f.loaded.clear()
+    if items.is_empty() { return [] }
+    let ordered: Vec<BuildItem> = []
+    for i in schedule_items(f, items, true) { ordered.push(items[i].clone()) }
+    let threads = std.num.clamp(workers, 1, items.len())
+    if !check_items_apart(mut f, ordered, opts, threads, true)? { return [] }
+    checked_names(f, items)
+}
+
+pub fn Frontend.check_queued_modules(mut f: Frontend, options: Option<FrontendOptions>) -> Vec<str>
+    needs { FileResolver, ConfigResolver, FrontendCallbacks } fails { InternalCompilerError } {
+    let queue = std.mem.take(mut f.module_queue)
+    run_queue(mut f, queue, options ?? f.options, true)?
+}
+
+pub fn Frontend.check(mut f: Frontend, name: str, options: Option<FrontendOptions>) -> CheckResult
+    needs { FileResolver, ConfigResolver, FrontendCallbacks } fails { InternalCompilerError } {
+    let opts = options ?? f.options
+    if f.get_check_result(name, CheckResultOptions { accumulate_nested: true, for_autocomplete: opts.for_autocomplete }) is .Some(result) { return move result }
+    let names: Vec<str> = [name.clone()]
+    let checked = run_queue(mut f, names, opts, false)?
+    let slot = check_slot(opts.for_autocomplete && f.solver is .Old)
+    let result = CheckResult {}
+    for key in checked {
+        let .Some(node) = f.node(key) else { continue }
+        let .Some(value) = node.checked[slot] else { continue }
+        if value.module.timeout { result.timeout_hits.push(key.clone()) }
+        result.errors.append_cloned(value.module.errors)
+        if key == name { result.lint_result = value.lint.clone() }
+    }
+    result
+}
+
+// parseGraph pushes in DenseHashSet<string> iteration order. That order is
+// observable in the analyzer, which prints modules in DFS finishing order.
+priv fn ordered_dependencies(mut names: NameTable, trace: RequireTraceResult) -> Set<str> {
+    let dependencies = NameHashSet {}
+    for edge in trace.require_list {
+        let name = names.intern(edge.0)
+        let _ = dependencies.insert(names, name)
+    }
+    let result: Set<str> = Set.new()
+    for name in dependencies.names() { let _ = result.insert(names.text(name)) }
+    result
+}
+
+// A component is placed in the build queue at its first member. An external
+// dependency of a later member can occur after it in that queue. Run ready
+// items first, but return module names in build queue order as upstream does.
+priv struct WaitingItem {
+    pending: u64 = 0
+    dependents: Vec<u64> = []
+    started: bool = false
+}
+
+priv fn schedule_items(f: Frontend, items: [BuildItem], queued: bool) -> Vec<u64> {
+    let order: Vec<u64> = []
+    if !queued || items.len() < 2 {
+        for i in 0..items.len() { order.push(i) }
+        return order
+    }
+    let waiting: Vec<WaitingItem> = []
+    let indices: Map<ModuleId, u64> = Map.new()
+    for i in 0..items.len() {
+        waiting.push(WaitingItem {})
+        for id in items[i].members { indices.insert(id, i) }
+    }
+    for i in 0..items.len() {
+        for id in items[i].members {
+            let .Some(node) = f.modules[id.raw] else { continue }
+            for name in node.require_set.items_view() {
+                let .Some(dep) = f.nodes.lookup(name) else { continue }
+                let .Some(j) = indices.lookup(dep) else { continue }
+                if i == j { continue }
+                waiting[i].pending += 1
+                waiting[j].dependents.push(i)
+            }
+        }
+        if waiting[i].pending == 0 { order.push(i) }
+    }
+    let next: u64 = 0
+    for position in 0..items.len() {
+        // A return-based require cycle cannot form a shared solve group.
+        if position == order.len() {
+            while waiting[next].started { next += 1 }
+            order.push(next)
+        }
+        let i = order[position]
+        waiting[i].started = true
+        let parents = std.mem.take(mut waiting[i].dependents)
+        for j in parents {
+            waiting[j].pending -= 1
+            if !waiting[j].started && waiting[j].pending == 0 { order.push(j) }
+        }
+    }
+    order
+}

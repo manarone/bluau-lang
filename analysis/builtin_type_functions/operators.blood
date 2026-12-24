@@ -1,0 +1,208 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv const APPLICATION_CARTESIAN_PRODUCT_LIMIT: u64 = 5000
+
+priv fn operator_method(op: TypeFunction) -> Name {
+    match op {
+        .Len => META_LEN
+        .Unm => META_UNM
+        .Add => META_ADD
+        .Sub => META_SUB
+        .Mul => META_MUL
+        .Div => META_DIV
+        .Idiv => META_IDIV
+        .Mod => META_MOD
+        .Pow => META_POW
+        .Concat => META_CONCAT
+        .Lt => META_LT
+        .Le => META_LE
+        .Eq => META_EQ
+        _ => EMPTY_NAME
+    }
+}
+
+priv fn type_function_method(types: TypeStore, ty: TypeId, name: Name) -> Option<TypeId> {
+    let dummy: Vec<TypeError> = []
+    types.find_metatable_entry(mut dummy, ty, name, luau.ast.Location {})
+}
+
+priv fn solve_type_function_call(
+    mut types: TypeStore, mut n: Normalizer, mut s: Subtyping, mut runtime: TypeFunctionRuntime,
+    ctx: TypeFunctionContext, location: luau.ast.Location, function: TypeId, move args: Vec<TypeId>
+) -> Option<TypePackId> fails { InternalCompilerError } {
+    let resolver = OverloadResolver.new(ctx.arena, ctx.scope, ctx.limits, location)
+    let pack = types.add_type_pack(ctx.arena, move args, .None)
+    let resolution = resolver.resolve_overload(mut types, mut n, mut runtime, function, pack, location)?
+    if resolution.ok.is_empty() && resolution.potential_overloads.is_empty() { return .None }
+    let .Some(overload) = resolution.get_unambiguous_overload().overload else { return .None }
+    let ret = types.fresh_type_pack(ctx.arena, .Some(ctx.scope), Polarity.POSITIVE)
+    let prospective = types.add_function(ctx.arena, FunctionType { arg_types: pack, ret_types: ret })
+    let unifier = Unifier2.new(ctx.arena, ctx.scope)
+    if unifier.unify(mut types, overload, prospective)? != .Ok { return .None }
+    if !unifier.generics.replacements.is_empty() || !unifier.generics.replacement_packs.is_empty() {
+        let approx = types.get_approximate_return_type_for_function_call(overload) ?? ERROR_TYPE_PACK
+        let .Some(instantiated) = types.instantiate2_pack(mut unifier.generics, mut n, mut s, mut runtime, ctx.scope, approx)? else { return .None }
+        ret = instantiated
+    }
+    // The surrounding function must generalize free types made by a generic metamethod.
+    for ty in unifier.new_fresh_types { types.track_interior_free_type(.Some(ctx.scope), ty) }
+    for tp in unifier.new_fresh_type_packs { types.track_interior_free_type_pack(.Some(ctx.scope), tp) }
+    .Some(ret)
+}
+
+priv fn distribute_operator(
+    mut types: TypeStore, mut n: Normalizer, mut s: Subtyping, mut runtime: TypeFunctionRuntime, graph: ConstraintGraph,
+    ctx: TypeFunctionContext, subject: TypeId, op: TypeFunction, args: [TypeId], mut fresh: Vec<TypeId>
+) -> Option<TypeFunctionReductionResult> fails { InternalCompilerError } {
+    // Distribute just the first union. Recursive calls distribute the remaining operands.
+    let options: Vec<TypeId> = []
+    let index = args.len()
+    let product: u64 = 1
+    for j in 0..args.len() {
+        let .Union(u) = types.followed(args[j]) else { continue }
+        let parts = types.union_options(u)
+        product *= parts.len()
+        if product >= APPLICATION_CARTESIAN_PRODUCT_LIMIT { return .Some(reduction_error()) }
+        if index == args.len() {
+            index = j
+            options = move parts
+        }
+    }
+    if index == args.len() { return .None }
+    let arguments = args.to_vec()
+    let results: Vec<TypeId> = []
+    let blocked_types: Vec<TypeId> = []
+    let status = Reduction.MaybeOk
+    for option in options {
+        arguments[index] = option
+        let r = operator_type_function(mut types, mut n, mut s, mut runtime, graph, ctx, subject, op, arguments, mut fresh)?
+        blocked_types.append_move(move r.blocked_types)
+        status = r.reduction_status
+        if status != .MaybeOk { break }
+        let .Some(ty) = r.result else { break }
+        results.push(ty)
+    }
+    if status != .MaybeOk || !blocked_types.is_empty() {
+        return .Some(TypeFunctionReductionResult { reduction_status: status, blocked_types: move blocked_types })
+    }
+    if results.is_empty() { return .None }
+    if results.len() == 1 { return .Some(reduced(results[0])) }
+    let ty = types.add_type_function(ctx.arena, .Union, move results, [])
+    fresh.push(ty)
+    .Some(reduced(ty))
+}
+
+/// What an operator gives for numbers and strings, or nothing if a normalizer has to look at the operands.
+priv fn reduce_primitive_operator(types: TypeStore, op: TypeFunction, lhs: TypeId, rhs: TypeId) -> Option<TypeId> {
+    let .Primitive(l) = types.get(lhs) else { return .None }
+    let .Primitive(r) = types.get(rhs) else { return .None }
+    let numbers = l.kind == .Number && r.kind == .Number
+    match op {
+        .Add | .Sub | .Mul | .Div | .Idiv | .Mod | .Pow | .Unm => if numbers { .Some(NUMBER_TYPE) } else { .None }
+        .Lt | .Le => if numbers || (l.kind == .String && r.kind == .String) { .Some(BOOLEAN_TYPE) } else { .None }
+        .Concat => if (l.kind is .Number | .String) && r.kind is .Number | .String { .Some(STRING_TYPE) } else { .None }
+        .Len => if l.kind == .String { .Some(NUMBER_TYPE) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn operator_type_function(
+    mut types: TypeStore, mut n: Normalizer, mut s: Subtyping, mut runtime: TypeFunctionRuntime, graph: ConstraintGraph,
+    ctx: TypeFunctionContext, subject: TypeId, op: TypeFunction, args: [TypeId], mut fresh: Vec<TypeId>
+) -> TypeFunctionReductionResult fails { InternalCompilerError } {
+    let lhs = types.follow(args[0])
+    let rhs = if args.len() > 1 { types.follow(args[1]) } else { lhs }
+    let numeric = op is .Add | .Sub | .Mul | .Div | .Idiv | .Mod | .Pow
+    let order = op is .Lt | .Le
+    let comparison = order || op == .Eq
+    if op != .Eq && (lhs == subject || rhs == subject) { return reduced(NEVER_TYPE) }
+    if numeric && (types.get(lhs) is .Never || types.get(rhs) is .Never) { return reduced(NEVER_TYPE) }
+    for ty in [lhs, rhs] {
+        if is_blocked_or_unsolved_type(types, ty) || (!order && graph.is_pending(types, ty)) { return reduction_blocked(ty) }
+    }
+    // Comparisons with numbers constrain a free operand while solving.
+    if order && ctx.constraint.is_some() {
+        if types.get(lhs) is .Free(_) && types.is_number(rhs) { types.bind(lhs, NUMBER_TYPE) }
+        else if types.get(rhs) is .Free(_) && types.is_number(lhs) { types.bind(rhs, NUMBER_TYPE) }
+        lhs = types.follow(lhs)
+        rhs = types.follow(rhs)
+    }
+
+    if reduce_primitive_operator(types, op, lhs, rhs) is .Some(t) { return reduced(t) }
+
+    let default_length = false
+    if op != .Not {
+        let .Some(l) = n.normalize(mut types, lhs)? else { return TypeFunctionReductionResult {} }
+        defer { n.release(l) }
+        if op == .Len {
+            let inhabited = n.is_normal_inhabited(mut types, l)?
+            if inhabited is .HitLimits { return TypeFunctionReductionResult {} }
+            if inhabited is .False || n.normal(l).should_suppress_errors(types) || n.normal(l).is_subtype_of_string(types) { return reduced(NUMBER_TYPE) }
+            let normalized = n.type_from_normal(mut types, l)
+            if n.normal(l).has_top_table(types) || types.followed(normalized) is .Table(_) { return reduced(NUMBER_TYPE) }
+            default_length = types.followed(normalized) is .Metatable(_)
+        } else if op == .Unm {
+            if n.normal(l).should_suppress_errors(types) { return reduced(lhs) }
+            if types.get(lhs) is .Never { return reduced(NEVER_TYPE) }
+            if n.normal(l).is_exactly_number(types) { return reduced(NUMBER_TYPE) }
+        } else {
+            let .Some(r) = n.normalize(mut types, rhs)? else { return TypeFunctionReductionResult {} }
+            defer { n.release(r) }
+            let suppress = n.normal(l).should_suppress_errors(types) || n.normal(r).should_suppress_errors(types)
+            let ln = n.normal(l).is_exactly_number(types)
+            let rn = n.normal(r).is_exactly_number(types)
+            let ls = n.normal(l).is_subtype_of_string(types)
+            let rs = n.normal(r).is_subtype_of_string(types)
+            if comparison {
+                let li = n.is_normal_inhabited(mut types, l)?
+                let ri = n.is_normal_inhabited(mut types, r)?
+                if li is .HitLimits || ri is .HitLimits { return TypeFunctionReductionResult {} }
+                if suppress || li is .False || ri is .False { return reduced(BOOLEAN_TYPE) }
+                if order && ((ln && rn) || (ls && rs)) { return reduced(BOOLEAN_TYPE) }
+                if op == .Eq && type_function_method(types, lhs, META_EQ).is_none() && type_function_method(types, rhs, META_EQ).is_none() {
+                    let both = n.is_intersection_inhabited(mut types, lhs, rhs)?
+                    if both is .True { return reduced(BOOLEAN_TYPE) }
+                    if both is .False && ((ls && rs) || (n.normal(l).is_subtype_of_booleans(types) && n.normal(r).is_subtype_of_booleans(types))) {
+                        return reduced(FALSE_TYPE)
+                    }
+                    return reduction_error()
+                }
+            } else {
+                if suppress { return reduced(ANY_TYPE) }
+                if op == .Concat {
+                    if types.get(lhs) is .Never || types.get(rhs) is .Never { return reduced(NEVER_TYPE) }
+                    if (ls || ln) && (rs || rn) { return reduced(STRING_TYPE) }
+                }
+                if ln && rn { return reduced(NUMBER_TYPE) }
+            }
+        }
+    }
+    if op != .Eq && distribute_operator(mut types, mut n, mut s, mut runtime, graph, ctx, subject, op, args, mut fresh)? is .Some(result) {
+        return result
+    }
+    if op == .Not { return reduced(BOOLEAN_TYPE) }
+
+    let name = operator_method(op)
+    let method = type_function_method(types, lhs, name)
+    let reverse = method.is_none() && !comparison
+    if method.is_none() && args.len() == 2 { method = type_function_method(types, rhs, name) }
+    let .Some(raw) = method else {
+        if default_length { return reduced(NUMBER_TYPE) }
+        return reduction_error()
+    }
+    let function = types.follow(raw)
+    if graph.is_pending(types, function) { return reduction_blocked(function) }
+    let operands: Vec<TypeId> = if args.len() == 1 { [lhs] } else if reverse { [rhs, lhs] } else { [lhs, rhs] }
+    let result = solve_type_function_call(mut types, mut n, mut s, mut runtime, ctx, ctx.constraint_location, function, move operands)?
+    let .Some(pack) = result else { return reduction_error() }
+    if op == .Len { return reduced(NUMBER_TYPE) }
+    if comparison { return reduced(BOOLEAN_TYPE) }
+    if op == .Unm {
+        if types.first_of_pack(pack, true) is .Some(t) { return reduced(t) }
+        return reduction_error()
+    }
+    let extracted = types.extend_type_pack(ctx.arena, pack, 1)
+    if extracted.head.is_empty() { return reduction_error() }
+    reduced(extracted.head[0])
+}

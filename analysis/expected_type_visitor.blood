@@ -1,0 +1,160 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// Populate expected types for completions once the module has been solved.
+/// Visit in syntax order. Like AstVisitor, skip the contents of annotations.
+pub fn visit_expected_types(mut types: TypeStore, arena: ArenaId, mut module: ModuleTypes, tree: luau.ast.Ast,
+    root_scope: ScopeId, root: luau.ast.StatId) fails { InternalCompilerError } {
+    let nodes: Vec<luau.ast.NodeId> = []
+    tree.visit(.Stat(root)) { node =>
+        if node is .Type(_) | .TypePack(_) { return false }
+        nodes.push(node)
+        true
+    }
+    for node in nodes {
+        match node {
+            .Stat(id) => match tree.stat_kind(id) {
+                .Assign { vars, values } => {
+                    let values = tree.list(values)
+                    let vars = tree.list(vars)
+                    for i in 0..std.num.min(vars.len(), values.len()) {
+                        if module.ast_types.lookup(vars[i]) is .Some(t) { apply_expected_type(mut types, arena, mut module, tree, t, values[i]) }
+                    }
+                }
+                .Local { vars, values, .. } => {
+                    let values = tree.list(values)
+                    let vars = tree.list(vars)
+                    for i in 0..std.num.min(vars.len(), values.len()) {
+                        if tree.local(vars[i]).annotation is .Some(a) && module.ast_resolved_types.lookup(a) is .Some(t) {
+                            apply_expected_type(mut types, arena, mut module, tree, t, values[i])
+                        }
+                    }
+                }
+                .CompoundAssign { var, value, .. } => {
+                    if module.ast_types.lookup(var) is .Some(t) { apply_expected_type(mut types, arena, mut module, tree, t, value) }
+                }
+                .Return(list) => {
+                    let list = tree.list(list)
+                    let s = root_scope.find_narrowest_scope_containing(types, tree.stat(id).loc)
+                    let (head, _) = types.flatten(types.scopes[s.raw].return_type)
+                    for i in 0..std.num.min(head.len(), list.len()) { apply_expected_type(mut types, arena, mut module, tree, head[i], list[i]) }
+                }
+                _ => {}
+            }
+            .Expr(id) => match tree.expr_kind(id) {
+                .IndexExpr { expr, index } => {
+                    let .Some(t) = module.ast_types.lookup(expr) else { continue }
+                    let keys = collect_indexes(mut types, arena, t)?
+                    if !keys.is_empty() {
+                        let ty = expected_key_type(mut types, arena, move keys)
+                        apply_expected_type(mut types, arena, mut module, tree, ty, index)
+                    }
+                }
+                .Call { func, args, r#self: method, .. } => {
+                    let args = tree.list(args)
+                    let result = module.ast_overload_resolved_types.lookup(id)
+                    let .Some(t) = (if result.is_some() { result } else { module.ast_types.lookup(func) }) else { continue }
+                    let .Function(f) = types.followed(t) else { continue }
+                    let (head, _) = types.flatten(types.functions[f.raw].arg_types)
+                    let offset: u64 = if method && !head.is_empty() { 1 } else { 0 }
+                    for i in 0..std.num.min(head.len() - offset, args.len()) {
+                        apply_expected_type(mut types, arena, mut module, tree, head[i + offset], args[i])
+                    }
+                }
+                .TypeAssertion { expr, annotation } => {
+                    if module.ast_resolved_types.lookup(annotation) is .Some(t) { apply_expected_type(mut types, arena, mut module, tree, t, expr) }
+                }
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+}
+
+priv struct IndexCollector { tables: Vec<TableId> = [] }
+impl TypeVisitor for IndexCollector {
+    fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit {
+        if types.get(ty) is .Union(_) | .Intersection(_) { return .Children }
+        if types.get(ty) is .Table(t) { v.tables.push(t) }
+        .Skip
+    }
+}
+
+priv struct IndexerIndexCollector { indexes: TypeIds = TypeIds {} }
+impl TypeVisitor for IndexerIndexCollector {
+    fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit {
+        if types.get(ty) is .Union(_) | .Intersection(_) { return .Children }
+        v.indexes.insert(types, ty)
+        .Skip
+    }
+}
+
+priv fn collect_indexes(mut types: TypeStore, arena: ArenaId, ty: TypeId) -> Vec<TypeId> fails { InternalCompilerError } {
+    let collector = IndexCollector {}
+    let walk = TypeWalk.once("IndexCollector", true)
+    types.traverse(mut walk, mut collector, .Type(ty))?
+    let keys = IndexerIndexCollector {}
+    for t in collector.tables {
+        for i in 0..types.tables[t.raw].props.entries.len() {
+            let name = types.tables[t.raw].props.entries[i].name
+            let key = types.add_type(arena, .Singleton(.String(name)))
+            keys.indexes.insert(types, key)
+        }
+        if types.tables[t.raw].indexer is .Some(idx) {
+            let inner = TypeWalk.once("IndexerIndexCollector", true)
+            types.traverse(mut inner, mut keys, .Type(idx.index_type))?
+        }
+    }
+    keys.indexes.take()
+}
+
+priv fn expected_key_type(mut types: TypeStore, arena: ArenaId, move keys: Vec<TypeId>) -> TypeId {
+    if keys.is_empty() { return NEVER_TYPE }
+    if keys.len() == 1 { return keys[0] }
+    types.add_union(arena, move keys)
+}
+
+pub fn apply_expected_type(mut types: TypeStore, arena: ArenaId, mut module: ModuleTypes, tree: luau.ast.Ast,
+    ty: TypeId, expr: luau.ast.ExprId) {
+    let expected = types.follow(ty)
+    module.ast_expected_types.insert(expr, expected)
+    match tree.expr_kind(expr) {
+        .Group(e) => apply_expected_type(mut types, arena, mut module, tree, expected, e)
+        .IfElse { true_expr, false_expr, .. } => {
+            apply_expected_type(mut types, arena, mut module, tree, expected, true_expr)
+            apply_expected_type(mut types, arena, mut module, tree, expected, false_expr)
+        }
+        .Table(items) => {
+            let .Table(t) = types.get(expected) else {
+                if types.get(expected) is .Union(u) && module.ast_types.lookup(expr) is .Some(actual) &&
+                    types.extract_matching_table_type(arena, u, actual) is .Some(matching) {
+                    apply_expected_type(mut types, arena, mut module, tree, matching, expr)
+                }
+                return
+            }
+            let keys: Vec<TypeId> = []
+            for i in 0..types.tables[t.raw].props.entries.len() {
+                let name = types.tables[t.raw].props.entries[i].name
+                keys.push(types.add_type(arena, .Singleton(.String(name))))
+            }
+            let indexer = types.tables[t.raw].indexer
+            if indexer is .Some(idx) { keys.push(idx.index_type) }
+            let key_type = expected_key_type(mut types, arena, move keys)
+            for item in tree.list(items) {
+                if is_record(tree, item) && item.key is .Some(key) && tree.expr_kind(key) is .ConstantString { value, .. } {
+                    apply_expected_type(mut types, arena, mut module, tree, key_type, key)
+                    let name = types.names.intern(tree.bytes(value))
+                    if types.tables[t.raw].props.get(types.names, name) is .Some(prop) && prop.read_ty is .Some(read) {
+                        apply_expected_type(mut types, arena, mut module, tree, read, item.value)
+                    } else if indexer is .Some(idx) {
+                        apply_expected_type(mut types, arena, mut module, tree, idx.index_result_type, item.value)
+                    }
+                } else if indexer is .Some(idx) {
+                    apply_expected_type(mut types, arena, mut module, tree, idx.index_result_type, item.value)
+                    if item.key is .Some(key) { apply_expected_type(mut types, arena, mut module, tree, key_type, key) }
+                }
+            }
+        }
+        _ => {}
+    }
+}

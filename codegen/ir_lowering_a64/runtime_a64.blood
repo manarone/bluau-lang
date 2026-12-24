@@ -1,0 +1,944 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+/// Calls into the VM and everything that keeps its state up to date. Returns whether `inst` is one of them.
+fn IrLoweringA64.lower_runtime_inst(mut l: IrLoweringA64, inst: IrInst, index: u32, next: u32) -> bool {
+    match inst.cmd {
+        // IrCmd::JUMP_SLOT_MATCH implemented below
+        .TABLE_LEN => {
+            let reg = l.reg_op(inst.ops[0]) // note: we need to call regOp before spill so that we don't do redundant reloads
+            let _ = l.spill_all(index)
+            l.build.mov(X0, reg)
+            l.build.ldr(X1, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_H_GETN))
+            l.build.blr(X1)
+            let result = l.define(index, l.take_reg(W0, index))
+            l.build.ubfx(result, result, 0, 32) // Ensure high register bits are cleared
+        }
+        .STRING_LEN => {
+            let result = l.define(index, l.alloc_reg(.W, index))
+            l.build.ldr(result, mem(l.reg_op(inst.ops[0]), TSTRING_LEN))
+        }
+        .TABLE_SETNUM => {
+            // note: we need to call regOp before spill so that we don't do redundant reloads
+            let table = l.reg_op(inst.ops[0])
+            let key = l.reg_op(inst.ops[1])
+            let temp = l.alloc_temp(.W)
+            let _ = l.spill_all(index)
+            if W1 != key {
+                l.build.mov(X1, table)
+                l.build.mov(W2, key)
+            } else {
+                l.build.mov(temp, W1)
+                l.build.mov(X1, table)
+                l.build.mov(W2, temp)
+            }
+            l.build.mov(X0, R_STATE_A64)
+            l.build.ldr(X3, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_H_SETNUM))
+            l.build.blr(X3)
+            let _ = l.define(index, l.take_reg(X0, index))
+        }
+        .NEW_TABLE => {
+            let _ = l.spill_all(index)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.mov_imm(X1, l.uint_op(inst.ops[0]).to_i32())
+            l.build.mov_imm(X2, l.uint_op(inst.ops[1]).to_i32())
+            l.build.ldr(X3, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_H_NEW))
+            l.build.blr(X3)
+            let _ = l.define(index, l.take_reg(X0, index))
+        }
+        .DUP_TABLE => {
+            let reg = l.reg_op(inst.ops[0]) // note: we need to call regOp before spill so that we don't do redundant reloads
+            let _ = l.spill_all(index)
+            l.build.mov(X1, reg)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.ldr(X2, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_H_CLONE))
+            l.build.blr(X2)
+            let _ = l.define(index, l.take_reg(X0, index))
+        }
+        .TRY_CALL_FASTGETTM => {
+            let temp1 = l.alloc_temp(.X)
+            let temp2 = l.alloc_temp(.W)
+            l.build.ldr(temp1, mem(l.reg_op(inst.ops[0]), LUA_TABLE_METATABLE))
+            l.build.cbz(temp1, mut l.function.blocks[inst.ops[2].index].label) // no metatable
+            l.build.ldrb(temp2, mem(temp1, LUA_TABLE_TMCACHE))
+            l.build.tst_imm(temp2, (1 << l.int_op(inst.ops[1])).to_u32()) // can't use tbz/tbnz because their jump offsets are too short
+            l.build.b_cond(.NotEqual, mut l.function.blocks[inst.ops[2].index].label) // Equal = Zero after tst; tmcache caches *absence* of metamethods
+            let result = l.define(index, l.alloc_reg(.X, index))
+            let uncached = Label {}
+            let skip = Label {}
+            l.build.ldrb(temp2, mem(temp1, LUA_TABLE_READONLY))
+            l.build.tst_imm(temp2, 2)
+            l.build.b_cond(.Equal, mut uncached)
+            l.build.ldr(result, mem(temp1, LUA_TABLE_ARRAY))
+            l.build.sub_imm(result, result, ((1 + l.int_op(inst.ops[1])) * SIZEOF_TVALUE).to_u16())
+            l.build.b(mut skip)
+            l.build.set_label(mut uncached)
+
+            // we have reserved the result register, so we can free it now so it is not recorded in the spill sequence
+            l.free_reg(result)
+            let spills = l.spill_all(index, true)
+            l.build.mov(X0, temp1)
+            l.build.mov_imm(W1, l.int_op(inst.ops[1]))
+            l.build.ldr(X2, mem(R_GLOBAL_STATE, GLOBAL_STATE_TMNAME + l.int_op(inst.ops[1]) * 8))
+            l.build.ldr(X3, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_T_GETTM))
+            l.build.blr(X3)
+            if result != X0 { l.build.mov(result, X0) }
+            let _ = l.take_reg(result, index)
+            l.restore_spills(spills) // need to restore before skip so that registers are in a consistent state
+            l.build.cbz(result, mut l.function.blocks[inst.ops[2].index].label) // no tag method
+            l.build.set_label(mut skip)
+        }
+        .NEW_USERDATA => {
+            let _ = l.spill_all(index)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.mov_imm(X1, l.int_op(inst.ops[0]))
+            l.build.mov_imm(X2, l.int_op(inst.ops[1]))
+            l.build.ldr(X3, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_NEW_USERDATA))
+            l.build.blr(X3)
+            let _ = l.define(index, l.take_reg(X0, index))
+        }
+        .NEW_VECTOR => {
+            let tempx = l.temp_double(inst.ops[0])
+            let tempy = l.temp_double(inst.ops[1])
+            let tempz = l.temp_double(inst.ops[2])
+            let _ = l.spill_all(index)
+            l.build.mov(X0, R_STATE_A64)
+            if tempx != D0 { l.build.fmov(D0, tempx) }
+            if tempy != D1 { l.build.fmov(D1, tempy) }
+            if tempz != D2 { l.build.fmov(D2, tempz) }
+            l.build.ldr(X1, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_NEW_VECTOR))
+            l.build.blr(X1)
+            let _ = l.define(index, l.take_reg(X0, index))
+        }
+        .ADJUST_STACK_TO_REG => {
+            let temp = l.alloc_temp(.X)
+            if inst.ops[1].kind == .Constant {
+                l.build.add_imm(temp, R_BASE_A64, ((vm_reg_op(inst.ops[0]) + l.int_op(inst.ops[1])) * SIZEOF_TVALUE).to_u16())
+                l.build.str(temp, mem(R_STATE_A64, LUA_STATE_TOP))
+            } else if inst.ops[1].kind == .Inst {
+                l.build.add_imm(temp, R_BASE_A64, (vm_reg_op(inst.ops[0]) * SIZEOF_TVALUE).to_u16())
+                l.build.add(temp, temp, l.reg_op(inst.ops[1]), TVALUE_SIZE_LOG2) // implicit uxtw
+                l.build.str(temp, mem(R_STATE_A64, LUA_STATE_TOP))
+            } else {
+                assert false // Unsupported instruction form
+            }
+        }
+        .ADJUST_STACK_TO_TOP => {
+            let temp = l.alloc_temp(.X)
+            l.build.ldr(temp, mem(R_STATE_A64, LUA_STATE_CI))
+            l.build.ldr(temp, mem(temp, CALL_INFO_TOP))
+            l.build.str(temp, mem(R_STATE_A64, LUA_STATE_TOP))
+        }
+        .FASTCALL => {
+            let _ = l.spill_all(index)
+            emit_builtin_a64(mut l, l.uint_op(inst.ops[0]), vm_reg_op(inst.ops[1]), vm_reg_op(inst.ops[2]), l.int_op(inst.ops[3]))
+        }
+        .INVOKE_FASTCALL => {
+            // We might need a temporary and we have to preserve it over the spill
+            let temp = l.alloc_temp(.Q)
+            let _ = l.spill_all(index)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.add_imm(X1, R_BASE_A64, (vm_reg_op(inst.ops[1]) * SIZEOF_TVALUE).to_u16())
+            l.build.add_imm(X2, R_BASE_A64, (vm_reg_op(inst.ops[2]) * SIZEOF_TVALUE).to_u16())
+            l.build.mov_imm(W3, l.int_op(inst.ops[6])) // nresults
+            // 'E' argument can only be produced by LOP_FASTCALL3 lowering
+            if inst.ops[4].kind != .Undef {
+                assert l.int_op(inst.ops[5]) == 3
+                l.build.ldr(X4, mem(R_STATE_A64, LUA_STATE_TOP))
+                l.build.ldr(temp, mem(R_BASE_A64, vm_reg_op(inst.ops[3]) * SIZEOF_TVALUE))
+                l.build.str(temp, mem(X4, 0))
+                l.build.ldr(temp, mem(R_BASE_A64, vm_reg_op(inst.ops[4]) * SIZEOF_TVALUE))
+                l.build.str(temp, mem(X4, SIZEOF_TVALUE))
+            } else {
+                if inst.ops[3].kind == .VmReg {
+                    l.build.add_imm(X4, R_BASE_A64, (vm_reg_op(inst.ops[3]) * SIZEOF_TVALUE).to_u16())
+                } else if inst.ops[3].kind == .VmConst {
+                    emit_add_offset(mut l.build, X4, R_CONSTANTS_A64, vm_const_op(inst.ops[3]) * SIZEOF_TVALUE)
+                } else {
+                    assert inst.ops[3].kind == .Undef
+                }
+            }
+
+            // nparams
+            if l.int_op(inst.ops[5]) == -1 {
+                // L->top - (ra + 1)
+                l.build.ldr(X5, mem(R_STATE_A64, LUA_STATE_TOP))
+                l.build.sub(X5, X5, R_BASE_A64)
+                l.build.sub_imm(X5, X5, ((vm_reg_op(inst.ops[1]) + 1) * SIZEOF_TVALUE).to_u16())
+                l.build.lsr_imm(X5, X5, TVALUE_SIZE_LOG2.to_u8())
+            } else {
+                l.build.mov_imm(W5, l.int_op(inst.ops[5]))
+            }
+            l.build.ldr(X6, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUAU_F_TABLE + l.uint_op(inst.ops[0]).to_i32() * 8))
+            l.build.blr(X6)
+            let _ = l.define(index, l.take_reg(W0, index))
+
+            // Skipping high register bits clear, only consumer is CHECK_FASTCALL_RES which doesn't read them
+        }
+        .INVOKE_FASTPCALL => {
+            let _ = l.spill_all(index)
+
+            // fastPcallSetup(L, ra, pfid, nparams, nresults)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.add_imm(X1, R_BASE_A64, (vm_reg_op(inst.ops[0]) * SIZEOF_TVALUE).to_u16())
+            l.build.mov_imm(W2, l.uint_op(inst.ops[1]).to_i32())
+            l.build.mov_imm(W3, l.int_op(inst.ops[2]))
+            l.build.mov_imm(W4, l.int_op(inst.ops[3]))
+            l.build.ldr(X5, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_FAST_PCALL_SETUP))
+            l.build.blr(X5)
+            emit_update_base_a64(mut l.build)
+            let cont = Label {}
+            l.build.cmp_imm(W0, 0)
+            l.build.b_cond(.Less, mut cont) // Continue to next instruction on -1
+            l.build.b_cond(.Greater, mut l.helpers.exit_no_continue_vm) // Yield on 1
+            // Continue Luau call on 0
+            emit_dispatch_luau_call_a64(mut l.build, mut l.helpers)
+            l.build.set_label(mut cont)
+        }
+        .INVOKE_NAMECALL => {
+            let _ = l.spill_all(index)
+            emit_fallback_a64(mut l.build, NATIVE_CONTEXT_CALL_NAMECALL, l.uint_op(inst.ops[0]).to_i32())
+
+            // reentry with x0=closure (NULL implies C function; CALL_FALLBACK_YIELD will trigger exit)
+            l.build.cbnz(X0, mut l.helpers.continue_call)
+        }
+        .DO_ARITH => {
+            let _ = l.spill_all(index)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.add_imm(X1, R_BASE_A64, (vm_reg_op(inst.ops[0]) * SIZEOF_TVALUE).to_u16())
+            if inst.ops[1].kind == .VmConst {
+                emit_add_offset(mut l.build, X2, R_CONSTANTS_A64, vm_const_op(inst.ops[1]) * SIZEOF_TVALUE)
+            } else {
+                l.build.add_imm(X2, R_BASE_A64, (vm_reg_op(inst.ops[1]) * SIZEOF_TVALUE).to_u16())
+            }
+            if inst.ops[2].kind == .VmConst {
+                emit_add_offset(mut l.build, X3, R_CONSTANTS_A64, vm_const_op(inst.ops[2]) * SIZEOF_TVALUE)
+            } else {
+                l.build.add_imm(X3, R_BASE_A64, (vm_reg_op(inst.ops[2]) * SIZEOF_TVALUE).to_u16())
+            }
+            match l.int_op(inst.ops[3]) {
+                TM_ADD => l.build.ldr(X4, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_V_DOARITHADD))
+                TM_SUB => l.build.ldr(X4, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_V_DOARITHSUB))
+                TM_MUL => l.build.ldr(X4, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_V_DOARITHMUL))
+                TM_DIV => l.build.ldr(X4, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_V_DOARITHDIV))
+                TM_IDIV => l.build.ldr(X4, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_V_DOARITHIDIV))
+                TM_MOD => l.build.ldr(X4, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_V_DOARITHMOD))
+                TM_POW => l.build.ldr(X4, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_V_DOARITHPOW))
+                TM_UNM => l.build.ldr(X4, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_V_DOARITHUNM))
+                _ => {
+                    assert false // Invalid doarith helper operation tag
+                }
+            }
+            l.build.blr(X4)
+            emit_update_base_a64(mut l.build)
+        }
+        .DO_LEN => {
+            let _ = l.spill_all(index)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.add_imm(X1, R_BASE_A64, (vm_reg_op(inst.ops[0]) * SIZEOF_TVALUE).to_u16())
+            l.build.add_imm(X2, R_BASE_A64, (vm_reg_op(inst.ops[1]) * SIZEOF_TVALUE).to_u16())
+            l.build.ldr(X3, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_V_DOLEN))
+            l.build.blr(X3)
+            emit_update_base_a64(mut l.build)
+        }
+        .CONSTRUCT => {
+            let _ = l.spill_all(index)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.add_imm(X1, R_BASE_A64, (vm_reg_op(inst.ops[0]) * SIZEOF_TVALUE).to_u16())
+            l.build.add_imm(X2, R_BASE_A64, (vm_reg_op(inst.ops[1]) * SIZEOF_TVALUE).to_u16())
+            l.build.mov_imm(W3, l.uint_op(inst.ops[2]).to_i32())
+            l.build.ldr(X4, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_R_TRYCONSTRUCTOBJECT))
+            l.build.blr(X4)
+            emit_update_base_a64(mut l.build)
+        }
+        .GET_TABLE => {
+            let _ = l.spill_all(index)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.add_imm(X1, R_BASE_A64, (vm_reg_op(inst.ops[1]) * SIZEOF_TVALUE).to_u16())
+            if inst.ops[2].kind == .VmReg {
+                l.build.add_imm(X2, R_BASE_A64, (vm_reg_op(inst.ops[2]) * SIZEOF_TVALUE).to_u16())
+            } else if inst.ops[2].kind == .Constant {
+                l.build.adr_bytes(X2, number_tvalue(l.uint_op(inst.ops[2]).to_f64()), 8)
+            } else {
+                assert false // Unsupported instruction form
+            }
+            l.build.add_imm(X3, R_BASE_A64, (vm_reg_op(inst.ops[0]) * SIZEOF_TVALUE).to_u16())
+            l.build.ldr(X4, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_V_GETTABLE))
+            l.build.blr(X4)
+            emit_update_base_a64(mut l.build)
+        }
+        .SET_TABLE => {
+            let _ = l.spill_all(index)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.add_imm(X1, R_BASE_A64, (vm_reg_op(inst.ops[1]) * SIZEOF_TVALUE).to_u16())
+            if inst.ops[2].kind == .VmReg {
+                l.build.add_imm(X2, R_BASE_A64, (vm_reg_op(inst.ops[2]) * SIZEOF_TVALUE).to_u16())
+            } else if inst.ops[2].kind == .Constant {
+                l.build.adr_bytes(X2, number_tvalue(l.uint_op(inst.ops[2]).to_f64()), 8)
+            } else {
+                assert false // Unsupported instruction form
+            }
+            l.build.add_imm(X3, R_BASE_A64, (vm_reg_op(inst.ops[0]) * SIZEOF_TVALUE).to_u16())
+            l.build.ldr(X4, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_V_SETTABLE))
+            l.build.blr(X4)
+            emit_update_base_a64(mut l.build)
+        }
+        .GET_CACHED_IMPORT => {
+            let _ = l.spill_all(index)
+            let skip = Label {}
+            let exit = Label {}
+            let temp_tag = l.alloc_temp(.W)
+            let addr_const_tag = l.temp_addr(inst.ops[1], TVALUE_TT)
+            l.build.ldr(temp_tag, addr_const_tag)
+
+            // If the constant for the import is set, we will use it directly, otherwise we have to call an import path lookup function
+            assert LUA_TNIL == 0
+            l.build.cbnz(temp_tag, mut skip)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.add_imm(X1, R_BASE_A64, (vm_reg_op(inst.ops[0]) * SIZEOF_TVALUE).to_u16())
+            l.build.mov_imm(W2, l.import_op(inst.ops[2]).to_i32())
+            l.build.mov_imm(W3, l.uint_op(inst.ops[3]).to_i32())
+            l.build.ldr(X4, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_GET_IMPORT))
+            l.build.blr(X4)
+            emit_update_base_a64(mut l.build)
+            l.build.b(mut exit)
+            l.build.set_label(mut skip)
+            let temp_tv = l.alloc_temp(.Q)
+            let addr_const = l.temp_addr(inst.ops[1], 0)
+            l.build.ldr(temp_tv, addr_const)
+            let addr_reg = l.temp_addr(inst.ops[0], 0)
+            l.build.str(temp_tv, addr_reg)
+            l.build.set_label(mut exit)
+        }
+        .CONCAT => {
+            let _ = l.spill_all(index)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.mov_imm(W1, l.uint_op(inst.ops[1]).to_i32())
+            l.build.mov_imm(W2, vm_reg_op(inst.ops[0]) + l.uint_op(inst.ops[1]).to_i32() - 1)
+            l.build.ldr(X3, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_V_CONCAT))
+            l.build.blr(X3)
+            emit_update_base_a64(mut l.build)
+        }
+        .INTERRUPT => {
+            let _ = l.spill_all(index)
+            let entry = Label {}
+            l.build.ldr(X0, mem(R_GLOBAL_STATE, GLOBAL_STATE_CB_INTERRUPT))
+            l.build.cbnz(X0, mut entry)
+            let resume = l.build.new_label()
+            l.interrupt_handlers.push(InterruptHandlerA64 { entry, pcpos: l.uint_op(inst.ops[0]), resume })
+        }
+        .UPDATE_COUNTERS => {
+            let counter_set: view IrCounterSet = l.function.counter_sets[l.uint_op(inst.ops[0])]
+            if !counter_set.counters.is_empty() {
+                let base = l.alloc_temp(.X)
+                let slot = l.alloc_temp(.X)
+                let temp1 = l.alloc_temp(.W)
+                let temp2 = l.alloc_temp(.W)
+
+                // Get counter slots
+                l.build.ldr(base, mem(R_STATE_A64, LUA_STATE_CI))
+                l.build.ldr(base, mem(base, CALL_INFO_P))
+                l.build.ldr(base, mem(base, PROTO_EXECDATA))
+                for counter in counter_set.counters {
+                    let vm_reg = vm_reg_op(counter.operand)
+
+                    // {uint32_t kind, uint32_t pcpos, uint32_t count, uint32_t metadata}
+                    l.function.extra_native_data.push(counter.kind.value())
+                    l.function.extra_native_data.push(counter.pcpos)
+                    let counter_index = l.function.extra_native_data.len().to_u32()
+                    l.function.extra_native_data.push(0)
+                    emit_add_offset(mut l.build, slot, base, (l.function.proto.sizecode() + counter_index.to_i32()) * 4)
+                    match counter.kind {
+                        .VmRegTagMismatch => {
+                            // Counter high part is used for metadata, currently { uint8_t expectedTag + 1, uint8_t vmReg, uint16_t tagMask }
+                            let expected_tag = (if counter.expected_tag == UNKNOWN_TAG { 0 } else { counter.expected_tag.to_i32() + 1 }).to_u32()
+                            l.function.extra_native_data.push((expected_tag << 24) | (vm_reg << 16).to_u32())
+
+                            // Increment (32 bit)
+                            l.build.ldr(temp2, mem(slot, 0))
+                            l.build.add_imm(temp2, temp2, 1)
+                            l.build.str(temp2, mem(slot, 0))
+
+                            // Record the tag in the tag mask
+                            l.build.ldr(temp1, mem(R_BASE_A64, vm_reg * SIZEOF_TVALUE + TVALUE_TT))
+                            l.build.mov_imm(temp2, 1)
+                            l.build.lsl(temp2, temp2, temp1)
+                            l.build.ldr(temp1, mem(slot, 4))
+                            l.build.orr(temp1, temp1, temp2)
+                            l.build.str(temp1, mem(slot, 4))
+                        }
+                        .VmRegUserdataTag => {
+                            // Counter high part is used for metadata, currently { uint8_t firstTag + 1, uint8_t vmReg, uint16_t flags }
+                            // Flag bit 0 is set to mark positions with different userdata
+                            l.function.extra_native_data.push((vm_reg << 16).to_u32())
+
+                            // Make sure it's actually a userdata type and count a hit if it is
+                            let skip = Label {}
+                            let compare = Label {}
+                            l.build.ldr(temp1, mem(R_BASE_A64, vm_reg * SIZEOF_TVALUE + TVALUE_TT))
+                            l.build.cmp_imm(temp1, LUA_TUSERDATA.to_u16())
+                            l.build.b_cond(.NotEqual, mut skip)
+
+                            // Increment (32 bit)
+                            l.build.ldr(temp2, mem(slot, 0))
+                            l.build.add_imm(temp2, temp2, 1)
+                            l.build.str(temp2, mem(slot, 0))
+                            l.build.ldr(cast_reg(.X, temp1), mem(R_BASE_A64, vm_reg * SIZEOF_TVALUE + TVALUE_VALUE_GC))
+                            l.build.ldrb(temp1, mem(cast_reg(.X, temp1), UDATA_TAG))
+                            l.build.add_imm(temp1, temp1, 1)
+
+                            // If the value is not yet set we record it, if it changes we mark it as polymorphic
+                            l.build.ldrb(temp2, mem(slot, 7))
+                            l.build.cbnz(temp2, mut compare)
+                            l.build.strb(temp1, mem(slot, 7))
+                            l.build.b(mut skip)
+                            l.build.set_label(mut compare)
+                            l.build.cmp(temp2, temp1)
+                            l.build.b_cond(.Equal, mut skip)
+                            l.build.ldrb(temp2, mem(slot, 4))
+                            l.build.orr_imm(temp2, temp2, 1)
+                            l.build.strb(temp2, mem(slot, 4))
+                            l.build.set_label(mut skip)
+                        }
+                        _ => {
+                            assert false // unknown counter kind
+                        }
+                    }
+                }
+            }
+        }
+        .BARRIER_OBJ => {
+            let temp = l.alloc_temp(.X)
+            let skip = Label {}
+            l.check_object_barrier_conditions(l.reg_op(inst.ops[0]), temp, NOREG_A64, inst.ops[1], if inst.ops[2].kind == .Undef { -1 } else { l.tag_op(inst.ops[2]).to_i32() }, mut skip)
+            let reg = l.reg_op(inst.ops[0]) // note: we need to call regOp before spill so that we don't do redundant reloads
+            let spills = l.spill_all(index, true)
+            l.build.mov(X1, reg)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.ldr(X2, mem(R_BASE_A64, vm_reg_op(inst.ops[1]) * SIZEOF_TVALUE + TVALUE_VALUE))
+            l.build.ldr(X3, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_C_BARRIERF))
+            l.build.blr(X3)
+            l.restore_spills(spills) // need to restore before skip so that registers are in a consistent state
+            // note: no emitUpdateBase necessary because luaC_ barriers do not reallocate stack
+            l.build.set_label(mut skip)
+        }
+        .BARRIER_TABLE_BACK => {
+            let skip = Label {}
+            let temp = l.alloc_temp(.W)
+
+            // isblack(obj2gco(t))
+            l.build.ldrb(temp, mem(l.reg_op(inst.ops[0]), GC_HEADER_MARKED))
+            l.build.tbz(temp, 2, mut skip)
+            let reg = l.reg_op(inst.ops[0]) // note: we need to call regOp before spill so that we don't do redundant reloads
+            let spills = l.spill_all(index, true)
+            l.build.mov(X1, reg)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.add_imm(X2, X1, LUA_TABLE_GCLIST.to_u16())
+            l.build.ldr(X3, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_C_BARRIERBACK))
+            l.build.blr(X3)
+            l.restore_spills(spills) // need to restore before skip so that registers are in a consistent state
+            // note: no emitUpdateBase necessary because luaC_ barriers do not reallocate stack
+            l.build.set_label(mut skip)
+        }
+        .BARRIER_TABLE_FORWARD => {
+            let temp = l.alloc_temp(.X)
+            let skip = Label {}
+            l.check_object_barrier_conditions(l.reg_op(inst.ops[0]), temp, NOREG_A64, inst.ops[1], if inst.ops[2].kind == .Undef { -1 } else { l.tag_op(inst.ops[2]).to_i32() }, mut skip)
+            let reg = l.reg_op(inst.ops[0]) // note: we need to call regOp before spill so that we don't do redundant reloads
+            let addr = l.temp_addr(inst.ops[1], TVALUE_VALUE)
+            let spills = l.spill_all(index, true)
+            l.build.mov(X1, reg)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.ldr(X2, addr)
+            l.build.ldr(X3, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_C_BARRIERTABLE))
+            l.build.blr(X3)
+            l.restore_spills(spills) // need to restore before skip so that registers are in a consistent state
+            // note: no emitUpdateBase necessary because luaC_ barriers do not reallocate stack
+            l.build.set_label(mut skip)
+        }
+        .SET_SAVEDPC => {
+            let temp1 = l.alloc_temp(.X)
+            let temp2 = l.alloc_temp(.X)
+            emit_add_offset(mut l.build, temp1, R_CODE, l.uint_op(inst.ops[0]).to_i32() * SIZEOF_INSTRUCTION)
+            l.build.ldr(temp2, mem(R_STATE_A64, LUA_STATE_CI))
+            l.build.str(temp1, mem(temp2, CALL_INFO_SAVEDPC))
+        }
+        .CLOSE_UPVALS => {
+            let skip = Label {}
+            let temp1 = l.alloc_temp(.X)
+            let temp2 = l.alloc_temp(.X)
+
+            // L->openupval != 0
+            l.build.ldr(temp1, mem(R_STATE_A64, LUA_STATE_OPENUPVAL))
+            l.build.cbz(temp1, mut skip)
+
+            // ra <= L->openupval->v
+            l.build.ldr(temp1, mem(temp1, UP_VAL_V))
+            l.build.add_imm(temp2, R_BASE_A64, (vm_reg_op(inst.ops[0]) * SIZEOF_TVALUE).to_u16())
+            l.build.cmp(temp2, temp1)
+            l.build.b_cond(.UnsignedGreater, mut skip)
+            let spills = l.spill_all(index, true)
+            l.build.mov(X1, temp2)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.ldr(X2, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_F_CLOSE))
+            l.build.blr(X2)
+            l.restore_spills(spills) // need to restore before skip so that registers are in a consistent state
+            l.build.set_label(mut skip)
+        }
+        .CAPTURE => {}
+        // no-op
+        .SETLIST => {
+            let _ = l.spill_all(index)
+            emit_fallback_a64(mut l.build, NATIVE_CONTEXT_EXECUTE_SETLIST, l.uint_op(inst.ops[0]).to_i32())
+        }
+        .CALL => {
+            let _ = l.spill_all(index)
+
+            // argtop = (nparams == LUA_MULTRET) ? L->top : ra + 1 + nparams;
+            if l.int_op(inst.ops[1]) == -1 { l.build.ldr(X2, mem(R_STATE_A64, LUA_STATE_TOP)) }
+            else {
+                l.build.add_imm(X2, R_BASE_A64, ((vm_reg_op(inst.ops[0]) + 1 + l.int_op(inst.ops[1])) * SIZEOF_TVALUE).to_u16())
+            }
+
+            // callFallback(L, ra, argtop, nresults)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.add_imm(X1, R_BASE_A64, (vm_reg_op(inst.ops[0]) * SIZEOF_TVALUE).to_u16())
+            l.build.mov_imm(W3, l.int_op(inst.ops[2]))
+            l.build.ldr(X4, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_CALL_FALLBACK))
+            l.build.blr(X4)
+            emit_update_base_a64(mut l.build)
+
+            // reentry with x0=closure (NULL implies C function; CALL_FALLBACK_YIELD will trigger exit)
+            l.build.cbnz(X0, mut l.helpers.continue_call)
+        }
+        .RETURN => {
+            let _ = l.spill_all(index)
+            if l.function.variadic {
+                l.build.ldr(X1, mem(R_STATE_A64, LUA_STATE_CI))
+                l.build.ldr(X1, mem(X1, CALL_INFO_FUNC))
+            } else if l.int_op(inst.ops[1]) != 1 {
+                l.build.sub_imm(X1, R_BASE_A64, SIZEOF_TVALUE.to_u16())
+            } // invariant: ci->func + 1 == ci->base for non-variadic frames
+            if l.int_op(inst.ops[1]) == 0 {
+                l.build.mov_imm(W2, 0)
+                l.build.b(mut l.helpers.return_)
+            } else if l.int_op(inst.ops[1]) == 1 && !l.function.variadic {
+                // fast path: minimizes x1 adjustments
+                // note that we skipped x1 computation for this specific case above
+                l.build.ldr(Q0, mem(R_BASE_A64, vm_reg_op(inst.ops[0]) * SIZEOF_TVALUE))
+                l.build.str(Q0, mem(R_BASE_A64, -SIZEOF_TVALUE))
+                l.build.mov(X1, R_BASE_A64)
+                l.build.mov_imm(W2, 1)
+                l.build.b(mut l.helpers.return_)
+            } else if l.int_op(inst.ops[1]) >= 1 && l.int_op(inst.ops[1]) <= 3 {
+                for r in 0..l.int_op(inst.ops[1]) {
+                    l.build.ldr(Q0, mem(R_BASE_A64, (vm_reg_op(inst.ops[0]) + r) * SIZEOF_TVALUE))
+                    l.build.str(Q0, mem(X1, SIZEOF_TVALUE, .Post))
+                }
+                l.build.mov_imm(W2, l.int_op(inst.ops[1]))
+                l.build.b(mut l.helpers.return_)
+            } else {
+                l.build.mov_imm(W2, 0)
+
+                // vali = ra
+                l.build.add_imm(X3, R_BASE_A64, (vm_reg_op(inst.ops[0]) * SIZEOF_TVALUE).to_u16())
+
+                // valend = (n == LUA_MULTRET) ? L->top : ra + n
+                if l.int_op(inst.ops[1]) == -1 { l.build.ldr(X4, mem(R_STATE_A64, LUA_STATE_TOP)) }
+                else {
+                    l.build.add_imm(X4, R_BASE_A64, ((vm_reg_op(inst.ops[0]) + l.int_op(inst.ops[1])) * SIZEOF_TVALUE).to_u16())
+                }
+                let repeat_value_loop = Label {}
+                let exit_value_loop = Label {}
+                if l.int_op(inst.ops[1]) == -1 {
+                    l.build.cmp(X3, X4)
+                    l.build.b_cond(.CarrySet, mut exit_value_loop) // CarrySet == UnsignedGreaterEqual
+                }
+                l.build.set_label(mut repeat_value_loop)
+                l.build.ldr(Q0, mem(X3, SIZEOF_TVALUE, .Post))
+                l.build.str(Q0, mem(X1, SIZEOF_TVALUE, .Post))
+                l.build.add_imm(W2, W2, 1)
+                l.build.cmp(X3, X4)
+                l.build.b_cond(.CarryClear, mut repeat_value_loop) // CarryClear == UnsignedLess
+                l.build.set_label(mut exit_value_loop)
+                l.build.b(mut l.helpers.return_)
+            }
+        }
+        .FORGLOOP => {
+            // register layout: ra + 1 = table, ra + 2 = internal index, ra + 3 .. ra + aux = iteration variables
+            let _ = l.spill_all(index)
+            let ra = vm_reg_op(inst.ops[0])
+            let aux = l.int_op(inst.ops[1])
+
+            // ipairs-style traversal is handled in IR
+            assert aux >= 0
+
+            // clear extra variables since we might have more than two
+            if aux > 2 {
+                assert LUA_TNIL == 0
+                for i in 2..aux { l.build.str(WZR, mem(R_BASE_A64, (ra + 3 + i) * SIZEOF_TVALUE + TVALUE_TT)) }
+            }
+
+            // x1 = table and w2 = index are also the second and third arguments of the node
+            // fallback below, so the array walk leaves them where the call already wants them
+            l.build.ldr(X1, mem(R_BASE_A64, (ra + 1) * SIZEOF_TVALUE + TVALUE_VALUE_GC))
+            l.build.ldr(W2, mem(R_BASE_A64, (ra + 2) * SIZEOF_TVALUE + TVALUE_VALUE_P))
+
+            // x4 = &array[index]
+            l.build.ldr(X4, mem(X1, LUA_TABLE_ARRAY))
+            l.build.add(X4, X4, W2, TVALUE_SIZE_LOG2) // implicit uxtw
+            let skip_array = Label {}
+            let skip_array_nil = Label {}
+            // first we advance index through the array portion
+            // while (unsigned(index) < unsigned(sizearray))
+            let array_loop = l.build.new_label()
+            l.build.ldr(W6, mem(X1, LUA_TABLE_SIZEARRAY))
+            l.build.cmp(W2, W6)
+            l.build.b_cond(.CarrySet, mut skip_array)
+
+            // if element is nil, we increment the index; if it's not, we still need 'index + 1' inside
+            l.build.add_imm(W2, W2, 1)
+            assert LUA_TNIL == 0
+            l.build.ldr(W6, mem(X4, TVALUE_TT))
+            l.build.cbz(W6, mut skip_array_nil)
+
+            // setpvalue(ra + 2, reinterpret_cast<void*>(uintptr_t(index + 1)), LU_TAG_ITERATOR);
+            l.build.str(W2, mem(R_BASE_A64, (ra + 2) * SIZEOF_TVALUE + TVALUE_VALUE_P))
+
+            // Extra should already be set to LU_TAG_ITERATOR
+            // Tag should already be set to lightuserdata
+            // setnvalue(ra + 3, double(index + 1));
+            l.build.scvtf(D0, W2)
+            l.build.str(D0, mem(R_BASE_A64, (ra + 3) * SIZEOF_TVALUE + TVALUE_VALUE_N))
+            l.build.mov_imm(W6, LUA_TNUMBER.to_i32())
+            l.build.str(W6, mem(R_BASE_A64, (ra + 3) * SIZEOF_TVALUE + TVALUE_TT))
+
+            // setobj2s(L, ra + 4, e);
+            l.build.ldr(Q0, mem(X4, 0))
+            l.build.str(Q0, mem(R_BASE_A64, (ra + 4) * SIZEOF_TVALUE))
+            l.build.b(mut l.function.blocks[inst.ops[2].index].label)
+            l.build.set_label(mut skip_array_nil)
+
+            // index already incremented, advance to next array element
+            l.build.add_imm(X4, X4, SIZEOF_TVALUE.to_u16())
+            l.build.b(mut array_loop)
+            l.build.set_label(mut skip_array)
+
+            // the array is exhausted, so the node part is what is left
+            l.build.mov(X0, R_STATE_A64)
+            l.build.add_imm(X3, R_BASE_A64, (ra * SIZEOF_TVALUE).to_u16())
+            l.build.ldr(X5, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_FORG_LOOP_NODE_ITER))
+            l.build.blr(X5)
+
+            // note: no emitUpdateBase necessary because forgLoopNodeIter does not reallocate stack
+            l.build.cbnz(W0, mut l.function.blocks[inst.ops[2].index].label)
+            l.jump_or_fallthrough(inst.ops[3].index, next)
+        }
+        .FORGLOOP_FALLBACK => {
+            let _ = l.spill_all(index)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.mov_imm(W1, vm_reg_op(inst.ops[0]))
+            l.build.mov_imm(W2, l.int_op(inst.ops[1]))
+            l.build.ldr(X3, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_FORG_LOOP_NON_TABLE_FALLBACK))
+            l.build.blr(X3)
+            emit_update_base_a64(mut l.build)
+            l.build.cmp_imm(W0, 0)
+            l.build.b_cond(.Less, mut l.helpers.exit_no_continue_vm)
+            l.build.b_cond(.Greater, mut l.function.blocks[inst.ops[2].index].label)
+            l.jump_or_fallthrough(inst.ops[3].index, next)
+        }
+        .FORGPREP_XNEXT_FALLBACK => {
+            let _ = l.spill_all(index)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.add_imm(X1, R_BASE_A64, (vm_reg_op(inst.ops[1]) * SIZEOF_TVALUE).to_u16())
+            l.build.mov_imm(W2, l.uint_op(inst.ops[0]).to_i32() + 1)
+            l.build.ldr(X3, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_FORG_PREP_XNEXT_FALLBACK))
+            l.build.blr(X3)
+
+            // note: no emitUpdateBase necessary because forgPrepXnextFallback does not reallocate stack
+            l.jump_or_fallthrough(inst.ops[2].index, next)
+        }
+        .COVERAGE => {
+            let temp1 = l.alloc_temp(.X)
+            let temp2 = l.alloc_temp(.W)
+            let temp3 = l.alloc_temp(.W)
+            l.build.mov_imm(temp1, l.uint_op(inst.ops[0]).to_i32() * SIZEOF_INSTRUCTION)
+            l.build.ldr(temp2, mem_reg(R_CODE, temp1))
+
+            // increments E (high 24 bits); if the result overflows a 23-bit counter, high bit becomes 1
+            // note: cmp can be eliminated with adds but we aren't concerned with code size for coverage
+            l.build.add_imm(temp3, temp2, 256)
+            l.build.cmp_imm(temp3, 0)
+            l.build.csel(temp2, temp2, temp3, .Less)
+            l.build.str(temp2, mem_reg(R_CODE, temp1))
+        }
+        // Full instruction fallbacks
+        .FALLBACK_GETGLOBAL => {
+            assert inst.ops[1].kind == .VmReg
+            assert inst.ops[2].kind == .VmConst
+            let _ = l.spill_all(index)
+            emit_fallback_a64(mut l.build, NATIVE_CONTEXT_EXECUTE_GETGLOBAL, l.uint_op(inst.ops[0]).to_i32())
+        }
+        .FALLBACK_SETGLOBAL => {
+            assert inst.ops[1].kind == .VmReg
+            assert inst.ops[2].kind == .VmConst
+            let _ = l.spill_all(index)
+            emit_fallback_a64(mut l.build, NATIVE_CONTEXT_EXECUTE_SETGLOBAL, l.uint_op(inst.ops[0]).to_i32())
+        }
+        .FALLBACK_GETTABLEKS => {
+            assert inst.ops[1].kind == .VmReg
+            assert inst.ops[2].kind == .VmReg
+            assert inst.ops[3].kind == .VmConst
+            let _ = l.spill_all(index)
+            emit_fallback_a64(mut l.build, NATIVE_CONTEXT_EXECUTE_GETTABLEKS, l.uint_op(inst.ops[0]).to_i32())
+        }
+        .FALLBACK_SETTABLEKS => {
+            assert inst.ops[1].kind == .VmReg
+            assert inst.ops[2].kind == .VmReg
+            assert inst.ops[3].kind == .VmConst
+            let _ = l.spill_all(index)
+            emit_fallback_a64(mut l.build, NATIVE_CONTEXT_EXECUTE_SETTABLEKS, l.uint_op(inst.ops[0]).to_i32())
+        }
+        .FALLBACK_NAMECALL => {
+            assert inst.ops[1].kind == .VmReg
+            assert inst.ops[2].kind == .VmReg
+            assert inst.ops[3].kind == .VmConst
+            let _ = l.spill_all(index)
+            emit_fallback_a64(mut l.build, NATIVE_CONTEXT_EXECUTE_NAMECALL, l.uint_op(inst.ops[0]).to_i32())
+        }
+        .FALLBACK_PREPVARARGS => {
+            assert inst.ops[1].kind == .Constant
+            let _ = l.spill_all(index)
+            emit_fallback_a64(mut l.build, NATIVE_CONTEXT_EXECUTE_PREPVARARGS, l.uint_op(inst.ops[0]).to_i32())
+        }
+        .FALLBACK_GETVARARGS => {
+            assert inst.ops[1].kind == .VmReg
+            assert inst.ops[2].kind == .Constant
+            let _ = l.spill_all(index)
+            l.build.mov(X0, R_STATE_A64)
+            if l.int_op(inst.ops[2]) == -1 {
+                emit_add_offset(mut l.build, X1, R_CODE, l.uint_op(inst.ops[0]).to_i32() * SIZEOF_INSTRUCTION)
+                l.build.mov(X2, R_BASE_A64)
+                l.build.mov_imm(W3, vm_reg_op(inst.ops[1]))
+                l.build.ldr(X4, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_EXECUTE_GETVARARGS_MULT_RET))
+                l.build.blr(X4)
+                emit_update_base_a64(mut l.build)
+            } else {
+                l.build.mov(X1, R_BASE_A64)
+                l.build.mov_imm(W2, vm_reg_op(inst.ops[1]))
+                l.build.mov_imm(W3, l.int_op(inst.ops[2]))
+                l.build.ldr(X4, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_EXECUTE_GETVARARGS_CONST))
+                l.build.blr(X4)
+
+                // note: no emitUpdateBase necessary because executeGETVARARGSConst does not reallocate stack
+            }
+        }
+        .NEWCLOSURE => {
+            let reg = l.reg_op(inst.ops[1]) // note: we need to call regOp before spill so that we don't do redundant reloads
+            let _ = l.spill_all(index)
+            l.build.mov(X2, reg)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.mov_imm(W1, l.uint_op(inst.ops[0]).to_i32())
+            l.build.ldr(X3, mem(R_STATE_A64, LUA_STATE_CI))
+            l.build.ldr(X3, mem(X3, CALL_INFO_P))
+            l.build.ldr(X3, mem(X3, PROTO_P))
+            let proto_index = l.uint_op(inst.ops[2]) // 0..32767
+            let proto_offset = 8 * proto_index.to_i32()
+            if proto_index <= MAX_OFFSET_A64 { l.build.ldr(X3, mem(X3, proto_offset)) }
+            else {
+                l.build.mov_imm(X4, proto_offset)
+                l.build.ldr(X3, mem_reg(X3, X4))
+            }
+            l.build.ldr(X4, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_F_NEW_LCLOSURE))
+            l.build.blr(X4)
+            let _ = l.define(index, l.take_reg(X0, index))
+        }
+        .FALLBACK_DUPCLOSURE => {
+            assert inst.ops[1].kind == .VmReg
+            assert inst.ops[2].kind == .VmConst
+            let _ = l.spill_all(index)
+            emit_fallback_a64(mut l.build, NATIVE_CONTEXT_EXECUTE_DUPCLOSURE, l.uint_op(inst.ops[0]).to_i32())
+        }
+        .FALLBACK_FORGPREP => {
+            let _ = l.spill_all(index)
+            emit_fallback_a64(mut l.build, NATIVE_CONTEXT_EXECUTE_FORGPREP, l.uint_op(inst.ops[0]).to_i32())
+            l.jump_or_fallthrough(inst.ops[2].index, next)
+        }
+        // Pseudo instructions
+        .NOP | .SUBSTITUTE | .MARK_USED | .MARK_DEAD => {
+            assert false // Pseudo instructions should not be lowered
+        }
+        .INVOKE_LIBM => {
+            if inst.has_op(2) {
+                let is_int: bool = if inst.ops[2].kind == .Constant { l.function.as_int_op(inst.ops[2]).is_some() } else { get_cmd_value_kind(l.function.instructions[inst.ops[2].index].cmd) == .Int }
+                let temp1 = l.temp_double(inst.ops[1])
+                let temp2: RegisterA64 = if is_int { l.temp_int(inst.ops[2]) } else { l.temp_double(inst.ops[2]) }
+                let temp3: RegisterA64 = if is_int { NOREG_A64 } else { l.alloc_temp(.D) } // note: spill() frees all registers so we need to avoid alloc after spill
+                let _ = l.spill_all(index)
+                if is_int {
+                    l.build.fmov(D0, temp1)
+                    l.build.mov(W0, temp2)
+                } else if D0 != temp2 {
+                    l.build.fmov(D0, temp1)
+                    l.build.fmov(D1, temp2)
+                } else {
+                    l.build.fmov(temp3, D0)
+                    l.build.fmov(D0, temp1)
+                    l.build.fmov(D1, temp3)
+                }
+            } else {
+                let temp1 = l.temp_double(inst.ops[1])
+                let _ = l.spill_all(index)
+                l.build.fmov(D0, temp1)
+            }
+            l.build.ldr(X1, mem(R_NATIVE_CONTEXT_A64, get_native_context_offset(l.uint_op(inst.ops[0]))))
+            l.build.blr(X1)
+            let _ = l.define(index, l.take_reg(D0, index))
+        }
+        .CALL_ATOMIC_NOGC_NUM => {
+            let arg = l.reg_op(inst.ops[1])
+            let _ = l.spill_all(index)
+            l.build.add_imm(X2, arg, UDATA_DATA.to_u16())
+            l.build.mov(X0, R_STATE_A64)
+            l.build.adr_u64(X1, l.int64_op(inst.ops[3]).to_u64())
+            l.build.ldr(X1, mem(X1))
+            l.build.adr_u64(X3, l.int64_op(inst.ops[0]).to_u64())
+            l.build.ldr(X3, mem(X3))
+            l.build.blr(X3)
+            let _ = l.define(index, l.take_reg(D0, index))
+        }
+        .CALL_ATOMIC_NOGC_INT => {
+            let arg = l.reg_op(inst.ops[1])
+            let _ = l.spill_all(index)
+            l.build.add_imm(X2, arg, UDATA_DATA.to_u16())
+            l.build.mov(X0, R_STATE_A64)
+            l.build.adr_u64(X1, l.int64_op(inst.ops[3]).to_u64())
+            l.build.ldr(X1, mem(X1))
+            l.build.adr_u64(X3, l.int64_op(inst.ops[0]).to_u64())
+            l.build.ldr(X3, mem(X3))
+            l.build.blr(X3)
+            let _ = l.define(index, l.take_reg(W0, index))
+        }
+        .CALL_ATOMIC_GC => {
+            let self_ = l.reg_op(inst.ops[1])
+            let _ = l.spill_all(index)
+            l.build.add_imm(X3, self_, UDATA_DATA.to_u16())
+            l.build.mov(X0, R_STATE_A64)
+            l.build.adr_u64(X1, l.int64_op(inst.ops[0]).to_u64())
+            l.build.ldr(X1, mem(X1))
+            l.build.adr_u64(X2, l.int64_op(inst.ops[3]).to_u64())
+            l.build.ldr(X2, mem(X2))
+            l.build.mov_imm(X4, vm_reg_op(inst.ops[2]).to_u16().to_i32())
+            l.build.adr_u64(X5, CALL_ATOMIC_GC_ADDRESS.to_u64())
+            l.build.ldr(X5, mem(X5))
+            l.build.blr(X5)
+            l.build.ldr(R_BASE_A64, mem(R_STATE_A64, LUA_STATE_BASE)) // the callee may have reallocated the stack
+        }
+        .CALL_ATOMIC_GC_GATED => {
+            let self_ = l.reg_op(inst.ops[1])
+            let _ = l.spill_all(index)
+            l.build.add_imm(X3, self_, UDATA_DATA.to_u16())
+            l.build.mov(X0, R_STATE_A64)
+            l.build.adr_u64(X1, l.int64_op(inst.ops[0]).to_u64())
+            l.build.ldr(X1, mem(X1))
+            l.build.adr_u64(X2, l.int64_op(inst.ops[3]).to_u64())
+            l.build.ldr(X2, mem(X2))
+            l.build.mov_imm(X4, vm_reg_op(inst.ops[2]).to_u16().to_i32())
+            l.build.adr_u64(X5, CALL_ATOMIC_GC_GATED_ADDRESS.to_u64())
+            l.build.ldr(X5, mem(X5))
+            l.build.blr(X5)
+            l.build.ldr(R_BASE_A64, mem(R_STATE_A64, LUA_STATE_BASE)) // the callee may have reallocated the stack
+            let _ = l.define(index, l.take_reg(W0, index))
+        }
+        .CALL_ATOMIC_NOGC_VEC => {
+            let self_ = l.reg_op(inst.ops[1])
+            let _ = l.spill_all(index)
+            l.build.add_imm(X2, self_, UDATA_DATA.to_u16())
+            l.build.add_imm(X3, R_BASE_A64, (vm_reg_op(inst.ops[2]) * SIZEOF_TVALUE).to_u16())
+            l.build.mov(X0, R_STATE_A64)
+            l.build.adr_u64(X1, l.int64_op(inst.ops[3]).to_u64())
+            l.build.ldr(X1, mem(X1))
+            l.build.adr_u64(X4, l.int64_op(inst.ops[0]).to_u64())
+            l.build.ldr(X4, mem(X4))
+            l.build.blr(X4)
+        }
+        .CALL_ATOMIC_NOGC_BOXED => {
+            // Ordered so neither source is clobbered
+            let self_ = l.reg_op(inst.ops[1])
+            let out = l.reg_op(inst.ops[2])
+            let _ = l.spill_all(index)
+            if self_ == X3 && out == X2 {
+                l.build.add_imm(X4, X2, UDATA_DATA.to_u16())
+                l.build.add_imm(X2, X3, UDATA_DATA.to_u16())
+                l.build.mov(X3, X4)
+            } else if out == X2 {
+                l.build.add_imm(X3, out, UDATA_DATA.to_u16())
+                l.build.add_imm(X2, self_, UDATA_DATA.to_u16())
+            } else {
+                l.build.add_imm(X2, self_, UDATA_DATA.to_u16())
+                l.build.add_imm(X3, out, UDATA_DATA.to_u16())
+            }
+            l.build.mov(X0, R_STATE_A64)
+            l.build.adr_u64(X1, l.int64_op(inst.ops[3]).to_u64())
+            l.build.ldr(X1, mem(X1))
+            l.build.adr_u64(X4, l.int64_op(inst.ops[0]).to_u64())
+            l.build.ldr(X4, mem(X4))
+            l.build.blr(X4)
+        }
+        .GET_TYPE => {
+            let result = l.define(index, l.alloc_reg(.X, index))
+            if inst.ops[0].kind == .Inst {
+                l.build.add(result, R_GLOBAL_STATE, l.reg_op(inst.ops[0]), 3)
+            } else if inst.ops[0].kind == .Constant {
+                // implicit uxtw
+                l.build.add_imm(result, R_GLOBAL_STATE, (l.tag_op(inst.ops[0]).to_i32() * 8).to_u16())
+            } else {
+                assert false // Unsupported instruction form
+            }
+            l.build.ldr(result, mem(result, GLOBAL_STATE_TTNAME))
+        }
+        .GET_TYPEOF => {
+            let _ = l.spill_all(index)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.add_imm(X1, R_BASE_A64, (vm_reg_op(inst.ops[0]) * SIZEOF_TVALUE).to_u16())
+            l.build.ldr(X2, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_T_OBJTYPENAMESTR))
+            l.build.blr(X2)
+            let _ = l.define(index, l.take_reg(X0, index))
+        }
+        .FINDUPVAL => {
+            let _ = l.spill_all(index)
+            l.build.mov(X0, R_STATE_A64)
+            l.build.add_imm(X1, R_BASE_A64, (vm_reg_op(inst.ops[0]) * SIZEOF_TVALUE).to_u16())
+            l.build.ldr(X2, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_F_FINDUPVAL))
+            l.build.blr(X2)
+            let _ = l.define(index, l.take_reg(X0, index))
+        }
+        .FALLBACK_NEWCLASS => {
+            assert inst.ops[1].kind == .VmReg
+            assert inst.ops[2].kind == .VmReg || inst.ops[2].kind == .Undef
+            let _ = l.spill_all(index)
+            emit_fallback_a64(mut l.build, NATIVE_CONTEXT_EXECUTE_NEWCLASS, l.uint_op(inst.ops[0]).to_i32())
+        }
+        .FALLBACK_NEWCLASSMEMBER => {
+            assert inst.ops[1].kind == .VmReg
+            assert inst.ops[2].kind == .VmReg
+            let _ = l.spill_all(index)
+            emit_fallback_a64(mut l.build, NATIVE_CONTEXT_EXECUTE_NEWCLASSMEMBER, l.uint_op(inst.ops[0]).to_i32())
+        }
+        .FALLBACK_GETPRIVATEFIELD => {
+            assert inst.ops[1].kind == .VmReg
+            assert inst.ops[2].kind == .VmReg
+            assert inst.ops[3].kind == .Constant
+            let _ = l.spill_all(index)
+            emit_fallback_a64(mut l.build, NATIVE_CONTEXT_EXECUTE_GETPRIVATEFIELD, l.uint_op(inst.ops[0]).to_i32())
+        }
+        .FALLBACK_SETPRIVATEFIELD => {
+            assert inst.ops[1].kind == .VmReg
+            assert inst.ops[2].kind == .VmReg
+            let _ = l.spill_all(index)
+            emit_fallback_a64(mut l.build, NATIVE_CONTEXT_EXECUTE_SETPRIVATEFIELD, l.uint_op(inst.ops[0]).to_i32())
+        }
+        _ => { return false }
+    }
+    true
+}

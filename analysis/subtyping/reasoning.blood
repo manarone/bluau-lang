@@ -1,0 +1,396 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+@derive(Copy, Eq)
+pub enum SubtypingVariance {
+    /// Useful for an empty hash table key. Should never arise from actual code.
+    Invalid
+    Covariant
+    Contravariant
+    Invariant
+}
+
+@derive(Eq)
+pub struct SubtypingReasoning {
+    /// The path, relative to the _root subtype_, where subtyping failed.
+    pub sub_path: TypePath
+    /// The path, relative to the _root supertype_, where subtyping failed.
+    pub super_path: TypePath
+    pub variance: SubtypingVariance = .Covariant
+    /// Set when the failure is due to a property or indexer modifier mismatch
+    /// (e.g. the subtype member is read-only but the supertype member requires
+    /// read-write). In this case the leaf types at the path ends are the same,
+    /// so a plain "X is not a subtype of X" message would be misleading.
+    pub is_property_modifier_violation: bool = false
+}
+
+/// When there are this many reasonings, merging stops adding more.
+priv const SUBTYPING_REASONING_LIMIT: u64 = 100
+
+/// Why a type isn't a subtype of another: upstream's `DenseHashSet<SubtypingReasoning>`.
+///
+/// The reasons in an error message come in the order of that hash table, so this has the same order. It takes more
+/// than upstream's hash function, because upstream changes the paths of what is in the table: the entries then stay in
+/// buckets that their hash doesn't lead to, are not found there, and only move when the table grows. So this keeps the
+/// buckets that upstream would use, but only has memory for the entries.
+///
+/// The order differs for paths with a reduction or a mapped generic pack, as upstream hashes the address of those.
+pub struct SubtypingReasonings {
+    /// By bucket
+    priv entries: Vec<ReasoningEntry> = []
+    /// How many buckets the table has
+    priv capacity: u64 = 0
+}
+
+priv struct ReasoningEntry {
+    reasoning: SubtypingReasoning
+    /// The hashes of the paths as they are now
+    sub_hash: u64
+    super_hash: u64
+    bucket: u64
+}
+
+pub fn SubtypingReasonings.len(s: SubtypingReasonings) -> u64 { s.entries.len() }
+pub fn SubtypingReasonings.is_empty(s: SubtypingReasonings) -> bool { s.entries.is_empty() }
+
+/// The reasonings from 0 to `len()`, in upstream's order.
+pub fn SubtypingReasonings.at(s: SubtypingReasonings, i: u64) -> view SubtypingReasoning from s { s.entries[i].reasoning }
+
+pub fn SubtypingReasonings.clear(mut s: SubtypingReasonings) {
+    // Upstream keeps a small table.
+    if !s.entries.is_empty() && s.capacity > 32 { s.capacity = 0 }
+    s.entries.clear()
+}
+
+pub fn SubtypingReasonings.insert(mut s: SubtypingReasonings, names: NameTable, move r: SubtypingReasoning) {
+    let sub_hash = hash_path(names, r.sub_path)
+    let super_hash = hash_path(names, r.super_path)
+    s.insert_hashed(ReasoningEntry { reasoning: move r, sub_hash, super_hash, bucket: 0 })
+}
+
+priv fn SubtypingReasonings.insert_hashed(mut s: SubtypingReasonings, move entry: ReasoningEntry) {
+    if s.entries.len() >= s.capacity * 3 / 4 {
+        if s.contains(entry) { return }
+        s.grow()
+    }
+    s.place(move entry)
+}
+
+/// Puts an entry into the bucket that it belongs to, unless it is there.
+priv fn SubtypingReasonings.place(mut s: SubtypingReasonings, move entry: ReasoningEntry) {
+    if s.find_bucket(entry, entry.reasoning.variance, entry.reasoning.is_property_modifier_violation) is .Err(bucket) {
+        entry.bucket = bucket
+        let i = s.entries.len()
+        while i > 0 && s.entries[i - 1].bucket > bucket { i -= 1 }
+        s.entries.insert(i, move entry) ?? ()
+    }
+}
+
+priv fn SubtypingReasonings.contains(s: SubtypingReasonings, entry: ReasoningEntry) -> bool {
+    !s.entries.is_empty() && s.find_bucket(entry, entry.reasoning.variance, entry.reasoning.is_property_modifier_violation) is .Ok(_)
+}
+
+/// The position of the entry that has the paths of this one and the other two fields as given, or else the free bucket
+/// where the search ends.
+priv fn SubtypingReasonings.find_bucket(s: SubtypingReasonings, entry: ReasoningEntry, variance: SubtypingVariance, violation: bool) -> Result<u64, u64> {
+    let bucket = first_bucket(entry, variance, violation, s.capacity)
+    let i: u64 = 0
+    while i < s.entries.len() && s.entries[i].bucket < bucket { i += 1 }
+    for _ in 0..s.capacity {
+        if i == s.entries.len() || s.entries[i].bucket != bucket { return .Err(bucket) }
+        if s.entries[i].reasoning.variance == variance && s.entries[i].reasoning.is_property_modifier_violation == violation
+            && s.entries[i].has_same_paths(entry) { return .Ok(i) }
+        bucket += 1
+        i += 1
+        if bucket == s.capacity {
+            bucket = 0
+            i = 0
+        }
+    }
+    .Err(bucket)
+}
+
+priv fn ReasoningEntry.has_same_paths(a: ReasoningEntry, b: ReasoningEntry) -> bool {
+    a.sub_hash == b.sub_hash && a.super_hash == b.super_hash && a.reasoning.sub_path == b.reasoning.sub_path
+        && a.reasoning.super_path == b.reasoning.super_path
+}
+
+priv fn SubtypingReasonings.grow(mut s: SubtypingReasonings) {
+    let old = std.mem.replace(mut s.entries, [])
+    s.capacity = if s.capacity == 0 { 16 } else { s.capacity * 2 }
+    for e in move old { s.place(move e) }
+}
+
+@overflow(wrap)
+priv fn first_bucket(e: ReasoningEntry, variance: SubtypingVariance, violation: bool, capacity: u64) -> u64 {
+    let v: u64 = match variance {
+        .Invalid => 0
+        .Covariant => 1
+        .Contravariant => 2
+        .Invariant => 3
+    }
+    let hash = e.sub_hash ^ (e.super_hash << 1) ^ (v << 1) ^ (if violation { 4 } else { 0 })
+    // Fibonacci hashing: the upper bits of the product, as many as the capacity has.
+    ((hash * 11400714819323198485) >> 32) * capacity >> 32
+}
+
+/// `PathHash`
+priv fn hash_path(names: NameTable, path: TypePath) -> u64 {
+    let hash: u64 = 0
+    for c in path.components { hash ^= hash_component(names, c) }
+    hash
+}
+
+priv fn hash_component(names: NameTable, c: PathComponent) -> u64 {
+    match c {
+        .Property { name, is_read } => luau.config.hash_std_string(names.bytes(name)) ^ (if is_read { 1 } else { 0 })
+        .Index(i) => i.index
+        .Type(field) => match field {
+            .Table => 0
+            .Metatable => 1
+            .LowerBound => 2
+            .UpperBound => 3
+            .IndexLookup => 4
+            .IndexResult => 5
+            .Negated => 6
+            .Variadic => 7
+        }
+        .Pack(field) => match field {
+            .Arguments => 0
+            .Returns => 1
+            .Tail => 2
+        }
+        .PackSlice(start) => start
+        // Upstream has the address of the type.
+        .Reduction(ty) => ty.raw.to_u64() * 16
+        .GenericPackMapping(tp) => tp.raw.to_u64() * 16
+    }
+}
+
+/// `mergeReasonings`: adds `b` to `a`. What is covariant in one and contravariant in the other becomes invariant.
+priv fn merge_reasonings(mut a: SubtypingReasonings, move b: SubtypingReasonings) {
+    // Look everything up before the entries move.
+    let a_in_b = inverses_found(a, b)
+    let b_in_a = inverses_found(b, a)
+    let result = SubtypingReasonings {}
+    if merge_entries(mut result, std.mem.replace(mut a.entries, []), a_in_b) { let _ = merge_entries(mut result, std.mem.replace(mut b.entries, []), b_in_a) }
+    a = move result
+}
+
+/// Whether `other` has each entry with the opposite variance.
+priv fn inverses_found(s: SubtypingReasonings, other: SubtypingReasonings) -> Vec<bool> {
+    let found: Vec<bool> = Vec.with_capacity(s.entries.len())
+    for e in s.entries {
+        let inverse: SubtypingVariance = if e.reasoning.variance == .Covariant { .Contravariant } else { .Covariant }
+        let is_directed = e.reasoning.variance is .Covariant | .Contravariant
+        found.push(is_directed && !other.entries.is_empty() && other.find_bucket(e, inverse, false) is .Ok(_))
+    }
+    found
+}
+
+/// Answers false when there are too many.
+priv fn merge_entries(mut result: SubtypingReasonings, move entries: Vec<ReasoningEntry>, inverse_found: Vec<bool>) -> bool {
+    let i: u64 = 0
+    for e in move entries {
+        if inverse_found[i] {
+            e.reasoning.variance = .Invariant
+            e.reasoning.is_property_modifier_violation = false
+        }
+        if e.reasoning.variance != .Invalid { result.insert_hashed(move e) }
+        if result.len() >= SUBTYPING_REASONING_LIMIT { return false }
+        i += 1
+    }
+    true
+}
+
+/// The leaf types at the end of the paths are the same type, so a
+/// plain "X is not a subtype of X" message would be misleading.
+/// Instead, explain that the mismatch is about the access modifier.
+pub fn explain_property_modifier_violation(names: NameTable, sub_path: TypePath) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    match sub_path.last() {
+        .Some(.Type(.IndexResult)) => out.push_str("the indexer is read-only in the latter type, but the former type requires a read-write indexer")
+        .Some(.Property { name, is_read }) => {
+            out.push_str("`")
+            out.push_bytes(names.bytes(name))
+            out.push_str("` is a ")
+            out.push_str(if is_read { "read" } else { "write" })
+            out.push_str("-only property in the latter type, but the former type requires a read-write property")
+        }
+        _ => out.push_str("a property is a read-only property in the latter type, but the former type requires a read-write property")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Results
+
+pub struct SubtypingResult {
+    pub is_subtype: bool = false
+    pub normalization_too_complex: bool = false
+    pub is_cacheable: bool = true
+    pub is_error_suppressing: bool = false
+    /// If this subtype result required testing free types, we might be making
+    /// assumptions about what the free type eventually resolves to.  If so,
+    /// this is set.
+    pub assuming_constraints: bool = false
+    pub errors: Vec<TypeError> = []
+    /// The reason for is_subtype to be false. May not be present even if
+    /// is_subtype is false, depending on the input types.
+    pub reasoning: SubtypingReasonings = SubtypingReasonings {}
+    /// If any generic bounds were invalid, report them here
+    pub generic_bounds_mismatches: Vec<GenericBoundsMismatch> = []
+}
+
+/// `SubtypingResult{isSubtype}`
+priv fn subtyping_answer(is_subtype: bool) -> SubtypingResult { SubtypingResult { is_subtype } }
+
+/// `SubtypingResult{false, /* normalizationTooComplex */ true}`
+priv fn subtyping_too_complex() -> SubtypingResult { SubtypingResult { normalization_too_complex: true } }
+
+/// `SubtypingResult{isSubtype, /* normalizationTooComplex */ false, /* isCacheable */ false}`
+priv fn subtyping_answer_for_now(is_subtype: bool) -> SubtypingResult { SubtypingResult { is_subtype, is_cacheable: false } }
+
+/// `andAlso`: both must hold.
+pub fn SubtypingResult.and_also(mut r: SubtypingResult, move other: SubtypingResult) {
+    // If the other result is not a subtype, we want to join all of its
+    // reasonings to this one. If this result already has reasonings of its own,
+    // those need to be attributed here whenever this _also_ failed.
+    if !other.is_subtype {
+        let reasoning = std.mem.replace(mut other.reasoning, SubtypingReasonings {})
+        if r.is_subtype { r.reasoning = move reasoning } else { merge_reasonings(mut r.reasoning, move reasoning) }
+    }
+    r.is_subtype = r.is_subtype && other.is_subtype
+    r.is_error_suppressing = r.is_error_suppressing || other.is_error_suppressing
+    r.assuming_constraints = r.assuming_constraints || other.assuming_constraints
+    r.join_rest(move other)
+}
+
+/// `orElse`: one of the two must hold.
+pub fn SubtypingResult.or_else(mut r: SubtypingResult, move other: SubtypingResult) {
+    // If this result is a subtype, we do not join the reasoning lists. If this
+    // result is not a subtype, but the other is a subtype, we want to _clear_
+    // our reasoning list. If both results are not subtypes, we join the
+    // reasoning lists.
+    if !r.is_subtype {
+        if other.is_subtype {
+            r.reasoning.clear()
+            r.assuming_constraints = other.assuming_constraints
+        } else {
+            merge_reasonings(mut r.reasoning, std.mem.replace(mut other.reasoning, SubtypingReasonings {}))
+            r.is_error_suppressing = r.is_error_suppressing || other.is_error_suppressing
+        }
+    } else if other.is_subtype {
+        r.assuming_constraints = r.assuming_constraints && other.assuming_constraints
+    }
+    r.is_subtype = r.is_subtype || other.is_subtype
+    r.join_rest(move other)
+}
+
+priv fn SubtypingResult.join_rest(mut r: SubtypingResult, move other: SubtypingResult) {
+    r.normalization_too_complex = r.normalization_too_complex || other.normalization_too_complex
+    r.is_cacheable = r.is_cacheable && other.is_cacheable
+    if !other.errors.is_empty() { r.errors.append_move(std.mem.replace(mut other.errors, [])) }
+    if !other.generic_bounds_mismatches.is_empty() {
+        r.generic_bounds_mismatches.append_move(std.mem.replace(mut other.generic_bounds_mismatches, []))
+    }
+}
+
+/// `withSubComponent`
+pub fn SubtypingResult.within_sub(mut r: SubtypingResult, names: NameTable, c: PathComponent) {
+    // Nothing reads the reasoning of a successful result: and_also and or_else drop it, and negating
+    // discards it.
+    if r.is_subtype { return }
+    if r.reasoning.is_empty() {
+        r.reasoning.insert(names, SubtypingReasoning { sub_path: TypePath.of([c]), super_path: TypePath {} })
+        return
+    }
+    let hash = hash_component(names, c)
+    for e in mut r.reasoning.entries {
+        e.reasoning.sub_path.components.insert_copy(0, c) ?? ()
+        e.sub_hash ^= hash
+    }
+}
+
+/// `withSuperComponent`
+pub fn SubtypingResult.within_super(mut r: SubtypingResult, names: NameTable, c: PathComponent) {
+    if r.is_subtype { return }
+    if r.reasoning.is_empty() {
+        r.reasoning.insert(names, SubtypingReasoning { sub_path: TypePath {}, super_path: TypePath.of([c]) })
+        return
+    }
+    let hash = hash_component(names, c)
+    for e in mut r.reasoning.entries {
+        e.reasoning.super_path.components.insert_copy(0, c) ?? ()
+        e.super_hash ^= hash
+    }
+}
+
+/// `withBothComponent`
+pub fn SubtypingResult.within_both(mut r: SubtypingResult, names: NameTable, c: PathComponent) {
+    r.within_sub(names, c)
+    r.within_super(names, c)
+}
+
+/// `withSubPath`, for a path of two components.
+pub fn SubtypingResult.within_sub_path(mut r: SubtypingResult, names: NameTable, first: PathComponent, second: PathComponent) {
+    if r.is_subtype { return }
+    if r.reasoning.is_empty() {
+        r.reasoning.insert(names, SubtypingReasoning { sub_path: TypePath.of([first, second]), super_path: TypePath {} })
+        return
+    }
+    r.within_sub(names, second)
+    r.within_sub(names, first)
+}
+
+/// `withSuperPath`, for a path of two components.
+pub fn SubtypingResult.within_super_path(mut r: SubtypingResult, names: NameTable, first: PathComponent, second: PathComponent) {
+    if r.is_subtype { return }
+    if r.reasoning.is_empty() {
+        r.reasoning.insert(names, SubtypingReasoning { sub_path: TypePath {}, super_path: TypePath.of([first, second]) })
+        return
+    }
+    r.within_super(names, second)
+    r.within_super(names, first)
+}
+
+/// `withPropertyModifierViolation`
+pub fn SubtypingResult.mark_property_modifier_violation(mut r: SubtypingResult) {
+    for e in mut r.reasoning.entries { e.reasoning.is_property_modifier_violation = true }
+}
+
+/// Turns a covariant result into a contravariant one, whose types are the other way around.
+///
+/// If we don't swap the paths here, we will end up producing an invalid path
+/// whenever we involve contravariance. We'll end up appending path
+/// components that should belong to the supertype to the subtype, and vice
+/// versa.
+pub fn SubtypingResult.turn_around(mut r: SubtypingResult, names: NameTable) {
+    if r.is_subtype { return }
+    if r.reasoning.is_empty() {
+        r.reasoning.insert(names, SubtypingReasoning { sub_path: TypePath {}, super_path: TypePath {}, variance: .Contravariant })
+        return
+    }
+    for e in mut r.reasoning.entries {
+        let sub_path = std.mem.replace(mut e.reasoning.sub_path, TypePath {})
+        e.reasoning.sub_path = std.mem.replace(mut e.reasoning.super_path, move sub_path)
+        let sub_hash = e.sub_hash
+        e.sub_hash = e.super_hash
+        e.super_hash = sub_hash
+        // Also swap covariant/contravariant, since those are also the other way
+        // around.
+        e.reasoning.variance = match e.reasoning.variance {
+            .Covariant => .Contravariant
+            .Contravariant => .Covariant
+            v => v
+        }
+    }
+}
+
+pub fn SubtypingResult.make_invariant(mut r: SubtypingResult, names: NameTable) {
+    if r.is_subtype { return }
+    if r.reasoning.is_empty() {
+        r.reasoning.insert(names, SubtypingReasoning { sub_path: TypePath {}, super_path: TypePath {}, variance: .Invariant })
+        return
+    }
+    for e in mut r.reasoning.entries { e.reasoning.variance = .Invariant }
+}

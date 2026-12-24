@@ -1,0 +1,186 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+// Tests of an expression against the type that it should have. They look into table literals and the like, and so
+// report errors about the parts that are wrong.
+
+/// `testLiteralOrAstTypeIsSubtype`
+priv fn tc_test_literal_or_type(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, expr: luau.ast.ExprId, expected_type: TypeId) -> bool fails { InternalCompilerError } {
+    let loc = tree.expr(expr).loc
+    let scope = tc_scope(c)
+    let ty = types.follow(tc_lookup(mut c, mut types, tree, expr)?)
+    let expected = types.follow(expected_type)
+
+    // If a generic type comes from an enclosing scope, then we must type check its use more strictly because...
+    //
+    // HACK(CLI-225132): this is a really limited scope solution to much larger problems that exist in `Subtyping`.
+    //
+    // `Subtyping` does not appropriately deal with generic types and their scopes, leading us to consistently more permissive
+    // behavior in generic function bodies than should ever be allowed. This hack makes the simplest cases of that unsoundness
+    // raise errors to the user, but does not do anything about compositional instances of the same pattern. Doing more of that
+    // here would amount to reimplementing subtyping altogether.
+    //
+    // In general, we need to revisit our implementation subtyping to solve this problem at its heart, but, as of the time of
+    // writing this, we have not been making good headway into those problems, and this hack feels like it at least will help people
+    // avoid the problem some of the time (and hopefully enough to be worth it).
+    if types.get(expected) is .Generic(g) && types.scope_subsumes(types.generics[g.raw].scope, .Some(scope)) && !is_the_generic(types, ty, expected) {
+        if tc_suppresses(mut c, mut types, loc, ty)? || tc_suppresses(mut c, mut types, loc, expected)? { return true }
+        tc_maybe_report_mismatch(mut c, mut types, ty, expected, loc)?
+        return false
+    }
+
+    if c.subtyping.is_subtype(mut types, mut c.normalizer, mut c.runtime, ty, expected, scope)?.is_subtype { return true }
+    tc_test_potential_literal(mut c, mut types, tree, expr, expected)?
+}
+
+/// Whether a value of type `ty` can stand for the generic type.
+priv fn is_the_generic(types: TypeStore, ty: TypeId, generic: TypeId) -> bool {
+    // If our type is already the generic type, we can proceed normally without this check.
+    if ty == generic { return true }
+    match types.get(ty) {
+        // If our type is free or `never`, then it is sound to treat it as the generic type.
+        .Free(_) | .Never => true
+        // We need to look at intersections for the sake of refinements.
+        // If we have a refinement like `T & ~nil`, we don't want to claim it's not `T`.
+        .Intersection(i) => types.intersection_parts(i).any({ part => types.follow(part) == generic })
+        _ => false
+    }
+}
+
+/// `testSetMetatableCallIsSubtype`: nothing unless this is a call of `setmetatable` that should make a table with a
+/// certain metatable.
+priv fn tc_test_set_metatable_call(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, expr: luau.ast.ExprId, expected: TypeId) -> Option<bool> fails { InternalCompilerError } {
+    let .Call { args, .. } = tree.expr_kind(expr) else { return .None }
+    let args = tree.list(args)
+    if !match_set_metatable(tree, expr) { return .None }
+    let .Metatable(m) = types.followed(expected) else { return .None }
+    let table = tc_test_literal_or_type(mut c, mut types, tree, args[0], m.table)?
+    let metatable = tc_test_literal_or_type(mut c, mut types, tree, args[1], m.metatable)?
+    .Some(table && metatable)
+}
+
+/// `testPotentialLiteralIsSubtype`
+priv fn tc_test_potential_literal(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, expr: luau.ast.ExprId, expected_type: TypeId) -> bool fails { InternalCompilerError } {
+    let loc = tree.expr(expr).loc
+    let ty = types.follow(tc_lookup(mut c, mut types, tree, expr)?)
+    let expected = types.follow(expected_type)
+
+    if tc_test_set_metatable_call(mut c, mut types, tree, expr, expected)? is .Some(passes) { return passes }
+
+    match tree.expr_kind(expr) {
+        .Group(inner) => return tc_test_potential_literal(mut c, mut types, tree, inner, expected)?
+        .IfElse { true_expr, false_expr, .. } => {
+            let first = tc_test_potential_literal(mut c, mut types, tree, true_expr, expected)?
+            let second = tc_test_potential_literal(mut c, mut types, tree, false_expr, expected)?
+            return first && second
+        }
+        .Binary { op: .Or, left, right } => {
+            // In this case: `{ ... } or { ... }` is literal _enough_ that
+            // we should do this covariant check.
+            let relaxed = types.add_union(c.arena, [FALSY_TYPE, expected])
+            let first = tc_test_potential_literal(mut c, mut types, tree, left, relaxed)?
+            let second = tc_test_potential_literal(mut c, mut types, tree, right, expected)?
+            return first && second
+        }
+        // FIXME: We probably should do a check for `and` here.
+        _ => ()
+    }
+
+    // If we don't have a table or the type of the expression isn't a
+    // table, then do a normal subtype test.
+    let .Table(items) = tree.expr_kind(expr) else { return tc_test_subtype(mut c, mut types, ty, expected, loc)? }
+    if !(types.get(ty) is .Table(_)) { return tc_test_subtype(mut c, mut types, ty, expected, loc)? }
+
+    // At this point we *know* that the expression is a table and has a specific
+    // table type, but if there isn't an expected table type we should do something
+    // slightly different.
+    match types.get(expected) {
+        .Table(t) => return tc_test_table_literal(mut c, mut types, tree, loc, tree.list(items), ty, expected, t)?
+        .Union(u) => {
+            if types.extract_matching_table_type(c.arena, u, ty) is .Some(table) { return tc_test_literal_or_type(mut c, mut types, tree, expr, table)? }
+        }
+        .Intersection(i) => {
+            // If we _happen_ to have an intersection of tables, let's try to
+            // construct it and use it as the input to this algorithm.
+            let parts = TypeIds.of(types, types.intersection_parts(i))
+            let simplified = types.simplify_intersection_of(c.arena, parts).result
+            if types.get(simplified) is .Table(_) { return tc_test_potential_literal(mut c, mut types, tree, expr, simplified)? }
+        }
+        _ => ()
+    }
+    tc_test_subtype(mut c, mut types, ty, expected, loc)?
+}
+
+/// The end of `testPotentialLiteralIsSubtype`: a table literal of type `ty` should be of the table type `expected`.
+priv fn tc_test_table_literal(
+    mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, loc: luau.ast.Location, items: [luau.ast.TableItem], ty: TypeId, expected: TypeId, t: TableId
+) -> bool fails { InternalCompilerError } {
+    let missing = NameHashSet {}
+    for p in types.tables[t.raw].props.entries {
+        if p.prop.read_ty is .Some(read) && !types.is_optional(read) { missing.insert(types.names, p.name) }
+    }
+
+    let indexer = types.tables[t.raw].indexer
+    let is_array_like = false
+    if indexer is .Some(x) {
+        let scope = tc_scope(c)
+        is_array_like = c.subtyping.is_subtype(mut types, mut c.normalizer, mut c.runtime, NUMBER_TYPE, x.index_type, scope)?.is_subtype
+            || tc_suppresses(mut c, mut types, loc, x.index_type)?
+    }
+
+    let is_subtype = true
+    for item in items {
+        let passes = match item.kind {
+            .List => {
+                if !is_array_like {
+                    is_subtype = false
+                    tc_report(mut c, types, tree.expr(item.value).loc, .UnexpectedArrayLikeTableItem)
+                }
+                // if the indexer index type is not exactly `number`.
+                if indexer is .Some(x) { tc_test_item(mut c, mut types, tree, item.value, x.index_result_type)? } else { true }
+            }
+            _ => if is_record(tree, item) {
+                tc_test_record(mut c, mut types, tree, item, t, mut missing)?
+            } else if indexer is .Some(x) && item.key is .Some(key) {
+                c.module.types.ast_expected_types.insert(key, x.index_type)
+                c.module.types.ast_expected_types.insert(item.value, x.index_result_type)
+                let of_key = tc_test_potential_literal(mut c, mut types, tree, key, x.index_type)?
+                let of_value = tc_test_potential_literal(mut c, mut types, tree, item.value, x.index_result_type)?
+                of_key && of_value
+            } else { true }
+        }
+        if !passes { is_subtype = false }
+    }
+
+    if missing.is_empty() { return is_subtype }
+    tc_report(mut c, types, loc, .MissingProperties { super_type: expected, sub_type: ty, properties: missing.names() })
+    false
+}
+
+priv fn tc_test_item(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, value: luau.ast.ExprId, expected: TypeId) -> bool fails { InternalCompilerError } {
+    c.module.types.ast_expected_types.insert(value, expected)
+    tc_test_potential_literal(mut c, mut types, tree, value, expected)?
+}
+
+/// An item of a table literal whose key is known.
+priv fn tc_test_record(
+    mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, item: luau.ast.TableItem, t: TableId, mut missing: NameHashSet
+) -> bool fails { InternalCompilerError } {
+    let .Some(key) = item.key else { return true }
+    let .ConstantString { value: text, .. } = tree.expr_kind(key) else { return true }
+    let name = types.names.intern(tree.bytes(text))
+    missing.erase(types.names, name)
+    if types.tables[t.raw].props.get(types.names, name) is .Some(prop) {
+        // If the type has a read type, then we have an expected type for it, otherwise, we actually don't
+        // care what's assigned to it because the only allowed behavior is writing to that property.
+        return if prop.read_ty is .Some(read) { tc_test_item(mut c, mut types, tree, item.value, read)? } else { true }
+    }
+    // If there's no indexer, by width subtyping we do nothing
+    let .Some(indexer) = types.tables[t.raw].indexer else { return true }
+    c.module.types.ast_expected_types.insert(key, indexer.index_type)
+    c.module.types.ast_expected_types.insert(item.value, indexer.index_result_type)
+    let key_type = types.add_type(c.arena, .Singleton(.String(name)))
+    let of_key = tc_test_subtype(mut c, mut types, key_type, indexer.index_type, tree.expr(key).loc)?
+    let of_value = tc_test_potential_literal(mut c, mut types, tree, item.value, indexer.index_result_type)?
+    of_key && of_value
+}

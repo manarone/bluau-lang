@@ -1,0 +1,894 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+// ------- Normalizing intersections
+
+/// `intersectNormalWithNegationTy`
+priv fn intersect_normal_with_negation_ty(mut n: Normalizer, mut types: TypeStore, to_negate: TypeId, mut here: NormalizedType) fails { NormalizeStop } {
+    consume_fuel(mut n.fuel)?
+    let negated = negate_type(mut n, mut types, to_negate)?
+    // Upstream doesn't look at what this answers.
+    let depth = n.counters.recursion_count
+    intersect_normals(mut n, mut types, mut here, negated, -1) catch {
+        NormalizeStop.HitLimits => n.counters.recursion_count = depth
+        _ => ?
+    }
+}
+
+/// `unionNormalWithNegationTy`
+priv fn union_normal_with_negation_ty(mut n: Normalizer, mut types: TypeStore, mut here: NormalizedType, there: TypeId) fails { NormalizeStop } {
+    consume_fuel(mut n.fuel)?
+    let negated = negate_type(mut n, mut types, there)?
+    union_normals(mut n, mut types, mut here, negated, -1)?
+}
+
+priv fn subtract_primitive(mut fuel: Fuel, mut here: NormalizedType, kind: Primitive) fails { NormalizeStop } {
+    consume_fuel(mut fuel)?
+    match kind {
+        .Nil => here.nils = NEVER_TYPE
+        .Boolean => here.booleans = NEVER_TYPE
+        .Number => here.numbers = NEVER_TYPE
+        .String => here.strings.reset_to_never()
+        .Thread => here.threads = NEVER_TYPE
+        .Buffer => here.buffers = NEVER_TYPE
+        .Function => here.functions.reset_to_never()
+        .Table => here.tables.clear()
+    }
+}
+
+/// `ty` is the singleton.
+priv fn subtract_singleton(types: TypeStore, mut fuel: Fuel, mut here: NormalizedType, ty: TypeId, singleton: SingletonType) fails { NormalizeStop } {
+    consume_fuel(mut fuel)?
+    match singleton {
+        .String(name) => {
+            if here.strings.is_cofinite {
+                here.strings.add(types.names, NormalizedString { name, ty })
+            } else {
+                here.strings.drop_name(types.names, name)
+            }
+        }
+        .Bool(value) => match types.get(here.booleans) {
+            .Primitive(_) => here.booleans = if value { FALSE_TYPE } else { TRUE_TYPE }
+            // Crucial subtlety: ty (and thus value) are the value that is being
+            // negated out. We therefore reduce to never when the values match,
+            // rather than when they differ.
+            .Singleton(.Bool(ours)) => { if value == ours { here.booleans = NEVER_TYPE } }
+            _ => ()
+        }
+    }
+}
+
+priv fn intersection_of_tops(types: TypeStore, mut fuel: Fuel, here: TypeId, there: TypeId) -> TypeId fails { NormalizeStop } {
+    consume_fuel(mut fuel)?
+    if here == NEVER_TYPE || there == NEVER_TYPE { return NEVER_TYPE }
+    if types.get(here) is .Any || types.get(there) is .Any { ANY_TYPE } else { UNKNOWN_TYPE }
+}
+
+priv fn intersection_of_bools(types: TypeStore, mut fuel: Fuel, here: TypeId, there: TypeId) -> TypeId fails { NormalizeStop } {
+    consume_fuel(mut fuel)?
+    if here == NEVER_TYPE { return here }
+    if there == NEVER_TYPE { return there }
+    let .Singleton(a) = types.get(here) else { return there }
+    if types.get(there) is .Singleton(b) && a != b { NEVER_TYPE } else { here }
+}
+
+priv fn intersect_extern_types(types: TypeStore, mut fuel: Fuel, mut heres: NormalizedExternType, theres: NormalizedExternType) fails { NormalizeStop } {
+    consume_fuel(mut fuel)?
+    if theres.is_never() {
+        heres.reset_to_never()
+        return
+    }
+    if theres.is_top() { return }
+
+    // For intersections of two distinct class sets, we must normalize to a map
+    // where, for each entry, one of the following is true:
+    // - The class is the superclass of all other classes in the map
+    // - The class is a subclass of another class B in the map _and_ a subclass
+    //   of one of B's negations.
+    //
+    // Once we have identified the common superclass, we proceed down the list
+    // of class types. For each class and negation pair in the incoming set, we
+    // check each entry in the current set.
+    // - If the incoming class is exactly identical to a class in the current
+    //   set, we union the negations together and move on.
+    // - If the incoming class is a subclass of a class in the current set, we
+    //   replace the current class with the incoming class. We keep negations
+    //   that are a subclass of the incoming class, and discard ones that
+    //   aren't.
+    // - If the incoming class is a superclass of a class in the current set, we
+    //   take the negations that are a subclass of the current class and union
+    //   them with the negations for the current class.
+    // - If the incoming class is unrelated to any class in the current set, we
+    //   declare the result of the intersection operation to be never.
+    for incoming in theres.parts {
+        let there = incoming.ty
+        let i: u64 = 0
+        while i < heres.parts.len() {
+            let here = heres.parts[i].ty
+            if is_extern_subclass(types, there, here) {
+                // If there is a subtype of here, we need to replace here
+                // by there and combine their negation lists.
+                //
+                // If any types in the negation list are not subtypes of
+                // there, they need to be removed from the negation list.
+                let negations = heres.take_negations(i)
+                keep_subclasses(types, mut negations, there)
+                union_negations(types, mut fuel, mut negations, incoming.negations)?
+                heres.push_pair(there, move negations)
+                break
+            }
+            if is_extern_subclass(types, here, there) {
+                // If there is a supertype of here, we need to extend the
+                // negation list of here by that of there.
+                //
+                // If any of the types of there's negations are not subtypes
+                // of here, they must not be added to here's negation list.
+                //
+                // If any of the types of there's negations are supertypes of
+                // here, then here must be removed entirely.
+                //
+                // If any of the types of there's negations are supertypes of
+                // the negations of here, the former must supplant the latter.
+                //
+                // eg SomeExternType & (class & ~SomeExternType)
+                // or SomeExternType & (class & ~ParentExternType)
+                if incoming.negations.items().any({ negation => is_extern_subclass(types, here, negation) }) {
+                    heres.drop_part(i)
+                    continue
+                }
+                let negations = incoming.negations.clone()
+                // eg SomeExternType & (class & ~Unrelated)
+                keep_subclasses(types, mut negations, here)
+                union_negations(types, mut fuel, mut heres.parts[i].negations, negations)?
+                i += 1
+                continue
+            }
+            heres.drop_part(i)
+        }
+    }
+}
+
+/// Drops every type that isn't a subclass of `parent`.
+priv fn keep_subclasses(types: TypeStore, mut negations: TypeIds, parent: TypeId) {
+    let i: u64 = 0
+    while i < negations.len() { if is_extern_subclass(types, negations.at(i), parent) { i += 1 } else { negations.erase_at(i) } }
+}
+
+priv fn intersect_extern_types_with_extern_type(types: TypeStore, mut fuel: Fuel, mut heres: NormalizedExternType, there: TypeId) fails { NormalizeStop } {
+    consume_fuel(mut fuel)?
+    let i: u64 = 0
+    while i < heres.parts.len() {
+        let here = heres.parts[i].ty
+        // If the incoming class _is_ the current class, we skip it. Maybe
+        // another entry will have a different story. We check for this first
+        // because isSubclass will be true if the types are equal, and entering
+        // either of those branches below will trigger wrong behaviors.
+        if here == there {
+            i += 1
+            continue
+        }
+        // If the incoming class is a subclass of this type, we replace the
+        // current class with the incoming class. We preserve negations that are
+        // a subclass of the incoming class, and discard ones that aren't.
+        if is_extern_subclass(types, there, here) {
+            let negations = heres.take_negations(i)
+            // This means that the incoming class is a
+            // subclass of this type, _and_ one of its negations is a
+            // superclass of this type, e.g.:
+            //
+            //  Dog & ~Animal
+            //
+            // Clearly this intersects to never, so we mark this class as
+            // being removed from the normalized class type.
+            let empty = negations.items().any({ negation => is_extern_subclass(types, there, negation) })
+            if !empty {
+                keep_subclasses(types, mut negations, there)
+                heres.push_pair(there, move negations)
+            }
+            return
+        }
+        // If the incoming class is a superclass of the current class, we don't
+        // insert it into the map.
+        if is_extern_subclass(types, here, there) { return }
+        // If the incoming class is completely unrelated to the current class,
+        // we drop the current class from the map.
+        heres.drop_part(i)
+    }
+}
+
+/// In this case, we want to take the foreign function types we have here, and we want to intersect a table type into them.
+/// the idea here is that table types function as structural definitions for the shape of some data type.
+priv fn intersect_extern_types_with_shape(mut n: Normalizer, mut types: TypeStore, mut heres: NormalizedExternType, there: TypeId) fails { NormalizeStop } {
+    consume_fuel(mut n.fuel)?
+    // if the type we're intersecting with isn't a table type, it can't be used to describe a shape.
+    let .Table(shape) = types.get(there) else { return }
+
+    // we need to check that every property in the shape is compatible with the main extern type, `here`.
+    // if any intersection of their property types is uninhabited, then the whole thing is uninhabited.
+    // but if the type is inhabited, we'll want to add it to the shapes on the externtype.
+    let is_coincident = true
+    for k in 0..types.tables[shape.raw].props.len() {
+        let name = types.tables[shape.raw].props.entries[k].name
+        let shape_prop = types.tables[shape.raw].props.entries[k].prop
+        for i in 0..heres.parts.len() {
+            // TODO: do we need to take into account any of the negations here as well for the compatibility check?
+            let .Extern(e) = types.get(heres.parts[i].ty) else { continue }
+            let .Some(prop) = types.externs[e.raw].props.get(types.names, name) else {
+                // if the property isn't present, we can move onto the next property since it's a fine extension.
+                is_coincident = false
+                continue
+            }
+            // if the property is present, we need to check that the two properties are compatible.
+            // if they're not, then the whole thing is `never`, as with other incompatible intersections.
+
+            // if they both have read properties, we have to check that the intersection of those read properties is inhabited
+            if prop.read_ty is .Some(ours) && shape_prop.read_ty is .Some(theirs) {
+                // if the intersection is uninhabited, then we can reset to `never` and we're done.
+                let inhabited = n.is_intersection_inhabited(mut types, ours, theirs) catch {
+                    InternalCompilerError { kind, message, module_name, location } =>
+                        fail .Internal(InternalCompilerError { kind, message, module_name, location })
+                }
+                if inhabited != .True {
+                    heres.reset_to_never()
+                    return
+                }
+                if types.relate(ours, theirs) != .Coincident { is_coincident = false }
+            }
+            // if they both have write properties, we also want to check if they're coincident.
+            // unlike with read types, we don't have to check that the intersection is inhabited because
+            // even if the types don't overlap, something like `{ write prop: string } & { write prop: number }`
+            // behaviorally suggests that we could write `string` or `number` into `prop`.
+            if prop.write_ty is .Some(ours) && shape_prop.write_ty is .Some(theirs) && types.relate(ours, theirs) != .Coincident {
+                // if the types aren't coincident, then the whole shapes can't be coincident
+                is_coincident = false
+            }
+        }
+    }
+
+    // if we've made it here, then we should've validated that the intersection between the shape and the extern type is legal, so we can add it to
+    // the collection of shapes.
+    // TODO: we may want to look into some more deduplication here.
+    if !is_coincident { heres.shape_extensions.insert(types, there) }
+}
+
+/// There are 9 cases to worry about here
+///      Normalized Left    | Normalized Right
+///    C1 string            | string              ===> trivial
+///    C2 string - {u_1,..} | string              ===> trivial
+///    C3 {u_1, ..}         | string              ===> trivial
+///    C4 string            | string - {v_1, ..}  ===> string - {v_1, ..}
+///    C5 string - {u_1,..} | string - {v_1, ..}  ===> string - ({u_s} U {v_s})
+///    C6 {u_1, ..}         | string - {v_1, ..}  ===> {u_s} - {v_s}
+///    C7 string            | {v_1, ..}           ===> {v_s}
+///    C8 string - {u_1,..} | {v_1, ..}           ===> {v_s} - {u_s}
+///    C9 {u_1, ..}         | {v_1, ..}           ===> {u_s} ∩ {v_s}
+priv fn intersect_strings(names: NameTable, mut fuel: Fuel, mut here: NormalizedStringType, there: NormalizedStringType) fails { NormalizeStop } {
+    consume_fuel(mut fuel)?
+    if there.is_string() {
+        // Case 1,2,3
+    } else if here.is_string() {
+        // Case 4, Case 7
+        here = there.clone()
+    } else if here.is_intersection() && there.is_intersection() {
+        // Case 5
+        for x in there.singletons { here.put(names, x) }
+    } else if there.is_intersection() {
+        // Case 6
+        here.singletons.retain { x => !there.mentions(names, x.name) }
+    } else if here.is_intersection() {
+        // Case 8
+        let result = NormalizedStringType {}
+        for x in there.singletons { if !here.mentions(names, x.name) { result.singletons.push(x) } }
+        here = move result
+    } else {
+        // Case 9
+        here.singletons.retain { x => there.mentions(names, x.name) }
+    }
+}
+
+/// Upstream's `intersectionOfTypePacks`, for callers outside.
+pub fn Normalizer.intersection_of_type_packs(mut n: Normalizer, mut types: TypeStore, here: TypePackId, there: TypePackId) -> Option<TypePackId> fails { InternalCompilerError } {
+    let entry = enter_normalizer(mut n)
+    let result = try combine_type_packs(mut n, mut types, here, there, false)
+    leave_normalizer(mut n, entry)
+    match result {
+        .Ok(tp) => tp
+        .Err(.Internal(e)) => fail e.clone()
+        .Err(_) => .None
+    }
+}
+
+/// `hasStringIndexer`
+pub fn Normalizer.has_string_indexer(mut n: Normalizer, mut types: TypeStore, t: TableId) -> bool fails { InternalCompilerError } {
+    let .Some(indexer) = types.tables[t.raw].indexer else { return false }
+    n.is_intersection_inhabited(mut types, indexer.index_type, STRING_TYPE)? == .True
+}
+
+/// Answers `.None` if this can't tell what the intersection is.
+priv fn intersection_of_tables(mut n: Normalizer, mut types: TypeStore, here: TypeId, there: TypeId) -> Option<TypeId> fails { NormalizeStop } {
+    consume_fuel(mut n.fuel)?
+    if here == there { return .Some(here) }
+    n.counters.recursion_count += 1
+    let within_limit = n.counters.recursion_limit == 0 || n.counters.recursion_limit >= n.counters.recursion_count
+    let result = if within_limit { intersection_of_distinct_tables(mut n, mut types, here, there)? } else { .None }
+    n.counters.recursion_count -= 1
+    result
+}
+
+/// The table and the metatable of either kind of table.
+priv fn table_and_metatable(types: TypeStore, ty: TypeId) -> (TypeId, Option<TypeId>) {
+    if types.get(ty) is .Metatable(m) { (types.follow(m.table), .Some(types.follow(m.metatable))) } else { (ty, .None) }
+}
+
+/// What the intersection of two tables is known to be equal to, while it is built.
+@derive(Copy) priv struct SameTable { here: bool = true, there: bool = true }
+
+priv fn intersection_of_distinct_tables(mut n: Normalizer, mut types: TypeStore, here: TypeId, there: TypeId) -> Option<TypeId> fails { NormalizeStop } {
+    if types.is_prim(here, .Table) { return .Some(there) }
+    if types.is_prim(there, .Table) { return .Some(here) }
+    if types.get(here) is .Never { return .Some(there) }
+    if types.get(there) is .Never { return .Some(here) }
+    if types.get(here) is .Any { return .Some(there) }
+    if types.get(there) is .Any { return .Some(here) }
+
+    let (htable, hmtable) = table_and_metatable(types, here)
+    let (ttable, tmtable) = table_and_metatable(types, there)
+    let .Table(h) = types.get(htable) else { return .None }
+    let .Table(t) = types.get(ttable) else { return .None }
+
+    let hstate = types.tables[h.raw].state
+    let tstate = types.tables[t.raw].state
+    if hstate is .Free | .Generic || tstate is .Free | .Generic { return .None }
+
+    let result = TableType {
+        state: if tstate == .Unsealed { tstate } else { hstate },
+        level: types.tables[h.raw].level.max(types.tables[t.raw].level),
+        scope: types.inner_scope(types.tables[h.raw].scope, types.tables[t.raw].scope)
+    }
+    let same = SameTable {}
+
+    for i in 0..types.tables[h.raw].props.len() {
+        let name = types.tables[h.raw].props.entries[i].name
+        let hprop = types.tables[h.raw].props.entries[i].prop
+        let prop = hprop
+        if types.tables[t.raw].props.get(types.names, name) is .Some(tprop) {
+            // TODO: variance issues here, which can't be fixed until we have read/write property types
+            if !n.use_new_solver() {
+                let hty = hprop.read_ty ?? NEVER_TYPE
+                let tty = tprop.read_ty ?? NEVER_TYPE
+                let ty = intersection_type(mut n, mut types, hty, tty)?
+                prop.set_type(ty)
+                if ty != hty { same.here = false }
+                if ty != tty { same.there = false }
+            } else if !intersect_split_property(mut types, n.arena, mut prop, hprop, tprop, mut same)? {
+                return .Some(NEVER_TYPE)
+            }
+        } else {
+            same.there = false
+        }
+
+        // TODO: string indexers
+
+        if prop.read_ty.is_some() || prop.write_ty.is_some() { result.props.insert(types.names, name, prop) }
+    }
+
+    for p in types.tables[t.raw].props.entries {
+        if !types.tables[h.raw].props.contains(types.names, p.name) {
+            result.props.insert(types.names, p.name, p.prop)
+            same.here = false
+        }
+    }
+
+    match (types.tables[h.raw].indexer, types.tables[t.raw].indexer) {
+        (.Some(hi), .Some(ti)) => {
+            let index_type = union_type(mut n, mut types, hi.index_type, ti.index_type)?
+            // Both read-only: covariant -> intersect values, keep read-only.
+            let index_result_type = intersection_type(mut n, mut types, hi.index_result_type, ti.index_result_type)?
+            let index = TableIndexer { index_type, index_result_type, is_read_only: hi.is_read_only && ti.is_read_only }
+            if !is_same_indexer(hi, index) { same.here = false }
+            if !is_same_indexer(ti, index) { same.there = false }
+            result.indexer = .Some(index)
+        }
+        (.Some(hi), .None) => {
+            result.indexer = .Some(hi)
+            same.there = false
+        }
+        (.None, .Some(ti)) => {
+            result.indexer = .Some(ti)
+            same.here = false
+        }
+        (.None, .None) => ()
+    }
+
+    let table = if same.here { htable } else if same.there { ttable } else { types.add_table(n.arena, move result) }
+
+    if hmtable is .Some(hm) && tmtable is .Some(tm) {
+        // NOTE: this assumes metatables are ivariant
+        let .Some(mtable) = intersection_of_tables(mut n, mut types, hm, tm)? else { return .None }
+        if table == htable && mtable == hm { return .Some(here) }
+        if table == ttable && mtable == tm { return .Some(there) }
+        return .Some(types.add_type(n.arena, .Metatable(MetatableType { table, metatable: mtable })))
+    }
+    if hmtable is .Some(metatable) {
+        return .Some(if table == htable { here } else { types.add_type(n.arena, .Metatable(MetatableType { table, metatable })) })
+    }
+    if tmtable is .Some(metatable) {
+        return .Some(if table == ttable { there } else { types.add_type(n.arena, .Metatable(MetatableType { table, metatable })) })
+    }
+    .Some(table)
+}
+
+priv fn is_same_indexer(a: TableIndexer, b: TableIndexer) -> bool {
+    a.is_read_only == b.is_read_only && a.index_type == b.index_type && a.index_result_type == b.index_result_type
+}
+
+/// Intersects a property that both tables have. Answers false if that makes the table uninhabited.
+priv fn intersect_split_property(mut types: TypeStore, arena: ArenaId, mut prop: Property, hprop: Property, tprop: Property, mut same: SameTable) -> bool fails { NormalizeStop } {
+    if hprop.read_ty is .Some(hty) {
+        if tprop.read_ty is .Some(tty) {
+            let ty = simplify_within(mut types, arena, hty, tty)?
+
+            // If any property is going to get mapped to `never`, we can just call the entire table `never`.
+            // Since this check is syntactic, we may sometimes miss simplifying tables with complex uninhabited properties.
+            // Prior versions of this code attempted to do this semantically using the normalization machinery, but this
+            // mistakenly causes infinite loops when giving more complex recursive table types. As it stands, this approach
+            // will continue to scale as simplification is improved, but we may wish to reintroduce the semantic approach
+            // once we have revisited the usage of seen sets systematically (and possibly with some additional guarding to recognize
+            // when types are infinitely-recursive with non-pointer identical instances of them, or some guard to prevent that
+            // construction altogether). See also: `gh1632_no_infinite_recursion_in_normalization`
+            if types.get(ty) is .Never { return false }
+            prop.read_ty = .Some(ty)
+            if ty != hty { same.here = false }
+            if ty != tty { same.there = false }
+        } else {
+            same.there = false
+        }
+    } else if tprop.read_ty.is_some() {
+        prop.read_ty = tprop.read_ty
+        same.here = false
+    }
+
+    if hprop.write_ty is .Some(hty) {
+        if tprop.write_ty is .Some(tty) {
+            let ty = simplify_within(mut types, arena, hty, tty)?
+            prop.write_ty = .Some(ty)
+            if ty != hty { same.here = false }
+            if ty != tty { same.there = false }
+        } else {
+            same.there = false
+        }
+    } else if tprop.write_ty.is_some() {
+        prop.write_ty = tprop.write_ty
+        same.here = false
+    }
+    true
+}
+
+priv fn simplify_within(mut types: TypeStore, arena: ArenaId, left: TypeId, right: TypeId) -> TypeId fails { NormalizeStop } {
+    let r = types.simplify_intersection(arena, left, right) catch { InternalCompilerError { kind, message, module_name, location } =>
+        fail .Internal(InternalCompilerError { kind, message, module_name, location }) }
+    r.result
+}
+
+priv fn intersect_tables_with_table(mut n: Normalizer, mut types: TypeStore, mut heres: TypeIds, there: TypeId) fails { NormalizeStop } {
+    consume_fuel(mut n.fuel)?
+    let tmp = TypeIds {}
+    for here in heres.items() { if intersection_of_tables(mut n, mut types, here, there)? is .Some(ty) { tmp.insert(types, ty) } }
+    heres.retain(types, tmp)
+    heres.insert_all(types, tmp.items())
+}
+
+priv fn intersect_tables(mut n: Normalizer, mut types: TypeStore, mut heres: TypeIds, theres: TypeIds) fails { NormalizeStop } {
+    consume_fuel(mut n.fuel)?
+    let tmp = TypeIds {}
+    for here in heres.items() {
+        for there in theres.items() { if intersection_of_tables(mut n, mut types, here, there)? is .Some(ty) { tmp.insert(types, ty) } }
+    }
+    heres.retain(types, tmp)
+    heres.insert_all(types, tmp.items())
+}
+
+priv fn intersection_of_functions(mut n: Normalizer, mut types: TypeStore, here: TypeId, there: TypeId) -> Option<TypeId> fails { NormalizeStop } {
+    consume_fuel(mut n.fuel)?
+    let .Function(h) = types.get(here) else { return .None }
+    let .Function(t) = types.get(there) else { return .None }
+    if !have_same_generics(types, h, t) { return .None }
+
+    let args = types.functions[h.raw].arg_types
+    let rets = types.functions[h.raw].ret_types
+    let t_args = types.functions[t.raw].arg_types
+    let t_rets = types.functions[t.raw].ret_types
+    if rets == t_rets {
+        let .Some(tp) = combine_type_packs(mut n, mut types, args, t_args, true)? else { return .None }
+        args = tp
+    } else if args == t_args {
+        let .Some(tp) = combine_type_packs(mut n, mut types, rets, t_rets, false)? else { return .None }
+        rets = tp
+    } else {
+        return .None
+    }
+    .Some(function_from_packs(mut types, n.arena, here, h, there, t, args, rets))
+}
+
+/// Deep breath...
+///
+/// When we come to check overloaded functions for subtyping,
+/// we have to compare (F1 & ... & FM) <: (G1 & ... G GN)
+/// where each Fi or Gj is a function type. Now that intersection on the right is no
+/// problem, since that's true if and only if (F1 & ... & FM) <: Gj for every j.
+/// But the intersection on the left is annoying, since we might have
+/// (F1 & ... & FM) <: G but no Fi <: G.  For example
+///
+///   ((number? -> number?) & (string? -> string?)) <: (nil -> nil)
+///
+/// So in this case, what we do is define Apply<F, T> for the result of applying
+/// a function of type F to an argument of type T, and then F <: (T -> U)
+/// if and only if Apply<F, T> <: U. For example:
+///
+///   if f : ((number? -> number?) & (string? -> string?))
+///   then f(nil) must be nil, so
+///   Apply<((number? -> number?) & (string? -> string?)), nil> is nil
+///
+/// So subtyping on overloaded functions "just" boils down to defining Apply<F, T>.
+///
+/// Now for non-overloaded functions, this is easy!
+/// Apply<(R -> S), T> is S if T <: R, and an error type otherwise.
+///
+/// But for overloaded functions it's not so simple. We'd like Apply<F1 & ... & FM, T>
+/// to just be Apply<F1, T> & ... & Apply<FM, T> but oh dear
+///
+///   if f : ((number -> number) & (string -> string))
+///   and x : (number | string)
+///   then f(x) : (number | string)
+///
+/// so we want
+///
+///   Apply<((number -> number) & (string -> string)), (number | string)> is (number | string)
+///
+/// but
+///
+///   Apply<(number -> number), (number | string)> is an error
+///   Apply<(string -> string), (number | string)> is an error
+///
+/// that is Apply<F, T> should consider all possible combinations of overloads of F,
+/// not just individual overloads.
+///
+/// For this reason, when we're normalizing function types (in order to check subtyping
+/// or perform overload resolution) we should first *union-saturate* them. An overloaded
+/// function is union-saturated whenever:
+///
+///    if (R -> S) is an overload of F
+///    and (T -> U) is an overload of F
+///    then ((R | T) -> (S | U)) is a subtype of an overload of F
+///
+/// Any overloaded function can be normalized to a union-saturated one by adding enough extra overloads.
+/// For example, union-saturating
+///
+///   ((number -> number) & (string -> string))
+///
+/// is
+///
+///   ((number -> number) & (string -> string) & ((number | string) -> (number | string)))
+///
+/// For union-saturated overloaded functions, the "obvious" algorithm works:
+///
+///   Apply<F1 & ... & FM, T>  is   Apply<F1, T> & ... & Apply<FM, T>
+///
+/// so we can define Apply, so we can perform overloaded function resolution
+/// and check subtyping on overloaded function types, yay!
+///
+/// This is yet another potential source of exponential blow-up, sigh, since
+/// the union-saturation of a function with N overloads may have 2^N overloads
+/// (one for every subset). In practice, that hopefully won't happen that often,
+/// in particular we only union-saturate overloads with different return types,
+/// and there are hopefully not very many cases of that.
+///
+/// All of this is mechanically verified in Agda, at https://github.com/luau-lang/agda-typeck
+///
+/// It is essentially the algorithm defined in https://pnwamk.github.io/sst-tutorial/
+/// except that we're precomputing the union-saturation rather than converting
+/// to disjunctive normal form on the fly.
+///
+/// This is all built on semantic subtyping:
+///
+///   Covariance and Contravariance, Giuseppe Castagna,
+///   Logical Methods in Computer Science 16(1), 2022
+///   https://arxiv.org/abs/1809.01427
+///
+///   A gentle introduction to semantic subtyping, Giuseppe Castagna and Alain Frisch,
+///   Proc. Principles and practice of declarative programming 2005, pp 198–208
+///   https://doi.org/10.1145/1069774.1069793
+priv fn union_saturated_functions(mut n: Normalizer, mut types: TypeStore, here: TypeId, there: TypeId) -> Option<TypeId> fails { NormalizeStop } {
+    consume_fuel(mut n.fuel)?
+    let .Function(h) = types.get(here) else { return .None }
+    let .Function(t) = types.get(there) else { return .None }
+    if !have_same_generics(types, h, t) { return .None }
+    let h_args = types.functions[h.raw].arg_types
+    let t_args = types.functions[t.raw].arg_types
+    let .Some(args) = combine_type_packs(mut n, mut types, h_args, t_args, true)? else { return .None }
+    let h_rets = types.functions[h.raw].ret_types
+    let t_rets = types.functions[t.raw].ret_types
+    let .Some(rets) = combine_type_packs(mut n, mut types, h_rets, t_rets, true)? else { return .None }
+    .Some(add_function_like(mut types, n.arena, h, args, rets))
+}
+
+priv fn intersect_functions_with_function(mut n: Normalizer, mut types: TypeStore, mut heres: NormalizedFunctionType, there: TypeId) fails { NormalizeStop } {
+    consume_fuel(mut n.fuel)?
+    if heres.is_never() { return }
+    heres.is_top = false
+
+    for i in 0..heres.parts.len() {
+        let here = heres.parts.at(i)
+        if types.get(here) is .Error(_) { continue }
+        if intersection_of_functions(mut n, mut types, here, there)? is .Some(ty) {
+            heres.parts.erase_at(i)
+            heres.parts.insert(types, ty)
+            return
+        }
+    }
+
+    let tmps = TypeIds {}
+    for here in heres.parts.items() {
+        if union_saturated_functions(mut n, mut types, here, there)? is .Some(ty) { tmps.insert(types, ty) }
+    }
+    heres.parts.insert(types, there)
+    heres.parts.insert_all(types, tmps.items())
+}
+
+priv fn intersect_functions(mut n: Normalizer, mut types: TypeStore, mut heres: NormalizedFunctionType, theres: NormalizedFunctionType) fails { NormalizeStop } {
+    consume_fuel(mut n.fuel)?
+    if heres.is_never() { return }
+    if theres.is_never() {
+        heres.reset_to_never()
+        return
+    }
+    for there in theres.parts.items() { intersect_functions_with_function(mut n, mut types, mut heres, there)? }
+}
+
+priv fn intersect_tyvars_with_ty(mut n: Normalizer, mut types: TypeStore, mut here: NormalizedTyvars, there: TypeId, mut seen: TypeIds) fails { NormalizeStop } {
+    consume_fuel(mut n.fuel)?
+    for i in 0..here.slots.len() {
+        if !here.slots[i].present { continue }
+        intersect_normal_with_ty(mut n, mut types, mut here.slots[i].inter, there, mut seen)?
+        if !here.slots[i].inter.is_shallow_inhabited() { here.erase_slot(i) }
+    }
+}
+
+/// See `union_normals` for an explanation of `ignore_smaller_tyvars`.
+priv fn intersect_normals(mut n: Normalizer, mut types: TypeStore, mut here: NormalizedType, there: NormalizedType, ignore_smaller_tyvars: i64) fails { NormalizeStop } {
+    enter_recursion(mut n)?
+    consume_fuel(mut n.fuel)?
+    if there.has_tops() {
+        here.tops = intersection_of_tops(types, mut n.fuel, here.tops, there.tops)?
+    } else if here.has_tops() {
+        here.clear()
+        union_normals(mut n, mut types, mut here, there, ignore_smaller_tyvars)?
+    } else {
+        intersect_plain_normals(mut n, mut types, mut here, there, ignore_smaller_tyvars)?
+    }
+    n.counters.recursion_count -= 1
+}
+
+/// Neither has tops.
+priv fn intersect_plain_normals(mut n: Normalizer, mut types: TypeStore, mut here: NormalizedType, there: NormalizedType, ignore_smaller_tyvars: i64) fails { NormalizeStop } {
+    for slot in there.tyvars.slots {
+        if !slot.present { continue }
+        let index = tyvar_index(types, slot.ty)
+        if ignore_smaller_tyvars < index && here.tyvars.find(slot.ty).is_none() {
+            let inter = NormalizedType.new()
+            union_normals(mut n, mut types, mut inter, here, index)?
+            here.tyvars.insert_or_assign(slot.ty, move inter)
+        }
+    }
+
+    here.booleans = intersection_of_bools(types, mut n.fuel, here.booleans, there.booleans)?
+    intersect_extern_types(types, mut n.fuel, mut here.extern_types, there.extern_types)?
+    if !there.has_errors() { here.errors = NEVER_TYPE }
+    if !there.has_nils() { here.nils = NEVER_TYPE }
+    if !there.has_numbers() { here.numbers = NEVER_TYPE }
+    intersect_strings(types.names, mut n.fuel, mut here.strings, there.strings)?
+    if !there.has_threads() { here.threads = NEVER_TYPE }
+    if !there.has_buffers() { here.buffers = NEVER_TYPE }
+    intersect_functions(mut n, mut types, mut here.functions, there.functions)?
+    intersect_tables(mut n, mut types, mut here.tables, there.tables)?
+
+    for i in 0..here.tyvars.slots.len() {
+        if !here.tyvars.slots[i].present { continue }
+        let index = tyvar_index(types, here.tyvars.slots[i].ty)
+        if there.tyvars.find(here.tyvars.slots[i].ty) is .Some(k) {
+            intersect_normals(mut n, mut types, mut here.tyvars.slots[i].inter, there.tyvars.slots[k].inter, index)?
+        } else {
+            intersect_normals(mut n, mut types, mut here.tyvars.slots[i].inter, there, index)?
+        }
+        if !here.tyvars.slots[i].inter.is_shallow_inhabited() { here.tyvars.erase_slot(i) }
+    }
+}
+
+priv fn intersect_normal_with_ty(mut n: Normalizer, mut types: TypeStore, mut here: NormalizedType, start: TypeId, mut seen: TypeIds) fails { NormalizeStop } {
+    enter_recursion(mut n)?
+    consume_fuel(mut n.fuel)?
+    intersect_normal_with_followed(mut n, mut types, mut here, types.follow(start), mut seen)?
+    n.counters.recursion_count -= 1
+}
+
+priv fn intersect_normal_with_followed(mut n: Normalizer, mut types: TypeStore, mut here: NormalizedType, there: TypeId, mut seen: TypeIds) fails { NormalizeStop } {
+    let ty = types.get(there)
+    if ty is .Any | .Unknown {
+        here.tops = intersection_of_tops(types, mut n.fuel, here.tops, there)?
+        return
+    }
+    if here.has_tops() {
+        here.clear()
+        return union_normal_with_ty(mut n, mut types, mut here, there, mut seen, -1)?
+    }
+    match ty {
+        .Union(u) => {
+            let norm = NormalizedType.new()
+            for option in types.union_options(u) { union_normal_with_ty(mut n, mut types, mut norm, option, mut seen, -1)? }
+            return intersect_normals(mut n, mut types, mut here, norm, -1)?
+        }
+        .Intersection(i) => {
+            for part in types.intersection_parts(i) { intersect_normal_with_ty(mut n, mut types, mut here, part, mut seen)? }
+            return
+        }
+        .Generic(_) | .Free(_) | .Blocked(_) | .PendingExpansion(_) | .TypeFunctionInstance(_) => {
+            let there_norm = NormalizedType.new()
+            there_norm.tyvars.insert_or_assign(there, NormalizedType.with_tops(UNKNOWN_TYPE))
+            here.is_cacheable = false
+            return intersect_normals(mut n, mut types, mut here, there_norm, -1)?
+        }
+        _ => ()
+    }
+
+    let tyvars = here.tyvars.take()
+
+    match ty {
+        .Function(_) => {
+            let functions = std.mem.replace(mut here.functions, NormalizedFunctionType {})
+            here.clear()
+            intersect_functions_with_function(mut n, mut types, mut functions, there)?
+            here.functions = move functions
+        }
+        .Table(_) | .Metatable(_) => {
+            let extern_types = std.mem.replace(mut here.extern_types, NormalizedExternType {})
+            let tables = std.mem.replace(mut here.tables, TypeIds {})
+            here.clear()
+            // We intersect this table against the table part of the
+            // normalized type, which may include the top table type.
+            intersect_tables_with_table(mut n, mut types, mut tables, there)?
+            here.tables = move tables
+            if n.use_new_solver() {
+                // If we have extern types present, intersect this table
+                // as a shape against the extern types of this normalized
+                // type.
+                if !extern_types.is_never() { intersect_extern_types_with_shape(mut n, mut types, mut extern_types, there)? }
+                here.extern_types = move extern_types
+            }
+        }
+        .Extern(_) => {
+            let extern_types = std.mem.replace(mut here.extern_types, NormalizedExternType {})
+            let tables = std.mem.replace(mut here.tables, TypeIds {})
+            here.clear()
+            // FIXME CLI-214308: The representation of NormalizedExternType
+            // does not support an intersection like ...
+            //
+            //  ExternType & (Tbl1 | Tbl2 | Tbl3)
+            //
+            // ... however, we can represent ...
+            //
+            //  ExternType & Tbl1
+            //
+            // ... so if the table part of this normalized type has a single
+            // table present, then intersect against *that*.
+            //
+            // In the future, we should allow intersections against more than
+            // one table in a union.
+            if !n.use_new_solver() || tables.is_empty() {
+                intersect_extern_types_with_extern_type(types, mut n.fuel, mut extern_types, there)?
+                here.extern_types = move extern_types
+            } else if tables.len() == 1 {
+                if extern_types.is_never() {
+                    extern_types.push_pair(there, TypeIds {})
+                } else {
+                    intersect_extern_types_with_extern_type(types, mut n.fuel, mut extern_types, there)?
+                }
+                intersect_extern_types_with_shape(mut n, mut types, mut extern_types, tables.front())?
+                here.extern_types = move extern_types
+            }
+        }
+        .Error(_) => {
+            let errors = here.errors
+            here.clear()
+            here.errors = if errors != NEVER_TYPE { errors } else { there }
+        }
+        .Primitive(p) => keep_primitive(mut here, p.kind)
+        .Singleton(.Bool(_)) => {
+            let booleans = here.booleans
+            here.clear()
+            here.booleans = intersection_of_bools(types, mut n.fuel, booleans, there)?
+        }
+        .Singleton(.String(name)) => {
+            let included = here.strings.includes(types.names, name)
+            here.clear()
+            if included { here.strings.add(types.names, NormalizedString { name, ty: there }) }
+        }
+        .Negation(inner) => {
+            if !intersect_normal_with_negated(mut n, mut types, mut here, mut tyvars, types.follow(inner), mut seen)? { return }
+        }
+        .Never => here.extern_types.reset_to_never()
+        // `*no-refine*` means we will never do anything to affect the intersection.
+        .NoRefine => return
+        _ => ()
+    }
+
+    intersect_tyvars_with_ty(mut n, mut types, mut tyvars, there, mut seen)?
+    here.tyvars = move tyvars
+}
+
+/// Drops all parts but one.
+priv fn keep_primitive(mut here: NormalizedType, kind: Primitive) {
+    let kept = NormalizedType.new()
+    kept.is_cacheable = here.is_cacheable
+    match kind {
+        .Boolean => kept.booleans = here.booleans
+        .Nil => kept.nils = here.nils
+        .Number => kept.numbers = here.numbers
+        .String => kept.strings = std.mem.replace(mut here.strings, NormalizedStringType {})
+        .Thread => kept.threads = here.threads
+        .Buffer => kept.buffers = here.buffers
+        .Function => kept.functions = std.mem.replace(mut here.functions, NormalizedFunctionType {})
+        .Table => kept.tables = std.mem.replace(mut here.tables, TypeIds {})
+    }
+    here = move kept
+}
+
+/// Intersects with `~negated`, except for the type variables, which the caller took out of `here`. Answers false when
+/// that isn't left to do, though upstream drops them then.
+priv fn intersect_normal_with_negated(mut n: Normalizer, mut types: TypeStore, mut here: NormalizedType, mut tyvars: NormalizedTyvars, negated: TypeId, mut seen: TypeIds) -> bool fails { NormalizeStop } {
+    match types.get(negated) {
+        .Primitive(p) => subtract_primitive(mut n.fuel, mut here, p.kind)?
+        .Singleton(x) => subtract_singleton(types, mut n.fuel, mut here, negated, x)?
+        .Extern(_) => intersect_normal_with_negation_ty(mut n, mut types, negated, mut here)?
+        .Union(u) => {
+            for i in 0..types.unions[u.raw].options.len() {
+                intersect_normal_with_negation_ty(mut n, mut types, types.unions[u.raw].options[i], mut here)?
+            }
+        }
+        // HACK: Refinements sometimes intersect with ~any under the
+        // assumption that it is the same as any.
+        .Any => return false
+        // `*no-refine*` means we will never do anything to affect the intersection.
+        .NoRefine => return false
+        // if we're intersecting with `~never`, this is equivalent to intersecting with `unknown`
+        // this is a noop since an intersection with `unknown` is trivial.
+        .Never => return false
+        // if we're intersecting with `~unknown`, this is equivalent to intersecting with `never`
+        // this means we should clear the type entirely.
+        .Unknown => {
+            here.clear()
+            return false
+        }
+        // ~error is still an error, so intersecting with the negation is the same as intersecting with a type
+        .Error(_) => {
+            let errors = here.errors
+            here.clear()
+            here.errors = if errors != NEVER_TYPE { errors } else { negated }
+        }
+        .Negation(inner) => {
+            here.tyvars = tyvars.take()
+            intersect_normal_with_ty(mut n, mut types, mut here, inner, mut seen)?
+            return false
+        }
+        // ~(A & B & C) => ~A | ~B | ~C
+        .Intersection(i) => {
+            let there_norm = NormalizedType.new()
+            for part in types.intersection_parts(i) { union_normal_with_negation_ty(mut n, mut types, mut there_norm, part)? }
+            intersect_normals(mut n, mut types, mut here, there_norm, -1)?
+        }
+        // TODO(CLI-234319): The rest of the types here (explicit tables
+        // and functions) are not negateable, so we probably should claim
+        // normalizing them fails.
+        _ => ()
+    }
+    true
+}

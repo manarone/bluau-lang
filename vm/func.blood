@@ -1,0 +1,183 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// Closures, prototypes and upvalues (upstream `lfunc.cpp`).
+namespace luau.vm
+
+/// Makes a free slot a new Luau closure. A free slot keeps a short list of upvalues, because closures of the same functions tend
+/// to follow each other.
+@inline(always)
+fn Closure.reuse(mut c: Closure, memcat: u8, nelems: u8, stacksize: u8, env: TableId, p: ProtoId) {
+    c.memcat = memcat
+    c.is_c = false
+    c.nupvalues = nelems
+    c.stacksize = stacksize
+    c.preload = false
+    c.env = env
+    c.p = p
+    c.f = 0
+    c.cont = 0
+    c.debugname = NO_STR
+    if c.upvals.len() == nelems.to_u64() { std.slice.fill(mut c.upvals, NIL) } else { c.upvals = Vec.filled(nelems.to_u64(), NIL) }
+}
+
+/// Creates a Luau closure with nil upvalues: `luaF_newLclosure`.
+@inline
+pub fn Vm.new_lclosure(mut vm: Vm, nelems: u8, env: TableId, p: ProtoId) -> ClosureId {
+    let memcat = vm.cur.activememcat
+    let marked = vm.heap.white()
+    let stacksize = vm.heap.protos[p.raw].maxstacksize
+    vm.heap.note_env(env)
+    vm.heap.charge(32 + nelems.to_u64() * 16, memcat)
+    if vm.heap.closure_slots.free.try_pop() is .Some(i) {
+        vm.heap.closure_slots.marks[i] = marked
+        vm.heap.closures[i].reuse(memcat, nelems, stacksize, env, p)
+        return ClosureId { raw: i }
+    }
+    vm.heap.closure_slots.marks.push(marked)
+    vm.heap.closures.push(Closure {
+        memcat, is_c: false, nupvalues: nelems, stacksize, preload: false, env, p, f: 0, cont: 0, debugname: NO_STR,
+        upvals: Vec.filled(nelems.to_u64(), NIL),
+    })
+    ClosureId { raw: (vm.heap.closures.len() - 1).to_u32() }
+}
+
+/// Creates a native closure: `luaF_newCclosure`.
+pub fn Vm.new_cclosure(mut vm: Vm, nelems: u8, env: TableId, f: u32, cont: u32, debugname: StrId) -> ClosureId {
+    let memcat = vm.cur.activememcat
+    vm.heap.charge(48 + nelems.to_u64() * 16, memcat)
+    let c = Closure {
+        memcat, is_c: true, nupvalues: nelems, stacksize: LUA_MINSTACK.to_u8(), preload: false,
+        env, p: NO_PROTO, f, cont, debugname, upvals: Vec.filled(nelems.to_u64(), NIL),
+    }
+    vm.heap.add_closure(move c)
+}
+
+/// The bytes upstream allocates for a closure.
+pub fn Closure.mem_bytes(c: Closure) -> u64 { (if c.is_c { 48u64 } else { 32u64 }) + c.nupvalues.to_u64() * 16 }
+
+fn Proto.vacant() -> Proto {
+    Proto {
+        marked: FREEBIT, memcat: 0, nups: 0, numparams: 0, is_vararg: false, maxstacksize: 0, flags: 0, execflags: 0, k: [], code: [], exectarget: 0, execdata: [], execblock: 0, p: [],
+        lineinfo: [], abslineinfo: [], sizelineinfo: 0, locvars: [], upvalues: [], source: NO_STR, debugname: NO_STR, debuginsn: [],
+        typeinfo: [], feedbackvec: [], linegaplog2: 0, linedefined: 0, bytecodeid: 0, funid: 0, cost: 0, userdata: 0, lazychunk: NONE,
+    }
+}
+
+/// Creates an empty prototype: `luaF_newproto`. Its arrays are charged by `charge_proto`.
+pub fn Vm.new_proto(mut vm: Vm) -> ProtoId {
+    let memcat = vm.cur.activememcat
+    vm.heap.charge(SIZEOF_PROTO, memcat)
+    let p = Proto.vacant()
+    p.marked = vm.heap.white()
+    p.memcat = memcat
+    if vm.heap.free_protos.try_pop() is .Some(i) {
+        vm.heap.protos[i] = move p
+        ProtoId { raw: i }
+    } else {
+        vm.heap.protos.push(move p)
+        ProtoId { raw: (vm.heap.protos.len() - 1).to_u32() }
+    }
+}
+
+/// Copies a prototype, for another version of its machine code: `luaF_cloneproto`.
+pub fn Vm.clone_proto(mut vm: Vm, source: ProtoId) -> ProtoId {
+    let id = vm.new_proto()
+    let from: view Proto = vm.heap.protos[source.raw]
+    let p = Proto {
+        marked: vm.heap.protos[id.raw].marked, memcat: vm.heap.protos[id.raw].memcat, nups: from.nups, numparams: from.numparams, is_vararg: from.is_vararg,
+        maxstacksize: from.maxstacksize, flags: from.flags, execflags: from.execflags, k: from.k.clone(), code: from.code.clone(), exectarget: 0, execdata: [], execblock: 0,
+        p: from.p.clone(), lineinfo: from.lineinfo.clone(), abslineinfo: from.abslineinfo.clone(), sizelineinfo: from.sizelineinfo, locvars: from.locvars.clone(),
+        upvalues: from.upvalues.clone(), source: from.source, debugname: from.debugname, debuginsn: from.debuginsn.clone(), typeinfo: from.typeinfo.clone(),
+        feedbackvec: from.feedbackvec.clone(), linegaplog2: from.linegaplog2, linedefined: from.linedefined, bytecodeid: from.bytecodeid, funid: from.funid,
+        cost: from.cost, userdata: from.userdata, lazychunk: NONE,
+    }
+    vm.heap.charge(p.array_bytes(), p.memcat)
+    vm.heap.protos[id.raw] = move p
+    id
+}
+
+/// The bytes upstream allocates for a prototype's arrays.
+pub fn Proto.array_bytes(p: Proto) -> u64 {
+    // a lazy-load stub's code is a static instruction
+    let code = if p.lazychunk != NONE { 0u64 } else { p.code.len() * 4 }
+    code + p.p.len() * 8 + p.k.len() * 16 + p.sizelineinfo + p.locvars.len() * SIZEOF_LOCVAR + p.upvalues.len() * 8 + p.debuginsn.len()
+        + p.typeinfo.len() + p.feedbackvec.len() * SIZEOF_FEEDBACK
+}
+
+/// The upvalue of a stack slot of the current thread, created if no closure captured the slot yet:
+/// `luaF_findupval`.
+pub fn Vm.find_upval(mut vm: Vm, level: u64) -> UpvalId {
+    let prev = NO_UPVAL
+    let p = vm.cur.openupval
+    while !p.is_none() && vm.heap.upvals[p.raw].index >= level {
+        if vm.heap.upvals[p.raw].index == level { return p }
+        prev = p
+        p = vm.heap.upvals[p.raw].threadnext
+    }
+    // not found: create a new one; its value lives in the stack
+    let first = vm.heap.uvhead
+    let uv = vm.heap.add_upval(UpVal {
+        marked: vm.heap.white(), memcat: vm.cur.activememcat, markedopen: false, open: true, thread: vm.cur_id, index: level.to_u32(),
+        prev: NO_UPVAL, next: first, // double link the upvalue in the global open upvalue list
+        threadnext: p, value: NIL,
+    })
+    if !first.is_none() { vm.heap.upvals[first.raw].prev = uv }
+    vm.heap.uvhead = uv
+    // chain the upvalue in the threads open upvalue list at the proper position
+    if prev.is_none() { vm.cur.openupval = uv } else { vm.heap.upvals[prev.raw].threadnext = uv }
+    uv
+}
+
+/// The value of an upvalue: `*uv->v`.
+@inline
+pub fn Vm.upval_value(vm: Vm, id: UpvalId) -> Value {
+    let uv = vm.heap.upvals[id.raw]
+    if !uv.open { return uv.value }
+    if uv.thread.raw == vm.cur_id.raw { vm.cur.stack[uv.index] } else { vm.heap.threads[uv.thread.raw].state.stack[uv.index] }
+}
+
+/// Assigns an upvalue, without the write barrier.
+@inline
+pub fn Vm.set_upval_value(mut vm: Vm, id: UpvalId, v: Value) {
+    let uv = vm.heap.upvals[id.raw]
+    if !uv.open {
+        vm.heap.upvals[id.raw].value = v
+    } else if uv.thread.raw == vm.cur_id.raw {
+        vm.cur.stack[uv.index] = v
+    } else {
+        vm.heap.threads[uv.thread.raw].state.stack[uv.index] = v
+    }
+}
+
+/// Closes the upvalues of the current thread from stack slot `level` on: `luaF_close`.
+pub fn Vm.close_upvals(mut vm: Vm, level: u64) needs { Host } {
+    while !vm.cur.openupval.is_none() && vm.heap.upvals[vm.cur.openupval.raw].index >= level {
+        let uv = vm.cur.openupval
+        vm.cur.openupval = vm.heap.upvals[uv.raw].threadnext
+        vm.close_upval(uv, false)
+    }
+}
+
+/// Moves the value of an open upvalue into it, unless it is dead: `luaF_closeupval`.
+pub fn Vm.close_upval(mut vm: Vm, id: UpvalId, dead: bool) needs { Host } {
+    let uv = vm.heap.upvals[id.raw]
+    if uv.next.is_none() {} else { vm.heap.upvals[uv.next.raw].prev = uv.prev }
+    if uv.prev.is_none() { vm.heap.uvhead = uv.next } else { vm.heap.upvals[uv.prev.raw].next = uv.next }
+    if dead { return }
+    let v = vm.upval_value(id)
+    vm.heap.upvals[id.raw].value = v
+    vm.heap.upvals[id.raw].open = false
+    vm.upval_closed(id)
+}
+
+/// The local variable that is the `n`th active one at `pc`: `luaF_getlocal`.
+pub fn Proto.get_local(f: Proto, n: i32, pc: u32) -> Option<LocVar> {
+    let left = n
+    for v in f.locvars {
+        // is variable active?
+        if pc >= v.startpc && pc < v.endpc {
+            left -= 1
+            if left == 0 { return .Some(v) }
+        }
+    }
+    .None
+}

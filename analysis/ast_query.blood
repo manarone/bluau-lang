@@ -1,0 +1,295 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+@derive(Copy, Eq, Hash)
+pub enum ExprOrLocal { Expr(luau.ast.ExprId), Local(luau.ast.LocalId) }
+
+pub fn ExprOrLocal.location(item: ExprOrLocal, tree: luau.ast.Ast) -> luau.ast.Location {
+    match item { .Expr(e) => tree.expr(e).loc, .Local(l) => tree.local(l).loc }
+}
+
+pub fn ExprOrLocal.name(item: ExprOrLocal, tree: luau.ast.Ast) -> Option<luau.ast.Name> {
+    let name = match item { .Expr(e) => tree.get_identifier(e), .Local(l) => tree.local(l).name }
+    if name == luau.ast.NO_NAME { .None } else { .Some(name) }
+}
+
+/// The statements of a block that can reach a position, as a range of `body`.
+///
+/// Statements begin in the order of the text, but in code with errors one can end after the next begins: its end can be
+/// that of the first token that it didn't take. So one is out of reach once three later beginnings are at the position or
+/// before it: the second is at the end of that token or after it.
+priv fn statements_around(tree: luau.ast.Ast, body: [luau.ast.StatId], pos: luau.ast.Position) -> (u64, u64) {
+    let end: u64 = 0
+    let above = body.len()
+    while end < above {
+        let middle = end + (above - end) / 2
+        if tree.stat(body[middle]).loc.begin <= pos { end = middle + 1 } else { above = middle }
+    }
+    let start = end
+    let beginnings: u64 = 0
+    while start > 0 && beginnings < 3 {
+        start -= 1
+        if start + 1 == end || tree.stat(body[start]).loc.begin != tree.stat(body[start + 1]).loc.begin { beginnings += 1 }
+    }
+    // The others that begin where the third does
+    while start > 0 && tree.stat(body[start - 1]).loc.begin == tree.stat(body[start]).loc.begin { start -= 1 }
+    (start, end)
+}
+
+priv struct AncestrySearch {
+    pos: luau.ast.Position
+    end: luau.ast.Position
+    include_types: bool
+    find_one: bool
+    nodes: Vec<luau.ast.NodeId> = []
+}
+
+priv fn search_ancestry(mut search: AncestrySearch, tree: luau.ast.Ast, node: luau.ast.NodeId) {
+    if !search.include_types && node is .Type(_) | .TypePack(_) { return }
+    let loc = tree.location(node)
+    let pos = search.pos
+    // At EOF prefer the innermost node ending at the document boundary.
+    let inside = loc.contains(pos) || (loc.end == search.end && pos >= search.end)
+    if inside { search.nodes.push(node) }
+    if node is .Stat(id) {
+        match tree.stat_kind(id) {
+            .Function { name, func } => {
+                if tree.expr(name).loc.contains(pos) { search_ancestry(mut search, tree, .Expr(name)) }
+                else if tree.expr(func).loc.contains(pos) { search_ancestry(mut search, tree, .Expr(func)) }
+                return
+            }
+            .Block { body, .. } if search.find_one => {
+                let body = tree.list(body)
+                let (start, end) = statements_around(tree, body, pos)
+                for i in start..end {
+                    if tree.stat(body[i]).loc.end >= pos { search_ancestry(mut search, tree, .Stat(body[i])) }
+                }
+                return
+            }
+            _ => ()
+        }
+    }
+    if !inside { return }
+    let children: Vec<luau.ast.NodeId> = []
+    tree.children(node, mut children)
+    for child in children { search_ancestry(mut search, tree, child) }
+}
+
+pub fn find_ast_ancestry_of_position(tree: luau.ast.Ast, root: luau.ast.StatId, pos: luau.ast.Position, include_types: bool) -> Vec<luau.ast.NodeId> {
+    let end = tree.stat(root).loc.end
+    let search = AncestrySearch { pos: std.num.min(pos, end), end, include_types, find_one: false }
+    search_ancestry(mut search, tree, .Stat(root))
+    search.nodes
+}
+
+pub fn find_node_at_position(tree: luau.ast.Ast, root: luau.ast.StatId, pos: luau.ast.Position) -> Option<luau.ast.NodeId> {
+    let loc = tree.stat(root).loc
+    if pos < loc.begin { return .Some(.Stat(root)) }
+    let search = AncestrySearch { pos: std.num.min(pos, loc.end), end: loc.end, include_types: false, find_one: true }
+    search_ancestry(mut search, tree, .Stat(root))
+    (try search.nodes.pop()).ok()
+}
+
+pub fn find_expr_at_position(tree: luau.ast.Ast, root: luau.ast.StatId, pos: luau.ast.Position) -> Option<luau.ast.ExprId> {
+    if find_node_at_position(tree, root, pos) is .Some(.Expr(e)) { .Some(e) } else { .None }
+}
+
+/// Look up a single expression in a checked module with retained type graphs.
+pub fn find_type_at_position(m: Module, source: SourceModule, pos: luau.ast.Position) -> Option<TypeId> {
+    let expr = find_expr_at_position(source.parsed.ast, source.parsed.root?, pos)?
+    m.types.ast_types.lookup(expr)
+}
+
+pub fn find_expected_type_at_position(m: Module, source: SourceModule, pos: luau.ast.Position) -> Option<TypeId> {
+    let expr = find_expr_at_position(source.parsed.ast, source.parsed.root?, pos)?
+    m.types.ast_expected_types.lookup(expr)
+}
+
+priv fn in_local_definition(tree: luau.ast.Ast, root: luau.ast.StatId, binding: Binding, pos: luau.ast.Position) -> bool {
+    // Builtins have no defining local, even when the first statement starts at (0, 0).
+    if binding.location == (luau.ast.Location {}) { return false }
+    let path = find_ast_ancestry_of_position(tree, root, binding.location.begin, false)
+    while (try path.pop()).ok() is .Some(node) {
+        if node is .Stat(id) && tree.stat_kind(id) is .Local { .. } { return tree.stat(id).loc.contains(pos) }
+    }
+    false
+}
+
+/// Resolve a declaration or use, excluding the local being initialized in `local x = x`.
+pub fn find_binding_at_position(t: TypeStore, m: Module, source: SourceModule, pos: luau.ast.Position) -> Option<Binding> {
+    let tree = source.parsed.ast
+    let root = source.parsed.root?
+    let item = find_expr_or_local_at_position(tree, root, pos)?
+    let local: Option<luau.ast.LocalId> = match item {
+        .Local(l) => .Some(l)
+        .Expr(e) => match tree.expr_kind(e) {
+            .Global(_) => .None
+            .Local { local, .. } => .Some(local)
+            _ => return .None
+        }
+    }
+    let sym = Symbol { local, name: t.names.find(tree.names.bytes(item.name(tree)?))? }
+    let current = find_scope_at_position(m, pos)
+    while current is .Some(scope) {
+        let (binding, owner) = scope.lookup_ex(t, sym)?
+        if binding.location.begin <= pos && !in_local_definition(tree, root, binding, pos) { return .Some(binding) }
+        current = owner.parent(t)
+    }
+    .None
+}
+
+priv fn autocomplete_target(tree: luau.ast.Ast, parent: luau.ast.NodeId, node: luau.ast.NodeId, pos: luau.ast.Position) -> bool {
+    let loc = tree.location(node)
+    match node {
+        .Stat(id) if tree.stat_kind(id) is .Block { .. } => {
+            // A preceding expression or type wins a shared block boundary,
+            // except for a function whose body starts at the cursor.
+            if parent is .Expr(e) {
+                if tree.expr_kind(e) is .IndexName { .. } { return false }
+                if loc.begin == pos && !(tree.expr_kind(e) is .Function(_)) { return false }
+            }
+            if parent is .Type(t) {
+                if tree.type_kind(t) is .Error { .. } || loc.begin == pos { return false }
+            }
+            loc.contains_closed(pos)
+        }
+        .Stat(id) => loc.begin < pos && (pos < loc.end || (!tree.stat(id).has_semicolon && pos == loc.end))
+        .Expr(_) => loc.begin != loc.end && loc.contains_closed(pos)
+        .Type(id) => {
+            if tree.type_kind(id) is .Error { is_missing, .. } { is_missing && loc.contains_closed(pos) }
+            else { loc.begin < pos && pos <= loc.end }
+        }
+        .GenericType(id) => {
+            let end = if tree.generic_type(id).default_value is .Some(t) { tree.ty(t).loc.end } else { loc.end }
+            loc.begin <= pos && pos <= end
+        }
+        .GenericTypePack(id) => {
+            let end = if tree.generic_type_pack(id).default_value is .Some(t) { tree.type_pack(t).loc.end } else { loc.end }
+            loc.begin <= pos && pos <= end
+        }
+        _ => loc.contains_closed(pos)
+    }
+}
+
+pub fn find_ancestry_at_position_for_autocomplete(tree: luau.ast.Ast, root: luau.ast.StatId, pos: luau.ast.Position) -> Vec<luau.ast.NodeId> {
+    let nodes: Vec<luau.ast.NodeId> = [.Stat(root)]
+    let children: Vec<luau.ast.NodeId> = []
+    loop {
+        let current = nodes[nodes.len() - 1]
+        children.clear()
+        if current is .Stat(id) && tree.stat_kind(id) is .Block { body, .. } {
+            let body = tree.list(body)
+            let (start, end) = statements_around(tree, body, pos)
+            for i in start..end { children.push(.Stat(body[i])) }
+        } else { tree.children(current, mut children) }
+        let before = nodes.len()
+        for child in children {
+            if autocomplete_target(tree, current, child, pos) {
+                nodes.push(child)
+                break
+            }
+        }
+        if nodes.len() == before { return nodes }
+    }
+}
+
+priv fn consider_expr_or_local(mut best: Option<ExprOrLocal>, tree: luau.ast.Ast, candidate: ExprOrLocal, pos: luau.ast.Position) -> bool {
+    let loc = candidate.location(tree)
+    if !loc.contains(pos) { return false }
+    if best is .Some(current) {
+        if !current.location(tree).encloses(loc) { return false }
+    }
+    best = .Some(candidate)
+    true
+}
+
+pub fn find_expr_or_local_at_position(tree: luau.ast.Ast, root: luau.ast.StatId, pos: luau.ast.Position) -> Option<ExprOrLocal> {
+    let best: Option<ExprOrLocal> = .None
+    tree.visit(.Stat(root)) { node =>
+        match node {
+            .Stat(id) => {
+                match tree.stat_kind(id) {
+                    .Local { vars, .. } | .ForIn { vars, .. } => {
+                        for l in tree.list(vars) { let _ = consider_expr_or_local(mut best, tree, .Local(l), pos) }
+                    }
+                    .LocalFunction { name, .. } | .For { var: name, .. } => {
+                        let _ = consider_expr_or_local(mut best, tree, .Local(name), pos)
+                    }
+                    _ => ()
+                }
+                id == root || tree.stat(id).loc.contains(pos)
+            }
+            .Expr(e) => {
+                if tree.expr_kind(e) is .Function(f) {
+                    for l in tree.list(tree.function(f).args) { let _ = consider_expr_or_local(mut best, tree, .Local(l), pos) }
+                }
+                consider_expr_or_local(mut best, tree, .Expr(e), pos)
+            }
+            .Type(_) | .TypePack(_) => false
+            _ => true
+        }
+    }
+    best
+}
+
+/// The checker supplies resolved property, binding and type symbols. The
+/// syntax tree determines call sites, selected overloads and callback slots.
+pub struct DocumentationSymbols {
+    pub properties: Map<luau.ast.ExprId, str> = Map.new()
+    pub bindings: Map<ExprOrLocal, str> = Map.new()
+    pub types: Map<luau.ast.ExprId, str> = Map.new()
+    pub overloads: Map<luau.ast.ExprId, str> = Map.new()
+}
+
+priv fn with_overload(docs: DocumentationSymbols, parent: Option<luau.ast.ExprId>, symbol: str) -> str {
+    if parent is .Some(call) && docs.overloads.get_view(call) is .Some(signature) { return "$symbol/overload/$signature" }
+    symbol.clone()
+}
+
+pub fn get_documentation_symbol_at_position(tree: luau.ast.Ast, root: luau.ast.StatId, docs: DocumentationSymbols, pos: luau.ast.Position) -> Option<str> {
+    let ancestry = find_ast_ancestry_of_position(tree, root, pos, false)
+    let n = ancestry.len()
+    let parent: Option<luau.ast.ExprId> = if n >= 2 && ancestry[n - 2] is .Expr(e) { .Some(e) } else { .None }
+    if n > 0 && ancestry[n - 1] is .Expr(target) {
+        match tree.expr_kind(target) {
+            .IndexName { .. } => {
+                if docs.properties.lookup(target) is .Some(symbol) { return .Some(with_overload(docs, parent, symbol)) }
+            }
+            .Function(f) => {
+                if parent is .Some(call) && tree.expr_kind(call) is .Call { func, args, .. } {
+                    let args = tree.list(args)
+                    let params = tree.list(tree.function(f).args)
+                    for i in 0..args.len() {
+                        if args[i] != target { continue }
+                        for j in 0..params.len() {
+                            if tree.local(params[j]).loc.contains(pos) {
+                                let start = tree.expr(func).loc.begin
+                                if start < pos && get_documentation_symbol_at_position(tree, root, docs, start) is .Some(symbol) {
+                                    return .Some("$symbol/param/$i/param/$j")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    if find_expr_or_local_at_position(tree, root, pos) is .Some(item) && docs.bindings.lookup(item) is .Some(symbol) {
+        return .Some(with_overload(docs, parent, symbol))
+    }
+    docs.types.lookup(find_expr_at_position(tree, root, pos)?)
+}
+
+pub fn query_nth(tree: luau.ast.Ast, root: Option<luau.ast.NodeId>, nth: u64, matches: luau.ast.NodeId -> bool) -> Option<luau.ast.NodeId> {
+    let result: Option<luau.ast.NodeId> = .None
+    let count: u64 = 0
+    tree.visit(root?) { node =>
+        if result.is_none() && matches(node) {
+            count += 1
+            if count == nth { result = .Some(node) }
+        }
+        result.is_none()
+    }
+    result
+}

@@ -1,0 +1,923 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// Direct execution of library functions by FASTCALL (upstream `lbuiltins.cpp`).
+///
+/// These functions can not call user code, yield or reallocate the stack. If types of the arguments mismatch, they give
+/// `NOT_HANDLED` and the execution will fall back to the usual call path.
+namespace luau.vm
+
+/// The type of the marker values that stand for no result.
+const TAG_NOT_HANDLED: u32 = 255
+const TAG_NOTHING: u32 = 254
+/// The builtin can't handle the arguments.
+const NOT_HANDLED: Value = Value { bits: 0, extra: 0, tag: 255 }
+/// The builtin was executed and has no result.
+const NOTHING: Value = Value { bits: 0, extra: 0, tag: 254 }
+
+const RAD_PER_DEG: f64 = 0.017453292519943295
+
+@inline(always)
+fn unsigned_result(n: u32) -> Value { Value.num(n.to_f64()) }
+
+/// Whether an access to a buffer is out of bounds. A negative offset is a large one.
+@inline(always)
+fn out_of_bounds(offset: i32, len: u64, size: u64) -> bool { offset.to_u32().to_u64() + (size - 1) >= len }
+
+@inline(always) fn vec_max(a: f32, b: f32) -> f32 { if b > a { b } else { a } }
+@inline(always) fn vec_min(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+@inline(always) pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    let r = if v < lo { lo } else { v }
+    if r > hi { hi } else { r }
+}
+@inline(always) pub fn sign_f32(v: f32) -> f32 { if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 } }
+@inline(always) pub fn lerp_f32(a: f32, b: f32, t: f32) -> f32 { if t == 1.0 { b } else { a + (b - a) * t } }
+
+pub fn vec_length(v: Value) -> f32 { (v.vec_x() * v.vec_x() + v.vec_y() * v.vec_y() + v.vec_z() * v.vec_z()).sqrt() }
+
+/// The bits `w` wide at bit 0: `~(0xfffffffe << (w - 1))`.
+@inline(always) @overflow(wrap) fn low_mask(w: i32) -> u32 { ~(0xfffffffeu32 << (w - 1).to_u32()) }
+
+const LBF_TYPE_INDEX: u64 = luau.bytecode.LBF_TYPE.to_u64()
+const LBF_SETMETATABLE_INDEX: u64 = luau.bytecode.LBF_SETMETATABLE.to_u64()
+const LBF_ASSERT_INDEX: u64 = luau.bytecode.LBF_ASSERT.to_u64()
+const LBF_STRING_BYTE_INDEX: u64 = luau.bytecode.LBF_STRING_BYTE.to_u64()
+const LBF_SELECT_INDEX: u64 = luau.bytecode.LBF_SELECT_VARARG.to_u64()
+const LBF_UNPACK_INDEX: u64 = luau.bytecode.LBF_TABLE_UNPACK.to_u64()
+
+/// Builtins from three numbers to a number. Gives false for all others and for arguments that need more checks.
+@inline(always) @overflow(wrap)
+fn ternary_builtin(id: u32, x: f64, y: f64, z: f64) -> (f64, bool) {
+    match id {
+        luau.bytecode.LBF_MATH_MAX => {
+            let r = if y > x { y } else { x }
+            (if z > r { z } else { r }, true)
+        },
+        luau.bytecode.LBF_MATH_MIN => {
+            let r = if y < x { y } else { x }
+            (if z < r { z } else { r }, true)
+        },
+        luau.bytecode.LBF_MATH_CLAMP => {
+            let r = if x < y { y } else { x }
+            (if r > z { z } else { r }, y <= z)
+        },
+        luau.bytecode.LBF_MATH_LERP => (if z == 1.0 { y } else { x + (y - x) * z }, true),
+        luau.bytecode.LBF_BIT32_BAND => ((num_to_unsigned(x) & num_to_unsigned(y) & num_to_unsigned(z)).to_f64(), true),
+        luau.bytecode.LBF_BIT32_BOR => ((num_to_unsigned(x) | num_to_unsigned(y) | num_to_unsigned(z)).to_f64(), true),
+        luau.bytecode.LBF_BIT32_BXOR => ((num_to_unsigned(x) ^ num_to_unsigned(y) ^ num_to_unsigned(z)).to_f64(), true),
+        _ => (0.0, false),
+    }
+}
+
+// Library functions without a builtin that `quick_native` can run.
+const QUICK_RANDOM: u32 = 256
+const QUICK_PAIRS: u32 = 257
+const QUICK_IPAIRS: u32 = 258
+const QUICK_NEXT: u32 = 259
+const QUICK_FIND: u32 = 260
+
+/// How `quick_native` runs a library function: the builtin that does the same for one to three numbers, one of the constants above,
+/// or 0 if it can't.
+const QUICK_FUNCTIONS: [u32; 256] = quick_functions()
+
+fn quick_functions() -> [u32; 256] {
+    let t: [u32; 256] = [0; 256]
+    t[FN_MATH_RANDOM] = QUICK_RANDOM
+    t[FN_PAIRS] = QUICK_PAIRS
+    t[FN_IPAIRS] = QUICK_IPAIRS
+    t[FN_NEXT] = QUICK_NEXT
+    t[FN_TAB_FIND] = QUICK_FIND
+    t[FN_MATH_ABS] = luau.bytecode.LBF_MATH_ABS
+    t[FN_MATH_CEIL] = luau.bytecode.LBF_MATH_CEIL
+    t[FN_MATH_FLOOR] = luau.bytecode.LBF_MATH_FLOOR
+    t[FN_MATH_SQRT] = luau.bytecode.LBF_MATH_SQRT
+    t[FN_MATH_ROUND] = luau.bytecode.LBF_MATH_ROUND
+    t[FN_MATH_DEG] = luau.bytecode.LBF_MATH_DEG
+    t[FN_MATH_RAD] = luau.bytecode.LBF_MATH_RAD
+    t[FN_MATH_SIN] = luau.bytecode.LBF_MATH_SIN
+    t[FN_MATH_COS] = luau.bytecode.LBF_MATH_COS
+    t[FN_MATH_TAN] = luau.bytecode.LBF_MATH_TAN
+    t[FN_MATH_ASIN] = luau.bytecode.LBF_MATH_ASIN
+    t[FN_MATH_ACOS] = luau.bytecode.LBF_MATH_ACOS
+    t[FN_MATH_ATAN] = luau.bytecode.LBF_MATH_ATAN
+    t[FN_MATH_EXP] = luau.bytecode.LBF_MATH_EXP
+    t[FN_MATH_LOG] = luau.bytecode.LBF_MATH_LOG
+    t[FN_MATH_MAX] = luau.bytecode.LBF_MATH_MAX
+    t[FN_MATH_MIN] = luau.bytecode.LBF_MATH_MIN
+    t[FN_MATH_CLAMP] = luau.bytecode.LBF_MATH_CLAMP
+    t[FN_MATH_LERP] = luau.bytecode.LBF_MATH_LERP
+    t[FN_BIT_BNOT] = luau.bytecode.LBF_BIT32_BNOT
+    t[FN_BIT_COUNTLZ] = luau.bytecode.LBF_BIT32_COUNTLZ
+    t[FN_BIT_COUNTRZ] = luau.bytecode.LBF_BIT32_COUNTRZ
+    t[FN_BIT_BYTESWAP] = luau.bytecode.LBF_BIT32_BYTESWAP
+    t[FN_BIT_BAND] = luau.bytecode.LBF_BIT32_BAND
+    t[FN_BIT_BOR] = luau.bytecode.LBF_BIT32_BOR
+    t[FN_BIT_BXOR] = luau.bytecode.LBF_BIT32_BXOR
+    t[FN_BIT_LSHIFT] = luau.bytecode.LBF_BIT32_LSHIFT
+    t[FN_BIT_RSHIFT] = luau.bytecode.LBF_BIT32_RSHIFT
+    t[FN_BIT_ARSHIFT] = luau.bytecode.LBF_BIT32_ARSHIFT
+    t[FN_BIT_LROTATE] = luau.bytecode.LBF_BIT32_LROTATE
+    t[FN_BIT_RROTATE] = luau.bytecode.LBF_BIT32_RROTATE
+    t
+}
+
+/// The bitwise builtins and `math.min` and `math.max` for four or more numbers.
+@inline(never) @overflow(wrap)
+fn fold_numbers(id: u32, args: [Value]) -> (f64, bool) {
+    for v in args { if v.tag != LUA_TNUMBER { return (0.0, false) } }
+    let r = num_to_unsigned(args[0].as_num())
+    match id {
+        luau.bytecode.LBF_BIT32_BAND => { for v in args { r &= num_to_unsigned(v.as_num()) } },
+        luau.bytecode.LBF_BIT32_BOR => { for v in args { r |= num_to_unsigned(v.as_num()) } },
+        luau.bytecode.LBF_BIT32_BXOR => { for v in args[1..] { r ^= num_to_unsigned(v.as_num()) } },
+        luau.bytecode.LBF_MATH_MIN => {
+            let m = args[0].as_num()
+            for v in args { if v.as_num() < m { m = v.as_num() } }
+            return (m, true)
+        },
+        luau.bytecode.LBF_MATH_MAX => {
+            let m = args[0].as_num()
+            for v in args { if v.as_num() > m { m = v.as_num() } }
+            return (m, true)
+        },
+        _ => return (0.0, false),
+    }
+    (r.to_f64(), true)
+}
+
+/// The result of a number builtin for the `n` arguments from register `first` on, if they are numbers.
+@inline(never) @overflow(wrap)
+fn number_call(id: u32, regs: [Value], first: u64, n: u64) -> (f64, bool) {
+    if n > 3 && first + n <= regs.len() { return fold_numbers(id, regs[first..first + n]) }
+    if n - 1 > 2 || regs[first].tag != LUA_TNUMBER { return (0.0, false) }
+    if n == 1 { return unary_builtin(id, regs[first].as_num()) }
+    if regs[first + 1].tag != LUA_TNUMBER { return (0.0, false) }
+    if n == 2 { return binary_builtin(id, regs[first].as_num(), regs[first + 1].as_num()) }
+    if regs[first + 2].tag != LUA_TNUMBER { return (0.0, false) }
+    ternary_builtin(id, regs[first].as_num(), regs[first + 1].as_num(), regs[first + 2].as_num())
+}
+
+/// Whether `quick_native` may be able to run a library function.
+@inline(always) fn is_quick(f: u32) -> bool { f < 256 && QUICK_FUNCTIONS[f] != 0 }
+
+/// Runs a library function that needs no call frame: functions that only compute a number from numbers, and those to search a
+/// table or iterate over it. The function is at `ra` on the stack, followed by `n` arguments, and replaced by the results.
+/// Returns how many there are, or 0 if the function has to be called.
+@inline(never) @overflow(wrap)
+fn quick_native(closures: Vec<Closure>, tables: Vec<Table>, strings: Vec<Str>, mut rngstate: u64, mut stack: Vec<Value>, ra: u64, n: u64, nresults: i32) -> u64 {
+    let c = stack[ra].bits
+    let id = QUICK_FUNCTIONS[closures[c].f]
+    if id <= QUICK_RANDOM {
+        if nresults > 1 { return 0 }
+        let (x, known) = if id == QUICK_RANDOM { random_call(mut rngstate, stack, ra + 1, n) } else { number_call(id, stack, ra + 1, n) }
+        if !known { return 0 }
+        stack[ra] = Value.num(x)
+        return 1
+    }
+    if n == 0 || stack[ra + 1].tag != LUA_TTABLE { return 0 }
+    if id == QUICK_NEXT {
+        if nresults != 1 && nresults != 2 { return 0 }
+        match tables[stack[ra + 1].bits].next(strings, if n > 1 { stack[ra + 2] } else { NIL }) {
+            .Entry { key, val } => {
+                stack[ra] = key
+                stack[ra + 1] = val
+            },
+            .End => {
+                stack[ra] = NIL
+                stack[ra + 1] = NIL
+            },
+            .InvalidKey => return 0,
+        }
+        return 2
+    }
+    if id == QUICK_FIND {
+        if n < 2 || nresults > 1 { return 0 }
+        let start = 1
+        if n > 2 {
+            if stack[ra + 3].tag != LUA_TNUMBER { return 0 }
+            start = num_to_int(stack[ra + 3].as_num())
+            if start < 1 { return 0 }
+        }
+        // other values could have an __eq metamethod
+        let v = stack[ra + 2]
+        if v.tag >= LUA_TSTRING && !(v.tag == LUA_TTABLE && tables[v.bits].metatable.raw == NONE) { return 0 }
+        let at = tables[stack[ra + 1].bits].raw_find(start, v)
+        stack[ra] = if at > 0 { Value.num(at.to_f64()) } else { NIL }
+        return 1
+    }
+    // the iterator function, the table and the initial value
+    if nresults != 3 { return 0 }
+    stack[ra] = closures[c].upvals[0]
+    stack[ra + 2] = if id == QUICK_PAIRS { NIL } else { Value.num(0.0) }
+    3
+}
+
+/// Reads a number from a buffer. Gives false for other builtins and for offsets that are out of bounds.
+@inline(always) @overflow(wrap)
+fn buffer_read(data: [u8], id: u32, offset: f64) -> (f64, bool) {
+    let at = num_to_int(offset).to_u32().to_u64()
+    let len = data.len()
+    match id {
+        luau.bytecode.LBF_BUFFER_READU8 => if at < len { (data[at].to_f64(), true) } else { (0.0, false) },
+        luau.bytecode.LBF_BUFFER_READI8 => if at < len { (data[at].to_i8().to_f64(), true) } else { (0.0, false) },
+        luau.bytecode.LBF_BUFFER_READU16 => if at + 2 <= len { (std.bytes.load_u16_le(data, at).to_f64(), true) } else { (0.0, false) },
+        luau.bytecode.LBF_BUFFER_READI16 => if at + 2 <= len { (std.bytes.load_u16_le(data, at).to_i16().to_f64(), true) } else { (0.0, false) },
+        luau.bytecode.LBF_BUFFER_READU32 => if at + 4 <= len { (std.bytes.load_u32_le(data, at).to_f64(), true) } else { (0.0, false) },
+        luau.bytecode.LBF_BUFFER_READI32 => if at + 4 <= len { (std.bytes.load_u32_le(data, at).to_i32().to_f64(), true) } else { (0.0, false) },
+        luau.bytecode.LBF_BUFFER_READF32 => if at + 4 <= len { (std.f32.from_bits(std.bytes.load_u32_le(data, at)).to_f64(), true) } else { (0.0, false) },
+        luau.bytecode.LBF_BUFFER_READF64 => if at + 8 <= len { (std.f64.from_bits(std.bytes.load_u64_le(data, at)), true) } else { (0.0, false) },
+        _ => (0.0, false),
+    }
+}
+
+/// Writes a number to a buffer. Returns false for other builtins and for offsets that are out of bounds.
+@inline(always) @overflow(wrap)
+fn buffer_write(mut data: [u8], id: u32, offset: f64, value: f64) -> bool {
+    let at = num_to_int(offset).to_u32().to_u64()
+    let len = data.len()
+    match id {
+        luau.bytecode.LBF_BUFFER_WRITEU8 => {
+            if at >= len { return false }
+            data[at] = num_to_unsigned(value).to_u8()
+        },
+        luau.bytecode.LBF_BUFFER_WRITEU16 => {
+            if at + 2 > len { return false }
+            let v = num_to_unsigned(value)
+            data[at] = v.to_u8()
+            data[at + 1] = (v >> 8).to_u8()
+        },
+        luau.bytecode.LBF_BUFFER_WRITEU32 => {
+            if at + 4 > len { return false }
+            std.bytes.store_u32_le_slice(mut data, at, num_to_unsigned(value))
+        },
+        luau.bytecode.LBF_BUFFER_WRITEF32 => {
+            if at + 4 > len { return false }
+            std.bytes.store_u32_le_slice(mut data, at, value.to_f32().to_bits())
+        },
+        luau.bytecode.LBF_BUFFER_WRITEF64 => {
+            if at + 8 > len { return false }
+            std.bytes.store_u64_le_slice(mut data, at, value.to_bits())
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Whether `fast_builtin` never handles a builtin with these arguments, so that there is no point in trying.
+@inline(always)
+fn needs_vm(id: u32) -> bool {
+    match id {
+        luau.bytecode.LBF_TABLE_UNPACK | luau.bytecode.LBF_SELECT_VARARG | luau.bytecode.LBF_GETMETATABLE | luau.bytecode.LBF_SETMETATABLE | luau.bytecode.LBF_TYPEOF
+            | luau.bytecode.LBF_STRING_CHAR | luau.bytecode.LBF_STRING_SUB | luau.bytecode.LBF_TABLE_CREATE | luau.bytecode.LBF_TABLE_CLEAR | luau.bytecode.LBF_RAWSET
+            | luau.bytecode.LBF_MATH_FREXP | luau.bytecode.LBF_MATH_MODF => true,
+        _ => false,
+    }
+}
+
+/// Builtins from a number to a number. Gives false for all others.
+@inline(always) @overflow(wrap)
+fn unary_builtin(id: u32, x: f64) -> (f64, bool) {
+    match id {
+        luau.bytecode.LBF_MATH_ABS => (x.abs(), true),
+        luau.bytecode.LBF_MATH_CEIL => (x.ceil(), true),
+        luau.bytecode.LBF_MATH_FLOOR => (x.floor(), true),
+        luau.bytecode.LBF_MATH_SQRT => (x.sqrt(), true),
+        luau.bytecode.LBF_MATH_ROUND => (num_round(x), true),
+        luau.bytecode.LBF_MATH_DEG => (x / RAD_PER_DEG, true),
+        luau.bytecode.LBF_MATH_RAD => (x * RAD_PER_DEG, true),
+        luau.bytecode.LBF_BIT32_BNOT => ((~num_to_unsigned(x)).to_f64(), true),
+        luau.bytecode.LBF_BIT32_COUNTLZ => (num_to_unsigned(x).leading_zeros().to_f64(), true),
+        luau.bytecode.LBF_BIT32_COUNTRZ => (num_to_unsigned(x).trailing_zeros().to_f64(), true),
+        luau.bytecode.LBF_BIT32_BYTESWAP => (num_to_unsigned(x).swap_bytes().to_f64(), true),
+        luau.bytecode.LBF_MATH_SIN | luau.bytecode.LBF_MATH_COS | luau.bytecode.LBF_MATH_TAN | luau.bytecode.LBF_MATH_ASIN | luau.bytecode.LBF_MATH_ACOS | luau.bytecode.LBF_MATH_ATAN
+            | luau.bytecode.LBF_MATH_EXP | luau.bytecode.LBF_MATH_LOG => (transcendental(id, x), true),
+        _ => (0.0, false),
+    }
+}
+
+@inline(never)
+fn transcendental(id: u32, x: f64) -> f64 {
+    match id {
+        luau.bytecode.LBF_MATH_SIN => luau.libm.sin(x),
+        luau.bytecode.LBF_MATH_COS => luau.libm.cos(x),
+        luau.bytecode.LBF_MATH_TAN => luau.libm.tan(x),
+        luau.bytecode.LBF_MATH_ASIN => luau.libm.asin(x),
+        luau.bytecode.LBF_MATH_ACOS => luau.libm.acos(x),
+        luau.bytecode.LBF_MATH_ATAN => luau.libm.atan(x),
+        luau.bytecode.LBF_MATH_EXP => luau.libm.exp(x),
+        _ => luau.libm.log(x),
+    }
+}
+
+/// Builtins from two numbers to a number. Gives false for all others and for arguments that need more checks.
+@inline(always) @overflow(wrap)
+fn binary_builtin(id: u32, x: f64, y: f64) -> (f64, bool) {
+    match id {
+        luau.bytecode.LBF_MATH_MAX => (if y > x { y } else { x }, true),
+        luau.bytecode.LBF_MATH_MIN => (if y < x { y } else { x }, true),
+        luau.bytecode.LBF_BIT32_BAND => ((num_to_unsigned(x) & num_to_unsigned(y)).to_f64(), true),
+        luau.bytecode.LBF_BIT32_BOR => ((num_to_unsigned(x) | num_to_unsigned(y)).to_f64(), true),
+        luau.bytecode.LBF_BIT32_BXOR => ((num_to_unsigned(x) ^ num_to_unsigned(y)).to_f64(), true),
+        luau.bytecode.LBF_BIT32_LSHIFT => {
+            let i = num_to_int(y).to_u32()
+            ((num_to_unsigned(x) << (i & 31)).to_f64(), i < 32)
+        },
+        luau.bytecode.LBF_BIT32_RSHIFT => {
+            let i = num_to_int(y).to_u32()
+            ((num_to_unsigned(x) >> (i & 31)).to_f64(), i < 32)
+        },
+        luau.bytecode.LBF_BIT32_ARSHIFT => {
+            let i = num_to_int(y).to_u32()
+            ((num_to_unsigned(x).to_i32() >> (i & 31).to_i32()).to_u32().to_f64(), i < 32)
+        },
+        luau.bytecode.LBF_BIT32_LROTATE => (num_to_unsigned(x).rotate_left(num_to_int(y).to_u32() & 31).to_f64(), true),
+        luau.bytecode.LBF_BIT32_RROTATE => (num_to_unsigned(x).rotate_right(num_to_int(y).to_u32() & 31).to_f64(), true),
+        luau.bytecode.LBF_BIT32_EXTRACTK => {
+            // the second argument is known to contain a number constant with packed in-range f/w
+            let fw = num_to_int(y)
+            (((num_to_unsigned(x) >> (fw & 31).to_u32()) & low_mask((fw >> 5) + 1)).to_f64(), true)
+        },
+        _ => (0.0, false),
+    }
+}
+
+/// Builtins with at most one result that need no more than their first three arguments, of `n`, and no new objects. The caller
+/// wants at most one result.
+@overflow(wrap)
+fn fast_builtin(mut tables: Vec<Table>, mut buffers: Vec<Buffer>, marks: Vec<u8>, strings: Vec<Str>, id: u32, a: Value, b: Value, c: Value, n: i32, nresults: i32) -> Value {
+    if n < 1 { return NOT_HANDLED }
+    if a.tag == LUA_TNUMBER {
+        let x = a.as_num()
+        if n >= 1 {
+            match id {
+                luau.bytecode.LBF_MATH_ABS => return Value.num(x.abs()),
+                luau.bytecode.LBF_MATH_ACOS => return Value.num(luau.libm.acos(x)),
+                luau.bytecode.LBF_MATH_ASIN => return Value.num(luau.libm.asin(x)),
+                luau.bytecode.LBF_MATH_ATAN => return Value.num(luau.libm.atan(x)),
+                luau.bytecode.LBF_MATH_CEIL => return Value.num(x.ceil()),
+                luau.bytecode.LBF_MATH_COSH => return Value.num(luau.libm.cosh(x)),
+                luau.bytecode.LBF_MATH_COS => return Value.num(luau.libm.cos(x)),
+                luau.bytecode.LBF_MATH_DEG => return Value.num(x / RAD_PER_DEG),
+                luau.bytecode.LBF_MATH_EXP => return Value.num(luau.libm.exp(x)),
+                luau.bytecode.LBF_MATH_FLOOR => return Value.num(x.floor()),
+                luau.bytecode.LBF_MATH_LOG10 => return Value.num(luau.libm.log10(x)),
+                luau.bytecode.LBF_MATH_LOG => {
+                    if n == 1 { return Value.num(luau.libm.log(x)) }
+                    if b.tag == LUA_TNUMBER { return Value.num(luau.vm.kernel.math_log_base(x, b.as_num())) }
+                },
+                luau.bytecode.LBF_MATH_RAD => return Value.num(x * RAD_PER_DEG),
+                luau.bytecode.LBF_MATH_SINH => return Value.num(luau.libm.sinh(x)),
+                luau.bytecode.LBF_MATH_SIN => return Value.num(luau.libm.sin(x)),
+                luau.bytecode.LBF_MATH_SQRT => return Value.num(x.sqrt()),
+                luau.bytecode.LBF_MATH_TANH => return Value.num(luau.libm.tanh(x)),
+                luau.bytecode.LBF_MATH_TAN => return Value.num(luau.libm.tan(x)),
+                luau.bytecode.LBF_MATH_SIGN => return Value.num(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }),
+                luau.bytecode.LBF_MATH_ROUND => return Value.num(num_round(x)),
+                luau.bytecode.LBF_MATH_ISNAN => return Value.boolean(x.is_nan()),
+                luau.bytecode.LBF_MATH_ISINF => return Value.boolean(x.is_infinite()),
+                luau.bytecode.LBF_MATH_ISFINITE => return Value.boolean(x.is_finite()),
+                luau.bytecode.LBF_BIT32_BNOT => return unsigned_result(~num_to_unsigned(x)),
+                luau.bytecode.LBF_BIT32_COUNTLZ => return unsigned_result(num_to_unsigned(x).leading_zeros()),
+                luau.bytecode.LBF_BIT32_COUNTRZ => return unsigned_result(num_to_unsigned(x).trailing_zeros()),
+                luau.bytecode.LBF_BIT32_BYTESWAP => return unsigned_result(num_to_unsigned(x).swap_bytes()),
+                luau.bytecode.LBF_TONUMBER => { if n == 1 { return a } },
+                _ => {},
+            }
+        }
+        if n >= 2 && b.tag == LUA_TNUMBER {
+            let y = b.as_num()
+            let u = num_to_unsigned(x)
+            match id {
+                luau.bytecode.LBF_MATH_ATAN2 => return Value.num(luau.libm.atan2(x, y)),
+                luau.bytecode.LBF_MATH_FMOD => return Value.num(luau.vm.kernel.math_fmod(x, y)),
+                luau.bytecode.LBF_MATH_LDEXP => return Value.num(luau.vm.kernel.math_ldexp(x, num_to_int(y))),
+                luau.bytecode.LBF_MATH_POW => return Value.num(luau.libm.pow(x, y)),
+                luau.bytecode.LBF_MATH_MAX => {
+                    let r = if y > x { y } else { x }
+                    if n == 2 { return Value.num(r) }
+                    if n == 3 && c.tag == LUA_TNUMBER { return Value.num(if c.as_num() > r { c.as_num() } else { r }) }
+                },
+                luau.bytecode.LBF_MATH_MIN => {
+                    let r = if y < x { y } else { x }
+                    if n == 2 { return Value.num(r) }
+                    if n == 3 && c.tag == LUA_TNUMBER { return Value.num(if c.as_num() < r { c.as_num() } else { r }) }
+                },
+                luau.bytecode.LBF_BIT32_ARSHIFT => {
+                    // note: we only specialize fast-path that doesn't require further conditionals (negative shifts and
+                    // shifts greater or equal to bit width can be handled generically)
+                    let s = num_to_int(y).to_u32()
+                    if s < 32 { return unsigned_result((u.to_i32() >> s.to_i32()).to_u32()) }
+                },
+                luau.bytecode.LBF_BIT32_LSHIFT => {
+                    let s = num_to_int(y).to_u32()
+                    if s < 32 { return unsigned_result(u << s) }
+                },
+                luau.bytecode.LBF_BIT32_RSHIFT => {
+                    let s = num_to_int(y).to_u32()
+                    if s < 32 { return unsigned_result(u >> s) }
+                },
+                luau.bytecode.LBF_BIT32_LROTATE => return unsigned_result(u.rotate_left(num_to_int(y).to_u32() & 31)),
+                luau.bytecode.LBF_BIT32_RROTATE => return unsigned_result(u.rotate_right(num_to_int(y).to_u32() & 31)),
+                luau.bytecode.LBF_BIT32_BAND => {
+                    let r = u & num_to_unsigned(y)
+                    if n == 2 { return unsigned_result(r) }
+                    if n == 3 && c.tag == LUA_TNUMBER { return unsigned_result(r & num_to_unsigned(c.as_num())) }
+                },
+                luau.bytecode.LBF_BIT32_BOR => {
+                    let r = u | num_to_unsigned(y)
+                    if n == 2 { return unsigned_result(r) }
+                    if n == 3 && c.tag == LUA_TNUMBER { return unsigned_result(r | num_to_unsigned(c.as_num())) }
+                },
+                luau.bytecode.LBF_BIT32_BXOR => {
+                    let r = u ^ num_to_unsigned(y)
+                    if n == 2 { return unsigned_result(r) }
+                    if n == 3 && c.tag == LUA_TNUMBER { return unsigned_result(r ^ num_to_unsigned(c.as_num())) }
+                },
+                luau.bytecode.LBF_BIT32_BTEST => {
+                    let r = u & num_to_unsigned(y)
+                    if n == 2 { return Value.boolean(r != 0) }
+                    if n == 3 && c.tag == LUA_TNUMBER { return Value.boolean(r & num_to_unsigned(c.as_num()) != 0) }
+                },
+                luau.bytecode.LBF_BIT32_EXTRACT => {
+                    let f = num_to_int(y)
+                    if n == 2 {
+                        if f.to_u32() < 32 { return unsigned_result((u >> f.to_u32()) & 1) }
+                    } else if c.tag == LUA_TNUMBER {
+                        let w = num_to_int(c.as_num())
+                        if f >= 0 && w > 0 && f.to_i64() + w.to_i64() <= 32 { return unsigned_result((u >> f.to_u32()) & low_mask(w)) }
+                    }
+                },
+                luau.bytecode.LBF_BIT32_EXTRACTK => {
+                    // the second argument is known to contain a number constant with packed in-range f/w
+                    let fw = num_to_int(y)
+                    return unsigned_result((u >> (fw & 31).to_u32()) & low_mask((fw >> 5) + 1))
+                },
+                luau.bytecode.LBF_BIT32_REPLACE => {
+                    if n == 3 && c.tag == LUA_TNUMBER {
+                        let f = num_to_int(c.as_num()).to_u32()
+                        if f < 32 { return unsigned_result((u & ~(1u32 << f)) | ((num_to_unsigned(y) & 1) << f)) }
+                    }
+                },
+                luau.bytecode.LBF_VECTOR => {
+                    if n == 2 { return Value.vector(x.to_f32(), y.to_f32(), 0.0) }
+                    if c.tag == LUA_TNUMBER { return Value.vector(x.to_f32(), y.to_f32(), c.as_num().to_f32()) }
+                },
+                luau.bytecode.LBF_MATH_CLAMP => {
+                    if n >= 3 && c.tag == LUA_TNUMBER && y <= c.as_num() {
+                        let r = if x < y { y } else { x }
+                        return Value.num(if r > c.as_num() { c.as_num() } else { r })
+                    }
+                },
+                luau.bytecode.LBF_MATH_LERP => {
+                    if n >= 3 && c.tag == LUA_TNUMBER { return Value.num(if c.as_num() == 1.0 { y } else { x + (y - x) * c.as_num() }) }
+                },
+                _ => {},
+            }
+        }
+    } else if a.tag == LUA_TTABLE {
+        match id {
+            luau.bytecode.LBF_RAWGET => { if n >= 2 { return tables[a.bits].get(strings, b) } },
+            luau.bytecode.LBF_RAWLEN => return Value.num(tables[a.bits].length().to_f64()),
+            luau.bytecode.LBF_TABLE_INSERT => {
+                // growing the table and marking are left to the slow path
+                if n == 2 && nresults <= 0 && tables[a.bits].readonly == 0 && !(b.is_collectable() && is_black(marks[a.bits])) {
+                    let pos = tables[a.bits].length()
+                    if pos < tables[a.bits].array.len() {
+                        tables[a.bits].array[pos] = b
+                        return NOTHING
+                    }
+                }
+            },
+            _ => {},
+        }
+    } else if a.tag == LUA_TBUFFER {
+        if n >= 2 && b.tag == LUA_TNUMBER { return buffer_builtin(mut buffers[a.bits].data, id, num_to_int(b.as_num()), c, if nresults <= 0 { n } else { 2 }) }
+    } else if a.tag == LUA_TVECTOR {
+        let x = a.vec_x()
+        let y = a.vec_y()
+        let z = a.vec_z()
+        match id {
+            luau.bytecode.LBF_VECTOR_MAGNITUDE => return Value.num(vec_length(a).to_f64()),
+            luau.bytecode.LBF_VECTOR_NORMALIZE => {
+                let inv = 1.0f32 / vec_length(a)
+                return Value.vector(x * inv, y * inv, z * inv)
+            },
+            luau.bytecode.LBF_VECTOR_FLOOR => return Value.vector(x.floor(), y.floor(), z.floor()),
+            luau.bytecode.LBF_VECTOR_CEIL => return Value.vector(x.ceil(), y.ceil(), z.ceil()),
+            luau.bytecode.LBF_VECTOR_ABS => return Value.vector(x.abs(), y.abs(), z.abs()),
+            luau.bytecode.LBF_VECTOR_SIGN => return Value.vector(sign_f32(x), sign_f32(y), sign_f32(z)),
+            _ => {},
+        }
+        if n >= 2 && b.tag == LUA_TVECTOR {
+            let bx = b.vec_x()
+            let by = b.vec_y()
+            let bz = b.vec_z()
+            match id {
+                luau.bytecode.LBF_VECTOR_DOT => return Value.num((x * bx + y * by + z * bz).to_f64()),
+                luau.bytecode.LBF_VECTOR_CROSS => return Value.vector(y * bz - z * by, z * bx - x * bz, x * by - y * bx),
+                luau.bytecode.LBF_VECTOR_MIN => {
+                    let r = Value.vector(vec_min(x, bx), vec_min(y, by), vec_min(z, bz))
+                    if n == 2 { return r }
+                    if n == 3 && c.tag == LUA_TVECTOR { return Value.vector(vec_min(r.vec_x(), c.vec_x()), vec_min(r.vec_y(), c.vec_y()), vec_min(r.vec_z(), c.vec_z())) }
+                },
+                luau.bytecode.LBF_VECTOR_MAX => {
+                    let r = Value.vector(vec_max(x, bx), vec_max(y, by), vec_max(z, bz))
+                    if n == 2 { return r }
+                    if n == 3 && c.tag == LUA_TVECTOR { return Value.vector(vec_max(r.vec_x(), c.vec_x()), vec_max(r.vec_y(), c.vec_y()), vec_max(r.vec_z(), c.vec_z())) }
+                },
+                luau.bytecode.LBF_VECTOR_CLAMP => {
+                    if n >= 3 && c.tag == LUA_TVECTOR && bx <= c.vec_x() && by <= c.vec_y() && bz <= c.vec_z() {
+                        return Value.vector(clamp_f32(x, bx, c.vec_x()), clamp_f32(y, by, c.vec_y()), clamp_f32(z, bz, c.vec_z()))
+                    }
+                },
+                luau.bytecode.LBF_VECTOR_LERP => {
+                    if n >= 3 && c.tag == LUA_TNUMBER {
+                        let t = c.as_num().to_f32()
+                        return Value.vector(lerp_f32(x, bx, t), lerp_f32(y, by, t), lerp_f32(z, bz, t))
+                    }
+                },
+                _ => {},
+            }
+        }
+    } else if a.tag == LUA_TSTRING {
+        match id {
+            luau.bytecode.LBF_STRING_LEN | luau.bytecode.LBF_RAWLEN => return Value.num(strings[a.bits].len.to_f64()),
+            luau.bytecode.LBF_STRING_BYTE => {
+                // several results are left to the slow path
+                if n >= 2 && b.tag == LUA_TNUMBER {
+                    let i = num_to_int(b.as_num())
+                    if i >= 1 && i.to_u64() <= strings[a.bits].len.to_u64() && (n == 2 || (c.tag == LUA_TNUMBER && num_to_int(c.as_num()) == i)) {
+                        return Value.num(strings[a.bits].byte(i.to_u64() - 1).to_f64())
+                    }
+                }
+            },
+            luau.bytecode.LBF_TOSTRING => return a,
+            luau.bytecode.LBF_TONUMBER => { if n == 1 { return if str_to_num(strings[a.bits].bytes()) is .Some(x) { Value.num(x) } else { NIL } } },
+            _ => {},
+        }
+    } else if id == luau.bytecode.LBF_TONUMBER && n == 1 {
+        return NIL
+    }
+    if id == luau.bytecode.LBF_RAWEQUAL && n >= 2 { return Value.boolean(a.raw_equal(b)) }
+    if id == luau.bytecode.LBF_ASSERT && n >= 1 && nresults == 0 && !a.is_false() { return NOTHING }
+    NOT_HANDLED
+}
+
+@inline(always)
+fn buffer_builtin(mut data: Vec<u8>, id: u32, offset: i32, v: Value, n: i32) -> Value {
+    let at = offset.to_u32().to_u64()
+    let len = data.len()
+    match id {
+        luau.bytecode.LBF_BUFFER_READI8 => { if !out_of_bounds(offset, len, 1) { return Value.num(data[at].to_i8().to_f64()) } },
+        luau.bytecode.LBF_BUFFER_READU8 => { if !out_of_bounds(offset, len, 1) { return Value.num(data[at].to_f64()) } },
+        luau.bytecode.LBF_BUFFER_READI16 => { if !out_of_bounds(offset, len, 2) { return Value.num(std.bytes.load_i16_le(data, at).to_f64()) } },
+        luau.bytecode.LBF_BUFFER_READU16 => { if !out_of_bounds(offset, len, 2) { return Value.num(std.bytes.load_u16_le(data, at).to_f64()) } },
+        luau.bytecode.LBF_BUFFER_READI32 => { if !out_of_bounds(offset, len, 4) { return Value.num(std.bytes.load_i32_le(data, at).to_f64()) } },
+        luau.bytecode.LBF_BUFFER_READU32 => { if !out_of_bounds(offset, len, 4) { return Value.num(std.bytes.load_u32_le(data, at).to_f64()) } },
+        luau.bytecode.LBF_BUFFER_READF32 => {
+            if !out_of_bounds(offset, len, 4) { return Value.num(std.f32.from_bits(std.bytes.load_u32_le(data, at)).to_f64()) }
+        },
+        luau.bytecode.LBF_BUFFER_READF64 => { if !out_of_bounds(offset, len, 8) { return Value.num(std.f64.from_bits(std.bytes.load_u64_le(data, at))) } },
+        luau.bytecode.LBF_BUFFER_READVECTORF32X2 => {
+            if !out_of_bounds(offset, len, 8) { return Value { bits: std.bytes.load_u64_le(data, at), extra: 0, tag: LUA_TVECTOR } }
+        },
+        luau.bytecode.LBF_BUFFER_READVECTORF32X3 => {
+            if !out_of_bounds(offset, len, 12) {
+                return Value { bits: std.bytes.load_u64_le(data, at), extra: std.bytes.load_u32_le(data, at + 8), tag: LUA_TVECTOR }
+            }
+        },
+        _ => {
+            if n < 3 { return NOT_HANDLED }
+            if v.tag == LUA_TNUMBER {
+                let x = v.as_num()
+                match id {
+                    luau.bytecode.LBF_BUFFER_WRITEU8 => {
+                        if !out_of_bounds(offset, len, 1) {
+                            data[at] = num_to_unsigned(x).to_u8()
+                            return NOTHING
+                        }
+                    },
+                    luau.bytecode.LBF_BUFFER_WRITEU16 => {
+                        if !out_of_bounds(offset, len, 2) {
+                            data.put_u16_le(at, num_to_unsigned(x).to_u16())
+                            return NOTHING
+                        }
+                    },
+                    luau.bytecode.LBF_BUFFER_WRITEU32 => {
+                        if !out_of_bounds(offset, len, 4) {
+                            data.put_u32_le(at, num_to_unsigned(x))
+                            return NOTHING
+                        }
+                    },
+                    luau.bytecode.LBF_BUFFER_WRITEF32 => {
+                        if !out_of_bounds(offset, len, 4) {
+                            data.put_u32_le(at, x.to_f32().to_bits())
+                            return NOTHING
+                        }
+                    },
+                    luau.bytecode.LBF_BUFFER_WRITEF64 => {
+                        if !out_of_bounds(offset, len, 8) {
+                            data.put_u64_le(at, x.to_bits())
+                            return NOTHING
+                        }
+                    },
+                    _ => {},
+                }
+            } else if v.tag == LUA_TVECTOR {
+                if id == luau.bytecode.LBF_BUFFER_WRITEVECTORF32X2 && !out_of_bounds(offset, len, 8) {
+                    data.put_u64_le(at, v.bits)
+                    return NOTHING
+                }
+                if id == luau.bytecode.LBF_BUFFER_WRITEVECTORF32X3 && !out_of_bounds(offset, len, 12) {
+                    data.put_u64_le(at, v.bits)
+                    data.put_u32_le(at + 8, v.extra)
+                    return NOTHING
+                }
+            }
+        },
+    }
+    NOT_HANDLED
+}
+
+/// Builtins that `fast_builtin` doesn't handle. The first argument is in the stack slot `first`, and the others are in the slots
+/// from `args` on. Results go to `res`. Returns how many there are, or -1.
+@overflow(wrap)
+fn Vm.slow_builtin(mut vm: Vm, id: u32, res: u64, first: u64, args: u64, nresults: i32, nparams: i32) -> i32 needs { Host } fails { LuaError } {
+    let a = vm.cur.stack[first]
+    let b = vm.cur.stack[args]
+    match id {
+        luau.bytecode.LBF_TYPE => {
+            if nparams >= 1 && nresults <= 1 {
+                vm.cur.stack[res] = Value.str(vm.ttname[a.tag])
+                return 1
+            }
+        },
+        luau.bytecode.LBF_TYPEOF => {
+            if nparams >= 1 && nresults <= 1 {
+                vm.cur.stack[res] = Value.str(vm.type_name_of(a))
+                return 1
+            }
+        },
+        luau.bytecode.LBF_MATH_FREXP => {
+            if nparams >= 1 && nresults <= 2 && a.is_num() {
+                let r = luau.vm.kernel.math_frexp(a.as_num())
+                vm.cur.stack[res] = Value.num(r.fraction)
+                vm.cur.stack[res + 1] = Value.num(r.exponent.to_f64())
+                return 2
+            }
+        },
+        luau.bytecode.LBF_MATH_MODF => {
+            if nparams >= 1 && nresults <= 2 && a.is_num() {
+                let r = luau.vm.kernel.math_modf(a.as_num())
+                vm.cur.stack[res] = Value.num(r.whole)
+                vm.cur.stack[res + 1] = Value.num(r.part)
+                return 2
+            }
+        },
+        luau.bytecode.LBF_MATH_MAX | luau.bytecode.LBF_MATH_MIN | luau.bytecode.LBF_BIT32_BAND | luau.bytecode.LBF_BIT32_BOR | luau.bytecode.LBF_BIT32_BXOR
+            | luau.bytecode.LBF_BIT32_BTEST => {
+            if nparams > 3 && nresults <= 1 && a.is_num() && b.is_num() {
+                let r = a.as_num()
+                let u = num_to_unsigned(r)
+                for i in 0..(nparams - 1).to_u64() {
+                    let v = vm.cur.stack[args + i]
+                    if !v.is_num() { return -1 }
+                    let x = v.as_num()
+                    match id {
+                        luau.bytecode.LBF_MATH_MAX => { if x > r { r = x } },
+                        luau.bytecode.LBF_MATH_MIN => { if x < r { r = x } },
+                        luau.bytecode.LBF_BIT32_BOR => { u |= num_to_unsigned(x) },
+                        luau.bytecode.LBF_BIT32_BXOR => { u ^= num_to_unsigned(x) },
+                        _ => { u &= num_to_unsigned(x) },
+                    }
+                }
+                vm.cur.stack[res] = if id == luau.bytecode.LBF_BIT32_BTEST {
+                    Value.boolean(u != 0)
+                } else if id == luau.bytecode.LBF_MATH_MAX || id == luau.bytecode.LBF_MATH_MIN {
+                    Value.num(r)
+                } else {
+                    unsigned_result(u)
+                }
+                return 1
+            }
+        },
+        luau.bytecode.LBF_VECTOR_MIN | luau.bytecode.LBF_VECTOR_MAX => {
+            if nparams > 3 && nresults <= 1 && a.tag == LUA_TVECTOR && b.tag == LUA_TVECTOR {
+                let r = a
+                for i in 0..(nparams - 1).to_u64() {
+                    let v = vm.cur.stack[args + i]
+                    if v.tag != LUA_TVECTOR { return -1 }
+                    r = if id == luau.bytecode.LBF_VECTOR_MIN {
+                        Value.vector(vec_min(r.vec_x(), v.vec_x()), vec_min(r.vec_y(), v.vec_y()), vec_min(r.vec_z(), v.vec_z()))
+                    } else {
+                        Value.vector(vec_max(r.vec_x(), v.vec_x()), vec_max(r.vec_y(), v.vec_y()), vec_max(r.vec_z(), v.vec_z()))
+                    }
+                }
+                vm.cur.stack[res] = r
+                return 1
+            }
+        },
+        luau.bytecode.LBF_BIT32_REPLACE => {
+            if nparams >= 4 && nresults <= 1 && a.is_num() && b.is_num() && vm.cur.stack[args + 1].is_num() && vm.cur.stack[args + 2].is_num() {
+                let f = num_to_int(vm.cur.stack[args + 1].as_num())
+                let w = num_to_int(vm.cur.stack[args + 2].as_num())
+                if f >= 0 && w > 0 && f.to_i64() + w.to_i64() <= 32 {
+                    let m = low_mask(w)
+                    let r = (num_to_unsigned(a.as_num()) & ~(m << f.to_u32())) | ((num_to_unsigned(b.as_num()) & m) << f.to_u32())
+                    vm.cur.stack[res] = unsigned_result(r)
+                    return 1
+                }
+            }
+        },
+        luau.bytecode.LBF_STRING_BYTE => {
+            if nparams >= 3 && a.is_str() && b.is_num() && vm.cur.stack[args + 1].is_num() {
+                let i = num_to_int(b.as_num())
+                let j = num_to_int(vm.cur.stack[args + 1].as_num())
+                if i >= 1 && j >= i && j.to_u64() <= vm.heap.strings[a.bits].len.to_u64() {
+                    // for vararg returns, we only support a single result
+                    // this is because this frees us from concerns about stack space
+                    let count = j - i + 1
+                    if count == (if nresults < 0 { 1 } else { nresults }) {
+                        for k in 0..count.to_u64() { vm.cur.stack[res + k] = Value.num(vm.heap.strings[a.bits].byte(i.to_u64() - 1 + k).to_f64()) }
+                        return count
+                    }
+                }
+            }
+        },
+        luau.bytecode.LBF_STRING_CHAR => {
+            // we can't run the collector so fall back to the library function
+            if nparams < 8 && nresults <= 1 && vm.heap.totalbytes < vm.heap.gcthreshold {
+                let buf: [u8; 8] = [0u8; 8]
+                for i in 0..nparams.to_u64() {
+                    let v = if i == 0 { a } else if i == 1 { b } else { vm.cur.stack[args + i - 1] }
+                    if !v.is_num() { return -1 }
+                    let ch = num_to_int(v.as_num())
+                    if ch < 0 || ch > 255 { return -1 }
+                    buf[i] = ch.to_u8()
+                }
+                let s = vm.intern(buf[..nparams.to_u64()])
+                vm.cur.stack[res] = Value.str(s)
+                return 1
+            }
+        },
+        luau.bytecode.LBF_STRING_SUB => {
+            if nparams >= 3 && nresults <= 1 && a.is_str() && b.is_num() && vm.cur.stack[args + 1].is_num() && vm.heap.totalbytes < vm.heap.gcthreshold {
+                let i = num_to_int(b.as_num())
+                let j = num_to_int(vm.cur.stack[args + 1].as_num())
+                let len = vm.heap.strings[a.bits].len.to_u64()
+                if i >= 1 && j >= i && j.to_u64() <= len {
+                    if i == 1 && j.to_u64() == len {
+                        vm.cur.stack[res] = a
+                    } else {
+                        let s = vm.substring(a.as_str(), i.to_u64() - 1, j.to_u64())
+                        vm.cur.stack[res] = Value.str(s)
+                    }
+                    return 1
+                }
+            }
+        },
+        luau.bytecode.LBF_RAWSET => {
+            if nparams >= 3 && nresults <= 1 && a.is_table() {
+                if b.is_nil() || (b.is_num() && b.as_num().is_nan()) || b.tag == LUA_TVECTOR { return -1 }
+                let t = a.as_table()
+                if vm.heap.tables[t.raw].is_readonly() { return -1 }
+                let v = vm.cur.stack[args + 1]
+                vm.table_set(t, b, v)?
+                vm.cur.stack[res] = a
+                return 1
+            }
+        },
+        luau.bytecode.LBF_TABLE_INSERT => {
+            if nparams == 2 && nresults <= 0 && a.is_table() {
+                let t = a.as_table()
+                if vm.heap.tables[t.raw].is_readonly() { return -1 }
+                let pos = vm.heap.tables[t.raw].length().to_i32() + 1
+                vm.table_set_num(t, pos, b)?
+                return 0
+            }
+        },
+        luau.bytecode.LBF_TABLE_UNPACK => {
+            if nparams >= 1 && nresults < 0 && a.is_table() {
+                let t = a.as_table().raw
+                let n: i32 = -1
+                if nparams == 1 {
+                    n = vm.heap.tables[t].length().to_i32()
+                } else if nparams == 3 && b.is_num() && b.as_num() == 1.0 && vm.cur.stack[args + 1].is_num() {
+                    n = num_to_int(vm.cur.stack[args + 1].as_num())
+                }
+                if n >= 0 {
+                    let count = n.to_u64()
+                    if count <= vm.heap.tables[t].array.len() && vm.cur.stacksize - EXTRA_STACK - res >= count && count + nparams.to_u64() <= LUAI_MAXCSTACK {
+                        let copied = std.slice.copy_from(mut vm.cur.stack.slice_mut(res, res + count), vm.heap.tables[t].array.view_of()[..count])
+                        assert copied == count
+                        vm.expand_stack_limit(res + count)
+                        return n
+                    }
+                }
+            }
+        },
+        luau.bytecode.LBF_SELECT_VARARG => {
+            if nparams == 1 && nresults == 1 {
+                let ci = vm.cur.base_ci[vm.cur.ci]
+                let n = ci.base - ci.func - vm.heap.protos[ci.p.raw].numparams.to_u32() - 1
+                if a.is_num() {
+                    let i = num_to_int(a.as_num()).to_u32() - 1
+                    // i >= 1 && i <= n
+                    if i < n {
+                        vm.cur.stack[res] = vm.cur.stack[ci.base - n + i]
+                        return 1
+                    }
+                    // note: for now we don't handle negative case (wrap around) and defer to fallback
+                } else if a.is_str() && vm.heap.strings[a.bits].len > 0 && vm.heap.strings[a.bits].byte(0) == '#' {
+                    vm.cur.stack[res] = unsigned_result(n)
+                    return 1
+                }
+            }
+        },
+        luau.bytecode.LBF_GETMETATABLE => {
+            if nparams >= 1 && nresults <= 1 {
+                let mt = if a.tag == LUA_TCLASS || a.tag == LUA_TOBJECT { vm.mt[a.tag] } else { vm.metatable_of(a) }
+                let r = NIL
+                if !mt.is_none() {
+                    let name = vm.tmname[TM_METATABLE]
+                    r = vm.heap.tables[mt.raw].get_str(name, vm.heap.strings[name.raw].hash)
+                    if r.is_nil() { r = Value.table(mt) }
+                }
+                vm.cur.stack[res] = r
+                return 1
+            }
+        },
+        luau.bytecode.LBF_SETMETATABLE => {
+            // note: setmetatable(_, nil) is rare so we use fallback for it to optimize the fast path
+            if nparams >= 2 && nresults <= 1 && a.is_table() && b.is_table() {
+                let t = a.as_table().raw
+                // note: overwriting non-null metatable is very rare but it requires __metatable check
+                if vm.heap.tables[t].is_readonly() || !vm.heap.tables[t].metatable.is_none() { return -1 }
+                vm.heap.tables[t].metatable = b.as_table()
+                vm.barrier(LUA_TTABLE, t, b)
+                vm.cur.stack[res] = a
+                return 1
+            }
+        },
+        luau.bytecode.LBF_TOSTRING => {
+            if nparams >= 1 && nresults <= 1 {
+                if a.is_nil() {
+                    vm.cur.stack[res] = Value.str(vm.ttname[LUA_TNIL])
+                    return 1
+                }
+                if a.tag == LUA_TBOOLEAN {
+                    let s = vm.intern(if a.as_bool() { "true" } else { "false" })
+                    vm.cur.stack[res] = Value.str(s)
+                    return 1
+                }
+                if a.is_num() && vm.heap.totalbytes < vm.heap.gcthreshold {
+                    let s = vm.intern(num_to_bytes(a.as_num()))
+                    vm.cur.stack[res] = Value.str(s)
+                    return 1
+                }
+            }
+        },
+        luau.bytecode.LBF_TABLE_CREATE => {
+            if nparams >= 1 && nresults <= 1 && a.is_num() {
+                let size = num_to_int(a.as_num())
+                if size < 0 || vm.heap.totalbytes >= vm.heap.gcthreshold { return -1 }
+                let t = vm.table_new(size.to_u64(), 0)?
+                if nparams >= 2 && size > 0 { vm.heap.tables[t.raw].array = Vec.filled(size.to_u64(), b) }
+                vm.cur.stack[res] = Value.table(t)
+                return 1
+            }
+        },
+        luau.bytecode.LBF_TABLE_CLEAR => {
+            if nparams >= 1 && nresults <= 0 && a.is_table() {
+                if vm.heap.tables[a.bits].is_readonly() { return -1 }
+                vm.heap.tables[a.bits].clear()
+                return 0
+            }
+        },
+        _ => {},
+    }
+    -1
+}
+
+/// Interns a part of a string.
+@inline
+pub fn Vm.substring(mut vm: Vm, s: StrId, from: u64, to: u64) -> StrId {
+    let memcat = vm.cur.activememcat
+    vm.heap.new_substr(s, from, to, memcat)
+}
+
+/// The arguments of `pcall` and `xpcall` for FASTPCALL: puts the library function at `ra` and returns the position of the
+/// error handler, or -1 if the fallback path has to run.
+fn Vm.prepare_fast_pcall(mut vm: Vm, id: u32, ra: u64, nparams: i32) -> i32 {
+    if id == 0 {
+        if nparams < 1 || !vm.cur.stack[ra + 1].is_function() || vm.builtin_pcall.is_none() { return -1 }
+        vm.cur.stack[ra] = Value.closure(vm.builtin_pcall)
+        0
+    } else {
+        if nparams < 2 || !vm.cur.stack[ra + 1].is_function() || !vm.cur.stack[ra + 2].is_function() || vm.builtin_xpcall.is_none() { return -1 }
+        vm.cur.stack[ra] = Value.closure(vm.builtin_xpcall)
+        // swap 'f' and 'errf' so that we get 'errf, f, arguments' prepared for calling 'f'
+        let f = vm.cur.stack[ra + 1]
+        vm.cur.stack[ra + 1] = vm.cur.stack[ra + 2]
+        vm.cur.stack[ra + 2] = f
+        1
+    }
+}

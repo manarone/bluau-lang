@@ -1,0 +1,230 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+// This code is based on Lua 5.x implementation licensed under MIT License; see LICENSE-lua.txt for details
+/// Dates and times (upstream `loslib.cpp`). The clocks and the time zone file are the binding's to read:
+///
+/// - `os.clock()` is the monotonic clock in seconds (upstream `lua_clock`), and `os.time()` without a table is the
+///   wall clock in whole seconds.
+/// - `os.date(format, t)`: `date_format` tells what the format asks for, `utc_date` or `TimeZone.date` gives the
+///   fields, and `push_date` writes them. `t` is made with `num_to_long`.
+/// - `os.time(table)`: read the fields with `num_to_int` in the order `sec`, `min`, `hour`, `day`, `month`, `year`,
+///   with the defaults 0, 0, 12 and `missing_field` for the others, and give them to `time_from_date`.
+namespace luau.vm.kernel
+
+priv const SECONDS_PER_DAY: i64 = 86400
+
+/// A date in a time zone (C's `struct tm`), with the numbers scripts see.
+pub struct Date {
+    pub sec: i32
+    pub min: i32
+    pub hour: i32
+    pub day: i32
+    /// 1 to 12
+    pub month: i32
+    pub year: i32
+    /// Years since 1900. `year` wraps around when adding 1900 overflows, as upstream's does.
+    priv tm_year: i64
+    /// 1 is Sunday
+    pub wday: i32
+    /// 1 is January 1st
+    pub yday: i32
+    pub isdst: bool
+    /// Seconds east of UTC.
+    pub offset: i32
+    /// The abbreviation of the time zone.
+    pub zone: str
+}
+
+/// Days from 1970-01-01 to January 1st of `year`.
+@overflow(wrap)
+priv fn days_to_year(year: i64) -> i64 {
+    let y: i64 = year - 1
+    (year - 1970) * 365 + (floor_div(y, 4) - 492) - (floor_div(y, 100) - 19) + (floor_div(y, 400) - 4)
+}
+
+@inline
+@overflow(wrap)
+priv fn floor_div(a: i64, b: i64) -> i64 { if a % b < 0 { a / b - 1 } else { a / b } }
+
+@inline
+priv fn is_leap(year: i64) -> bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+
+/// Days before each month in a common year, and in a leap year.
+priv const MONTH_DAYS: [i64; 26] = [
+    0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365, 0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335,
+    366,
+]
+
+@inline
+priv fn days_to_month(year: i64, month: i64) -> i64 {
+    MONTH_DAYS[(month - 1 + (if is_leap(year) { 13 } else { 0 })).to_u64()]
+}
+
+/// The year a day is in.
+@overflow(wrap)
+priv fn year_of(days: i64) -> i64 {
+    // a guess that is off by one at most
+    let year: i64 = 1970 + floor_div(days * 400, 146097)
+    while days_to_year(year + 1) <= days { year += 1 }
+    while days_to_year(year) > days { year -= 1 }
+    year
+}
+
+/// The date `t` seconds after 1970-01-01 00:00 UTC, at `offset` seconds east of UTC, or `.None` when its year does
+/// not fit C's `int`.
+@overflow(wrap)
+priv fn date_at(t: i64, offset: i32, isdst: bool, zone: str) -> Option<Date> {
+    // keep the arithmetic below in range; years beyond this don't fit anyway
+    if t > 67768100000000000 || t < -67768100000000000 { return .None }
+    let local: i64 = t + offset.to_i64()
+    let days: i64 = floor_div(local, SECONDS_PER_DAY)
+    let rest: i32 = (local - days * SECONDS_PER_DAY).to_i32()
+    let year: i64 = year_of(days)
+    if year - 1900 > 2147483647 || year - 1900 < -2147483648 { return .None }
+    let yday: i64 = days - days_to_year(year)
+    let month: i64 = 1
+    while days_to_month(year, month + 1) <= yday { month += 1 }
+    let wday: i64 = (days % 7 + 11) % 7
+    .Some(Date {
+        sec: rest % 60,
+        min: rest / 60 % 60,
+        hour: rest / 3600,
+        day: (yday - days_to_month(year, month)).to_i32() + 1,
+        month: month.to_i32(),
+        year: year.to_i32(),
+        tm_year: year - 1900,
+        wday: wday.to_i32() + 1,
+        yday: yday.to_i32() + 1,
+        isdst,
+        offset,
+        zone: zone.clone(),
+    })
+}
+
+/// The date of `t` in UTC (`gmtime_r`), or `.None` when it is out of range: `os.date` returns nil.
+pub fn utc_date(t: i64) -> Option<Date> { date_at(t, 0, false, "GMT") }
+
+/// What the first argument of `os.date` asks for; the format is `%c` when missing.
+@derive(Copy, Eq) pub struct DateFormat {
+    /// UTC instead of local time.
+    pub utc: bool
+    /// The fields in a table instead of text.
+    pub table: bool
+    /// Where the format for `push_date` starts.
+    pub from: u64
+}
+
+pub fn date_format(fmt: [u8]) -> DateFormat {
+    let utc: bool = byte_or_nul(fmt, 0) == '!'
+    let from: u64 = if utc { 1 } else { 0 }
+    let table: bool = byte_or_nul(fmt, from) == '*' && byte_or_nul(fmt, from + 1) == 't' && byte_or_nul(fmt, from + 2) == 0
+    DateFormat { utc, table, from }
+}
+
+priv const DAY_NAMES: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+priv const MONTH_NAMES: [str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
+    "December",
+]
+
+/// Appends `n` with at least `width` digits, filled up with `pad`.
+@overflow(wrap)
+priv fn push_date_number(n: i64, width: u64, pad: u8, mut out: std.bytes.Bytes) {
+    let buf: [u8; 24] = [0; 24]
+    let from: u64 = print_unsigned_rev(mut buf, 24, n.abs().to_u64())
+    let len: u64 = 24 - from + bit(n < 0)
+    if n < 0 { out.push_byte('-') }
+    push_fill(pad, width.saturating_sub(len), mut out)
+    out.push_bytes(buf[from..])
+}
+
+/// Appends `d` as `fmt` says: text with the conversions of C's `strftime` that upstream allows, in the C locale.
+@overflow(wrap)
+pub fn push_date(fmt: [u8], d: Date, mut out: std.bytes.Bytes) fails { Fault } {
+    let end: u64 = c_strlen(fmt)
+    let i: u64 = 0
+    while i < end {
+        let c: u8 = fmt[i]
+        i += 1
+        if c != '%' || i == end { // no conversion specifier?
+            out.push_byte(c)
+            continue
+        }
+        push_date_item(fmt[i], d, mut out)?
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn push_date_item(c: u8, d: Date, mut out: std.bytes.Bytes) fails { Fault } {
+    let yday: i64 = d.yday.to_i64() - 1
+    let wday: i64 = d.wday.to_i64() - 1
+    match c {
+        'a' => out.push_bytes(DAY_NAMES[wday.to_u64()][0..3])
+        'A' => out.push_str(DAY_NAMES[wday.to_u64()])
+        'b' => out.push_bytes(MONTH_NAMES[d.month.to_u64() - 1][0..3])
+        'B' => out.push_str(MONTH_NAMES[d.month.to_u64() - 1])
+        'c' => push_date("%a %b ", d, mut out)? // and the rest, as the day has no conversion of its own
+        'd' => push_date_number(d.day.to_i64(), 2, '0', mut out)
+        'H' => push_date_number(d.hour.to_i64(), 2, '0', mut out)
+        'I' => push_date_number((d.hour.to_i64() + 11) % 12 + 1, 2, '0', mut out)
+        'j' => push_date_number(d.yday.to_i64(), 3, '0', mut out)
+        'm' => push_date_number(d.month.to_i64(), 2, '0', mut out)
+        'M' => push_date_number(d.min.to_i64(), 2, '0', mut out)
+        'p' => out.push_str(if d.hour >= 12 { "PM" } else { "AM" })
+        'S' => push_date_number(d.sec.to_i64(), 2, '0', mut out)
+        'U' => push_date_number((yday - wday + 7) / 7, 2, '0', mut out)
+        'w' => push_date_number(wday, 1, '0', mut out)
+        'W' => push_date_number((yday - (wday + 6) % 7 + 7) / 7, 2, '0', mut out)
+        'x' => push_date("%m/%d/%y", d, mut out)?
+        'X' => push_date("%H:%M:%S", d, mut out)?
+        'y' => push_date_number((d.tm_year % 100 + 100) % 100, 2, '0', mut out)
+        'Y' => push_date_number(d.year.to_i64(), 1, '0', mut out)
+        'z' => {
+            let minutes: i64 = d.offset.to_i64().abs() / 60
+            out.push_byte(if d.offset < 0 { '-' } else { '+' })
+            push_date_number(minutes / 60 * 100 + minutes % 60, 4, '0', mut out)
+        }
+        'Z' => out.push_str(d.zone)
+        '%' => out.push_byte('%')
+        _ => fail Fault.argument(1, "invalid conversion specifier")
+    }
+    if c == 'c' {
+        push_date_number(d.day.to_i64(), 2, ' ', mut out)
+        push_date(" %H:%M:%S %Y", d, mut out)?
+    }
+}
+
+/// `luaL_error(L, "field '%s' missing in date table", key)`
+@cold
+pub fn missing_field(key: str) -> Fault { Fault.error("field '$key' missing in date table") }
+
+/// `os.time` of a table: the fields of a date in UTC, each allowed to be out of its range, as seconds since 1970
+/// (upstream `os_timegm`). `.None`, for a time before 1970, makes `os.time` return nil.
+@overflow(wrap)
+pub fn time_from_date(sec: i32, min: i32, hour: i32, day: i32, month: i32, year: i32) -> Option<i64> {
+    // upstream keeps these two in a `struct tm`, relative to January and 1900
+    let mon: i64 = (month - 1).to_i64()
+    let full_year: i64 = (year - 1900).to_i64() + 1900
+
+    // Julian day number calculation
+    // year adjustment, pretend that it starts in March
+    let a: i64 = if mon % 12 < 2 { 1 } else { 0 }
+    // also adjust for out-of-range month numbers in input
+    a -= mon / 12
+
+    let y: i64 = full_year + 4800 - a
+    let m: i64 = mon + 1 + 12 * a - 3
+    let julian_day: i64 = day.to_i64() + (153 * m + 2) / 5 + 365 * y + y / 4 - y / 100 + y / 400 - 32045
+
+    let utc_start: i64 = 2440588 // Jan 1st 1970 offset in Julian calendar
+    if julian_day < utc_start { return .None }
+    let t: i64 = (julian_day - utc_start) * SECONDS_PER_DAY + hour.to_i64() * 3600 + min.to_i64() * 60 + sec.to_i64()
+    if t < 0 { .None } else { .Some(t) }
+}
+
+/// `os.difftime(a, b)`; `b` is 0 when missing. Both are made with `num_to_long`.
+@overflow(wrap)
+pub fn time_difference(a: i64, b: i64) -> f64 {
+    if a >= b { (a - b).to_u64().to_f64() } else { -((b - a).to_u64().to_f64()) }
+}

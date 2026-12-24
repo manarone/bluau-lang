@@ -1,0 +1,464 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+// Lookups that the machine code of all functions shares. A `call` reaches them, and they can use every register that the register
+// allocator gives out. They do what the interpreter does without calling a function, and leave everything else to a request.
+
+/// Entry points
+pub struct BluauHelpers {
+    /// GETTABLEKS and t[k] with a string. rsi: address of the object, rdi: the name, ebx: the offset of the instruction that
+    /// remembers the node, or negative. Returns the address of the value in rax, or 0 for a request.
+    get_field: Label = Label {}
+    /// GETGLOBAL, likewise without an object
+    get_global: Label = Label {}
+    /// NAMECALL, likewise
+    get_method: Label = Label {}
+    /// Replaces a value. r9: address of the new one. Returns 0 for a request.
+    set_field: Label = Label {}
+    set_global: Label = Label {}
+    /// `#v` for a value at rsi, if it has no metamethod. Returns the length in eax, or -1 for a request.
+    length: Label = Label {}
+    /// `luaH_getn` in the usual cases. rsi: the address of the table. Returns the length in eax, or -1 for a request.
+    table_length: Label = Label {}
+    /// `==` for two values of the same type at rsi and rdi. Returns 0 or 1 in eax, or -1 for a request.
+    equal: Label = Label {}
+    /// PREPVARARGS. eax: the number of parameters, ecx: the size of the stack frame. Returns 0 in eax for a request.
+    prepare_varargs: Label = Label {}
+    /// GETVARARGS. eax: the first register, ecx: how many values or -1, edx: the number of parameters. Returns 0 for a request.
+    get_varargs: Label = Label {}
+}
+
+/// Finds a string key in the table at `table`. `hash` can be EDX. Jumps to `found` with the address of the node in rax and of all
+/// nodes in r8, or to `absent`. Uses rcx and rdx.
+priv fn emit_find_string(mut build: AssemblyBuilderX64, table: RegisterX64, key: RegisterX64, hash: RegisterX64, mut found: Label, mut absent: Label) {
+    let other = Label {}
+    build.mov(ECX, dword(table, TABLE_NODE + VEC_LEN))
+    build.test_(ECX, ECX)
+    build.jcc(.Zero, mut absent)
+    build.mov(R8, qword(table, TABLE_NODE + VEC_DATA))
+    build.dec(ECX)
+    build.and_(ECX, hash)
+    build.shl(RCX, LUA_NODE_SIZE_LOG2)
+    build.lea(RAX, addr(R8, 0, RCX))
+    let repeat = build.new_label()
+    build.mov(EDX, luau_node_key_tag(RAX))
+    build.cmp(luau_node_key_value(RAX), key)
+    build.jcc(.NotEqual, mut other)
+    build.mov(ECX, EDX)
+    build.and_(ECX, TKEY_TAG_MASK)
+    build.cmp(ECX, LUA_TSTRING.to_i32())
+    build.jcc(.NotEqual, mut other)
+    build.cmp(dword(RAX, LUA_NODE_VAL + TVALUE_TT), LUA_TNIL.to_i32())
+    build.jcc(.NotEqual, mut found)
+    build.jmp(mut absent)
+    build.set_label(mut other)
+    // the distance to the next one is a signed number in the upper bits
+    build.shl(RDX, 32i32)
+    build.sar(RDX, 32i32 + TKEY_TAG_BITS)
+    build.jcc(.Zero, mut absent)
+    build.shl(RDX, LUA_NODE_SIZE_LOG2)
+    build.add(RAX, RDX)
+    build.jmp(mut repeat)
+}
+
+priv fn emit_string_hash(mut build: AssemblyBuilderX64, to: RegisterX64, name: RegisterX64) {
+    emit_object_address(mut build, qword_reg(to), name, .Str)
+    build.mov(dword_reg(to), dword(qword_reg(to), STR_HASH))
+}
+
+/// Remembers which node was found, for the next time that the instruction runs: `VM_PATCH_C`.
+priv fn emit_patch_slot(mut build: AssemblyBuilderX64) {
+    build.mov(RCX, RAX)
+    build.sub(RCX, R8)
+    build.shr(RCX, LUA_NODE_SIZE_LOG2)
+    build.mov(RDX, qword(R_FRAME_X64, FRAME_CODE))
+    build.mov(byte_ptr(RDX, OFFSET_OF_INSTRUCTION_C, RBX), byte_reg(RCX))
+}
+
+/// Finds a string key like `index_chain_str`: in the table at rsi, or in one that `__index` leads to. rdi: the key. Returns the
+/// address of the node in rax and of the table's nodes in r8, the address of an empty node if there is no value, or 0 if it takes
+/// more than that. `through_metatable` starts with the metatable at rsi.
+priv fn emit_find_in_chain(mut build: AssemblyBuilderX64, mut in_table: Label, mut through_metatable: Label) {
+    let absent = Label {}
+    let nothing = Label {}
+    let ask = Label {}
+    let found = Label {}
+    let found_index = Label {}
+    let metatable = Label {}
+    build.set_label(mut through_metatable)
+    emit_string_hash(mut build, R10, RDI)
+    build.mov(R9D, luau.vm.MAXTAGLOOP.to_i32())
+    build.jmp(mut metatable)
+
+    build.set_label(mut in_table)
+    emit_string_hash(mut build, R10, RDI)
+    build.mov(R9D, luau.vm.MAXTAGLOOP.to_i32())
+    let next_table = build.new_label()
+    emit_find_string(mut build, RSI, RDI, R10D, mut found, mut absent)
+    build.set_label(mut absent)
+    build.mov(ECX, dword(RSI, TABLE_METATABLE))
+    build.cmp(ECX, -1i32)
+    build.jcc(.Equal, mut nothing)
+    emit_object_address(mut build, RSI, RCX, .Table)
+    build.set_label(mut metatable)
+    build.test_(byte_ptr(RSI, TABLE_TMCACHE), 1i32 << luau.vm.TM_INDEX.to_i32())
+    build.jcc(.NotZero, mut nothing)
+    build.mov(R11D, machine_dword(VM_TMNAME + luau.vm.TM_INDEX.to_i32() * 4))
+    emit_string_hash(mut build, RDX, R11)
+    emit_find_string(mut build, RSI, R11, EDX, mut found_index, mut ask)
+    build.set_label(mut found_index)
+    build.cmp(dword(RAX, LUA_NODE_VAL + TVALUE_TT), LUA_TTABLE.to_i32())
+    build.jcc(.NotEqual, mut ask)
+    build.mov(ESI, dword(RAX, LUA_NODE_VAL))
+    emit_object_address(mut build, RSI, RSI, .Table)
+    build.dec(R9D)
+    build.jcc(.NotZero, mut next_table)
+    build.set_label(mut ask)
+    build.xor_(EAX, EAX)
+    build.set_label(mut found)
+    build.ret()
+    build.set_label(mut nothing)
+    build.lea(RAX, addr(R_MACHINE_X64, MACHINE_NO_NODE))
+    build.mov(R8, RAX)
+    build.ret()
+}
+
+/// All of the shared lookups.
+fn assemble_bluau_lookups_x64(mut build: AssemblyBuilderX64, mut helpers: BluauHelpers) {
+    let in_table = Label {}
+    let through_metatable = Label {}
+    let ask = Label {}
+    let done = Label {}
+    emit_find_in_chain(mut build, mut in_table, mut through_metatable)
+
+    let have_table = Label {}
+    build.set_label(mut helpers.get_global)
+    build.mov(RSI, qword(R_FRAME_X64, FRAME_CLOSURE))
+    build.mov(ESI, dword(RSI, BLUAU_CLOSURE_ENV))
+    build.jmp(mut have_table)
+    build.set_label(mut helpers.get_field)
+    build.cmp(dword(RSI, TVALUE_TT), LUA_TTABLE.to_i32())
+    build.jcc(.NotEqual, mut ask)
+    build.mov(ESI, dword(RSI, TVALUE_VALUE))
+    build.set_label(mut have_table)
+    emit_object_address(mut build, RSI, RSI, .Table)
+    build.call_label(mut in_table)
+    build.test_(RAX, RAX)
+    build.jcc(.Zero, mut done)
+    build.test_(EBX, EBX)
+    build.jcc(.Less, mut done)
+    build.cmp(dword(RAX, LUA_NODE_VAL + TVALUE_TT), LUA_TNIL.to_i32())
+    build.jcc(.Equal, mut done)
+    emit_patch_slot(mut build)
+    build.set_label(mut done)
+    build.ret()
+
+    let is_table = Label {}
+    let have_method = Label {}
+    build.set_label(mut helpers.get_method)
+    build.cmp(dword(RSI, TVALUE_TT), LUA_TTABLE.to_i32())
+    build.jcc(.Equal, mut is_table)
+    build.cmp(dword(RSI, TVALUE_TT), LUA_TSTRING.to_i32())
+    build.jcc(.NotEqual, mut ask)
+    build.mov(ESI, machine_dword(VM_MT + LUA_TSTRING.to_i32() * 4))
+    build.cmp(ESI, -1i32)
+    build.jcc(.Equal, mut ask)
+    emit_object_address(mut build, RSI, RSI, .Table)
+    build.test_(byte_ptr(RSI, TABLE_TMCACHE), 1i32 << luau.vm.TM_NAMECALL.to_i32())
+    build.jcc(.Zero, mut ask) // it may have __namecall
+    build.call_label(mut through_metatable)
+    build.jmp(mut have_method)
+    build.set_label(mut is_table)
+    build.mov(ESI, dword(RSI, TVALUE_VALUE))
+    emit_object_address(mut build, RSI, RSI, .Table)
+    build.call_label(mut in_table)
+    build.set_label(mut have_method)
+    build.test_(RAX, RAX)
+    build.jcc(.Zero, mut ask)
+    build.cmp(dword(RAX, LUA_NODE_VAL + TVALUE_TT), LUA_TNIL.to_i32())
+    build.jcc(.Equal, mut ask) // an error
+    emit_patch_slot(mut build)
+    build.ret()
+    build.set_label(mut ask)
+    build.xor_(EAX, EAX)
+    build.ret()
+    emit_set_field(mut build, mut helpers)
+    emit_table_length(mut build, mut helpers)
+    emit_equal(mut build, mut helpers)
+    emit_varargs(mut build, mut helpers)
+}
+
+/// Copies a value in three parts, because that's how it may have been stored. Uses r9, r10 and r11.
+priv fn emit_copy_value(mut build: AssemblyBuilderX64, to: RegisterX64, from: RegisterX64) {
+    build.mov(R9, qword(from, TVALUE_VALUE))
+    build.mov(R10D, dword(from, TVALUE_EXTRA))
+    build.mov(R11D, dword(from, TVALUE_TT))
+    build.mov(qword(to, TVALUE_VALUE), R9)
+    build.mov(dword(to, TVALUE_EXTRA), R10D)
+    build.mov(dword(to, TVALUE_TT), R11D)
+}
+
+priv fn emit_varargs(mut build: AssemblyBuilderX64, mut helpers: BluauHelpers) {
+    let ask = Label {}
+    let moved = Label {}
+    build.set_label(mut helpers.prepare_varargs)
+    build.mov(R8, machine_qword(VM_TOP))
+    build.lea(R9, addr(R8, luau.vm.EXTRA_STACK.to_i32(), RCX))
+    build.add(R9, RAX)
+    build.cmp(R9, machine_qword(VM_STACKSIZE))
+    build.jcc(.AboveEqual, mut ask)
+    build.mov(RBX, qword(R_FRAME_X64, FRAME_CI))
+    build.mov(machine_qword(VM_BASE), R8)
+    build.mov(dword(RBX, BLUAU_CI_BASE), R8D)
+    build.add(ECX, R8D)
+    build.mov(dword(RBX, BLUAU_CI_TOP), ECX)
+    build.mov(machine_qword(VM_TOP), RCX)
+    // the parameters move behind the variable arguments
+    build.mov(RSI, R_BASE_X64)
+    build.mov(R_BASE_X64, R8)
+    build.shl(R_BASE_X64, TVALUE_SIZE_LOG2)
+    build.add(R_BASE_X64, machine_qword(VM_STACK))
+    build.mov(RDI, R_BASE_X64)
+    let move_next = build.new_label()
+    build.sub(EAX, 1i32)
+    build.jcc(.Less, mut moved)
+    emit_copy_value(mut build, RDI, RSI)
+    build.mov(dword(RSI, TVALUE_TT), LUA_TNIL.to_i32())
+    build.add(RSI, SIZEOF_TVALUE)
+    build.add(RDI, SIZEOF_TVALUE)
+    build.jmp(mut move_next)
+    build.set_label(mut moved)
+    build.mov(EAX, 1i32)
+    build.ret()
+
+    let fixed = Label {}
+    let fill = Label {}
+    let done = Label {}
+    build.set_label(mut helpers.get_varargs)
+    build.mov(RBX, qword(R_FRAME_X64, FRAME_CI))
+    build.mov(R8D, dword(RBX, BLUAU_CI_BASE))
+    build.sub(R8D, dword(RBX, BLUAU_CI_FUNC))
+    build.sub(R8D, EDX)
+    build.dec(R8D) // how many there are, in front of the first register
+    build.mov(RDI, RAX)
+    build.shl(RDI, TVALUE_SIZE_LOG2)
+    build.add(RDI, R_BASE_X64)
+    build.mov(RSI, R8)
+    build.neg(RSI)
+    build.shl(RSI, TVALUE_SIZE_LOG2)
+    build.add(RSI, R_BASE_X64)
+    build.test_(ECX, ECX)
+    build.jcc(.GreaterEqual, mut fixed)
+    build.mov(R9, machine_qword(VM_TOP))
+    build.lea(R9, addr(R9, luau.vm.EXTRA_STACK.to_i32(), R8))
+    build.cmp(R9, machine_qword(VM_STACKSIZE))
+    build.jcc(.AboveEqual, mut ask)
+    build.mov(ECX, R8D)
+    build.add(EAX, dword(RBX, BLUAU_CI_BASE))
+    build.add(RAX, R8)
+    build.mov(machine_qword(VM_TOP), RAX)
+    build.set_label(mut fixed)
+    let next = build.new_label()
+    build.sub(ECX, 1i32)
+    build.jcc(.Less, mut done)
+    build.sub(R8D, 1i32)
+    build.jcc(.Less, mut fill)
+    emit_copy_value(mut build, RDI, RSI)
+    build.add(RSI, SIZEOF_TVALUE)
+    build.add(RDI, SIZEOF_TVALUE)
+    build.jmp(mut next)
+    build.set_label(mut fill)
+    build.mov(dword(RDI, TVALUE_TT), LUA_TNIL.to_i32())
+    build.add(RDI, SIZEOF_TVALUE)
+    build.sub(ECX, 1i32)
+    build.jcc(.GreaterEqual, mut fill)
+    build.set_label(mut done)
+    build.mov(EAX, 1i32)
+    build.ret()
+    build.set_label(mut ask)
+    build.xor_(EAX, EAX)
+    build.ret()
+}
+
+/// A key that has a value already needs no metamethod.
+priv fn emit_set_field(mut build: AssemblyBuilderX64, mut helpers: BluauHelpers) {
+    let ask = Label {}
+    let found = Label {}
+    let store = Label {}
+    let done = Label {}
+    let have_table = Label {}
+    build.set_label(mut helpers.set_global)
+    build.mov(R11, qword(R_FRAME_X64, FRAME_CLOSURE))
+    build.mov(R11D, dword(R11, BLUAU_CLOSURE_ENV))
+    build.jmp(mut have_table)
+    build.set_label(mut helpers.set_field)
+    build.cmp(dword(RSI, TVALUE_TT), LUA_TTABLE.to_i32())
+    build.jcc(.NotEqual, mut ask)
+    build.mov(R11D, dword(RSI, TVALUE_VALUE))
+    build.set_label(mut have_table)
+    emit_object_address(mut build, RSI, R11, .Table)
+    build.cmp(byte_ptr(RSI, TABLE_READONLY), 0i32)
+    build.jcc(.NotEqual, mut ask)
+    emit_string_hash(mut build, RDX, RDI)
+    emit_find_string(mut build, RSI, RDI, EDX, mut found, mut ask)
+    build.set_label(mut ask)
+    build.xor_(EAX, EAX)
+    build.ret()
+
+    build.set_label(mut found)
+    build.mov(R10D, dword(R9, TVALUE_TT))
+    build.cmp(R10D, LUA_TSTRING.to_i32())
+    build.jcc(.Less, mut store)
+    build.mov(RCX, machine_qword(VM_TABLE_MARKS))
+    build.test_(byte_ptr(RCX, 0, R11), BLACK_MARK)
+    build.jcc(.NotZero, mut ask) // needs a barrier
+    build.set_label(mut store)
+    build.mov(byte_ptr(RSI, TABLE_TMCACHE), 0i32)
+    // in three parts, because that's how it may have been stored
+    build.mov(RCX, qword(R9, TVALUE_VALUE))
+    build.mov(EDX, dword(R9, TVALUE_EXTRA))
+    build.mov(qword(RAX, LUA_NODE_VAL + TVALUE_VALUE), RCX)
+    build.mov(dword(RAX, LUA_NODE_VAL + TVALUE_EXTRA), EDX)
+    build.mov(dword(RAX, LUA_NODE_VAL + TVALUE_TT), R10D)
+    build.test_(EBX, EBX)
+    build.jcc(.Less, mut done)
+    emit_patch_slot(mut build)
+    build.set_label(mut done)
+    build.ret()
+}
+
+/// The tag of an element of the array at r8, `distance` elements behind the offset in `at`.
+priv fn element_tag(at: RegisterX64, distance: i32) -> OperandX64 { dword(R8, distance * SIZEOF_TVALUE + TVALUE_TT, at) }
+
+/// See `Table.length`.
+priv fn emit_table_length(mut build: AssemblyBuilderX64, mut helpers: BluauHelpers) {
+    let zero = Label {}
+    let size = Label {}
+    let last_is_nil = Label {}
+    let ask = Label {}
+    let not_after = Label {}
+    let shorter = Label {}
+    let is_string = Label {}
+    build.set_label(mut helpers.length)
+    build.mov(EAX, dword(RSI, TVALUE_TT))
+    build.mov(ESI, dword(RSI, TVALUE_VALUE))
+    build.cmp(EAX, LUA_TSTRING.to_i32())
+    build.jcc(.Equal, mut is_string)
+    build.cmp(EAX, LUA_TTABLE.to_i32())
+    build.jcc(.NotEqual, mut ask)
+    emit_object_address(mut build, RSI, RSI, .Table)
+    build.cmp(dword(RSI, TABLE_METATABLE), -1i32)
+    build.jcc(.NotEqual, mut ask)
+
+    build.set_label(mut helpers.table_length)
+    build.mov(ECX, dword(RSI, TABLE_ARRAY + VEC_LEN))
+    build.test_(ECX, ECX)
+    build.jcc(.Zero, mut zero)
+    build.mov(R8, qword(RSI, TABLE_ARRAY + VEC_DATA))
+    build.mov(EDX, ECX)
+    build.shl(RDX, TVALUE_SIZE_LOG2)
+    build.cmp(element_tag(RDX, -1), LUA_TNIL.to_i32())
+    build.jcc(.Equal, mut last_is_nil)
+    // the array is full
+    build.cmp(dword(RSI, TABLE_NODE + VEC_LEN), 0i32)
+    build.jcc(.Equal, mut size)
+    build.cmp(dword(RSI, TABLE_LASTFREE), 0i32)
+    build.jcc(.Less, mut ask)
+    build.set_label(mut size)
+    build.mov(EAX, ECX)
+    build.ret()
+    build.set_label(mut zero)
+    build.xor_(EAX, EAX)
+    build.ret()
+
+    // it was this long the last time, or one element was added or removed since
+    build.set_label(mut last_is_nil)
+    build.mov(EAX, dword(RSI, TABLE_LASTFREE))
+    build.neg(EAX)
+    build.jcc(.LessEqual, mut ask)
+    build.cmp(EAX, ECX)
+    build.jcc(.AboveEqual, mut ask)
+    build.mov(EDX, EAX)
+    build.shl(RDX, TVALUE_SIZE_LOG2)
+    build.cmp(element_tag(RDX, -1), LUA_TNIL.to_i32())
+    build.jcc(.Equal, mut shorter)
+    build.cmp(element_tag(RDX, 0), LUA_TNIL.to_i32())
+    build.jcc(.NotEqual, mut not_after)
+    build.ret()
+    build.set_label(mut not_after)
+    build.inc(EAX)
+    build.cmp(EAX, ECX)
+    build.jcc(.AboveEqual, mut ask)
+    build.cmp(element_tag(RDX, 1), LUA_TNIL.to_i32())
+    build.jcc(.NotEqual, mut ask)
+    build.dec(dword(RSI, TABLE_LASTFREE))
+    build.ret()
+    build.set_label(mut shorter)
+    build.dec(EAX)
+    build.jcc(.Zero, mut ask)
+    build.cmp(element_tag(RDX, -2), LUA_TNIL.to_i32())
+    build.jcc(.Equal, mut ask)
+    build.inc(dword(RSI, TABLE_LASTFREE))
+    build.ret()
+    build.set_label(mut is_string)
+    emit_object_address(mut build, RSI, RSI, .Str)
+    build.mov(EAX, dword(RSI, STR_LEN))
+    build.ret()
+    build.set_label(mut ask)
+    build.mov(EAX, -1i32)
+    build.ret()
+}
+
+/// Values that are the same object or not, unless a metatable can have `__eq`.
+priv fn emit_equal(mut build: AssemblyBuilderX64, mut helpers: BluauHelpers) {
+    let ask = Label {}
+    let both_nil = Label {}
+    let bits = Label {}
+    build.set_label(mut helpers.equal)
+    build.mov(EAX, dword(RSI, TVALUE_TT))
+    build.mov(RCX, qword(RSI, TVALUE_VALUE))
+    build.cmp(EAX, LUA_TTABLE.to_i32())
+    let not_table = Label {}
+    build.jcc(.NotEqual, mut not_table)
+    emit_object_address(mut build, RDX, RCX, .Table)
+    build.mov(EDX, dword(RDX, TABLE_METATABLE))
+    build.cmp(EDX, -1i32)
+    build.jcc(.Equal, mut bits)
+    // a metamethod is only used if both have it
+    build.mov(ESI, dword(RDI, TVALUE_VALUE))
+    emit_object_address(mut build, RSI, RSI, .Table)
+    build.cmp(dword(RSI, TABLE_METATABLE), -1i32)
+    build.jcc(.Equal, mut bits)
+    emit_object_address(mut build, RDX, RDX, .Table)
+    build.test_(byte_ptr(RDX, TABLE_TMCACHE), 1i32 << luau.vm.TM_EQ.to_i32())
+    build.jcc(.Zero, mut ask)
+    build.set_label(mut bits)
+    build.xor_(EAX, EAX)
+    build.cmp(RCX, qword(RDI, TVALUE_VALUE))
+    build.setcc(.Equal, byte_reg(RAX))
+    build.ret()
+    build.set_label(mut not_table)
+    let not_number = Label {}
+    build.cmp(EAX, LUA_TNUMBER.to_i32())
+    build.jcc(.NotEqual, mut not_number)
+    build.vmovsd(XMM0, qword(RSI, TVALUE_VALUE))
+    build.xor_(EAX, EAX)
+    build.xor_(ECX, ECX)
+    build.vucomisd(XMM0, qword(RDI, TVALUE_VALUE))
+    build.setcc(.NotParity, byte_reg(RAX)) // nothing equals NaN
+    build.cmov(.NotEqual, EAX, ECX)
+    build.ret()
+    build.set_label(mut not_number)
+    build.cmp(EAX, LUA_TNIL.to_i32())
+    build.jcc(.Equal, mut both_nil)
+    for tag in [LUA_TSTRING, LUA_TBOOLEAN, LUA_TFUNCTION, LUA_TBUFFER, LUA_TTHREAD] {
+        build.cmp(EAX, tag.to_i32())
+        build.jcc(.Equal, mut bits)
+    }
+    build.set_label(mut ask)
+    build.mov(EAX, -1i32)
+    build.ret()
+    build.set_label(mut both_nil)
+    build.mov(EAX, 1i32)
+    build.ret()
+}

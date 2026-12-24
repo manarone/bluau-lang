@@ -1,0 +1,119 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+@derive(Copy, Eq)
+pub enum AutocompleteContext { Unknown, Expression, Statement, Property, Type, Keyword, String, HotComment }
+@derive(Copy, Eq)
+pub enum AutocompleteEntryKind { Property, Binding, Keyword, String, Type, Module, GeneratedFunction, RequirePath, HotComment }
+@derive(Copy, Eq)
+pub enum ParenthesesRecommendation { None, CursorAfter, CursorInside }
+@derive(Copy, Eq)
+pub enum TypeCorrectKind { None, Correct, CorrectFunctionResult }
+@derive(Copy)
+pub enum AutocompleteSource { CachedModule, Fragment }
+
+pub struct AutocompleteEntry {
+    pub kind: AutocompleteEntryKind = .Property
+    pub ty: Option<TypeId> = .None
+    pub deprecated: bool = false
+    pub wrong_index_type: bool = false
+    pub type_correct: TypeCorrectKind = .None
+    pub containing_extern_type: Option<ExternId> = .None
+    pub prop: Option<Property> = .None
+    pub documentation_symbol: Option<Name> = .None
+    pub tags: Vec<str> = []
+    pub parens: ParenthesesRecommendation = .None
+    pub insert_text: Option<str> = .None
+    pub indexed_with_self: bool = false
+    pub replace_dot_with_colon: bool = false
+}
+
+pub struct AutocompleteResult {
+    pub entry_map: Map<str, AutocompleteEntry> = Map.new()
+    pub ancestry: Vec<luau.ast.NodeId> = []
+    pub context: AutocompleteContext = .Unknown
+}
+
+pub const GENERATED_ANONYMOUS_FUNCTION_ENTRY_NAME: str = "function (anonymous autofilled)"
+
+pub service StringCompletionCallback default StringCompletionCallback.Default {
+    fn complete(types: TypeStore, tag: str, context: Option<ExternId>, contents: Option<str>) -> Option<Map<str, AutocompleteEntry>>
+}
+pub layer StringCompletionCallback.Default: StringCompletionCallback {
+    fn complete(types: TypeStore, tag: str, context: Option<ExternId>, contents: Option<str>) -> Option<Map<str, AutocompleteEntry>> { .None }
+}
+
+pub fn find_scope_at_position(m: Module, pos: luau.ast.Position) -> Option<ScopeId> {
+    let .Some(best) = m.scopes.get_cloned(0) else { return .None }
+    for item in m.scopes {
+        if item.0.contains(pos) && best.0.encloses(item.0) { best = item }
+    }
+    .Some(best.1)
+}
+
+@derive(Copy)
+priv struct Completion {
+    tree: view luau.ast.Ast
+    m: view Module
+    nodes: [luau.ast.NodeId]
+    scope: Option<ScopeId>
+    pos: luau.ast.Position
+    arena: ArenaId
+}
+
+priv fn ac_at(c: Completion, offset: u64) -> Option<luau.ast.NodeId> {
+    if offset >= c.nodes.len() { .None } else { .Some(c.nodes[c.nodes.len() - offset - 1]) }
+}
+
+priv fn ac_expr(c: Completion, offset: u64) -> Option<luau.ast.ExprId> {
+    if ac_at(c, offset) is .Some(.Expr(e)) { .Some(e) } else { .None }
+}
+
+priv fn ac_stat(c: Completion, offset: u64) -> Option<luau.ast.StatId> {
+    if ac_at(c, offset) is .Some(.Stat(s)) { .Some(s) } else { .None }
+}
+
+pub fn autocomplete(mut f: Frontend, name: str, pos: luau.ast.Position) -> AutocompleteResult
+    needs { FileResolver, StringCompletionCallback } fails { InternalCompilerError } {
+    let .Some(id) = f.nodes.lookup(name) else { return AutocompleteResult {} }
+    let .Some(source) = f.modules[id.raw] else { return AutocompleteResult {} }
+    let .Some(checked) = source.checked[check_slot(f.solver is .Old)] else { return AutocompleteResult {} }
+    let parsed = source.source.parsed
+    let .Some(root) = parsed.root else { return AutocompleteResult {} }
+    let hot = is_within_hot_comment(parsed.hotcomments, pos)
+    if !hot && is_within_comment(parsed.comment_locations, pos) { return AutocompleteResult {} }
+    let ancestry = find_ancestry_at_position_for_autocomplete(parsed.ast, root, pos)
+    autocomplete_core(mut f.types, mut f.runtime, checked.module, parsed.ast, move ancestry, find_scope_at_position(checked.module, pos), pos, hot)?
+}
+
+pub fn autocomplete_core(mut t: TypeStore, mut r: TypeFunctionRuntime, m: Module, tree: luau.ast.Ast, move ancestry: Vec<luau.ast.NodeId>, scope: Option<ScopeId>,
+    pos: luau.ast.Position, hot: bool, source: AutocompleteSource = .CachedModule) -> AutocompleteResult
+    needs { FileResolver, StringCompletionCallback } fails { InternalCompilerError } {
+    let result = AutocompleteResult { ancestry: move ancestry }
+    if hot {
+        result.context = .HotComment
+        let comments: Vec<str> = ["nolint", "nocheck", "nonstrict", "strict", "optimize", "native"]
+        for name in comments { result.entry_map.insert(name.clone(), AutocompleteEntry { kind: .HotComment }) }
+        return result
+    }
+    let n = result.ancestry.len()
+    if n == 0 { return result }
+    if n >= 2 && result.ancestry[n - 2] is .Expr(parent) && tree.expr_kind(parent) is .Function(id) {
+        let fn_expr = tree.function(id)
+        if fn_expr.arg_location is .None && result.ancestry[n - 1] == luau.ast.NodeId.Stat(fn_expr.body) { result.ancestry.truncate(n - 1) }
+    }
+    // A fragment owns the cloned types used for matching. Substitution
+    // may update them in place. Normal autocomplete uses a temporary arena
+    // so its speculative matches cannot change a cached module.
+    let incremental = source is .Fragment
+    let arena = if incremental { m.internal_types } else { t.new_arena() }
+    if incremental { t.unfreeze(arena) }
+    let c = Completion { tree, m, nodes: result.ancestry, scope, pos, arena }
+    let matcher = Matcher { runtime: std.mem.replace(mut r, TypeFunctionRuntime {}) }
+    let outcome = try complete_at(c, mut t, mut matcher, mut result.entry_map)
+    r = move matcher.runtime
+    if incremental { t.freeze(arena) } else { t.clear_arena(arena) }
+    let .Some(context) = outcome? else { return AutocompleteResult {} }
+    result.context = context
+    result
+}

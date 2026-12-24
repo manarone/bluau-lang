@@ -1,0 +1,1031 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+// `exp`, `log`, `log2` and `pow` are based on code that is Copyright (c) 2018, Arm Limited, under the MIT License
+// `log10` is based on code that is Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+// Developed at SunPro, a Sun Microsystems, Inc. business. Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice is preserved.
+/// The math functions upstream takes from the C library, which for the reference build is glibc 2.44 on x86-64 with
+/// FMA. Scripts print these results with all their digits, so the last bit matters.
+///
+/// - `exp`, `log`, `log2`, `log10` and `pow` are the algorithms glibc uses, with fused operations where the
+///   compiler fuses them in glibc's build, and give the same bits for every argument.
+/// - `sinh`, `cosh` and `tanh` are correctly rounded in glibc, so these are too.
+/// - `sin`, `cos`, `tan`, `asin`, `acos`, `atan` and `atan2` of glibc are not correctly rounded, and their code
+///   (IBM Accurate Mathematical Library) is under the LGPL, so it is not ported. The ones here are computed to
+///   about 2^-65 and then rounded. glibc rounds one result in 400 to 1500 to the other neighbor, and in those
+///   cases the last bit differs.
+///
+/// The NaN for an invalid argument has the sign glibc gives it, as `%f` prints `-nan` when the sign bit is set.
+namespace luau.libm
+
+/// What an invalid operation gives on x86-64.
+priv const INVALID: f64 = std.f64.from_bits(0xfff8_0000_0000_0000)
+
+priv const INFINITY_BITS: u64 = 0x7ff0_0000_0000_0000
+priv const ONE_BITS: u64 = 0x3ff0_0000_0000_0000
+
+@inline(always)
+priv fn fma(a: f64, b: f64, c: f64) -> f64 { std.f64.fma(a, b, c) }
+
+/// `2^e` for a normal result.
+@inline(always)
+@overflow(wrap)
+priv fn power_of_two(e: i64) -> f64 { std.f64.from_bits((e + 1023).to_u64() << 52) }
+
+@inline(always)
+priv fn bit(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+/// A nonzero finite double as `m * 2^e`, with the exponent of its highest bit.
+@derive(Copy) priv struct Binary { m: u64, e: i64, top: i64 }
+
+@overflow(wrap)
+priv fn binary_of(x: f64) -> Binary {
+    let bits: u64 = x.to_bits()
+    let exponent: i64 = ((bits >> 52) & 2047).to_i64()
+    let m: u64 = bits & ((1 << 52) - 1)
+    if exponent != 0 { return Binary { m: m | 1 << 52, e: exponent - 1075, top: exponent - 1023 } }
+    Binary { m, e: -1074, top: 63 - m.leading_zeros().to_i64() - 1074 }
+}
+
+/// Sign and exponent.
+@inline(always)
+priv fn top12(x: f64) -> u64 { x.to_bits() >> 52 }
+
+// exp
+
+priv const EXP_INV_LN2N: f64 = std.f64.from_bits(0x40671547652b82fe)
+priv const EXP_SHIFT: f64 = std.f64.from_bits(0x4338000000000000)
+priv const EXP_NEG_LN2_HI: f64 = std.f64.from_bits(0xbf762e42fefa0000)
+priv const EXP_NEG_LN2_LO: f64 = std.f64.from_bits(0xbd0cf79abc9e3b3a)
+priv const EXP_C2: f64 = std.f64.from_bits(0x3fdffffffffffdbd)
+priv const EXP_C3: f64 = std.f64.from_bits(0x3fc555555555543c)
+priv const EXP_C4: f64 = std.f64.from_bits(0x3fa55555cf172b91)
+priv const EXP_C5: f64 = std.f64.from_bits(0x3f81111167a4d017)
+
+/// Handles cases that may overflow or underflow when computing the result that is `scale * (1 + tmp)` without
+/// intermediate rounding. The bit representation of `scale` is in `sbits`; it has a computed exponent that may
+/// have overflowed into the sign bit, so that needs to be adjusted before using it as a double. The sign bit of
+/// the low half of `ki` tells the two cases apart.
+@cold
+@overflow(wrap)
+priv fn exp_special_case(tmp: f64, sbits: u64, ki: u64) -> f64 {
+    if ki & 0x8000_0000 == 0 {
+        // k > 0, the exponent of scale might have overflowed by <= 460.
+        let scale: f64 = std.f64.from_bits(sbits - (1009 << 52))
+        return fma(tmp, scale, scale) * std.f64.from_bits(0x7f00000000000000)
+    }
+    // k < 0, need special care in the subnormal range.
+    let bits: u64 = sbits + (1022 << 52)
+    let scale: f64 = std.f64.from_bits(bits)
+    let part: f64 = scale * tmp
+    let y: f64 = scale + part
+    if y.abs() < 1.0 {
+        // Round y to the right precision before scaling it into the subnormal range to avoid double rounding
+        let one: f64 = if y < 0.0 { -1.0 } else { 1.0 }
+        let lo: f64 = scale - y + part
+        let hi: f64 = one + y
+        lo = one - hi + y + lo
+        y = (hi + lo) - one
+        // Fix the sign of 0.
+        if y == 0.0 { y = std.f64.from_bits(bits & 0x8000_0000_0000_0000) }
+    }
+    y * std.f64.from_bits(0x0010000000000000)
+}
+
+/// `exp(x + xtail)`, negated if `sign_bias` is `1 << 18`; `special` is set for `|x| >= 512`.
+@inline(always)
+@overflow(wrap)
+priv fn exp_core(x: f64, xtail: f64, sign_bias: u64, special: bool) -> f64 {
+    // exp(x) = 2^(k/N) * exp(r), with exp(r) in [2^(-1/2N),2^(1/2N)].
+    // x = ln2/N*k + r, with int k and r in [-ln2/2N, ln2/2N].
+    let shifted: f64 = fma(EXP_INV_LN2N, x, EXP_SHIFT)
+    let ki: u64 = shifted.to_bits()
+    let kd: f64 = shifted - EXP_SHIFT
+    let r: f64 = fma(kd, EXP_NEG_LN2_LO, fma(kd, EXP_NEG_LN2_HI, x)) + xtail
+    // 2^(k/N) ~= scale * (1 + tail).
+    let idx: u64 = 2 * (ki & 127)
+    let tail: f64 = std.f64.from_bits(EXP_TABLE[idx])
+    let sbits: u64 = EXP_TABLE[idx + 1] + ((ki + sign_bias) << 45)
+    // exp(x) = 2^(k/N) * exp(r) ~= scale + scale * (tail + exp(r) - 1).
+    let r2: f64 = r * r
+    let tmp: f64 = fma(r2 * r2, fma(r, EXP_C5, EXP_C4), fma(r2, fma(r, EXP_C3, EXP_C2), tail + r))
+    if special { return exp_special_case(tmp, sbits, ki) }
+    let scale: f64 = std.f64.from_bits(sbits)
+    fma(tmp, scale, scale)
+}
+
+/// `math.exp(x)`
+@overflow(wrap)
+pub fn exp(x: f64) -> f64 {
+    let abstop: u64 = top12(x) & 0x7ff
+    if abstop - 0x3c9 >= 0x3f { // |x| < 2^-54 or |x| >= 512
+        if abstop < 0x3c9 { return 1.0 + x }
+        if abstop >= 0x409 {
+            if x == std.f64.NEG_INFINITY { return 0.0 }
+            if abstop == 0x7ff { return 1.0 + x }
+            return if x < 0.0 { 0.0 } else { std.f64.INFINITY }
+        }
+        return exp_core(x, 0.0, 0, true)
+    }
+    exp_core(x, 0.0, 0, false)
+}
+
+// log
+
+priv const LOG_LN2_HI: f64 = std.f64.from_bits(0x3fe62e42fefa3800)
+priv const LOG_LN2_LO: f64 = std.f64.from_bits(0x3d2ef35793c76730)
+/// For arguments close to 1.
+priv const LOG_POLY1: [f64; 11] = [
+    std.f64.from_bits(0xbfe0000000000000), std.f64.from_bits(0x3fd5555555555577),
+    std.f64.from_bits(0xbfcffffffffffdcb), std.f64.from_bits(0x3fc999999995dd0c),
+    std.f64.from_bits(0xbfc55555556745a7), std.f64.from_bits(0x3fc24924a344de30),
+    std.f64.from_bits(0xbfbfffffa4423d65), std.f64.from_bits(0x3fbc7184282ad6ca),
+    std.f64.from_bits(0xbfb999eb43b068ff), std.f64.from_bits(0x3fb78182f7afd085),
+    std.f64.from_bits(0xbfb5521375d145cd),
+]
+priv const LOG_POLY: [f64; 5] = [
+    std.f64.from_bits(0xbfe0000000000001), std.f64.from_bits(0x3fd555555551305b),
+    std.f64.from_bits(0xbfcfffffffeb4590), std.f64.from_bits(0x3fc999b324f10111),
+    std.f64.from_bits(0xbfc55575e506c89f),
+]
+
+/// The bits of a positive finite `x`, normalized with an exponent that may be negative, or what the logarithm of
+/// any other number is.
+@cold
+@overflow(wrap)
+priv fn log_special_case(x: f64) -> Result<u64, f64> {
+    let ix: u64 = x.to_bits()
+    if x == 0.0 { return .Err(std.f64.NEG_INFINITY) }
+    if ix == INFINITY_BITS { return .Err(x) }
+    if x.is_nan() { return .Err(x + x) }
+    if x < 0.0 { return .Err(INVALID) }
+    // x is subnormal, normalize it.
+    .Ok((x * 4503599627370496.0).to_bits() - (52 << 52))
+}
+
+/// `math.log(x)`
+@overflow(wrap)
+pub fn log(x: f64) -> f64 {
+    let ix: u64 = x.to_bits()
+    if ix - 0x3fee_0000_0000_0000 < 0x3_0900_0000_0000 {
+        // Handle close to 1.0 inputs separately.
+        if ix == ONE_BITS { return 0.0 }
+        let r: f64 = x - 1.0
+        let r2: f64 = r * r
+        let r3: f64 = r * r2
+        let b: [f64; 11] = LOG_POLY1
+        let y: f64 = fma(r2, b[9], fma(r, b[8], b[7]))
+        y = fma(r3, b[10], y)
+        y = fma(y, r3, fma(r2, b[6], fma(r, b[5], b[4])))
+        y = fma(y, r3, fma(r2, b[3], fma(r, b[2], b[1])))
+        let w: f64 = fma(r, 134217728.0, r) // 2^27
+        let rhi: f64 = fma(-r, 134217728.0, w)
+        let rlo: f64 = r - rhi
+        let rhi2: f64 = rhi * rhi
+        let hi: f64 = fma(rhi2, b[0], r)
+        let lo: f64 = fma(rhi2, b[0], r - hi)
+        lo = fma(b[0] * rlo, r + rhi, lo)
+        return fma(y, r3, lo) + hi
+    }
+    if (ix >> 48) - 0x0010 >= 0x7ff0 - 0x0010 {
+        // x < 0x1p-1022 or inf or nan.
+        match log_special_case(x) {
+            .Ok(bits) => ix = bits
+            .Err(result) => return result
+        }
+    }
+
+    // x = 2^k z; where z is in range [OFF,2*OFF) and exact. The range is split into N subintervals.
+    // The ith subinterval contains z and c is near its center.
+    let tmp: u64 = ix - 0x3fe6_0000_0000_0000
+    let i: u64 = 2 * ((tmp >> 45) & 127)
+    let kd: f64 = (tmp.to_i64() >> 52).to_f64()
+    let z: f64 = std.f64.from_bits(ix - (tmp & 0xfff0_0000_0000_0000))
+    let invc: f64 = std.f64.from_bits(LOG_TABLE[i])
+    let logc: f64 = std.f64.from_bits(LOG_TABLE[i + 1])
+
+    // log(x) = log1p(z/c-1) + log(c) + k*Ln2.
+    let r: f64 = fma(z, invc, -1.0)
+
+    // hi + lo = r + log(c) + k*Ln2.
+    let w: f64 = fma(kd, LOG_LN2_HI, logc)
+    let hi: f64 = w + r
+    let lo: f64 = fma(kd, LOG_LN2_LO, w - hi + r)
+
+    // log(x) = lo + (log1p(r) - r) + hi.
+    let a: [f64; 5] = LOG_POLY
+    let r2: f64 = r * r
+    let p: f64 = fma(fma(r, a[4], a[3]), r2, fma(r, a[2], a[1]))
+    fma(r * r2, p, fma(r2, a[0], lo)) + hi
+}
+
+// log2
+
+priv const LOG2_INV_LN2_HI: f64 = std.f64.from_bits(0x3ff7154765200000)
+priv const LOG2_INV_LN2_LO: f64 = std.f64.from_bits(0x3de705fc2eefa200)
+/// For arguments close to 1.
+priv const LOG2_POLY1: [f64; 10] = [
+    std.f64.from_bits(0xbfe71547652b82fe), std.f64.from_bits(0x3fdec709dc3a03f7),
+    std.f64.from_bits(0xbfd71547652b7c3f), std.f64.from_bits(0x3fd2776c50f05be4),
+    std.f64.from_bits(0xbfcec709dd768fe5), std.f64.from_bits(0x3fca61761ec4e736),
+    std.f64.from_bits(0xbfc7153fbc64a79b), std.f64.from_bits(0x3fc484d154f01b4a),
+    std.f64.from_bits(0xbfc289e4a72c383c), std.f64.from_bits(0x3fc0b32f285aee66),
+]
+priv const LOG2_POLY: [f64; 6] = [
+    std.f64.from_bits(0xbfe71547652b8339), std.f64.from_bits(0x3fdec709dc3a04be),
+    std.f64.from_bits(0xbfd7154764702ffb), std.f64.from_bits(0x3fd2776c50034c48),
+    std.f64.from_bits(0xbfcec7b328ea92bc), std.f64.from_bits(0x3fca6225e117f92e),
+]
+
+/// `math.log(x, 2)`
+@overflow(wrap)
+pub fn log2(x: f64) -> f64 {
+    let ix: u64 = x.to_bits()
+    if ix - 0x3fee_a4af_0000_0000 < 0x2_10ab_0000_0000 {
+        // Handle close to 1.0 inputs separately.
+        if ix == ONE_BITS { return 0.0 }
+        let r: f64 = x - 1.0
+        let hi: f64 = r * LOG2_INV_LN2_HI
+        let lo: f64 = fma(r, LOG2_INV_LN2_LO, fma(r, LOG2_INV_LN2_HI, -hi))
+        let r2: f64 = r * r
+        let r4: f64 = r2 * r2
+        let b: [f64; 10] = LOG2_POLY1
+        let c: f64 = fma(r, b[1], b[0])
+        let y: f64 = fma(c, r2, hi)
+        lo = lo + fma(c, r2, hi - y)
+        let p: f64 = fma(fma(r, b[9], b[8]), r2, fma(r, b[7], b[6]))
+        let q: f64 = fma(fma(r, b[5], b[4]), r2, fma(r, b[3], b[2]))
+        return fma(fma(p, r4, q), r4, lo) + y
+    }
+    if (ix >> 48) - 0x0010 >= 0x7ff0 - 0x0010 {
+        match log_special_case(x) {
+            .Ok(bits) => ix = bits
+            .Err(result) => return result
+        }
+    }
+
+    let tmp: u64 = ix - 0x3fe6_0000_0000_0000
+    let i: u64 = 2 * ((tmp >> 46) & 63)
+    let kd: f64 = (tmp.to_i64() >> 52).to_f64()
+    let z: f64 = std.f64.from_bits(ix - (tmp & 0xfff0_0000_0000_0000))
+    let invc: f64 = std.f64.from_bits(LOG2_TABLE[i])
+    let logc: f64 = std.f64.from_bits(LOG2_TABLE[i + 1])
+
+    // log2(x) = log2(z/c) + log2(c) + k.
+    let r: f64 = fma(z, invc, -1.0)
+    let t1: f64 = r * LOG2_INV_LN2_HI
+    let t2: f64 = fma(r, LOG2_INV_LN2_LO, fma(r, LOG2_INV_LN2_HI, -t1))
+
+    // hi + lo = r/ln2 + log2(c) + k.
+    let t3: f64 = kd + logc
+    let hi: f64 = t3 + t1
+    let lo: f64 = t3 - hi + t1 + t2
+
+    // log2(r+1) = r/ln2 + r^2*poly(r).
+    let a: [f64; 6] = LOG2_POLY
+    let r2: f64 = r * r
+    let r4: f64 = r2 * r2
+    let p: f64 = fma(fma(r, a[5], a[4]), r4, fma(fma(r, a[3], a[2]), r2, fma(r, a[1], a[0])))
+    fma(r2, p, lo) + hi
+}
+
+// log10
+
+priv const LOG10_IVLN10: f64 = std.f64.from_bits(0x3fdbcb7b1526e50e)
+priv const LOG10_2HI: f64 = std.f64.from_bits(0x3fd34413509f6000)
+priv const LOG10_2LO: f64 = std.f64.from_bits(0x3d59fef311f12b36)
+
+/// `math.log10(x)`, and `math.log(x, 10)`: with `n = ilogb(x)`, plus one if that is negative,
+/// `log10(x) = n * log10(2) + log(x * 2^-n) / log(10)`.
+@overflow(wrap)
+pub fn log10(x: f64) -> f64 {
+    let hx: u64 = x.to_bits()
+    let k: i64 = 0
+    if hx - 0x0010_0000_0000_0000 >= 0x7fe0_0000_0000_0000 {
+        // zero, subnormal, negative, inf or nan
+        if x == 0.0 { return std.f64.NEG_INFINITY }
+        if x.is_nan() || hx == INFINITY_BITS { return x + x }
+        if x < 0.0 { return std.f64.NAN }
+        k = -54
+        hx = (x * 18014398509481984.0).to_bits()
+    }
+    k += (hx >> 52).to_i64() - 1023
+    let i: u64 = k.to_u64() >> 63
+    let y: f64 = (k + i.to_i64()).to_f64()
+    let m: f64 = std.f64.from_bits((hx & 0x000f_ffff_ffff_ffff) | (0x3ff - i) << 52)
+    let z: f64 = y * LOG10_2LO + LOG10_IVLN10 * log(m)
+    z + y * LOG10_2HI
+}
+
+// pow
+
+priv const POW_POLY: [f64; 7] = [
+    std.f64.from_bits(0xbfe0000000000000), std.f64.from_bits(0xbfe5555555555560),
+    std.f64.from_bits(0x3fe0000000000006), std.f64.from_bits(0x3fe999999959554e),
+    std.f64.from_bits(0xbfe555555529a47a), std.f64.from_bits(0xbff2495b9b4845e9),
+    std.f64.from_bits(0x3ff0002b8b263fc3),
+]
+
+@derive(Copy, Eq) priv enum Integral { No, Odd, Even }
+
+/// Whether the nonzero finite number with these bits is an integer.
+@overflow(wrap)
+priv fn check_integral(iy: u64) -> Integral {
+    let e: u64 = (iy >> 52) & 0x7ff
+    if e < 0x3ff { return .No }
+    if e > 0x3ff + 52 { return .Even }
+    let one: u64 = 1 << (0x3ff + 52 - e)
+    if iy & (one - 1) != 0 { return .No }
+    if iy & one != 0 { .Odd } else { .Even }
+}
+
+/// Whether the bits are those of 0, infinity or NaN.
+@inline
+@overflow(wrap)
+priv fn is_zero_inf_nan(i: u64) -> bool { 2 * i - 1 >= 2 * INFINITY_BITS - 1 }
+
+/// `x^y` when either is zero, infinite or NaN. A signaling NaN gives a NaN even where a quiet one does not.
+@cold
+@overflow(wrap)
+priv fn pow_special_case(x: f64, y: f64) -> f64 {
+    let ix: u64 = x.to_bits()
+    let iy: u64 = y.to_bits()
+    if is_zero_inf_nan(iy) {
+        if y == 0.0 { return if is_signaling(ix) { x + y } else { 1.0 } }
+        if ix == ONE_BITS { return if is_signaling(iy) { x + y } else { 1.0 } }
+        if x.is_nan() || y.is_nan() { return x + y }
+        if 2 * ix == 2 * ONE_BITS { return 1.0 }
+        if (2 * ix < 2 * ONE_BITS) == (iy >> 63 == 0) { return 0.0 } // |x|<1 && y==inf or |x|>1 && y==-inf.
+        return y * y
+    }
+    let x2: f64 = x * x
+    if ix >> 63 == 1 && check_integral(iy) is .Odd { x2 = -x2 }
+    if iy >> 63 == 1 { 1.0 / x2 } else { x2 }
+}
+
+@inline
+@overflow(wrap)
+priv fn is_signaling(ix: u64) -> bool { 2 * (ix ^ 0x0008_0000_0000_0000) > 2 * 0x7ff8_0000_0000_0000 }
+
+/// `math.pow(x, y)`, and `x ^ y`.
+@overflow(wrap)
+pub fn pow(x: f64, y: f64) -> f64 {
+    let ix: u64 = x.to_bits()
+    let sign_bias: u64 = 0
+    let topx: u64 = top12(x)
+    let topy: u64 = top12(y)
+    if topx - 1 >= 0x7fe || (topy & 0x7ff) - 0x3be >= 0x80 {
+        // Special cases: (x < 0x1p-126 or inf or nan) or (|y| < 0x1p-65 or |y| >= 0x1p63 or nan).
+        if is_zero_inf_nan(y.to_bits()) || is_zero_inf_nan(ix) { return pow_special_case(x, y) }
+        // Here x and y are non-zero finite.
+        if x < 0.0 {
+            match check_integral(y.to_bits()) {
+                .No => return INVALID
+                .Odd => sign_bias = 1 << 18
+                .Even => {}
+            }
+            ix = ix & 0x7fff_ffff_ffff_ffff
+            topx = topx & 0x7ff
+        }
+        if (topy & 0x7ff) - 0x3be >= 0x80 {
+            // Note: sign_bias == 0 here because y is not odd.
+            if ix == ONE_BITS { return 1.0 }
+            if topy & 0x7ff < 0x3be {
+                // |y| < 2^-65, x^y ~= 1 + y*log(x).
+                return if ix > ONE_BITS { 1.0 + y } else { 1.0 - y }
+            }
+            return if (ix > ONE_BITS) == (y > 0.0) { std.f64.INFINITY } else { 0.0 }
+        }
+        if topx == 0 {
+            // Normalize subnormal x so exponent becomes negative.
+            ix = ((x * 4503599627370496.0).to_bits() & 0x7fff_ffff_ffff_ffff) - (52 << 52)
+        }
+    }
+
+    // hi + lo = log(x), where hi is the rounded result and lo has about additional 15 bits precision.
+    let tmp: u64 = ix - 0x3fe6_9555_0000_0000
+    let i: u64 = 3 * ((tmp >> 45) & 127)
+    let z: f64 = std.f64.from_bits(ix - (tmp & 0xfff0_0000_0000_0000))
+    let kd: f64 = (tmp.to_i64() >> 52).to_f64()
+    let invc: f64 = std.f64.from_bits(POW_LOG_TABLE[i])
+    let logc: f64 = std.f64.from_bits(POW_LOG_TABLE[i + 1])
+    let logctail: f64 = std.f64.from_bits(POW_LOG_TABLE[i + 2])
+    // Note: 1/c is j/N or j/N/2 where j is an integer in [N,2N) and |z/c - 1| < 1/N, so r = z/c - 1 is exactly
+    // representible.
+    let r: f64 = fma(z, invc, -1.0)
+    // k*Ln2 + log(c) + r.
+    let t1: f64 = fma(kd, LOG_LN2_HI, logc)
+    let t2: f64 = t1 + r
+    let lo1: f64 = fma(kd, LOG_LN2_LO, logctail)
+    let lo2: f64 = t1 - t2 + r
+    // k*Ln2 + log(c) + r + A[0]*r*r.
+    let a: [f64; 7] = POW_POLY
+    let ar: f64 = a[0] * r
+    let ar2: f64 = r * ar
+    let ar3: f64 = r * ar2
+    let hi: f64 = t2 + ar2
+    let lo3: f64 = fma(ar, r, -ar2)
+    let lo4: f64 = t2 - hi + ar2
+    // p = log1p(r) - r - A[0]*r*r.
+    let p: f64 = fma(ar2, fma(ar2, fma(r, a[6], a[5]), fma(r, a[4], a[3])), fma(r, a[2], a[1]))
+    let lo: f64 = fma(ar3, p, lo1 + lo2 + lo3 + lo4)
+    let log_hi: f64 = hi + lo
+    let log_lo: f64 = hi - log_hi + lo
+
+    let ehi: f64 = y * log_hi
+    let elo: f64 = fma(y, log_lo, fma(y, log_hi, -ehi))
+
+    let abstop: u64 = top12(ehi) & 0x7ff
+    if abstop - 0x3c9 >= 0x3f {
+        if abstop < 0x3c9 {
+            let one: f64 = 1.0 + ehi
+            return if sign_bias != 0 { -one } else { one }
+        }
+        if abstop >= 0x409 {
+            let result: f64 = if ehi < 0.0 { 0.0 } else { std.f64.INFINITY }
+            return if sign_bias != 0 { -result } else { result }
+        }
+        return exp_core(ehi, elo, sign_bias, true)
+    }
+    exp_core(ehi, elo, sign_bias, false)
+}
+
+// Sums of two doubles. The first is the sum rounded, and the second is what that is off by.
+
+@derive(Copy) priv struct Pair { hi: f64, lo: f64 }
+
+/// `a + b` for `|a| >= |b|`, or `a == 0`.
+@inline(always)
+priv fn sum_ordered(a: f64, b: f64) -> Pair {
+    let hi: f64 = a + b
+    Pair { hi, lo: b - (hi - a) }
+}
+
+/// `a + b`
+@inline(always)
+priv fn sum_exact(a: f64, b: f64) -> Pair {
+    let hi: f64 = a + b
+    let b1: f64 = hi - a
+    Pair { hi, lo: (a - (hi - b1)) + (b - b1) }
+}
+
+/// `a * b`, not normalized: `lo` can be a few units in the last place of `hi`.
+@inline(always)
+priv fn Pair.times(a: Pair, b: Pair) -> Pair {
+    let hi: f64 = a.hi * b.hi
+    Pair { hi, lo: fma(a.hi, b.hi, -hi) + (a.hi * b.lo + a.lo * b.hi) }
+}
+
+/// `a / b`
+@inline(always)
+priv fn Pair.over(a: Pair, b: Pair) -> Pair {
+    let hi: f64 = a.hi / b.hi
+    Pair { hi, lo: (fma(-hi, b.hi, a.hi) + (a.lo - hi * b.lo)) / b.hi }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn table_pair(table: [u64], i: u64) -> Pair {
+    Pair { hi: std.f64.from_bits(table[2 * i]), lo: std.f64.from_bits(table[2 * i + 1]) }
+}
+
+// sin, cos, tan
+
+/// `pi / 128`
+priv const ANGLE_STEP: Pair = Pair { hi: std.f64.from_bits(0x3f9921fb54442d18), lo: std.f64.from_bits(0x3c31a62633145c07) }
+
+/// What `ANGLE_STEP` is off by.
+priv const ANGLE_STEP_REST: f64 = std.f64.from_bits(0xb8bf1976b7ed8fbc)
+
+/// An angle as `steps * pi / 128 + rest`, with `|rest| <= pi / 256` and `steps` modulo 256.
+@derive(Copy) priv struct Angle { steps: u64, rest: Pair }
+
+/// Reduces `x >= 0`.
+@inline
+priv fn reduce_angle(x: f64) -> Angle {
+    if x >= 1048576.0 { return reduce_large_angle(x) }
+    let n: f64 = nearest_integer(x * 40.74366543152521)
+    // this has no rounding error: both sides are multiples of 2^-59 and close to each other
+    let r: f64 = fma(-n, ANGLE_STEP.hi, x)
+    let p: f64 = n * ANGLE_STEP.lo
+    let d = sum_exact(r, -p)
+    Angle { steps: n.to_u64(), rest: sum_ordered(d.hi, d.lo - fma(n, ANGLE_STEP.lo, -p) - n * ANGLE_STEP_REST) }
+}
+
+/// Reduces `x >= 2^-64`: multiplies it by the bits of `1 / (2 * pi)` that matter and drops whole turns.
+@inline(never)
+@overflow(wrap)
+priv fn reduce_large_angle(x: f64) -> Angle {
+    let m: u64 = (x.to_bits() & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000
+    // x = m * 2^e; the bits of the table before this place stand for whole turns
+    let place: u64 = top12(x) - 1075 + 128
+    let at: u64 = place >> 6
+    let shift: u64 = place & 63
+    let w: [u64; 4] = [0; 4]
+    for j in 0..4u64 {
+        w[j] = INV_2PI[at + j] << shift | (INV_2PI[at + j + 1] >> 1) >> (63 - shift)
+    }
+    // a fraction of a turn in 256 bits
+    let f3: u64 = m * w[3]
+    let f2: u64 = m * w[2]
+    let f1: u64 = m * w[1]
+    let f0: u64 = m * w[0]
+    let h3: u64 = std.u64.mul_hi(m, w[3])
+    let h2: u64 = std.u64.mul_hi(m, w[2])
+    f2 += h3
+    if f2 < h3 { h2 += 1 }
+    let h1: u64 = std.u64.mul_hi(m, w[1])
+    f1 += h2
+    if f1 < h2 { h1 += 1 }
+    f0 += h1
+
+    // the first 8 bits count steps, and the rest is a signed fraction of a step
+    let steps: u64 = f0 >> 56
+    let a: u64 = f0 << 8 | f1 >> 56
+    let b: u64 = f1 << 8 | f2 >> 56
+    let c: u64 = f2 << 8 | f3 >> 56
+    let negative: bool = a >> 63 == 1
+    if negative {
+        steps += 1
+        a = ~a
+        b = ~b
+        c = ~c
+    }
+    let exp: i64 = 0
+    while a == 0 && exp > -192 {
+        a = b
+        b = c
+        c = 0
+        exp -= 64
+    }
+    let lz: u64 = std.num.min(a.leading_zeros(), 63)
+    a = a << lz | (b >> 1) >> (63 - lz)
+    b = b << lz | (c >> 1) >> (63 - lz)
+    let scale: f64 = power_of_two(exp - lz.to_i64())
+    if negative { scale = -scale }
+    let r = Pair {
+        hi: (a >> 11).to_f64() * std.f64.from_bits(0x3ca0000000000000) * scale,
+        lo: (a << 53 | b >> 11).to_f64() * std.f64.from_bits(0x38a0000000000000) * scale,
+    }
+    let rest = r.times(ANGLE_STEP)
+    Angle { steps: steps & 255, rest: sum_ordered(rest.hi, rest.lo) }
+}
+
+/// The sine of `steps * pi / 128 + r`.
+@inline
+@overflow(wrap)
+priv fn sine(steps: u64, r: Pair) -> Pair {
+    let j: u64 = steps & 63
+    let quarter: u64 = (steps >> 6) & 3
+    let s = table_pair(SIN_TABLE, if quarter & 1 == 0 { j } else { 64 - j })
+    let c = table_pair(SIN_TABLE, if quarter & 1 == 0 { 64 - j } else { j })
+    // the cosine is negative in the second and third quarter, the sine in the third and fourth
+    if quarter >= 2 { s = Pair { hi: -s.hi, lo: -s.lo } }
+    if quarter == 1 || quarter == 2 { c = Pair { hi: -c.hi, lo: -c.lo } }
+
+    let r2: f64 = r.hi * r.hi
+    // sin(r) - r and cos(r) - 1 + r^2/2
+    let sin_rest: f64 = r.hi * r2 * fma(r2, fma(r2, fma(r2, 2.7557319223985893e-6, -1.984126984126984e-4), 8.333333333333333e-3), -0.16666666666666666)
+    let cos_rest: f64 = r2 * r2 * fma(r2, fma(r2, 2.48015873015873e-5, -1.388888888888889e-3), 0.041666666666666664)
+    // s + c * r - s * r^2/2 + small terms
+    let p: f64 = c.hi * r.hi
+    let sum = sum_ordered(s.hi, p)
+    let half: f64 = -0.5 * r2
+    let q: f64 = s.hi * half
+    let sum2 = sum_ordered(sum.hi, q)
+    let lo: f64 = fma(c.hi, r.hi, -p) + fma(s.hi, half, -q) + fma(r.hi, r.hi, -r2) * -0.5 * s.hi
+    lo += s.lo + c.lo * r.hi + c.hi * (r.lo + sin_rest) + s.hi * (cos_rest - r.hi * r.lo) + s.lo * half
+    sum_ordered(sum2.hi, sum2.lo + (sum.lo + lo))
+}
+
+/// What a trigonometric function gives for infinities and NaN.
+@cold
+priv fn not_an_angle(x: f64) -> f64 { if x.is_nan() { x + x } else { INVALID } }
+
+/// `math.sin(x)`
+pub fn sin(x: f64) -> f64 {
+    let ax: f64 = x.abs()
+    if ax < std.f64.from_bits(0x3e40000000000000) { return x }
+    if !(ax < std.f64.INFINITY) { return not_an_angle(x) }
+    let a = reduce_angle(ax)
+    let r = sine(a.steps, a.rest)
+    if x < 0.0 { -r.hi } else { r.hi }
+}
+
+/// `math.cos(x)`
+pub fn cos(x: f64) -> f64 {
+    let ax: f64 = x.abs()
+    if ax < std.f64.from_bits(0x3e40000000000000) { return 1.0 }
+    if !(ax < std.f64.INFINITY) { return not_an_angle(x) }
+    let a = reduce_angle(ax)
+    sine(a.steps + 64, a.rest).hi
+}
+
+/// `math.tan(x)`
+pub fn tan(x: f64) -> f64 {
+    let ax: f64 = x.abs()
+    if ax < std.f64.from_bits(0x3e40000000000000) { return x }
+    if !(ax < std.f64.INFINITY) { return not_an_angle(x) }
+    let a = reduce_angle(ax)
+    let q = sine(a.steps, a.rest).over(sine(a.steps + 64, a.rest))
+    let r: f64 = q.hi + q.lo
+    if x < 0.0 { -r } else { r }
+}
+
+// asin, acos, atan, atan2
+
+/// `from * pi / 128 + atan(y / x)`, or minus the arctangent if `down` is set, for `0 <= y <= x` and `x > 0`.
+@overflow(wrap)
+priv fn arctangent(y: Pair, x: Pair, from: i64, down: bool) -> f64 {
+    // Turn (x, y) by the multiple of pi/128 that is close to its angle, so that a small angle is left.
+    let t: f64 = y.hi / x.hi
+    let k: u64 = (t * (43.12 - 11.123 * t) + 0.5).to_u64()
+    let s = table_pair(SIN_TABLE, k)
+    let c = table_pair(SIN_TABLE, 64 - k)
+    let yc = y.times(c)
+    let xs = x.times(s)
+    let up = sum_exact(yc.hi, -xs.hi)
+    let xc = x.times(c)
+    let ys = y.times(s)
+    let along = sum_ordered(xc.hi, ys.hi)
+    let u = Pair { hi: up.hi, lo: up.lo + (yc.lo - xs.lo) }.over(Pair { hi: along.hi, lo: along.lo + (xc.lo + ys.lo) })
+
+    let u2: f64 = u.hi * u.hi
+    let p: f64 = fma(u2, fma(u2, fma(u2, fma(u2, fma(u2, 0.07692307692307693, -0.09090909090909091), 0.1111111111111111), -0.14285714285714285), 0.2), -0.3333333333333333)
+    let rest: f64 = u.lo + u.hi * u2 * p
+    let steps: f64 = (if down { from - k.to_i64() } else { from + k.to_i64() }).to_f64()
+    let hi: f64 = steps * ANGLE_STEP.hi
+    let lo: f64 = fma(steps, ANGLE_STEP.hi, -hi) + steps * ANGLE_STEP.lo
+    let r = sum_ordered(hi, if down { -u.hi } else { u.hi })
+    r.hi + (r.lo + (lo + (if down { -rest } else { rest })))
+}
+
+@inline(always)
+priv fn just(x: f64) -> Pair { Pair { hi: x, lo: 0.0 } }
+
+/// `math.atan(x)`
+pub fn atan(x: f64) -> f64 {
+    let ax: f64 = x.abs()
+    if ax < std.f64.from_bits(0x3e40000000000000) { return x }
+    if x.is_nan() { return x + x }
+    let r: f64 = if ax <= 1.0 {
+        arctangent(just(ax), just(1.0), 0, false)
+    } else if ax < std.f64.from_bits(0x43b0000000000000) {
+        arctangent(just(1.0), just(ax), 64, true)
+    } else {
+        std.f64.HALF_PI
+    }
+    if x < 0.0 { -r } else { r }
+}
+
+/// `math.atan2(y, x)`
+@overflow(wrap)
+pub fn atan2(y: f64, x: f64) -> f64 {
+    if x.is_nan() || y.is_nan() { return x + y }
+    let ax: f64 = x.abs()
+    let ay: f64 = y.abs()
+    let left: bool = x.to_bits() >> 63 == 1
+    let r: f64 = 0.0
+    if ay == 0.0 || ax == std.f64.INFINITY {
+        if ay == std.f64.INFINITY {
+            r = if left { 3.0 * 0.7853981633974483 } else { 0.7853981633974483 }
+        } else {
+            r = if left { std.f64.PI } else { 0.0 }
+        }
+    } else if ax == 0.0 || ay == std.f64.INFINITY {
+        r = std.f64.HALF_PI
+    } else {
+        // the difference of the exponents
+        let d: i64 = top12(ay).to_i64() - top12(ax).to_i64()
+        if d > 64 {
+            r = std.f64.HALF_PI
+        } else if d < -64 && left {
+            r = std.f64.PI
+        } else if d < -64 {
+            r = ay / ax
+        } else {
+            // bring the larger one close to 1
+            let e: i64 = std.num.max(top12(ay), top12(ax)).to_i64() - 1023
+            if e < -900 {
+                ax = ax * std.f64.from_bits(0x4c70000000000000)
+                ay = ay * std.f64.from_bits(0x4c70000000000000)
+                e += 200
+            }
+            let scale: f64 = power_of_two(std.num.max(0 - e, -1022))
+            ax = ax * scale
+            ay = ay * scale
+            r = if ay <= ax {
+                arctangent(just(ay), just(ax), if left { 128 } else { 0 }, left)
+            } else {
+                arctangent(just(ax), just(ay), 64, !left)
+            }
+        }
+    }
+    if y.to_bits() >> 63 == 1 { -r } else { r }
+}
+
+/// `sqrt(1 - x^2)` for `|x| < 1`.
+@inline
+priv fn other_side(x: f64) -> Pair {
+    let x2: f64 = x * x
+    let v = sum_ordered(1.0, -x2)
+    let v2 = sum_ordered(v.hi, v.lo - fma(x, x, -x2))
+    let hi: f64 = v2.hi.sqrt()
+    Pair { hi, lo: (fma(-hi, hi, v2.hi) + v2.lo) / (2.0 * hi) }
+}
+
+/// `math.asin(x)`
+pub fn asin(x: f64) -> f64 {
+    let ax: f64 = x.abs()
+    if ax < std.f64.from_bits(0x3e40000000000000) { return x }
+    if !(ax < 1.0) {
+        if ax == 1.0 { return std.f64.copysign(std.f64.HALF_PI, x) }
+        return if x.is_nan() { x + x } else { std.f64.NAN }
+    }
+    let c = other_side(ax)
+    let r: f64 = if ax <= c.hi { arctangent(just(ax), c, 0, false) } else { arctangent(c, just(ax), 64, true) }
+    if x < 0.0 { -r } else { r }
+}
+
+/// `math.acos(x)`
+pub fn acos(x: f64) -> f64 {
+    let ax: f64 = x.abs()
+    if !(ax < 1.0) {
+        if ax == 1.0 { return if x < 0.0 { std.f64.PI } else { 0.0 } }
+        return if x.is_nan() { x + x } else { std.f64.NAN }
+    }
+    let s = other_side(ax)
+    if ax <= s.hi {
+        arctangent(just(ax), s, 64, x > 0.0)
+    } else {
+        arctangent(s, just(ax), if x < 0.0 { 128 } else { 0 }, x < 0.0)
+    }
+}
+
+// sinh, cosh, tanh
+
+/// `(hi + lo) * 2^k`
+@derive(Copy) priv struct Scaled { m: Pair, k: i64 }
+
+/// `exp(x)` for `|x| < 750`, with a relative error under `2^-74`.
+@inline
+@overflow(wrap)
+priv fn exp_pair(x: f64) -> Scaled {
+    // exp(x) = 2^(k/4096) * exp(r)
+    let kd: f64 = nearest_integer(x * std.f64.from_bits(0x40b71547652b82fe))
+    let k: i64 = kd.to_i64()
+    let a = table_pair(EXP2_COARSE, ((k >> 6) & 63).to_u64())
+    let b = table_pair(EXP2_FINE, (k & 63).to_u64())
+    let t = a.times(b)
+    // r = x - k * ln2/4096; the first product and difference are exact
+    let r0: f64 = fma(-kd, std.f64.from_bits(0x3f262e42fe000000), x)
+    let p: f64 = kd * std.f64.from_bits(0x3d5f473de6af278f)
+    let r = sum_exact(r0, -p)
+    let rest: f64 = r.lo - fma(kd, std.f64.from_bits(0x3d5f473de6af278f), -p) - kd * std.f64.from_bits(0xb9e8cff81a12a17e)
+    // exp(r) - 1 - r
+    let q: f64 = rest + r.hi * r.hi * fma(r.hi, fma(r.hi, 0.041666666666666664, 0.16666666666666666), 0.5)
+    let c: f64 = t.hi * r.hi
+    let m = sum_ordered(t.hi, c)
+    let lo: f64 = m.lo + (fma(t.hi, r.hi, -c) + (t.lo + (t.lo * r.hi + t.hi * q)))
+    Scaled { m: sum_ordered(m.hi, lo), k: k >> 12 }
+}
+
+/// The nearest integer, for `|x| < 2^51`.
+@inline(always)
+priv fn nearest_integer(x: f64) -> f64 { (x + EXP_SHIFT) - EXP_SHIFT }
+
+@inline(always)
+priv fn Pair.scale(a: Pair, by: f64) -> Pair { Pair { hi: a.hi * by, lo: a.lo * by } }
+
+@derive(Copy, Eq) priv enum Hyperbolic { Sine, Cosine, Tangent }
+
+/// Rounds `r`, which is `f(x)` with a relative error under `2^-62`. Where that leaves a choice, computes `f(x)`
+/// again with enough digits to decide.
+@inline
+priv fn round_hyperbolic(f: Hyperbolic, x: f64, r: Pair) -> f64 {
+    let error: f64 = r.hi * std.f64.from_bits(0x3c10000000000000)
+    let low: f64 = r.hi + (r.lo - error)
+    let high: f64 = r.hi + (r.lo + error)
+    if low == high { return low }
+    if hyperbolic_exceeds_middle(f, x, low) { high } else { low }
+}
+
+/// `math.sinh(x)`
+pub fn sinh(x: f64) -> f64 {
+    let ax: f64 = x.abs()
+    if ax < std.f64.from_bits(0x3e30000000000000) { return x }
+    let r: f64 = if ax < 0.015625 {
+        let x2: f64 = ax * ax
+        let p: f64 = fma(x2, fma(x2, fma(x2, 2.7557319223985893e-6, 1.984126984126984e-4), 8.333333333333333e-3), 0.16666666666666666)
+        round_hyperbolic(.Sine, ax, Pair { hi: ax, lo: ax * x2 * p })
+    } else if ax < 711.0 {
+        let e = exp_pair(ax)
+        let g = exp_pair(-ax)
+        let small = g.m.scale(power_of_two(std.num.max(g.k - e.k, -200)))
+        let d = sum_ordered(e.m.hi, -small.hi)
+        let r = sum_ordered(d.hi, d.lo + (e.m.lo - small.lo))
+        round_scaled(.Sine, ax, r, e.k - 1)
+    } else {
+        ax * std.f64.INFINITY
+    }
+    std.f64.copysign(r, x)
+}
+
+/// `math.cosh(x)`
+pub fn cosh(x: f64) -> f64 {
+    let ax: f64 = x.abs()
+    if !(ax < 711.0) { return if x.is_nan() { x + x } else { std.f64.INFINITY } }
+    let e = exp_pair(ax)
+    let g = exp_pair(-ax)
+    let small = g.m.scale(power_of_two(std.num.max(g.k - e.k, -200)))
+    let d = sum_ordered(e.m.hi, small.hi)
+    let r = sum_ordered(d.hi, d.lo + (e.m.lo + small.lo))
+    round_scaled(.Cosine, ax, r, e.k - 1)
+}
+
+/// Rounds `r * 2^k`; only the last step can overflow.
+@inline
+priv fn round_scaled(f: Hyperbolic, x: f64, r: Pair, k: i64) -> f64 {
+    let error: f64 = r.hi * std.f64.from_bits(0x3c10000000000000)
+    let low: f64 = r.hi + (r.lo - error)
+    let high: f64 = r.hi + (r.lo + error)
+    if low != high && hyperbolic_exceeds_middle(f, x, low * power_of_two(k - 1) * 2.0) { low = high }
+    low * power_of_two(k - 1) * 2.0
+}
+
+/// `math.tanh(x)`
+pub fn tanh(x: f64) -> f64 {
+    let ax: f64 = x.abs()
+    if ax < std.f64.from_bits(0x3e30000000000000) { return x }
+    if x.is_nan() { return x + x }
+    let r: f64 = if ax < 0.015625 {
+        let x2: f64 = ax * ax
+        let p: f64 = fma(x2, fma(x2, fma(x2, fma(x2, fma(x2, 3.592128036572481e-3, -8.863235529902197e-3), 0.021869488536155203), -0.05396825396825397), 0.13333333333333333), -0.3333333333333333)
+        round_hyperbolic(.Tangent, ax, Pair { hi: ax, lo: ax * x2 * p })
+    } else if ax < 20.0 {
+        // (e^2x - 1) / (e^2x + 1)
+        let e = exp_pair(2.0 * ax)
+        let m = e.m.scale(power_of_two(e.k))
+        let n = sum_ordered(m.hi, -1.0)
+        let d = sum_ordered(m.hi, 1.0)
+        let q = sum_ordered(n.hi, n.lo + m.lo).over(sum_ordered(d.hi, d.lo + m.lo))
+        round_hyperbolic(.Tangent, ax, q)
+    } else {
+        1.0
+    }
+    std.f64.copysign(r, x)
+}
+
+// Fixed-point numbers with 64 bits before the point and 256 after it, lowest word first.
+
+@derive(Copy) priv struct Fixed { w: [u64; 5] }
+
+priv const FIXED_LN2: Fixed = Fixed { w: [0x8a0d175b8baafa2b, 0x40f343267298b62d, 0xc9e3b39803f2f6af, 0xb17217f7d1cf79ab, 0] }
+
+/// `m * 2^e`, dropping what is below the last place.
+@overflow(wrap)
+priv fn Fixed.new(m: u64, e: i64) -> Fixed {
+    let r = Fixed { w: [0; 5] }
+    let at: i64 = e + 256
+    if at < 0 {
+        if at > -64 { r.w[0] = m >> (0 - at).to_u64() }
+        return r
+    }
+    let i: u64 = at.to_u64() / 64
+    let shift: u64 = at.to_u64() % 64
+    if i < 5 { r.w[i] = m << shift }
+    if i < 4 { r.w[i + 1] = (m >> 1) >> (63 - shift) }
+    r
+}
+
+@overflow(wrap)
+priv fn Fixed.plus(a: Fixed, b: Fixed) -> Fixed {
+    let r = Fixed { w: [0; 5] }
+    let carry: bool = false
+    for i in 0..5u64 {
+        let s = std.u64.carrying_add(a.w[i], b.w[i], carry)
+        r.w[i] = s.0
+        carry = s.1
+    }
+    r
+}
+
+@overflow(wrap)
+priv fn Fixed.minus(a: Fixed, b: Fixed) -> Fixed {
+    let r = Fixed { w: [0; 5] }
+    let borrow: bool = false
+    for i in 0..5u64 {
+        let s = std.u64.borrowing_sub(a.w[i], b.w[i], borrow)
+        r.w[i] = s.0
+        borrow = s.1
+    }
+    r
+}
+
+@overflow(wrap)
+priv fn Fixed.times(a: Fixed, b: Fixed) -> Fixed {
+    let t: [u64; 10] = [0; 10]
+    for i in 0..5u64 {
+        let carry: u64 = 0
+        for j in 0..5u64 {
+            let lo: u64 = a.w[i] * b.w[j]
+            let hi: u64 = std.u64.mul_hi(a.w[i], b.w[j])
+            let s = std.u64.carrying_add(lo, carry, false)
+            let u = std.u64.carrying_add(t[i + j], s.0, false)
+            t[i + j] = u.0
+            carry = hi + bit(s.1) + bit(u.1)
+        }
+        t[i + 5] = carry
+    }
+    Fixed { w: [t[4], t[5], t[6], t[7], t[8]] }
+}
+
+/// `a / n` for a small `n`.
+@overflow(wrap)
+priv fn Fixed.divide(a: Fixed, n: u64) -> Fixed {
+    let r = Fixed { w: [0; 5] }
+    let rest: u64 = 0
+    let i: u64 = 5
+    while i > 0 {
+        i -= 1
+        let hi: u64 = rest << 32 | a.w[i] >> 32
+        let lo: u64 = (hi % n) << 32 | a.w[i] & 0xffff_ffff
+        r.w[i] = (hi / n) << 32 | lo / n
+        rest = lo % n
+    }
+    r
+}
+
+/// `a / 2^n`
+@overflow(wrap)
+priv fn Fixed.shift(a: Fixed, n: u64) -> Fixed {
+    let r = Fixed { w: [0; 5] }
+    let skip: u64 = n / 64
+    let bits: u64 = n % 64
+    for i in 0..5u64 {
+        let lo: u64 = if i + skip < 5 { a.w[i + skip] } else { 0 }
+        let hi: u64 = if i + skip + 1 < 5 { a.w[i + skip + 1] } else { 0 }
+        r.w[i] = lo >> bits | (hi << 1) << (63 - bits)
+    }
+    r
+}
+
+@inline
+priv fn Fixed.is_negative(a: Fixed) -> bool { a.w[4] >> 63 == 1 }
+
+/// `m * 2^k` with `1 <= m < 2.1`
+@derive(Copy) priv struct ScaledFixed { m: Fixed, k: i64 }
+
+/// `exp(x)`, or `exp(-x)` with `negate`, for `0 <= x < 1500`, to about 240 bits.
+@overflow(wrap)
+priv fn fixed_exp(x: f64, negate: bool) -> ScaledFixed {
+    let b = binary_of(x)
+    let value = Fixed.new(b.m, b.e)
+    // x = k * ln2 + r, or -x = -k * ln2 + r, with 0 <= r < 0.7
+    let k: u64 = (x * 1.4426950408889634).to_u64()
+    if negate { k += 1 }
+    let whole = Fixed { w: [0; 5] }
+    let carry: u64 = 0
+    for i in 0..5u64 {
+        let lo: u64 = FIXED_LN2.w[i] * k
+        whole.w[i] = lo + carry
+        carry = std.u64.mul_hi(FIXED_LN2.w[i], k) + bit(whole.w[i] < lo)
+    }
+    let r = if negate { whole.minus(value) } else { value.minus(whole) }
+    if r.is_negative() {
+        r = r.plus(FIXED_LN2)
+        k = if negate { k + 1 } else { k - 1 }
+    }
+    // the series of exp(r / 256), then squared 8 times
+    r = r.shift(8)
+    let one = Fixed { w: [0, 0, 0, 0, 1] }
+    let s = one
+    let n: u64 = 26
+    while n > 0 {
+        s = one.plus(r.times(s).divide(n))
+        n -= 1
+    }
+    for i in 0..8u64 { s = s.times(s) }
+    ScaledFixed { m: s, k: if negate { 0 - k.to_i64() } else { k.to_i64() } }
+}
+
+/// Whether `f(x)` is above the middle between the positive double `low` and the next one.
+@cold
+@overflow(wrap)
+priv fn hyperbolic_exceeds_middle(f: Hyperbolic, x: f64, low: f64) -> bool {
+    let b = binary_of(low)
+    // the middle is (2 * b.m + 1) * 2^(b.e - 1)
+    let middle: u64 = 2 * b.m + 1
+    if f is .Tangent {
+        // e^2x - 1 > middle * (e^2x + 1), over e^2x's power of two
+        let e = fixed_exp(2.0 * x, false)
+        let unit = Fixed.new(1, 0 - e.k)
+        let right = Fixed.new(middle, b.e - 1).times(e.m.plus(unit))
+        return !e.m.minus(unit).minus(right).is_negative()
+    }
+    // e^x -+ e^-x > 2 * middle, over e^x's power of two
+    let e = fixed_exp(x, false)
+    let g = fixed_exp(x, true)
+    let small = g.m.shift((e.k - g.k).to_u64())
+    let left = if f is .Sine { e.m.minus(small) } else { e.m.plus(small) }
+    !left.minus(Fixed.new(middle, b.e - e.k)).is_negative()
+}

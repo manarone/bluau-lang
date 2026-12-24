@@ -1,0 +1,429 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+// This code is based on Lua 5.x implementation licensed under MIT License; see LICENSE-lua.txt for details
+/// The string library (upstream `lstrlib.cpp`). The work is done by `luau.vm.kernel`; this checks arguments and moves
+/// values between the stack and the kernels.
+namespace luau.vm
+
+/// Text up to this length is copied out of the buffer that stays with the VM; longer text takes its buffer along.
+const COPY_LIMIT: u64 = 4096
+
+/// Takes the buffer that library functions build strings in. `push_built` gives it back.
+@inline
+fn Vm.take_buffer(mut vm: Vm) -> std.bytes.Bytes { std.mem.replace(mut vm.scratch, std.bytes.Bytes.new()) }
+
+/// Pushes the string in a buffer from `take_buffer`.
+fn Vm.push_built(mut vm: Vm, move out: std.bytes.Bytes) needs { Host } fails { LuaError } {
+    if out.len() <= COPY_LIMIT {
+        vm.push_string(out)?
+        out.clear()
+        vm.scratch = move out
+        return
+    }
+    if out.len() > MAXSSIZE { fail vm.too_big_error("string too big", MAXSSIZE) }
+    vm.push_string_from(out.into_vec())?
+}
+
+/// Upstream's buffers can't grow past the longest string.
+@inline
+fn Vm.check_built(mut vm: Vm, out: std.bytes.Bytes) fails { LuaError } {
+    if out.len() > MAXSSIZE { fail vm.too_big_error("string too big", MAXSSIZE) }
+}
+
+/// The error for a fault in a library kernel.
+@cold
+fn Vm.fault_error(mut vm: Vm, f: luau.vm.kernel.Fault) -> LuaError needs { Host } {
+    if f.arg == 0 { vm.error(f.text) } else { vm.arg_error(f.arg.to_i32(), f.text) }
+}
+
+/// Pushes the part of a string between two offsets. The string has to be on the stack or otherwise reachable.
+fn Vm.push_substring(mut vm: Vm, s: StrId, from: u64, to: u64) needs { Host } fails { LuaError } {
+    vm.check_gc()
+    let id = vm.substring(s, from, to)
+    vm.push(Value.str(id))?
+}
+
+fn Vm.str_len(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let s = vm.check_string(1)?
+    vm.return_number(vm.str_bytes(s).len().to_f64())?
+}
+
+fn Vm.str_sub(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let s = vm.check_string(1)?
+    let i = vm.check_integer(2)?
+    let j = vm.opt_integer(3, -1)?
+    let r = luau.vm.kernel.sub_range(i, j, vm.str_bytes(s).len())
+    vm.push_substring(s, r.from, r.to)?
+    1
+}
+
+fn Vm.str_reverse(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let s = vm.check_string(1)?
+    let out = vm.take_buffer()
+    luau.vm.kernel.push_reverse(vm.str_bytes(s), mut out)
+    vm.push_built(move out)?
+    1
+}
+
+fn Vm.str_lower(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let s = vm.check_string(1)?
+    let out = vm.take_buffer()
+    luau.vm.kernel.push_lower(vm.str_bytes(s), mut out)
+    vm.push_built(move out)?
+    1
+}
+
+fn Vm.str_upper(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let s = vm.check_string(1)?
+    let out = vm.take_buffer()
+    luau.vm.kernel.push_upper(vm.str_bytes(s), mut out)
+    vm.push_built(move out)?
+    1
+}
+
+fn Vm.str_rep(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let s = vm.check_string(1)?
+    let n = vm.check_integer(2)?
+    try { luau.vm.kernel.check_repeat(vm.str_bytes(s).len(), n)? } catch { f => fail vm.fault_error(f) }
+    let out = vm.take_buffer()
+    luau.vm.kernel.push_repeat(vm.str_bytes(s), n, mut out)
+    vm.push_built(move out)?
+    1
+}
+
+fn Vm.str_byte(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let s = vm.check_string(1)?
+    let len = vm.str_bytes(s).len()
+    let i = vm.opt_integer(2, 1)?
+    let j = vm.opt_integer(3, luau.vm.kernel.byte_position(i, len))?
+    let r = luau.vm.kernel.byte_range(i, j, len)
+    let n = (r.to - r.from).to_i32()
+    vm.need_stack(n, "string slice too long")?
+    for at in r.from..r.to { vm.push_number(vm.str_bytes(s)[at].to_f64())? }
+    n
+}
+
+fn Vm.str_char(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let out = vm.take_buffer()
+    for i in 1..vm.get_top() + 1 {
+        let c = vm.check_integer(i)?
+        out.push_byte(try { luau.vm.kernel.char_byte(c, i.to_u32())? } catch { f => fail vm.fault_error(f) })
+    }
+    vm.push_built(move out)?
+    1
+}
+
+// Pattern matching
+
+/// Whether the search that `vm.matcher` did in string `s` for pattern `p` found a match. If it stopped for the interrupt
+/// hook, this calls the hook, which can end the search with an error, and goes on.
+@inline(always)
+fn Vm.found(mut vm: Vm, first: luau.vm.kernel.Found, s: StrId, p: StrId) -> bool needs { Host } fails { LuaError } {
+    if first is .Paused { return vm.search_with_hook(s, p)? }
+    first is .Yes
+}
+
+/// Goes on with a search that stopped for the interrupt hook.
+@cold
+fn Vm.search_with_hook(mut vm: Vm, s: StrId, p: StrId) -> bool needs { Host } fails { LuaError } {
+    let m = std.mem.replace(mut vm.matcher, luau.vm.kernel.Matcher.new()) // the hook could do another search
+    let step = luau.vm.kernel.Found.Paused
+    while step is .Paused {
+        vm.cur.nccalls += 1 // this interrupt is not yieldable
+        Host.interrupt(mut vm, -1)?
+        vm.cur.nccalls -= 1
+        step = try { m.resume(vm.str_bytes(s), vm.str_bytes(p))? } catch { f => fail vm.fault_error(f) }
+    }
+    vm.matcher = move m
+    step is .Yes
+}
+
+/// Pushes capture `i` of the last match, which was in `s`: `push_onecapture`.
+fn Vm.push_capture(mut vm: Vm, s: StrId, i: u64) needs { Host } fails { LuaError } {
+    match (try { vm.matcher.capture(i)? } catch { f => fail vm.fault_error(f) }) {
+        .Text { from, to } => vm.push_substring(s, from, to)?,
+        .Position { at } => vm.push_number(at.to_f64())?,
+    }
+}
+
+/// Pushes what the last match gives, the whole match if it has no captures and `whole` is set, and returns how many
+/// values that is: `push_captures`.
+fn Vm.push_captures(mut vm: Vm, s: StrId, whole: bool) -> i32 needs { Host } fails { LuaError } {
+    let n = vm.matcher.capture_count(whole)
+    vm.need_stack(n.to_i32(), "too many captures")?
+    for i in 0..n { vm.push_capture(s, i)? }
+    n.to_i32()
+}
+
+/// `string.find` and `string.match`: `str_find_aux`.
+fn Vm.str_find_aux(mut vm: Vm, find: bool) -> i32 needs { Host } fails { LuaError } {
+    let s = vm.check_string(1)?
+    let p = vm.check_string(2)?
+    let init = vm.opt_integer(3, 1)?
+    let .Some(from) = luau.vm.kernel.find_start(init, vm.str_bytes(s).len()) else {
+        // start after string's end? cannot find anything
+        vm.push_nil()?
+        return 1
+    }
+    // explicit request or no special characters?
+    if find && (vm.to_boolean(4) || luau.vm.kernel.is_plain_pattern(vm.str_bytes(p))) {
+        // do a plain search
+        if luau.vm.kernel.find_plain(vm.str_bytes(s), vm.str_bytes(p), from) is .Some(at) {
+            vm.push_number((at + 1).to_f64())?
+            vm.push_number((at + vm.str_bytes(p).len()).to_f64())?
+            return 2
+        }
+    } else {
+        vm.matcher.pausing = vm.hooks.interrupt
+        let step = try { vm.matcher.search(vm.heap.strings[s.raw].bytes(), vm.heap.strings[p.raw].bytes(), from)? } catch { f => fail vm.fault_error(f) }
+        if vm.found(step, s, p)? {
+            if !find { return vm.push_captures(s, true)? }
+            vm.push_number((vm.matcher.start + 1).to_f64())?
+            vm.push_number(vm.matcher.end.to_f64())?
+            return vm.push_captures(s, false)? + 2
+        }
+    }
+    vm.push_nil()? // not found
+    1
+}
+
+fn Vm.str_gmatch(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    vm.check_string(1)?
+    vm.check_string(2)?
+    vm.set_top(2)?
+    vm.push_integer(0)?
+    vm.push_cclosure(FN_STR_GMATCH_NEXT, "", 3, 0)?
+    1
+}
+
+/// The iterator of `string.gmatch`; its upvalues are the string, the pattern and where to go on: `gmatch_aux`.
+fn Vm.str_gmatch_next(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let f = vm.current_function().raw
+    let s = vm.heap.closures[f].upvals[0].as_str()
+    let p = vm.heap.closures[f].upvals[1].as_str()
+    let at = vm.heap.closures[f].upvals[2].as_num().to_u64()
+    vm.matcher.pausing = vm.hooks.interrupt
+    let step = try { vm.matcher.search_next(vm.heap.strings[s.raw].bytes(), vm.heap.strings[p.raw].bytes(), at)? } catch { e => fail vm.fault_error(e) }
+    if !vm.found(step, s, p)? { return 0 }
+    vm.heap.closures[f].upvals[2] = Value.num(vm.matcher.next_start().to_f64())
+    vm.push_captures(s, true)?
+}
+
+fn Vm.str_gsub(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let s = vm.check_string(1)?
+    let p = vm.check_string(2)?
+    let tr = vm.type_at(3)
+    let len = vm.str_bytes(s).len()
+    let max_s = vm.opt_integer(4, len.to_i32() + 1)?
+    let by_text = tr == LUA_TNUMBER.to_i32() || tr == LUA_TSTRING.to_i32()
+    vm.arg_expected(by_text || tr == LUA_TFUNCTION.to_i32() || tr == LUA_TTABLE.to_i32(), 3, "string/function/table")?
+    let news = if by_text { vm.check_string(3)? } else { s }
+    let g = luau.vm.kernel.Substitution.new(vm.str_bytes(p), max_s)
+    let out = vm.take_buffer()
+    let simple = by_text && g.replace_text(vm.str_bytes(s), vm.str_bytes(p), vm.str_bytes(news), MAXSSIZE, mut out)
+    vm.check_built(out)?
+    while !simple {
+        vm.matcher.pausing = vm.hooks.interrupt
+        let step = try { g.search(mut vm.matcher, vm.heap.strings[s.raw].bytes(), vm.heap.strings[p.raw].bytes())? } catch { f => fail vm.fault_error(f) }
+        if !vm.found(step, s, p)? { break }
+        g.accept(vm.matcher, vm.str_bytes(s), mut out)
+        if by_text {
+            try { vm.matcher.push_template(vm.str_bytes(s), vm.str_bytes(news), mut out)? } catch { f => fail vm.fault_error(f) }
+        } else {
+            vm.push_replacement(s, tr == LUA_TFUNCTION.to_i32(), mut out)?
+        }
+        vm.check_built(out)?
+    }
+    if g.count == 0 {
+        vm.scratch = move out
+        vm.push(Value.str(s))?
+    } else {
+        g.finish(vm.str_bytes(s), mut out)
+        vm.push_built(move out)?
+    }
+    vm.push_integer(g.count)? // number of substitutions
+    2
+}
+
+/// Appends what the function or table at index 3 gives for the last match: `add_value`.
+fn Vm.push_replacement(mut vm: Vm, s: StrId, function: bool, mut out: std.bytes.Bytes) needs { Host } fails { LuaError } {
+    let (from, to) = (vm.matcher.start, vm.matcher.end) // the function could do another search
+    if function {
+        vm.push_value(3)?
+        let n = vm.push_captures(s, true)?
+        vm.call(n, 1)?
+    } else {
+        vm.push_capture(s, 0)?
+        vm.get_table(3)?
+    }
+    let v = vm.at(-1)
+    if v.is_false() {
+        out.push_bytes(vm.str_bytes(s)[from..to]) // keep original text
+    } else if v.is_str() {
+        out.push_bytes(vm.str_bytes(v.as_str()))
+    } else if v.is_num() {
+        luau.vm.kernel.push_num(mut out, v.as_num())
+    } else {
+        fail vm.error(cat3("invalid replacement value (a ", vm.type_name_bytes(v), ")"))
+    }
+    vm.pop(1)
+}
+
+// Formatting
+
+fn Vm.str_format(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let top = vm.get_top()
+    let fmt = vm.check_string(1)?
+    let out = vm.take_buffer()
+    let at: u64 = 0
+    let arg: i32 = 1
+    loop {
+        let step = luau.vm.kernel.next_format(vm.str_bytes(fmt), mut at, mut out)
+        if step is .End { break }
+        arg += 1
+        if arg > top { fail vm.fault_error(luau.vm.kernel.missing_argument(arg.to_u32())) }
+        if step is .Any {
+            vm.push_any(arg, mut out)?
+        } else {
+            let spec = try { luau.vm.kernel.scan_format(vm.str_bytes(fmt), mut at)? } catch { f => fail vm.fault_error(f) }
+            match spec.kind {
+                .Char => spec.push_char(vm.check_number(arg)?, mut out),
+                .Integer => spec.push_integer(vm.check_number(arg)?, mut out),
+                .Float => spec.push_float(vm.check_number(arg)?, mut out),
+                .Quoted => {
+                    let s = vm.check_string(arg)?
+                    spec.push_quoted(vm.str_bytes(s), mut out)
+                },
+                .Text => {
+                    let s = vm.check_string(arg)?
+                    spec.push_string(vm.str_bytes(s), mut out)
+                },
+            }
+        }
+        vm.check_built(out)?
+    }
+    vm.push_built(move out)?
+    1
+}
+
+/// Appends the text of any argument: `luaL_addvalueany`.
+fn Vm.push_any(mut vm: Vm, idx: i32, mut out: std.bytes.Bytes) needs { Host } fails { LuaError } {
+    let v = vm.at(idx)
+    match v.tag {
+        LUA_TNIL => out.push_str("nil"),
+        LUA_TBOOLEAN => out.push_str(if v.as_bool() { "true" } else { "false" }),
+        LUA_TNUMBER => luau.vm.kernel.push_num(mut out, v.as_num()),
+        LUA_TSTRING => out.push_bytes(vm.str_bytes(v.as_str())),
+        _ => {
+            let s = vm.to_display_string(idx)?
+            out.push_bytes(vm.str_bytes(s))
+            vm.pop(1)
+        },
+    }
+}
+
+fn Vm.str_split(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let s = vm.check_string(1)?
+    let separator = vm.opt_string(2)?
+    let one: [u8; 1] = [',']
+    let len = vm.str_bytes(s).len()
+    // the number of results is known for a separator with less than two characters
+    let count: u64 = 0
+    let size: u64 = if separator is .Some(sep) { vm.str_bytes(sep).len() } else { 1 }
+    if size == 0 {
+        count = len
+    } else if size == 1 {
+        if separator is .Some(sep) { one[0] = vm.str_bytes(sep)[0] }
+        count = std.bytes.count_byte(vm.str_bytes(s), one[0]) + 1
+    }
+    vm.create_table(count, 0)?
+    let t = vm.table_at(-1)
+    let parts = luau.vm.kernel.Splitter.new()
+    let i: i32 = 0
+    loop {
+        let part: Option<luau.vm.kernel.Range> = if size == 1 {
+            parts.next(vm.str_bytes(s), one)
+        } else if separator is .Some(sep) {
+            parts.next(vm.str_bytes(s), vm.str_bytes(sep))
+        } else {
+            .None
+        }
+        let .Some(r) = part else { break }
+        vm.check_gc()
+        let v = Value.str(vm.substring(s, r.from, r.to))
+        i += 1
+        vm.table_set_num(t, i, v)?
+    }
+    1
+}
+
+// Pack and unpack
+
+fn Vm.str_pack(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let fmt = vm.check_string(1)?
+    vm.push_nil()? // stands for a missing argument
+    let out = vm.take_buffer()
+    let p = luau.vm.kernel.Packer.new()
+    let arg: i32 = 1
+    loop {
+        let next = try { p.next(vm.str_bytes(fmt), mut out)? } catch { f => fail vm.fault_error(f) }
+        let .Some(item) = next else { break }
+        arg += 1
+        if item.takes_string() {
+            let s = vm.check_string(arg)?
+            try { p.push_string(item, arg.to_u32(), vm.str_bytes(s), mut out)? } catch { f => fail vm.fault_error(f) }
+        } else {
+            let n = vm.check_number(arg)?
+            try { p.push_number(item, arg.to_u32(), n, mut out)? } catch { f => fail vm.fault_error(f) }
+        }
+        vm.check_built(out)?
+    }
+    vm.push_built(move out)?
+    1
+}
+
+fn Vm.str_packsize(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let fmt = vm.check_string(1)?
+    let size = try { luau.vm.kernel.pack_size(vm.str_bytes(fmt))? } catch { f => fail vm.fault_error(f) }
+    vm.return_number(size.to_f64())?
+}
+
+fn Vm.str_unpack(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let fmt = vm.check_string(1)?
+    let data = vm.check_string(2)?
+    let init = vm.opt_integer(3, 1)?
+    let u = try { luau.vm.kernel.Unpacker.new(init, vm.str_bytes(data).len())? } catch { f => fail vm.fault_error(f) }
+    let n: i32 = 0 // number of results
+    loop {
+        let next = try { u.next(vm.str_bytes(fmt), vm.str_bytes(data))? } catch { f => fail vm.fault_error(f) }
+        let .Some(value) = next else { break }
+        // stack space for item + next position
+        vm.need_stack(2, "too many results")?
+        n += 1
+        match value {
+            .Number { value } => vm.push_number(value)?,
+            .Text { from, to } => vm.push_substring(data, from, to)?,
+        }
+    }
+    vm.push_number(u.position().to_f64())? // next position
+    n + 1
+}
+
+fn Vm.open_string(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let functions: [LibFn; 17] = [
+        LibFn { name: "byte", f: FN_STR_BYTE }, LibFn { name: "char", f: FN_STR_CHAR }, LibFn { name: "find", f: FN_STR_FIND }, LibFn { name: "format", f: FN_STR_FORMAT },
+        LibFn { name: "gmatch", f: FN_STR_GMATCH }, LibFn { name: "gsub", f: FN_STR_GSUB }, LibFn { name: "len", f: FN_STR_LEN }, LibFn { name: "lower", f: FN_STR_LOWER },
+        LibFn { name: "match", f: FN_STR_MATCH }, LibFn { name: "rep", f: FN_STR_REP }, LibFn { name: "reverse", f: FN_STR_REVERSE }, LibFn { name: "sub", f: FN_STR_SUB },
+        LibFn { name: "upper", f: FN_STR_UPPER }, LibFn { name: "split", f: FN_STR_SPLIT }, LibFn { name: "pack", f: FN_STR_PACK }, LibFn { name: "packsize", f: FN_STR_PACKSIZE },
+        LibFn { name: "unpack", f: FN_STR_UNPACK },
+    ]
+    vm.register("string", functions)?
+    vm.create_table(0, 1)? // create metatable for strings
+    vm.push_string("")? // dummy string
+    vm.push_value(-2)?
+    vm.set_metatable(-2)? // set string metatable
+    vm.pop(1) // pop dummy string
+    vm.push_value(-2)? // string library...
+    vm.set_field(-2, "__index")? // ...is the __index metamethod
+    vm.pop(1) // pop metatable
+    1
+}

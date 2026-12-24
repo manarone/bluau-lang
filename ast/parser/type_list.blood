@@ -1,0 +1,175 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.ast
+
+priv struct TypeArguments {
+    types: Vec<TypeId> = []
+    tail: Option<TypePackId> = .None
+    names: Vec<Option<ArgumentName>> = []
+    colons: Vec<Position> = []
+    commas: Vec<Position> = []
+    open: Position = MISSING
+    close: Position = MISSING
+    loc: Location = Location {}
+}
+
+priv fn parse_type_list(mut p: Parser, mut args: TypeArguments) fails { ParseAbort } {
+    loop {
+        if should_parse_pack(mut p) {
+            args.tail = .Some(type_pack(mut p)?)
+            break
+        }
+        if p.l.current.kind == .Name && look_token(mut p).kind == .Char(':') {
+            // Once one parameter is named, all names need a slot.
+            while args.names.len() < args.types.len() {
+                args.names.push(.None)
+                if p.options.store_cst_data { args.colons.push(MISSING) }
+            }
+            args.names.push(.Some(ArgumentName { name: p.l.current.name, loc: p.l.current.loc }))
+            next_lexeme(mut p)
+            if p.options.store_cst_data { args.colons.push(p.l.current.loc.begin) }
+            let _ = expect(mut p, .Char(':'), "")?
+        } else if !args.names.is_empty() {
+            args.names.push(.None)
+            if p.options.store_cst_data { args.colons.push(MISSING) }
+        }
+        args.types.push(type_annotation(mut p, false)?)
+        if !consume(mut p, .Char(',')) { break }
+        if p.options.store_cst_data { args.commas.push(p.l.previous.begin) }
+        if p.l.current.kind == .Char(')') {
+            report(mut p, p.l.current.loc, "Expected type after ',' but got ')' instead")?
+            break
+        }
+    }
+}
+
+priv fn parenthesized_types(mut p: Parser, returns: bool) -> TypeArguments fails { ParseAbort } {
+    let start = p.l.current
+    let found = expect(mut p, .Char('('), "function parameters")?
+    let args = TypeArguments { open: stored_pos(found, start.loc.begin) }
+    p.stop_arrow += 1
+    if p.l.current.kind != .Char(')') { parse_type_list(mut p, mut args)? }
+    let end = p.l.current.loc
+    args.loc = Location.join(start.loc, end)
+    if expect_match(mut p, ')', start, true)? { args.close = if returns { p.l.previous.begin } else { end.begin } }
+    p.stop_arrow -= 1
+    args
+}
+
+priv fn explicit_pack(mut p: Parser, loc: Location, move list: TypeList, open: Position,
+    close: Position, move commas: Vec<Position>) -> TypePackId {
+    let id = p.ast.add_type_pack(loc, .Explicit(list))
+    if p.options.store_cst_data {
+        p.cst.nodes.insert(.TypePack(id), .TypePackExplicit {
+            open_parentheses_position: open, close_parentheses_position: close, comma_positions: commas
+        })
+    }
+    id
+}
+
+priv fn optional_return_type(mut p: Parser) -> (Option<TypePackId>, Position) fails { ParseAbort } {
+    if !(p.l.current.kind is .Char(':') | .SkinnyArrow) { return (.None, MISSING) }
+    if p.l.current.kind == .SkinnyArrow { report(mut p, p.l.current.loc, "Function return type annotations are written after ':' instead of '->'")? }
+    let pos = p.l.current.loc.begin
+    next_lexeme(mut p)
+    let old = p.depth
+    let ty = return_type(mut p)?
+    if p.l.current.kind == .Char(',') {
+        report(mut p, p.l.current.loc, "Expected a statement, got ','; did you forget to wrap the list of return types in parentheses?")?
+        next_lexeme(mut p)
+    }
+    p.depth = old
+    (.Some(ty), pos)
+}
+
+priv fn return_type(mut p: Parser) -> TypePackId fails { ParseAbort } {
+    recurse(mut p, "type annotation")?
+    let start = p.l.current
+    if p.l.current.kind != .Char('(') {
+        if should_parse_pack(mut p) { return type_pack(mut p)? }
+        let ty = type_annotation(mut p, false)?
+        let loc = p.ast.ty(ty).loc
+        return explicit_pack(mut p, loc, TypeList { types: p.ast.add_list([ty]) }, MISSING, MISSING, [])
+    }
+    let args = parenthesized_types(mut p, true)?
+    let loc = args.loc
+    if p.l.current.kind == .SkinnyArrow || !args.names.is_empty() {
+        let ty = function_type_tail(mut p, start, [], Generics {}, move args)?
+        let span = Location.join(loc, p.ast.ty(ty).loc)
+        return explicit_pack(mut p, span, TypeList { types: p.ast.add_list([ty]) }, MISSING, MISSING, [])
+    }
+    finish_return_types(mut p, start.loc, move args)?
+}
+
+@inline(never)
+priv fn finish_return_types(mut p: Parser, start: Location, move args: TypeArguments) -> TypePackId fails { ParseAbort } {
+    let loc = args.loc
+    if args.types.len() == 1 {
+        let inner = args.types[0]
+        if args.tail.is_none() && type_follow(p.l.current.kind) {
+            inner = p.ast.add_ty(loc, .Group(inner))
+            if p.options.store_cst_data { p.cst.nodes.insert(.Type(inner), .TypeGroup(args.close)) }
+            args.open = MISSING
+            args.close = MISSING
+            args.commas.clear()
+        }
+        args.types[0] = type_suffix(mut p, .Some(inner), start)?
+    }
+    explicit_pack(mut p, loc, TypeList { types: p.ast.add_list(args.types), tail_type: args.tail }, args.open, args.close, args.commas)
+}
+
+priv fn function_type(mut p: Parser, allow_pack: bool, move attributes: Vec<AttrId>) -> TypeOrPack fails { ParseAbort } {
+    recurse(mut p, "type annotation")?
+    let start = p.l.current
+    let g = generic_list(mut p, false)?
+    let args = parenthesized_types(mut p, false)?
+    finish_parenthesized_type(mut p, start, allow_pack, move attributes, move g, move args)?
+}
+
+@inline(never)
+priv fn finish_parenthesized_type(mut p: Parser, start: Lexeme, allow_pack: bool, move attributes: Vec<AttrId>,
+    move g: Generics, move args: TypeArguments) -> TypeOrPack fails { ParseAbort } {
+    if start.kind != .Char('<') && args.names.is_empty() && !(p.l.current.kind is .SkinnyArrow | .Char(':')) {
+        if allow_pack {
+            let list = TypeList { types: p.ast.add_list(args.types), tail_type: args.tail }
+            return .TypePack(explicit_pack(mut p, start.loc, move list, args.open, args.close, args.commas))
+        }
+        if args.types.len() == 1 && args.tail.is_none() {
+            let id = p.ast.add_ty(args.loc, .Group(args.types[0]))
+            if p.options.store_cst_data { p.cst.nodes.insert(.Type(id), .TypeGroup(args.close)) }
+            return .Type(id)
+        }
+    }
+    .Type(function_type_tail(mut p, start, move attributes, move g, move args)?)
+}
+
+priv fn function_type_tail(mut p: Parser, start: Lexeme, move attributes: Vec<AttrId>, move g: Generics,
+    move args: TypeArguments) -> TypeId fails { ParseAbort } {
+    recurse(mut p, "type annotation")?
+    let arrow = p.l.current.loc.begin
+    if p.l.current.kind == .Char(':') {
+        report(mut p, p.l.current.loc, "Return types in function type annotations are written after '->' instead of ':'")?
+        let _ = p.l.next(mut p.ast.names)
+    } else if p.l.current.kind != .SkinnyArrow && g.types.is_empty() && g.packs.is_empty() && args.types.is_empty() {
+        report(mut p, Location.join(start.loc, p.l.previous), "Expected '->' after '()' when parsing function type; did you mean 'nil'?")?
+        return bare_type(mut p, start.loc, "nil")
+    } else {
+        let _ = expect(mut p, .SkinnyArrow, "function type")?
+    }
+    let return_types = return_type(mut p)?
+    finish_function_type(mut p, start.loc, move attributes, move g, move args, arrow, return_types)
+}
+
+@inline(never)
+priv fn finish_function_type(mut p: Parser, start: Location, move attributes: Vec<AttrId>, move g: Generics,
+    move args: TypeArguments, arrow: Position, return_types: TypePackId) -> TypeId {
+    let loc = Location.join(start, p.ast.type_pack(return_types).loc)
+    let id = p.ast.add_ty(loc, .Function { attributes: p.ast.add_list(attributes), generics: p.ast.add_list(g.types),
+        generic_packs: p.ast.add_list(g.packs), arg_types: TypeList { types: p.ast.add_list(args.types), tail_type: args.tail },
+        arg_names: p.ast.add_list(args.names), return_types })
+    if p.options.store_cst_data {
+        p.cst.nodes.insert(.Type(id), .TypeFunction { open_generics_position: g.open, generics_comma_positions: g.commas,
+            close_generics_position: g.close, open_args_position: args.open, argument_name_colon_positions: args.colons,
+            arguments_comma_positions: args.commas, close_args_position: args.close, return_arrow_position: arrow })
+    }
+    id
+}

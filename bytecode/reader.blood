@@ -1,0 +1,286 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.bytecode
+
+// Luau 0.751 target format (14 or the class-test header 100, type encoding 3). The VM loader
+// additionally has to support older versions. Offsets in errors are relative
+// to the record being decoded (module, function or type info).
+priv fn read_span(data: [u8], mut pos: u64, size: u32) -> [u8] from { data } fails { InvalidBytecode } {
+    let start = pos
+    pos += size.to_u64()
+    if pos > data.len() { fail InvalidBytecode { offset: start } }
+    data[start..pos]
+}
+
+priv fn read_blob(data: [u8], mut pos: u64) -> [u8] from { data } fails { InvalidBytecode } {
+    let n = read_var_int(data, mut pos)?
+    read_span(data, mut pos, n)?
+}
+
+priv fn read_ids(data: [u8], mut pos: u64, count: u32) -> Vec<u32> fails { InvalidBytecode } {
+    let ids: Vec<u32> = []
+    for _ in 0..count { ids.push(read_var_int(data, mut pos)?) }
+    ids
+}
+
+priv fn read_shape(data: [u8], mut pos: u64) -> ClassShape fails { InvalidBytecode } {
+    let class_name = read_var_int(data, mut pos)?
+    let ni = read_byte(data, mut pos)?
+    let ns = read_byte(data, mut pos)?
+    let np = read_var_int(data, mut pos)?
+    let nm = read_var_int(data, mut pos)?
+    if np < ni || nm < ns { fail InvalidBytecode { offset: pos } }
+    let property_names = read_ids(data, mut pos, np - ni.to_u32())?
+    let method_names = read_ids(data, mut pos, nm - ns.to_u32())?
+    ClassShape { class_name, num_private_instance_props: ni, num_private_static_props: ns, property_names, method_names }
+}
+
+priv fn read_constant(data: [u8], mut pos: u64, mut f: FunctionBody) -> Constant fails { InvalidBytecode } {
+    let tag = read_byte(data, mut pos)?.to_u32()
+    match tag {
+        LBC_CONSTANT_NIL => .Nil
+        LBC_CONSTANT_BOOLEAN => .Boolean(read_byte(data, mut pos)? != 0)
+        LBC_CONSTANT_NUMBER => .Number(read_double_word(data, mut pos)?)
+        LBC_CONSTANT_VECTOR => {
+            let x = read_word(data, mut pos)?
+            let y = read_word(data, mut pos)?
+            let z = read_word(data, mut pos)?
+            let w = read_word(data, mut pos)?
+            .Vectorf(x, y, z, w)
+        }
+        LBC_CONSTANT_VECTORD => {
+            let x = read_double_word(data, mut pos)?
+            let y = read_double_word(data, mut pos)?
+            let z = read_double_word(data, mut pos)?
+            let w = read_double_word(data, mut pos)?
+            .Vectord(x, y, z, w)
+        }
+        LBC_CONSTANT_STRING => .String(read_var_int(data, mut pos)?)
+        LBC_CONSTANT_IMPORT => .Import(read_word(data, mut pos)?)
+        LBC_CONSTANT_CLOSURE => .Closure(read_var_int(data, mut pos)?)
+        LBC_CONSTANT_TABLE | LBC_CONSTANT_TABLE_WITH_CONSTANTS => {
+            let n = read_var_int(data, mut pos)?
+            if n > MAX_TABLE_LENGTH { fail InvalidBytecode { offset: pos } }
+            let shape = TableShape {}
+            for _ in 0..n {
+                shape.keys.push(read_var_int(data, mut pos)?)
+                if tag == LBC_CONSTANT_TABLE_WITH_CONSTANTS {
+                    shape.constants.push(read_word(data, mut pos)?.to_i32())
+                }
+            }
+            let id = f.table_shapes.len().to_u32()
+            f.table_shapes.push(move shape)
+            .Table(id)
+        }
+        LBC_CONSTANT_CLASS_SHAPE => {
+            let id = f.class_shapes.len().to_u32()
+            f.class_shapes.push(read_shape(data, mut pos)?)
+            .ClassShape(id)
+        }
+        _ => fail InvalidBytecode { offset: pos - 1 }
+    }
+}
+
+priv fn read_types(data: [u8], mut f: FunctionBody) fails { InvalidBytecode } {
+    if data.is_empty() { return }
+    let pos: u64 = 0
+    let len = read_var_int(data, mut pos)?
+    let upvalues = read_var_int(data, mut pos)?
+    let locals = read_var_int(data, mut pos)?
+    f.typeinfo = read_span(data, mut pos, len)?.to_vec()
+    for _ in 0..upvalues { f.typed_upvals.push(read_byte(data, mut pos)?.to_u32()) }
+    for _ in 0..locals {
+        let ty = read_byte(data, mut pos)?.to_u32()
+        let reg = read_byte(data, mut pos)?.to_u32()
+        let startpc = read_var_int(data, mut pos)?
+        let count = read_var_int(data, mut pos)?
+        if count > std.u32.MAX - startpc { fail InvalidBytecode { offset: pos } }
+        f.typed_locals.push(Local { ty, reg, startpc, endpc: startpc + count })
+    }
+    if pos != data.len() { fail InvalidBytecode { offset: pos } }
+}
+
+@overflow(wrap)
+priv fn read_lines(data: [u8], mut pos: u64, n: u32) -> Vec<u32> fails { InvalidBytecode } {
+    if read_byte(data, mut pos)? == 0 { return Vec.filled(n.to_u64(), 0) }
+    let logspan = read_byte(data, mut pos)?
+    if logspan > 24 { fail InvalidBytecode { offset: pos } }
+    let offsets = read_span(data, mut pos, n)?
+    let mask: u32 = (1 << logspan.to_u32()) - 1
+    let base: u32 = 0
+    let delta: u8 = 0
+    let lines = Vec.with_capacity<u32>(n.to_u64())
+    for i in 0..n {
+        if i & mask == 0 { base += read_word(data, mut pos)? }
+        delta += offsets[i]
+        lines.push(base + delta.to_u32())
+    }
+    lines
+}
+
+pub fn read_function(data: [u8]) -> FunctionBody fails { InvalidBytecode } {
+    let f = FunctionBody {}
+    let pos: u64 = 0
+    f.maxstacksize = read_byte(data, mut pos)?.to_u32()
+    f.numparams = read_byte(data, mut pos)?.to_u32()
+    f.numupvalues = read_byte(data, mut pos)?.to_u32()
+    f.isvararg = read_byte(data, mut pos)? != 0
+    f.flags = read_byte(data, mut pos)?.to_u32()
+    read_types(read_blob(data, mut pos)?, mut f)?
+    let size = read_var_int(data, mut pos)?
+    if size > (data.len() - pos) / 4 { fail InvalidBytecode { offset: pos } }
+    f.insns = Vec.with_capacity<u32>(size.to_u64())
+    for _ in 0..size { f.insns.push(read_word(data, mut pos)?) }
+    let constants = read_var_int(data, mut pos)?
+    for _ in 0..constants {
+        let k = read_constant(data, mut pos, mut f)?
+        f.constants.push(k)
+    }
+    let children = read_var_int(data, mut pos)?
+    f.protos = read_ids(data, mut pos, children)?
+    f.debuglinedefined = read_var_int(data, mut pos)?
+    f.debugname = read_var_int(data, mut pos)?
+    f.lines = read_lines(data, mut pos, size)?
+    if read_byte(data, mut pos)? != 0 {
+        let locals = read_var_int(data, mut pos)?
+        for _ in 0..locals {
+            let name = read_var_int(data, mut pos)?
+            let startpc = read_var_int(data, mut pos)?
+            let endpc = read_var_int(data, mut pos)?
+            let reg = read_byte(data, mut pos)?.to_u32()
+            f.debug_locals.push(Local { name, reg, startpc, endpc })
+        }
+        let upvals = read_var_int(data, mut pos)?
+        f.debug_upvals = read_ids(data, mut pos, upvals)?
+    }
+    let slots = read_var_int(data, mut pos)?
+    for _ in 0..slots {
+        let kind = read_byte(data, mut pos)?.to_u32()
+        let id = read_var_int(data, mut pos)?
+        match kind {
+            LFT_CALLTARGET => f.fb_slots.push(.CallTarget(id))
+            LFT_CONSTRUCT => f.fb_slots.push(.Construct(id))
+            _ => fail InvalidBytecode { offset: pos }
+        }
+    }
+    if f.flags & LPF_INLINABLE != 0 { f.cost = read_var_int64(data, mut pos)? }
+    if pos != data.len() { fail InvalidBytecode { offset: pos } }
+    f
+}
+
+pub struct Module {
+    pub version: u8 = BytecodeBuilder.get_version()
+    pub strings: Vec<Vec<u8>> = []
+    pub userdata: Vec<u32> = []
+    pub functions: Vec<FunctionBody> = []
+    pub main: u32 = 0
+}
+
+pub fn read_bytecode(data: [u8]) -> Module fails { InvalidBytecode } {
+    let m = Module {}
+    let pos: u64 = 0
+    m.version = read_byte(data, mut pos)?
+    if (m.version != LBC_VERSION_TARGET && m.version != LBC_VERSION_CLASSES) || read_byte(data, mut pos)? != LBC_TYPE_VERSION_TARGET {
+        fail InvalidBytecode { offset: 0 }
+    }
+    let count = read_var_int(data, mut pos)?
+    for _ in 0..count { m.strings.push(read_blob(data, mut pos)?.to_vec()) }
+    loop {
+        let index = read_byte(data, mut pos)?
+        if index == 0 { break }
+        let id = read_var_int(data, mut pos)?
+        if id == 0 || id > count || index <= m.userdata.len() { fail InvalidBytecode { offset: pos } }
+        while m.userdata.len() + 1 < index { m.userdata.push(0) }
+        m.userdata.push(id)
+    }
+    let n = read_var_int(data, mut pos)?
+    for _ in 0..n {
+        let f = read_function(read_blob(data, mut pos)?)?
+        if f.debugname > count { fail InvalidBytecode { offset: pos } }
+        m.functions.push(move f)
+    }
+    m.main = read_var_int(data, mut pos)?
+    if m.main >= n || pos != data.len() { fail InvalidBytecode { offset: pos } }
+    m
+}
+
+priv fn replay_constant(mut b: BytecodeBuilder, f: FunctionBody, strings: [Vec<u8>], k: Constant) -> i32 {
+    match k {
+        .Nil => b.add_constant_nil()
+        .Boolean(v) => b.add_constant_boolean(v)
+        .Number(v) => b.add_constant_number(std.f64.from_bits(v))
+        .Vectorf(x, y, z, w) => b.add_constant_vectorf(std.f32.from_bits(x), std.f32.from_bits(y),
+            std.f32.from_bits(z), std.f32.from_bits(w))
+        .Vectord(x, y, z, w) => b.add_constant_vectord(std.f64.from_bits(x), std.f64.from_bits(y),
+            std.f64.from_bits(z), std.f64.from_bits(w))
+        .String(id) => b.add_constant_string(strings[id - 1])
+        .Import(id) => b.add_import(id)
+        .Closure(id) => b.add_constant_closure(id)
+        .Table(id) => b.add_constant_table(f.table_shapes[id])
+        .ClassShape(id) => b.add_class_shape(f.class_shapes[id].clone())
+    }
+}
+
+/// Replay a decoded compiler module. String insertion order crosses function,
+/// debug and constant records, so intern the wire table before emitting any code.
+pub fn Module.rebuild(m: Module, mut b: BytecodeBuilder) fails { InvalidBytecode } {
+    for i in 0..m.strings.len() {
+        if intern(mut b.strings, m.strings[i]) != i + 1 { fail InvalidBytecode { offset: i } }
+    }
+    for id in m.userdata {
+        if id == 0 { let _ = b.add_userdata_type("") }
+        else {
+            let index = b.add_userdata_type(m.strings[id - 1])
+            b.use_userdata_type(index)
+        }
+    }
+    for f in m.functions {
+        let id = b.begin_function(f.numparams, f.isvararg)
+        b.set_debug_function_line_defined(f.debuglinedefined)
+        if f.debugname != 0 { b.set_debug_function_name(m.strings[f.debugname - 1]) }
+        b.set_function_type_info(f.typeinfo)
+        for ty in f.typed_upvals { b.push_upval_type_info(ty) }
+        for l in f.typed_locals { b.push_local_type_info(l.ty, l.reg, l.startpc, l.endpc) }
+        for l in f.debug_locals {
+            if l.name == 0 || l.name > m.strings.len() || l.startpc >= f.insns.len() || l.endpc > f.insns.len() ||
+                l.endpc < l.startpc { fail InvalidBytecode { offset: id.to_u64() } }
+            b.push_debug_local(m.strings[l.name - 1], l.reg, l.startpc, l.endpc)
+        }
+        for name in f.debug_upvals {
+            if name == 0 || name > m.strings.len() { fail InvalidBytecode { offset: id.to_u64() } }
+            b.push_debug_upval(m.strings[name - 1])
+        }
+        for i in 0..f.constants.len() {
+            if f.constants[i] is .String(s) && (s == 0 || s > m.strings.len()) { fail InvalidBytecode { offset: i } }
+            if replay_constant(mut b, f, m.strings, f.constants[i]).to_u32() != i { fail InvalidBytecode { offset: i } }
+        }
+        for i in 0..f.protos.len() {
+            if b.add_child_function(f.protos[i]).to_u32() != i { fail InvalidBytecode { offset: i } }
+        }
+        for slot in f.fb_slots {
+            let _ = match slot {
+                .CallTarget(pc) => b.add_call_target_slot(pc)
+                .Construct(shape) => b.add_construct_slot(shape)
+            }
+        }
+        let pc: u32 = 0
+        while pc < f.insns.len() {
+            let word = f.insns[pc]
+            let op = insn_op(word)
+            b.set_debug_line(f.lines[pc])
+            if is_jump_d(op) { b.emit_ad(op, insn_a(word), insn_d(word)) }
+            else if op == LOP_JUMPX { b.emit_e(op, insn_e(word)) }
+            else { b.emit_abc(op, insn_a(word), insn_b(word), insn_c(word)) }
+            if get_op_length(op) == 2 {
+                pc += 1
+                if pc >= f.insns.len() { fail InvalidBytecode { offset: pc.to_u64() } }
+                b.set_debug_line(f.lines[pc])
+                b.emit_aux(f.insns[pc])
+            }
+            pc += 1
+        }
+        if !b.validate(f.maxstacksize, f.numupvalues) { fail InvalidBytecode { offset: id.to_u64() } }
+        b.end_function(f.maxstacksize, f.numupvalues, f.flags, f.cost)
+    }
+    b.set_main_function(m.main)
+    finalize_version(mut b, m.version)
+}

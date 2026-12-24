@@ -1,0 +1,375 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// What a generic must be between, as far as a subtyping test found out.
+pub struct GenericBounds {
+    pub lower_bound: TypeIds = TypeIds {}
+    pub upper_bound: TypeIds = TypeIds {}
+    /// If these bounds represent a fresh instantiation of the generic, `fresh` will be true. If
+    /// it is false, then the generic was instantiated in an ancestor frame and these bounds are
+    /// an additive overlay of those.
+    pub fresh: bool = false
+    /// Generics with a distinct TypeId per instantiation can stay bindable after commit.
+    pub instantiated: bool = false
+}
+
+priv struct MappedGeneric { ty: TypeId, bounds: GenericBounds }
+
+/// Packs do not have bounds, but we still need to talk about the idea of a generic pack that is
+/// open to mapping, but has yet to be mapped: then it has no `binding`.
+@derive(Copy) priv struct MappedPack { tp: TypePackId, binding: Option<TypePackId> = .None, fresh: bool = false }
+
+/// The generics that one function type or one provisional test introduced, or found out more about. There are few, so
+/// looking one up is a scan.
+priv struct MappingFrame { types: Vec<MappedGeneric> = [], packs: Vec<MappedPack> = [] }
+
+/// How a generic pack is bound.
+@derive(Copy)
+priv enum PackLookup {
+    Mapped(TypePackId)
+    /// It can be bound, but isn't yet.
+    Unmapped
+    NotBindable
+}
+
+/// The state of one subtyping test from outside, or of a nested one between the bounds of a generic.
+///
+/// `Subtyping` has a stack of them, the current one last, so that the outer ones can be read.
+priv struct SubtypingEnvironment {
+    scope: ScopeId
+    /// For nested subtyping relationship tests of mapped generic bounds, we keep the outer environment immutable
+    parent: Option<u64>
+    /// See the test cyclic_tables_are_assumed_to_be_compatible_with_extern_types for
+    /// details.
+    ///
+    /// NO_TYPE is equivalent to a nonexistent key, but hides the one of the parent.
+    substitutions: Map<TypeId, TypeId> = Map.new()
+    /// We use this cache to track pairs of subtypes that we tried to subtype, and found them to be in the seen set at the time.
+    /// In those situations, we return True, but mark the result as not cacheable, because we don't want to cache broader results which
+    /// led to the seen pair. However, those results were previously being cache in the ephemeralCache, and we still want to cache them somewhere
+    /// for performance reasons.
+    ///
+    /// Upstream maps the pairs to their results, but those are all the same.
+    seen_set_cache: TypePairs = TypePairs {}
+    frames: Vec<MappingFrame>
+    /// Every type that has ever been mapped to anything in any scope.
+    mapped_types: TypeIds = TypeIds {}
+}
+
+priv fn new_subtyping_environment(scope: ScopeId, parent: Option<u64>) -> SubtypingEnvironment {
+    SubtypingEnvironment { scope, parent, frames: [MappingFrame {}] }
+}
+
+/// The entry of a type in a frame. Upstream's `frame.types[ty]` makes one that isn't fresh if there is none.
+priv fn MappingFrame.generic(mut f: MappingFrame, ty: TypeId) -> u64 {
+    for i in 0..f.types.len() { if f.types[i].ty == ty { return i } }
+    f.types.push(MappedGeneric { ty, bounds: GenericBounds {} })
+    f.types.len() - 1
+}
+
+priv fn MappingFrame.pack(mut f: MappingFrame, tp: TypePackId) -> u64 {
+    for i in 0..f.packs.len() { if f.packs[i].tp == tp { return i } }
+    f.packs.push(MappedPack { tp })
+    f.packs.len() - 1
+}
+
+/// Set `instantiated` only if each generic has a new TypeId minted for this comparison.
+priv fn push_frame(mut env: SubtypingEnvironment, generics: TypeIds, packs: Vec<TypePackId>, instantiated: bool) {
+    let frame = MappingFrame {}
+    for ty in generics.items() {
+        frame.types.push(MappedGeneric { ty, bounds: GenericBounds { fresh: true, instantiated } })
+        let _ = env.mapped_types.insert_raw(ty)
+    }
+    for tp in packs {
+        let i = frame.pack(tp)
+        frame.packs[i].fresh = true
+    }
+    env.frames.push(move frame)
+}
+
+/// `popFrame`, after `commitFrame` if `commit`.
+priv fn pop_frame(mut env: SubtypingEnvironment, types: TypeStore, commit: bool) {
+    let last = env.frames.try_pop()
+    if !commit || env.frames.is_empty() { return }
+    if move last is .Some(frame) { commit_frame(mut env.frames[env.frames.len() - 1], types, move frame) }
+}
+
+/// Fresh bindings on the top frame are about to disappear.  Non-fresh entries are overlays atop
+/// a generic that's fresh in an upper frame.  If any non-fresh generics refer to fresh generics,
+/// propagate their constraints upward.
+priv fn commit_frame(mut parent: MappingFrame, types: TypeStore, move frame: MappingFrame) {
+    for g in frame.types {
+        if g.bounds.fresh { continue }
+        let i = parent.generic(g.ty)
+        project_bounds(types, frame, g.ty, g.bounds.lower_bound, mut parent.types[i].bounds.lower_bound, true)
+        project_bounds(types, frame, g.ty, g.bounds.upper_bound, mut parent.types[i].bounds.upper_bound, false)
+    }
+
+    // Propagate pack constraints upward.  Packs don't have bounds, so this is much more
+    // straightforward than it is for types.
+    for p in frame.packs {
+        let i = parent.pack(p.tp)
+        parent.packs[i].fresh = parent.packs[i].fresh || p.fresh
+        if p.binding.is_some() { parent.packs[i].binding = p.binding }
+    }
+
+    // A committed bound or pack can still refer to this clone by ID.
+    for g in move frame.types {
+        if !g.bounds.fresh || !g.bounds.instantiated || parent.types.any({ other => other.ty == g.ty }) { continue }
+        parent.types.push(move g)
+    }
+}
+
+priv fn project_bounds(types: TypeStore, frame: MappingFrame, owner: TypeId, source: TypeIds, mut target: TypeIds, lower: bool) {
+    let work = source.items().to_vec()
+    let seen = TypeIds {}
+    while work.try_pop() is .Some(ty) {
+        if ty == owner || !seen.insert_raw(ty) { continue }
+        // `ty` is a fresh generic that appears in the bounds of `owner`.  Propagate its bounds
+        // upward.
+        if frame.types.find_index({ g => g.ty == ty && g.bounds.fresh }) is .Some(i) {
+            let next = if lower { frame.types[i].bounds.lower_bound.items() } else { frame.types[i].bounds.upper_bound.items() }
+            for t in next { work.push(t) }
+        } else {
+            target.insert(types, ty)
+        }
+    }
+}
+
+/// Whether anything can be bound: `hasBindableTypes() || hasBindablePacks()`.
+priv fn has_bindable_things(env: SubtypingEnvironment) -> bool { env.frames.any { f => !f.types.is_empty() || !f.packs.is_empty() } }
+
+/// `isBound(TypeId)`: only looks into this environment.
+priv fn is_type_bound(env: SubtypingEnvironment, ty: TypeId) -> bool {
+    // What a frame has is in mapped_types, and most tests have no generics at all.
+    if !env.mapped_types.contains_raw(ty) { return false }
+    env.frames.any { f => f.types.any({ g => g.ty == ty }) }
+}
+
+priv fn is_pack_bound(env: SubtypingEnvironment, tp: TypePackId) -> bool { env.frames.any { f => f.packs.any({ p => p.tp == tp }) } }
+
+/// The bounds in this environment, from the frame that introduced the generic on.
+priv fn get_bounds(env: SubtypingEnvironment, types: TypeStore, ty: TypeId) -> Option<GenericBounds> {
+    if !env.mapped_types.contains_raw(ty) { return .None }
+    let result = GenericBounds {}
+    let has_bounds = false
+    let i = env.frames.len()
+    while i > 0 {
+        i -= 1
+        let .Some(k) = env.frames[i].types.find_index({ g => g.ty == ty }) else { continue }
+        has_bounds = true
+        result.upper_bound.insert_all(types, env.frames[i].types[k].bounds.upper_bound.items())
+        result.lower_bound.insert_all(types, env.frames[i].types[k].bounds.lower_bound.items())
+        if env.frames[i].types[k].bounds.fresh { break }
+    }
+    if has_bounds { .Some(result) } else { .None }
+}
+
+/// `getPackBounds`, in the environment at `e` and its parents.
+priv fn lookup_pack(envs: Vec<SubtypingEnvironment>, e: u64, types: TypeStore, start: TypePackId) -> PackLookup {
+    let tp = types.follow_pack(start)
+    let current = Option.Some(e)
+    while current is .Some(at) {
+        let i = envs[at].frames.len()
+        while i > 0 {
+            i -= 1
+            for p in envs[at].frames[i].packs {
+                if p.tp != tp { continue }
+                return if p.binding is .Some(binding) { .Mapped(binding) } else { .Unmapped }
+            }
+        }
+        current = envs[at].parent
+    }
+    .NotBindable
+}
+
+/// `containsMappedType`
+priv fn contains_mapped_type(envs: Vec<SubtypingEnvironment>, e: u64, types: TypeStore, start: TypeId) -> bool {
+    let ty = types.follow(start)
+    let current = Option.Some(e)
+    while current is .Some(at) {
+        if is_type_bound(envs[at], ty) { return true }
+        current = envs[at].parent
+    }
+    false
+}
+
+/// `getMappedTypeBounds`, for a type that `contains_mapped_type` answers true for.
+priv fn mapped_type_bounds(envs: Vec<SubtypingEnvironment>, e: u64, types: TypeStore, start: TypeId) -> GenericBounds {
+    let ty = types.follow(start)
+    let current = Option.Some(e)
+    while current is .Some(at) {
+        if get_bounds(envs[at], types, ty) is .Some(bounds) { return bounds }
+        current = envs[at].parent
+    }
+    GenericBounds {}
+}
+
+/// `tryFindSubstitution`
+priv fn find_substitution(envs: Vec<SubtypingEnvironment>, e: u64, ty: TypeId) -> Option<TypeId> {
+    let current = Option.Some(e)
+    while current is .Some(at) {
+        if envs[at].substitutions.get_cloned(ty) is .Some(to) { return if to == NO_TYPE { .None } else { .Some(to) } }
+        current = envs[at].parent
+    }
+    .None
+}
+
+/// `tryFindSubtypingResult`
+priv fn has_seen_result(envs: Vec<SubtypingEnvironment>, e: u64, sub: TypeId, super: TypeId) -> bool {
+    let current = Option.Some(e)
+    while current is .Some(at) {
+        if envs[at].seen_set_cache.contains(sub, super) { return true }
+        current = envs[at].parent
+    }
+    false
+}
+
+/// `SubtypingEnvironment::bindGeneric`. Both types are followed.
+priv fn bind_generic(mut env: SubtypingEnvironment, types: TypeStore, sub: TypeId, super: TypeId) {
+    let sub_bound = is_type_bound(env, sub)
+    let super_bound = is_type_bound(env, super)
+    let last = env.frames.len() - 1
+    if sub_bound {
+        let i = env.frames[last].generic(sub)
+        env.frames[last].types[i].bounds.upper_bound.insert(types, super)
+    }
+    if super_bound {
+        let i = env.frames[last].generic(super)
+        env.frames[last].types[i].bounds.lower_bound.insert(types, sub)
+    }
+}
+
+/// `bindPack`: answers whether the generic pack `bindee` could be bound to `binder`.
+priv fn bind_pack(mut envs: Vec<SubtypingEnvironment>, types: TypeStore, bindee: TypePackId, binder: TypePackId) -> bool {
+    if bindee == binder { return true }
+    if !(types.get_pack(bindee) is .Generic(_)) { return false }
+    let e = envs.len() - 1
+    if !is_pack_bound(envs[e], bindee) || !(lookup_pack(envs, e, types, bindee) is .Unmapped) { return false }
+
+    // Pack aliases remain in the environment after commit, so reject
+    // cycles before installing a new edge.
+    let seen: Vec<TypePackId> = []
+    let current = Option.Some(types.follow_pack(binder))
+    while current is .Some(tp) {
+        if tp == bindee || seen.contains(tp) { return false }
+        seen.push(tp)
+        current = match types.get_pack(tp) {
+            .Pack(p) => if types.packs[p.raw].tail is .Some(tail) { .Some(types.follow_pack(tail)) } else { .None }
+            .Generic(_) => if lookup_pack(envs, e, types, tp) is .Mapped(to) { .Some(types.follow_pack(to)) } else { .None }
+            _ => .None
+        }
+    }
+
+    let last = envs[e].frames.len() - 1
+    let i = envs[e].frames[last].pack(bindee)
+    envs[e].frames[last].packs[i].binding = .Some(binder)
+    true
+}
+
+// Substitutions
+
+/// Replaces generics by what they are mapped to.
+@derive(Copy) priv struct ApplyMappedGenerics { envs: view Vec<SubtypingEnvironment>, e: u64 }
+
+impl Substitutor for ApplyMappedGenerics {
+    fn is_dirty(mut v: Self, s: Substitution, types: TypeStore, ty: TypeId) -> bool { contains_mapped_type(v.envs, v.e, types, ty) }
+
+    fn is_pack_dirty(mut v: Self, s: Substitution, types: TypeStore, tp: TypePackId) -> bool { lookup_pack(v.envs, v.e, types, tp) is .Mapped(_) }
+
+    fn clean(mut v: Self, mut s: Substitution, mut types: TypeStore, ty: TypeId) -> TypeId {
+        let bounds = mapped_type_bounds(v.envs, v.e, types, ty)
+        // NOTE: The original implementation skips over generic
+        // types, but that seems incorrect to me.
+        if !bounds.upper_bound.is_empty() {
+            let ib = IntersectionBuilder {}
+            for ub in bounds.upper_bound.items() { if !(types.get(ub) is .Generic(_)) { ib.add(types, ub) } }
+            return ib.build(mut types, s.arena)
+        }
+        if !bounds.lower_bound.is_empty() {
+            let ub = UnionBuilder {}
+            for lb in bounds.lower_bound.items() { if !(types.get(lb) is .Generic(_)) { ub.add(types, lb) } }
+            return ub.build(mut types, s.arena)
+        }
+        // No bounds for the generic we're mapping.
+        // In this case, unknown vs never is an arbitrary choice:
+        // ie, does it matter if we map add<A, A> to add<unknown, unknown> or add<never, never> in the context of subtyping?
+        // We choose unknown here, since it's closest to the original behavior.
+        UNKNOWN_TYPE
+    }
+
+    fn clean_pack(mut v: Self, mut s: Substitution, mut types: TypeStore, tp: TypePackId) -> TypePackId {
+        // Clean is only called when is_dirty found a pack bound
+        if lookup_pack(v.envs, v.e, types, tp) is .Mapped(to) { to } else { ANY_TYPE_PACK }
+    }
+
+    fn ignore_children(v: Self, s: Substitution, types: TypeStore, ty: TypeId) -> bool {
+        match types.get(ty) {
+            .Extern(_) => return true
+            // We don't want to mutate the generics of a function that's being subtyped
+            .Function(f) => { if types.functions[f.raw].generics.any({ g => is_type_bound(v.envs[v.e], types.follow(g)) }) { return true } }
+            _ => ()
+        }
+        types.nodes[ty.raw].persistent
+    }
+
+    fn ignore_pack_children(v: Self, s: Substitution, types: TypeStore, tp: TypePackId) -> bool { types.pack_nodes[tp.raw].persistent }
+}
+
+/// Applies the mapped generics to the given type.
+/// This is used specifically to substitute for generics in type function instances. Answers `ty` if it is too complex.
+priv fn apply_mapped_generics(envs: Vec<SubtypingEnvironment>, mut types: TypeStore, arena: ArenaId, ty: TypeId) -> TypeId {
+    let e = envs.len() - 1
+    let any_mapped = false
+    let current = Option.Some(e)
+    while current is .Some(at) {
+        if has_bindable_things(envs[at]) { any_mapped = true }
+        current = envs[at].parent
+    }
+    // Then nothing is dirty.
+    if !any_mapped { return ty }
+    let s = Substitution.new(NO_LOG, arena)
+    let v = ApplyMappedGenerics { envs, e }
+    s.substitute(mut types, mut v, ty) ?? ty
+}
+
+/// Replaces occurrences of the provided generics and packs with clones. We use these pointer
+/// identities of these clones to distinguish between different instantiations of the same generic.
+priv struct FreshenSubtypingGenerics {
+    generics: TypeIds
+    packs: Vec<TypePackId>
+    instances: Map<TypeId, TypeId> = Map.new()
+    pack_instances: Map<TypePackId, TypePackId> = Map.new()
+}
+
+impl Substitutor for FreshenSubtypingGenerics {
+    fn is_dirty(mut v: Self, s: Substitution, types: TypeStore, ty: TypeId) -> bool { v.generics.contains(types, ty) }
+
+    fn is_pack_dirty(mut v: Self, s: Substitution, types: TypeStore, tp: TypePackId) -> bool { v.packs.contains(tp) }
+
+    fn clean(mut v: Self, mut s: Substitution, mut types: TypeStore, ty: TypeId) -> TypeId {
+        if v.instances.get_cloned(ty) is .Some(found) { return found }
+        let instance = types.add_type(s.arena, types.copy_type(types.get(ty)))
+        v.instances.insert(ty, instance)
+        instance
+    }
+
+    fn clean_pack(mut v: Self, mut s: Substitution, mut types: TypeStore, tp: TypePackId) -> TypePackId {
+        if v.pack_instances.get_cloned(tp) is .Some(found) { return found }
+        let instance = types.add_pack(s.arena, types.copy_pack(types.get_pack(tp)))
+        v.pack_instances.insert(tp, instance)
+        instance
+    }
+
+    fn ignore_children(v: Self, s: Substitution, types: TypeStore, ty: TypeId) -> bool {
+        match types.get(ty) {
+            .Extern(_) => true
+            // A recursive reference still denotes the polymorphic function.
+            .Function(f) => {
+                types.functions[f.raw].generics.any({ g => v.generics.contains(types, g) })
+                    || types.functions[f.raw].generic_packs.any({ g => v.packs.contains(types.follow_pack(g)) })
+            }
+            _ => false
+        }
+    }
+}

@@ -1,0 +1,165 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+// Each line is 8 bytes, stack grows downwards.
+//
+// | ... previous frames ...
+// | rdx home space | (unused)
+// | rcx home space | (unused)
+// | return address |
+// | ... saved non-volatile registers ... <-- rsp + kStackSizeFull
+// |   alignment    |
+// | xmm9 non-vol   |
+// | xmm9 cont.     |
+// | xmm8 non-vol   |
+// | xmm8 cont.     |
+// | xmm7 non-vol   |
+// | xmm7 cont.     |
+// | xmm6 non-vol   |
+// | xmm6 cont.     |
+// | spill slot 5   |
+// | spill slot 4   |
+// | spill slot 3   |
+// | spill slot 2   |
+// | spill slot 1   | <-- rsp + kStackOffsetToSpillSlots
+// | sTemporarySlot |
+// | sCode          |
+// | sClosure       | <-- rsp + kStackOffsetToLocals
+// | argument 6     | <-- rsp + 40
+// | argument 5     | <-- rsp + 32
+// | r9 home space  |
+// | r8 home space  |
+// | rdx home space |
+// | rcx home space | <-- rsp points here
+//
+// Arguments to our entry function are saved to home space only on Windows.
+// Space for arguments to function we call is always reserved, but used only on Windows.
+//
+// Right now we use a frame pointer, but because of a fixed layout we can omit it in the future
+
+@derive(Copy)
+pub struct EntryLocations {
+    pub start: Label
+    pub prologue_end: Label
+    pub epilogue_start: Label
+}
+
+/// The gate that native code is entered through and returns to: `fn(L, proto, target, context)`.
+pub fn build_entry_function_x64<U: UnwindBuilder>(mut build: AssemblyBuilderX64, mut unwind: U) -> EntryLocations {
+    build.align(FUNCTION_ALIGNMENT_X64, .Ud2)
+    let start = build.new_label()
+    unwind.start_function()
+    let r_arg1 = suggest_argument_register(build.abi, 0, .Qword)
+    let r_arg2 = suggest_argument_register(build.abi, 1, .Qword)
+    let r_arg3 = suggest_argument_register(build.abi, 2, .Qword)
+    let r_arg4 = suggest_argument_register(build.abi, 3, .Qword)
+
+    // Save common non-volatile registers
+    if build.abi == .SystemV {
+        // We need to use a standard rbp-based frame setup for debuggers to work with JIT code
+        build.push(RBP)
+        build.mov(RBP, RSP)
+    }
+    build.push(RBX)
+    build.push(R12)
+    build.push(R13)
+    build.push(R14)
+    build.push(R15)
+    if build.abi == .Windows {
+        // Save non-volatile registers that are specific to Windows x64 ABI
+        build.push(RDI)
+        build.push(RSI)
+
+        // On Windows, rbp is available as a general-purpose non-volatile register and this might be freed up
+        build.push(RBP)
+    }
+
+    // Allocate stack space
+    let usable_xmm_reg_count = get_xmm_register_count(build.abi)
+    let xmm_storage_size = get_non_vol_xmm_storage_size(build.abi, usable_xmm_reg_count)
+    let full_stack_size = get_full_stack_size(build.abi, usable_xmm_reg_count)
+    build.sub(RSP, full_stack_size.to_i32())
+    let xmm_storage = xmmword(RSP, full_stack_size.to_i32() - STACK_ALIGN - xmm_storage_size.to_i32())
+
+    // On Windows, we have to save non-volatile xmm registers
+    let saved_xmm_regs: Vec<RegisterX64> = []
+    if build.abi == .Windows {
+        for i in WINDOWS_FIRST_NON_VOL_XMM_REG..usable_xmm_reg_count {
+            let xmm_reg = RegisterX64.of(.Xmmword, i)
+            build.vmovaps(xmm_storage.offset((i - WINDOWS_FIRST_NON_VOL_XMM_REG).to_i32() * 16), xmm_reg)
+            saved_xmm_regs.push(xmm_reg)
+        }
+    }
+    let prologue_end = build.new_label()
+    let prologue_size = build.get_label_offset(prologue_end) - build.get_label_offset(start)
+    if build.abi == .SystemV {
+        unwind.prologue_x64(prologue_size, full_stack_size, true, [RBX, R12, R13, R14, R15], [])
+    } else if build.abi == .Windows {
+        unwind.prologue_x64(prologue_size, full_stack_size, false, [RBX, R12, R13, R14, R15, RDI, RSI, RBP], saved_xmm_regs)
+    }
+
+    // Setup native execution environment
+    build.mov(R_STATE_X64, r_arg1)
+    build.mov(R_NATIVE_CONTEXT_X64, r_arg4)
+    build.mov(R_BASE_X64, qword(R_STATE_X64, LUA_STATE_BASE)) // L->base
+    build.mov(RAX, qword(R_STATE_X64, LUA_STATE_CI)) // L->ci
+    build.mov(RAX, qword(RAX, CALL_INFO_FUNC)) // L->ci->func
+    build.mov(RAX, qword(RAX, TVALUE_VALUE_GC)) // L->ci->func->value.gc aka cl
+    build.mov(S_CLOSURE, RAX)
+    build.mov(R_CONSTANTS_X64, qword(r_arg2, PROTO_K)) // proto->k
+    build.mov(RAX, qword(r_arg2, PROTO_CODE)) // proto->code
+    build.mov(S_CODE, RAX)
+
+    // Jump to the specified instruction; further control flow will be handled with custom ABI with register setup from EmitCommonX64.h
+    build.jmp_to(r_arg3)
+
+    // Even though we jumped away, we will return here in the end
+    let epilogue_start = build.new_label()
+
+    // Epilogue and exit
+    if build.abi == .Windows {
+        // xmm registers are restored before the official epilogue that has to start with 'add rsp/lea rsp'
+        for i in WINDOWS_FIRST_NON_VOL_XMM_REG..usable_xmm_reg_count {
+            build.vmovaps(RegisterX64.of(.Xmmword, i), xmm_storage.offset((i - WINDOWS_FIRST_NON_VOL_XMM_REG).to_i32() * 16))
+        }
+    }
+    build.add(RSP, full_stack_size.to_i32())
+    if build.abi == .Windows {
+        build.pop(RBP)
+        build.pop(RSI)
+        build.pop(RDI)
+    }
+    build.pop(R15)
+    build.pop(R14)
+    build.pop(R13)
+    build.pop(R12)
+    build.pop(RBX)
+    if build.abi == .SystemV { build.pop(RBP) }
+    build.ret()
+
+    // Our entry function is special, it spans the whole remaining code area
+    unwind.finish_function(build.get_label_offset(start), FULL_BLOCK_FUNCTION)
+    EntryLocations { start, prologue_end, epilogue_start }
+}
+
+/// The code that all functions of a module share.
+pub fn assemble_helpers_x64(mut build: AssemblyBuilderX64, mut helpers: ModuleHelpers) {
+    if build.log_text { build.logger.text.push_str("; updatePcAndContinueInVm\n") }
+    build.set_label(mut helpers.update_pc_and_continue_in_vm)
+    emit_update_pc_for_exit(mut build)
+    if build.log_text { build.logger.text.push_str("; exitContinueVmClearNativeFlag\n") }
+    build.set_label(mut helpers.exit_continue_vm_clear_native_flag)
+    emit_clear_native_flag(mut build)
+    if build.log_text { build.logger.text.push_str("; exitContinueVm\n") }
+    build.set_label(mut helpers.exit_continue_vm)
+    emit_exit(mut build, true)
+    if build.log_text { build.logger.text.push_str("; exitNoContinueVm\n") }
+    build.set_label(mut helpers.exit_no_continue_vm)
+    emit_exit(mut build, false)
+    if build.log_text { build.logger.text.push_str("; interrupt\n") }
+    build.set_label(mut helpers.interrupt)
+    emit_interrupt(mut build)
+    if build.log_text { build.logger.text.push_str("; return\n") }
+    build.set_label(mut helpers.return_)
+    emit_return(mut build, mut helpers)
+}

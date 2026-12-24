@@ -1,0 +1,202 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.compiler
+
+@derive(Copy)
+priv enum Place {
+    Local, Upvalue, Global, IndexName, IndexNumber, IndexExpr, Private
+}
+
+@derive(Copy)
+priv struct LValue {
+    kind: Place
+    loc: luau.ast.Location
+    reg: u32 = 0
+    index: u32 = 0
+    name: luau.ast.Name = luau.ast.NO_NAME
+    folded: bool = false
+}
+
+priv fn lvalue_index(mut c: Compiler, a: luau.ast.Ast, reg: u32, x: luau.ast.ExprId) -> LValue fails { CompileAbort } {
+    let loc = a.expr(x).loc
+    let k = c.p.constants[x.raw]
+    if array_index(k) is .Some(index) { return LValue { kind: .IndexNumber, loc, reg, index } }
+    if k is .String(name) { return LValue { kind: .IndexName, loc, reg, name, folded: true } }
+    LValue { kind: .IndexExpr, loc, reg, index: auto_expr(mut c, a, x)? }
+}
+
+priv fn lvalue(mut c: Compiler, a: luau.ast.Ast, x: luau.ast.ExprId) -> LValue fails { CompileAbort } {
+    let loc = a.expr(x).loc
+    line(mut c, loc)
+    match a.expr_kind(x) {
+        .Local { local, .. } => {
+            if a.local(local).is_exported && !c.p.variables[local.raw].exported_function {
+                let reg = export_table_reg(mut c, a, loc)?
+                return LValue { kind: .IndexName, reg, loc, name: a.local(local).name }
+            }
+            let reg = local_reg(c, local)
+            if reg != INVALID { return LValue { kind: .Local, reg, loc } }
+            LValue { kind: .Upvalue, index: get_upval(mut c, a, local)?, loc }
+        }
+        .Global(name) => LValue { kind: .Global, name, loc }
+        .IndexName { expr, index, private_access, .. } => {
+            let reg = auto_expr(mut c, a, expr)?
+            LValue { kind: if private_access { .Private } else { .IndexName }, reg, name: index, loc }
+        }
+        .IndexExpr { expr, index } => {
+            let reg = auto_expr(mut c, a, expr)?
+            lvalue_index(mut c, a, reg, index)?
+        }
+        _ => fail compile_error(mut c.error, loc, "Unknown assignment expression")
+    }
+}
+
+priv fn use_lvalue(mut c: Compiler, a: luau.ast.Ast, lv: LValue, reg: u32, set: bool, target: Option<luau.ast.ExprId>) fails { CompileAbort } {
+    line(mut c, lv.loc)
+    match lv.kind {
+        .Local => {
+            if set { c.b.emit_abc(luau.bytecode.LOP_MOVE, lv.reg, reg, 0) }
+            else { c.b.emit_abc(luau.bytecode.LOP_MOVE, reg, lv.reg, 0) }
+        }
+        .Upvalue => c.b.emit_abc(if set { luau.bytecode.LOP_SETUPVAL } else { luau.bytecode.LOP_GETUPVAL }, reg, lv.index, 0)
+        .Global | .IndexName => {
+            let cid = if lv.folded { constant_string_id(mut c, lv.name, lv.loc)? } else { name_id(mut c, a, lv.name, lv.loc)? }
+            let hash = if lv.folded { constant_string_hash(mut c, lv.name) } else { c.names[lv.name.raw].hash }
+            let op = if lv.kind is .Global { if set { luau.bytecode.LOP_SETGLOBAL } else { luau.bytecode.LOP_GETGLOBAL } }
+                else { if set { luau.bytecode.LOP_SETTABLEKS } else { luau.bytecode.LOP_GETTABLEKS } }
+            c.b.emit_abc(op, reg, lv.reg, hash)
+            c.b.emit_aux(cid)
+            if target is .Some(x) && a.expr_kind(x) is .IndexName { expr, .. } {
+                hint(mut c, a, expr, lv.reg, luau.bytecode.LBC_TYPE_TABLE, 2)
+            }
+        }
+        .IndexNumber | .IndexExpr => {
+            let op = if lv.kind is .IndexNumber { if set { luau.bytecode.LOP_SETTABLEN } else { luau.bytecode.LOP_GETTABLEN } }
+                else { if set { luau.bytecode.LOP_SETTABLE } else { luau.bytecode.LOP_GETTABLE } }
+            c.b.emit_abc(op, reg, lv.reg, lv.index)
+            if target is .Some(x) && a.expr_kind(x) is .IndexExpr { expr, index } {
+                hint(mut c, a, expr, lv.reg, luau.bytecode.LBC_TYPE_TABLE, 1)
+                if lv.kind is .IndexExpr { hint(mut c, a, index, lv.index, luau.bytecode.LBC_TYPE_NUMBER, 1) }
+            }
+        }
+        .Private => {
+            let info = private_field(mut c, lv.name, lv.loc)?
+            if info.is_static && set { fail compile_error(mut c.error, lv.loc, "Attempt to assign static field of a class") }
+            c.b.emit_abc(if set { luau.bytecode.LOP_SETPRIVATEFIELD } else { luau.bytecode.LOP_GETPRIVATEFIELD }, reg, lv.reg, info.nest)
+            c.b.emit_aux(info.offset)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Assignment { lv: LValue, conflict: u32 = INVALID, value: u32 = INVALID }
+
+priv fn check_conflict(c: Compiler, a: luau.ast.Ast, x: luau.ast.ExprId, assigned: [bool], mut conflict: [bool]) {
+    a.visit(.Expr(x)) { node =>
+        if node is .Expr(e) && a.expr_kind(e) is .Local { local, .. } {
+            let reg = local_reg(c, local)
+            if assigned[reg] { conflict[reg] = true }
+        }
+        node is .Expr(_) | .Stat(_)
+    }
+}
+
+// Rename any local used after an earlier assignment. Lua only guarantees
+// ordering for syntactic references, so calls need no extra capture checks.
+priv fn resolve_conflicts(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, mut vars: Vec<Assignment>, values: [luau.ast.ExprId]) fails { CompileAbort } {
+    let assigned: [bool; 256] = [false; 256]
+    let conflict: [bool; 256] = [false; 256]
+    for i in 0..vars.len() {
+        if vars[i].lv.kind is .Local {
+            if i < values.len() { check_conflict(c, a, values[i], assigned, mut conflict) }
+            assigned[vars[i].lv.reg] = true
+        }
+    }
+    for i in 0..values.len() {
+        if i >= vars.len() || !(vars[i].lv.kind is .Local) { check_conflict(c, a, values[i], assigned, mut conflict) }
+    }
+    for var in vars {
+        let l = var.lv
+        if l.kind is .IndexName | .IndexNumber | .IndexExpr | .Private && assigned[l.reg] { conflict[l.reg] = true }
+        if l.kind is .IndexExpr && assigned[l.index] { conflict[l.index] = true }
+    }
+    for var in mut vars {
+        if var.lv.kind is .Local && conflict[var.lv.reg] { var.conflict = alloc(mut c, loc, 1)? }
+    }
+}
+
+priv fn compile_assign(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, lhs: [luau.ast.ExprId], rhs: [luau.ast.ExprId]) fails { CompileAbort } {
+    let scope = c.top
+    if lhs.len() == 1 && rhs.len() == 1 {
+        let l = lvalue(mut c, a, lhs[0])?
+        if l.kind is .Local { compile_expr(mut c, a, rhs[0], l.reg, false)? }
+        else {
+            let reg = auto_expr(mut c, a, rhs[0])?
+            use_lvalue(mut c, a, l, reg, true, .Some(lhs[0]))?
+        }
+    } else { compile_assign_list(mut c, a, loc, lhs, rhs)? }
+    c.top = scope
+}
+
+@inline(never)
+priv fn compile_assign_list(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, lhs: [luau.ast.ExprId], rhs: [luau.ast.ExprId]) fails { CompileAbort } {
+    let vars = Vec.with_capacity<Assignment>(lhs.len())
+    for x in lhs { vars.push(Assignment { lv: lvalue(mut c, a, x)? }) }
+    resolve_conflicts(mut c, a, loc, mut vars, rhs)?
+    for i in 0..rhs.len() {
+        if i >= lhs.len() { side_expr(mut c, a, rhs[i])? }
+        else if i + 1 == rhs.len() && lhs.len() > rhs.len() {
+            let rest = (lhs.len() - i).to_u32()
+            let reg = alloc(mut c, loc, rest)?
+            temp_n(mut c, a, rhs[i], reg, rest, true)?
+            for j in i..lhs.len() { vars[j].value = reg + (j - i).to_u32() }
+        } else if vars[i].lv.kind is .Local {
+            let reg = if vars[i].conflict == INVALID { vars[i].lv.reg } else { vars[i].conflict }
+            vars[i].value = reg
+            compile_expr(mut c, a, rhs[i], reg, false)?
+        } else { vars[i].value = auto_expr(mut c, a, rhs[i])? }
+    }
+    for i in 0..vars.len() {
+        let var = vars[i]
+        if !(var.lv.kind is .Local) { use_lvalue(mut c, a, var.lv, var.value, true, .Some(lhs[i]))? }
+    }
+    for var in vars {
+        if var.lv.kind is .Local && var.value != var.lv.reg { c.b.emit_abc(luau.bytecode.LOP_MOVE, var.lv.reg, var.value, 0) }
+    }
+}
+
+priv fn compile_compound(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, op: luau.ast.BinaryOp, var: luau.ast.ExprId, value: luau.ast.ExprId) fails { CompileAbort } {
+    let scope = c.top
+    let lv = lvalue(mut c, a, var)?
+    let local = lv.kind is .Local
+    let target = if local { lv.reg } else { alloc(mut c, loc, 1)? }
+    if op is .Concat {
+        let args = concat_args(a, value)
+        let base = alloc(mut c, loc, 1 + args.len().to_u32())?
+        use_lvalue(mut c, a, lv, base, false, .Some(var))?
+        for i in 0..args.len() { temp_top(mut c, a, args[i], base + 1 + i.to_u32())? }
+        c.b.emit_abc(luau.bytecode.LOP_CONCAT, target, base, base + args.len().to_u32())
+    } else {
+        if !local { use_lvalue(mut c, a, lv, target, false, .Some(var))? }
+        let k = constant_number(mut c, a, value)?
+        if k >= 0 && k <= 255 { c.b.emit_abc(arith_op(op, true), target, target, k.to_u32()) }
+        else {
+            let rr = auto_expr(mut c, a, value)?
+            c.b.emit_abc(arith_op(op, false), target, target, rr)
+            if !local { hint_reg(mut c, var, target, luau.bytecode.LBC_TYPE_NUMBER, 1) }
+            hint(mut c, a, value, rr, luau.bytecode.LBC_TYPE_NUMBER, 1)
+        }
+    }
+    if !local { use_lvalue(mut c, a, lv, target, true, .Some(var))? }
+    c.top = scope
+}
+
+priv fn compile_stat_function(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, name: luau.ast.ExprId, func: luau.ast.ExprId) fails { CompileAbort } {
+    let reg = expr_reg(c, a, name)
+    if reg != INVALID { return compile_expr(mut c, a, func, reg, false)? }
+    let scope = c.top
+    reg = alloc(mut c, loc, 1)?
+    compile_expr(mut c, a, func, reg, true)?
+    let lv = lvalue(mut c, a, name)?
+    use_lvalue(mut c, a, lv, reg, true, .Some(name))?
+    c.top = scope
+}

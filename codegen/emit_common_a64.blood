@@ -1,0 +1,200 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+// AArch64 ABI reminder:
+// Arguments: x0-x7, v0-v7
+// Return: x0, v0 (or x8 that points to the address of the resulting structure)
+// Volatile: x9-x15, v16-v31 ("caller-saved", any call may change them)
+// Intra-procedure-call temporary: x16-x17 (any call or relocated jump may change them, as linker may point branches to veneers to perform long jumps)
+// Non-volatile: x19-x28, v8-v15 ("callee-saved", preserved after calls, only bottom half of SIMD registers is preserved!)
+// Reserved: x18: reserved for platform use; x29: frame pointer (unless omitted); x30: link register; x31: stack pointer
+
+// Data that is very common to access is placed in non-volatile registers:
+// 1. Constant registers (only loaded during codegen entry)
+const R_STATE_A64: RegisterA64 = X19 // lua_State* L
+const R_NATIVE_CONTEXT_A64: RegisterA64 = X20 // NativeContext* context
+const R_GLOBAL_STATE: RegisterA64 = X21 // global_State* L->global
+
+// 2. Frame registers (reloaded when call frame changes; rBase is also reloaded after all calls that may reallocate stack)
+const R_CONSTANTS_A64: RegisterA64 = X22 // TValue* k
+const R_CLOSURE: RegisterA64 = X23 // Closure* cl
+const R_CODE: RegisterA64 = X24 // Instruction* code
+const R_BASE_A64: RegisterA64 = X25 // StkId base
+
+// Native code is as stackless as the interpreter, so we can place some data on the stack once and have it accessible at any point
+// See code_gen_a64.blood for layout
+const STASH_SLOTS: i32 = 9 // stashed non-volatile registers
+const TEMP_SLOTS: i32 = 1 // 8 bytes of temporary space, such luxury!
+const SPILL_SLOTS_A64: i32 = 22 // slots for spilling temporary registers
+const STACK_SIZE_A64: i32 = (STASH_SLOTS + TEMP_SLOTS + SPILL_SLOTS_A64) * 8
+
+// Offsets from the stack pointer
+const S_SPILL_AREA_A64: i32 = (STASH_SLOTS + TEMP_SLOTS) * 8
+const S_TEMPORARY_A64: i32 = STASH_SLOTS * 8
+
+fn emit_update_base_a64(mut build: AssemblyBuilderA64) { build.ldr(R_BASE_A64, mem(R_STATE_A64, LUA_STATE_BASE)) }
+
+fn get_condition_fp(cond: IrCondition) -> ConditionA64 {
+    match cond {
+        .Equal => .Equal
+        .NotEqual => .NotEqual
+        .Less => .Minus
+        .NotLess => .Plus
+        .LessEqual => .UnsignedLessEqual
+        .NotLessEqual => .UnsignedGreater
+        .Greater => .Greater
+        .NotGreater => .LessEqual
+        .GreaterEqual => .GreaterEqual
+        .NotGreaterEqual => .Less
+        _ => {
+            assert false // Unexpected condition code
+            .Always
+        }
+    }
+}
+
+fn get_condition_int_a64(cond: IrCondition) -> ConditionA64 {
+    match cond {
+        .Equal => .Equal
+        .NotEqual => .NotEqual
+
+        // Minus/Plus (MI/PL) check the N flag only, which is correct for small
+        // integer comparisons where overflow cannot occur.
+        .Less => .Minus
+        .NotLess => .Plus
+        .LessEqual => .LessEqual
+        .NotLessEqual => .Greater
+        .Greater => .Greater
+        .NotGreater => .LessEqual
+        .GreaterEqual => .GreaterEqual
+        .NotGreaterEqual => .Less
+        .UnsignedLess => .CarryClear
+        .UnsignedLessEqual => .UnsignedLessEqual
+        .UnsignedGreater => .UnsignedGreater
+        .UnsignedGreaterEqual => .CarrySet
+        _ => {
+            assert false // Unexpected condition code
+            .Always
+        }
+    }
+}
+
+// Full-range signed integer condition mapping for int64 comparisons.
+// Unlike getConditionInt which uses MI/PL (N flag only) for Less/NotLess,
+// this uses LT/GE (N!=V / N==V) which correctly handles overflow.
+// Example: CMP INT64_MAX, -1 sets N=1,V=1 so MI fires but LT does not.
+// Helpful cheatsheet: https://gist.github.com/ryo/31017f265cc2f9ade124aea64543df22
+fn get_condition_int64(cond: IrCondition) -> ConditionA64 {
+    match cond {
+        .Equal => .Equal
+        .NotEqual => .NotEqual
+        .Less => .Less
+        .NotLess => .GreaterEqual
+        .LessEqual => .LessEqual
+        .NotLessEqual => .Greater
+        .Greater => .Greater
+        .NotGreater => .LessEqual
+        .GreaterEqual => .GreaterEqual
+        .NotGreaterEqual => .Less
+        .UnsignedLess => .CarryClear
+        .UnsignedLessEqual => .UnsignedLessEqual
+        .UnsignedGreater => .UnsignedGreater
+        .UnsignedGreaterEqual => .CarrySet
+        _ => {
+            assert false // Unexpected condition code
+            .Always
+        }
+    }
+}
+
+fn emit_abort(mut build: AssemblyBuilderA64, mut abort: Label) {
+    let skip = Label {}
+    build.b(mut skip)
+    build.set_label(mut abort)
+    build.udf()
+    build.set_label(mut skip)
+}
+
+fn emit_fallback_a64(mut build: AssemblyBuilderA64, offset: i32, pcpos: i32) {
+    // fallback(L, instruction, base, k)
+    build.mov(X0, R_STATE_A64)
+    emit_add_offset(mut build, X1, R_CODE, pcpos * SIZEOF_INSTRUCTION)
+    build.mov(X2, R_BASE_A64)
+    build.mov(X3, R_CONSTANTS_A64)
+    build.ldr(X4, mem(R_NATIVE_CONTEXT_A64, offset))
+    build.blr(X4)
+    emit_update_base_a64(mut build)
+}
+
+fn emit_invoke_libm_1p(mut build: AssemblyBuilderA64, func: i32, arg: i32) {
+    build.ldr(D0, mem(R_BASE_A64, arg * SIZEOF_TVALUE + TVALUE_VALUE_N))
+    build.add_imm(X0, SP, S_TEMPORARY_A64.to_u16()) // sp-relative offset
+    build.ldr(X1, mem(R_NATIVE_CONTEXT_A64, func))
+    build.blr(X1)
+}
+
+fn emit_builtin_a64(mut l: IrLoweringA64, bfid: u32, res: i32, arg: i32, nresults: i32) {
+    match bfid {
+        luau.bytecode.LBF_MATH_FREXP => {
+            assert nresults == 1 || nresults == 2
+            emit_invoke_libm_1p(mut l.build, NATIVE_CONTEXT_LIBM_FREXP, arg)
+            l.build.str(D0, mem(R_BASE_A64, res * SIZEOF_TVALUE + TVALUE_VALUE_N))
+            let temp = l.alloc_temp(.W)
+            l.build.mov_imm(temp, LUA_TNUMBER.to_i32())
+            l.build.str(temp, mem(R_BASE_A64, res * SIZEOF_TVALUE + TVALUE_TT))
+            if nresults == 2 {
+                let temp2 = l.alloc_temp(.W)
+                l.build.ldr(temp2, mem(SP, S_TEMPORARY_A64))
+                l.build.scvtf(D1, temp2)
+                l.build.str(D1, mem(R_BASE_A64, (res + 1) * SIZEOF_TVALUE + TVALUE_VALUE_N))
+                l.build.str(temp, mem(R_BASE_A64, (res + 1) * SIZEOF_TVALUE + TVALUE_TT))
+            }
+        }
+        luau.bytecode.LBF_MATH_MODF => {
+            assert nresults == 1 || nresults == 2
+            emit_invoke_libm_1p(mut l.build, NATIVE_CONTEXT_LIBM_MODF, arg)
+            l.build.ldr(D1, mem(SP, S_TEMPORARY_A64))
+            l.build.str(D1, mem(R_BASE_A64, res * SIZEOF_TVALUE + TVALUE_VALUE_N))
+            let temp = l.alloc_temp(.W)
+            l.build.mov_imm(temp, LUA_TNUMBER.to_i32())
+            l.build.str(temp, mem(R_BASE_A64, res * SIZEOF_TVALUE + TVALUE_TT))
+            if nresults == 2 {
+                l.build.str(D0, mem(R_BASE_A64, (res + 1) * SIZEOF_TVALUE + TVALUE_VALUE_N))
+                l.build.str(temp, mem(R_BASE_A64, (res + 1) * SIZEOF_TVALUE + TVALUE_TT))
+            }
+        }
+        _ => {
+            assert false // Missing A64 lowering
+        }
+    }
+}
+
+fn emit_dispatch_luau_call_a64(mut build: AssemblyBuilderA64, mut helpers: ModuleHelpers) {
+    build.ldr(X1, mem(R_STATE_A64, LUA_STATE_CI))
+
+    // Switch current Closure
+    build.ldr(R_CLOSURE, mem(X1, CALL_INFO_FUNC))
+    build.ldr(R_CLOSURE, mem(R_CLOSURE, TVALUE_VALUE_GC))
+    build.ldr(X2, mem(X1, CALL_INFO_P))
+
+    // Switch current code and constants
+    build.ldp(R_CONSTANTS_A64, R_CODE, mem(X2, PROTO_K))
+
+    // Get native function entry
+    build.ldr(X3, mem(X2, PROTO_EXECTARGET))
+    build.cbz(X3, mut helpers.exit_continue_vm)
+
+    // Mark call frame as native
+    build.ldr(W4, mem(X1, CALL_INFO_FLAGS))
+    build.orr_imm(W4, W4, LUA_CALLINFO_NATIVE.to_u32())
+    build.str(W4, mem(X1, CALL_INFO_FLAGS))
+    build.br(X3)
+}
+
+/// The bytes of a vector with `value` in its first three lanes.
+fn float3_bytes(value: f32) -> [u8; 16] {
+    let bytes = [0u8; 16]
+    let bits = value.to_bits()
+    for i in 0u32..12 { bytes[i] = (bits >> (i % 4 * 8) & 0xff).to_u8() }
+    bytes
+}

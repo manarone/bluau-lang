@@ -1,0 +1,288 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// `visit(AstExpr*, ValueContext)`
+priv fn tc_expr(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, id: luau.ast.ExprId, context: ValueContext) fails { InternalCompilerError } {
+    let depth = tc_enter(mut c, .Expr(id))
+    let outer = c.context
+    tc_expr_kind(mut c, mut types, tree, id, context)?
+    c.context = outer
+    c.stack.truncate(depth)
+}
+
+/// What `tc_expr` does in the scope of the expression. It may leave another context behind.
+priv fn tc_expr_kind(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, id: luau.ast.ExprId, context: ValueContext) fails { InternalCompilerError } {
+    let loc = tree.expr(id).loc
+    match tree.expr_kind(id) {
+        .Group(inner) => tc_expr(mut c, mut types, tree, inner, context)?
+        // Upstream only has an assertion for the last of these, and nothing for the rest.
+        .Local { .. } | .Varargs | .ConstantNil | .ConstantNumber { .. } => ()
+        // booleans use specialized inference logic for singleton types, which can lead to real type errors here.
+        .ConstantBool(value) => tc_constant(mut c, mut types, tree, id, if value { TRUE_TYPE } else { FALSE_TYPE })?
+        // strings use specialized inference logic for singleton types, which can lead to real type errors here.
+        .ConstantString { value, .. } => {
+            let best = types.add_type(c.arena, types.make_string_singleton(tree.bytes(value)))
+            tc_constant(mut c, mut types, tree, id, best)?
+        }
+        .Global(n) => {
+            let name = types.name_of(tree, n)
+            let is_known = tc_scope(c).lookup(types, Symbol.global(name)).is_some()
+            // Avoid duplicate warnings being emitted for the same global variable.
+            if !is_known || tc_scope(c).should_warn_global(types, name) && c.warned_globals.insert(name) {
+                tc_report(mut c, types, loc, .UnknownSymbol { name, context: .Binding })
+            }
+        }
+        .Call { .. } => tc_call(mut c, mut types, tree, id)?
+        // If we're indexing like _.foo - foo could either be a prop or a string.
+        .IndexName { expr, index, private_access, .. } => {
+            let q = PropertyQuery { prop: types.name_of(tree, index), context, loc, index_expr_type: STRING_TYPE }
+            tc_index_name(mut c, mut types, tree, expr, q, private_access)?
+        }
+        .IndexExpr { expr, index } => tc_index_expr(mut c, mut types, tree, id, expr, index, context)?
+        .Function(f) => {
+            c.context = .Default
+            tc_function(mut c, mut types, tree, id, f)?
+        }
+        .Table(items) => {
+            c.context = .Default
+            for item in tree.list(items) {
+                if item.key is .Some(key) { tc_expr(mut c, mut types, tree, key, .RValue)? }
+                tc_expr(mut c, mut types, tree, item.value, .RValue)?
+            }
+        }
+        .Unary { op, expr } => {
+            if op != .Not { c.context = .Default }
+            tc_unary(mut c, mut types, tree, id, op, expr)?
+        }
+        .Binary { op, left, right } => {
+            tc_operands(mut c, mut types, tree, op, left, right, false)?
+            tc_binary(mut c, mut types, tree, loc, op, left, right, .Expr(id))?
+        }
+        .TypeAssertion { expr, annotation } => tc_type_assertion(mut c, mut types, tree, loc, expr, annotation)?
+        .IfElse { condition, true_expr, false_expr, condition_local, .. } => {
+            c.context = .Condition
+            tc_expr(mut c, mut types, tree, condition, .RValue)?
+            c.context = .Default
+            tc_condition_local(mut c, mut types, tree, condition_local, condition)?
+            tc_expr(mut c, mut types, tree, true_expr, .RValue)?
+            tc_expr(mut c, mut types, tree, false_expr, .RValue)?
+        }
+        .InterpString { expressions, .. } => {
+            c.context = .Default
+            for expr in tree.list(expressions) { tc_expr(mut c, mut types, tree, expr, .RValue)? }
+        }
+        .Instantiate { expr, type_arguments } => {
+            tc_expr(mut c, mut types, tree, expr, .RValue)?
+            tc_type_arguments(mut c, mut types, tree, tree.list(type_arguments))?
+            let ty = tc_lookup(mut c, mut types, tree, expr)?
+            tc_type_instantiation(mut c, types, tree, expr, ty, loc, tree.list(type_arguments))
+        }
+        .Error { expressions, .. } => for expr in tree.list(expressions) { tc_expr(mut c, mut types, tree, expr, .RValue)? }
+    }
+}
+
+/// A boolean or string literal, whose own type is `best`.
+priv fn tc_constant(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, id: luau.ast.ExprId, best: TypeId) fails { InternalCompilerError } {
+    let loc = tree.expr(id).loc
+    let inferred = tc_lookup(mut c, mut types, tree, id)?
+    let scope = tc_scope(c)
+    let r = c.subtyping.is_subtype(mut types, mut c.normalizer, mut c.runtime, best, inferred, scope)?
+    let suppressed = if tree.expr_kind(id) is .ConstantBool(_) { r.is_error_suppressing } else { tc_suppresses(mut c, mut types, loc, inferred)? }
+    if suppressed { return }
+    if !r.is_subtype { tc_report(mut c, types, loc, .TypeMismatch { wanted_type: inferred, given_type: best }) }
+    tc_report_all_at(mut c, types, loc, std.mem.replace(mut r.errors, []))
+}
+
+/// `visit(AstExprTypeAssertion*)`
+priv fn tc_type_assertion(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, loc: luau.ast.Location, expr: luau.ast.ExprId, annotation: luau.ast.TypeId) fails { InternalCompilerError } {
+    tc_expr(mut c, mut types, tree, expr, .RValue)?
+    tc_type(mut c, mut types, tree, annotation)?
+    let right = tc_lookup_annotation(mut c, mut types, tree, annotation)?
+    let left = tc_lookup(mut c, mut types, tree, expr)?
+
+    let of_left = c.normalizer.should_suppress_errors(mut types, left)?
+    match of_left.or_else(c.normalizer.should_suppress_errors(mut types, right)?) {
+        .Suppress => return
+        .NormalizationFailed => {
+            tc_report(mut c, types, loc, .NormalizationTooComplex)
+            return
+        }
+        .DoNotSuppress => ()
+    }
+    let inhabited = c.normalizer.is_inhabited(mut types, left)?
+    if inhabited == .False { return }
+    let related = if inhabited == .HitLimits { inhabited } else { c.normalizer.is_intersection_inhabited(mut types, left, right)? }
+    match related {
+        .True => ()
+        .False => tc_report(mut c, types, loc, .TypesAreUnrelated { left, right })
+        .HitLimits => tc_report(mut c, types, loc, .NormalizationTooComplex)
+    }
+}
+
+/// `checkTypeInstantiation`: `f<<T>>` needs a function `f` with enough generics.
+priv fn tc_type_instantiation(
+    mut c: TypeChecker2, types: TypeStore, tree: luau.ast.Ast, base: luau.ast.ExprId, function_type: TypeId, loc: luau.ast.Location, arguments: [luau.ast.TypeOrPack]
+) {
+    let .Function(f) = types.followed(function_type) else {
+        let interesting_edge_case: InstantiateEdgeCase = if types.find_metatable_entry(mut c.module.errors, function_type, META_CALL, loc).is_some() { .MetatableCall }
+            else if types.followed(function_type) is .Intersection(_) { .Intersection } else { .None }
+        tc_report(mut c, types, loc, .InstantiateGenericsOnNonFunction { interesting_edge_case })
+        return
+    }
+    let provided_types: u64 = 0
+    let provided_type_packs: u64 = 0
+    for argument in arguments { if argument is .Type(_) { provided_types += 1 } else { provided_type_packs += 1 } }
+    let maximum_types = types.functions[f.raw].generics.len()
+    let maximum_type_packs = types.functions[f.raw].generic_packs.len()
+    if maximum_types < provided_types || maximum_type_packs < provided_type_packs {
+        tc_report(mut c, types, loc, .TypeInstantiationCountMismatch {
+            function_name: identifier_of_base_var(tree, base), function_type, provided_types, maximum_types, provided_type_packs, maximum_type_packs
+        })
+    }
+}
+
+// Functions
+
+/// `getEndLocation`: of the `end` of a function that takes several lines.
+@overflow(wrap)
+priv fn end_location(tree: luau.ast.Ast, f: luau.ast.ExprId) -> luau.ast.Location {
+    let loc = tree.expr(f).loc
+    if loc.begin.line == loc.end.line { return loc }
+    // Upstream means to stop at column 0, but its subtraction wraps around.
+    let begin = luau.ast.Position { line: loc.end.line, column: loc.end.column - 3 }
+    luau.ast.Location { begin, end: luau.ast.Position { line: begin.line, column: begin.column + 3 } }
+}
+
+/// `allowsNoReturnValues`
+priv fn allows_no_return_values(types: TypeStore, tp: TypePackId) -> bool {
+    let it = types.iterate_pack(tp)
+    while it.next(types) is .Some(ty) { if !(types.followed(ty) is .Error(_)) { return false } }
+    true
+}
+
+/// `visit(AstExprFunction*)`
+priv fn tc_function(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, id: luau.ast.ExprId, f: luau.ast.FunctionId) fails { InternalCompilerError } {
+    let loc = tree.expr(id).loc
+    let fun = tree.function(f)
+    tc_generics(mut c, mut types, tree, tree.list(fun.generics), tree.list(fun.generic_packs))?
+
+    let inferred = tc_lookup(mut c, mut types, tree, id)?
+    c.function_decl_stack.push(inferred)
+
+    let checked: Option<FunctionId> = .None
+    let checked_type = inferred
+    if c.normalizer.normalize(mut types, inferred)? is .Some(norm) {
+        // If we have an error type, we don't want to do anything else involving the normalized type
+        let normal: view NormalizedType = c.normalizer.normal(norm)
+        if !(types.get(normal.errors) is .Error(_)) {
+            if normal.functions.parts.len() != 1 {
+                // Upstream leaves the function on the stack when it gives up here.
+                let message = text_bytes(if normal.functions.is_top { "Unexpected: Lambda has unexpected type " } else { "Internal error: Lambda has non-function type " })
+                if !normal.functions.parts.is_empty() { message = text_bytes("Unexpected: Lambda has unexpected type ") }
+                message.push_bytes(types.to_string(inferred)?)
+                tc_report(mut c, types, loc, .InternalError(move message))
+                c.normalizer.release(norm)
+                return
+            }
+            checked_type = normal.functions.parts.front()
+            if types.get(checked_type) is .Function(ft) { checked = .Some(ft) }
+        }
+        c.normalizer.release(norm)
+    } else {
+        tc_report(mut c, types, loc, .CodeTooComplex)
+    }
+
+    if checked is .Some(ft) { tc_signature(mut c, mut types, tree, id, f, ft)? }
+    tc_stat(mut c, mut types, tree, fun.body)?
+
+    // we need to typecheck the return annotation itself, if it exists.
+    if fun.return_annotation is .Some(tp) { tc_type_pack(mut c, mut types, tree, tp)? }
+
+    // If the function type has a function annotation, we need to see if we can suggest an annotation
+    if checked is .Some(ft) { tc_suggest_annotations(mut c, mut types, tree, loc, f, ft)? }
+    let _ = c.function_decl_stack.try_pop()
+}
+
+/// Checks the parameters of a function and that it returns something if it should.
+priv fn tc_signature(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, id: luau.ast.ExprId, f: luau.ast.FunctionId, ft: FunctionId) fails { InternalCompilerError } {
+    let fun = tree.function(f)
+    // There is no way to write an annotation for the self argument, so we
+    // cannot do anything to check it.
+    let it = types.iterate_pack(types.functions[ft.raw].arg_types)
+    if fun.r#self.is_some() { let _ = it.next(types) }
+
+    for arg in tree.list(fun.args) {
+        let .Some(inferred) = it.next(types) else { break }
+        let loc = tree.local(arg).loc
+        let annotation = tree.local(arg).annotation
+        if annotation is .Some(a) {
+            // we need to typecheck any argument annotations themselves.
+            tc_type(mut c, mut types, tree, a)?
+            let annotated = tc_lookup_annotation(mut c, mut types, tree, a)?
+            let _ = tc_test_subtype(mut c, mut types, inferred, annotated, loc)?
+        }
+        // Some Luau constructs can result in an argument type being
+        // reduced to never by inference. In this case, we want to
+        // report an error at the function, instead of reporting an
+        // error at every callsite.
+        if types.followed(inferred) is .Never { tc_never_parameter(mut c, mut types, tree, arg, inferred)? }
+    }
+
+    // we need to typecheck the vararg annotation, if it exists.
+    if fun.vararg && fun.vararg_annotation is .Some(tp) { tc_type_pack(mut c, mut types, tree, tp)? }
+
+    let ret_types = types.functions[ft.raw].ret_types
+    if falls_through(tree, fun.body) && !allows_no_return_values(types, types.follow_pack(ret_types)) {
+        tc_report(mut c, types, end_location(tree, id), .FunctionExitsWithoutReturning(ret_types))
+    }
+}
+
+/// Says why inference found that no value is possible for a parameter.
+priv fn tc_never_parameter(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, arg: luau.ast.LocalId, inferred: TypeId) fails { InternalCompilerError } {
+    // If the annotation simplified to never, we don't want to
+    // even look at contributors.
+    if tree.local(arg).annotation is .Some(a) {
+        let annotated = tc_lookup_annotation(mut c, mut types, tree, a)?
+        if types.get(annotated) is .Never { return }
+    }
+    // Not following here is deliberate: the contribution map is
+    // keyed by type pointer, but that type pointer has, at some
+    // point, been transmuted to a bound type pointing to never.
+    let .Some(contributors) = c.module.upper_bound_contributors.get_cloned(inferred) else { return }
+    let name = tree.names.bytes(tree.local(arg).name)
+    // It's unfortunate that we can't link error messages
+    // together. For now, this will work.
+    tc_generic_error(mut c, types, tree.local(arg).loc, tc_text([
+        "Parameter '", name, "' has been reduced to never. This function is not callable with any possible value.",
+    ]))
+    for (site, component) in contributors {
+        let bound = types.to_string(component)?
+        let message = tc_text(["Parameter '", name, "' is required to be a subtype of '", bound, "' here."])
+        tc_report(mut c, types, site, .ExtraInformation(move message))
+    }
+}
+
+/// `suggestAnnotations`
+priv fn tc_suggest_annotations(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, loc: luau.ast.Location, f: luau.ast.FunctionId, ft: FunctionId) fails { InternalCompilerError } {
+    let (work, _) = types.flatten(types.functions[ft.raw].ret_types)
+    let seen: Set<TypeId> = Set.new()
+    let guesser = TypeFunctionReductionGuesser { arena: c.arena }
+    let next: u64 = 0
+    while next < work.len() {
+        let ty = types.follow(work[next])
+        next += 1
+        if !seen.insert(ty) { continue }
+        match types.get(ty) {
+            .Union(u) => work.append_copy(types.union_options(u))
+            .Intersection(i) => work.append_copy(types.intersection_parts(i))
+            .TypeFunctionInstance(_) => {
+                let guess = guesser.guess_for_function_expr(mut types, mut c.normalizer, tree, f, ft, ty)?
+                if !guess.should_recommend_annotation { continue }
+                let .Some(recommended_return) = guess.guessed_return_type else { continue }
+                if types.get(recommended_return) is .Unknown { continue }
+                tc_report(mut c, types, loc, .ExplicitFunctionAnnotationRecommended { recommended_args: guess.guessed_function_annotations.clone(), recommended_return })
+            }
+            _ => ()
+        }
+    }
+}

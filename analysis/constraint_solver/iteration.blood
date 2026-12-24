@@ -1,0 +1,193 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// for .. in loops can play out in a bunch of different ways depending on
+/// the shape of iteratee.
+///
+/// iteratee might be:
+///  * (nextFn)
+///  * (nextFn, table)
+///  * (nextFn, table, firstIndex)
+///  * table with a metatable and __index
+///  * table with a metatable and __call but no __index (if the metatable has
+///    both, __index takes precedence)
+///  * table with an indexer but no __index or __call (or no metatable)
+///
+/// To dispatch this constraint, we need first to know enough about iteratee
+/// to figure out which of the above shapes we are actually working with.
+///
+/// Since we need to know all of this stuff about the types of the iteratee,
+/// we have no choice but for ConstraintSolver to also be the thing that
+/// applies constraints to the types of the iterators.
+priv fn dispatch_iterable(mut s: ConstraintSolver, mut types: TypeStore, mut modules: [SolverModule], at: Dispatch, c: IterableConstraint) -> bool fails { InternalCompilerError } {
+    let iterator = types.extend_type_pack(s.arena, c.iterator, 3)
+    if iterator.head.len() < 3 && iterator.tail is .Some(tail) && s.is_pack_blocked(types, tail) { return s.block_on_pack(types, at, tail) }
+
+    let blocked = false
+    for ty in iterator.head {
+        if s.is_blocked(types, ty) {
+            let _ = s.block(types, at, ty)
+            blocked = true
+        }
+    }
+    if blocked { return false }
+
+    if iterator.head.is_empty() {
+        for ty in c.variables { s.bind(mut types, at, ty, ERROR_TYPE) }
+        return true
+    }
+
+    let next = types.follow(iterator.head[0])
+    match types.get(next) {
+        .Free(_) => {
+            let indexer = fresh_iteration_indexer(s, mut types, at)
+            let table = types.add_table(s.arena, TableType { indexer: .Some(indexer), scope: .Some(at.scope), state: .Free })
+            types.track_interior_free_type(.Some(at.scope), table)
+            let _ = s.unify_types(mut types, at, next, table)?
+            for i in 0..c.variables.len() {
+                let ty = if i == 0 { indexer.index_type } else if i == 1 { indexer.index_result_type } else { NIL_TYPE }
+                s.bind(mut types, at, c.variables[i], ty)
+            }
+            true
+        }
+        .Function(_) => {
+            let table = if iterator.head.len() >= 2 { iterator.head[1] } else { NIL_TYPE }
+            iterate_function(mut s, mut types, mut modules, at, next, table, c)
+            true
+        }
+        _ => iterate_table(mut s, mut types, at, iterator.head[0], c)?
+    }
+}
+
+priv fn fresh_iteration_indexer(s: ConstraintSolver, mut types: TypeStore, at: Dispatch) -> TableIndexer {
+    let index_type = types.fresh_type(s.arena, .Some(at.scope), Polarity.MIXED)
+    let index_result_type = types.fresh_type(s.arena, .Some(at.scope), Polarity.MIXED)
+    types.track_interior_free_type(.Some(at.scope), index_type)
+    types.track_interior_free_type(.Some(at.scope), index_result_type)
+    TableIndexer { index_type, index_result_type }
+}
+
+/// for a, ... in some_table do
+/// also handles __iter metamethod
+priv fn iterate_table(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, start: TypeId, c: IterableConstraint) -> bool fails { InternalCompilerError } {
+    let iterator = types.follow(start)
+    let element: Option<TypeId> = match types.get(iterator) {
+        .Free(_) => {
+            let indexer = fresh_iteration_indexer(s, mut types, at)
+            let table = types.add_table(s.arena, TableType { state: .Sealed, scope: .Some(at.scope), indexer: .Some(indexer) })
+            let _ = s.push_constraint(at.scope, at.location, .Subtype(SubtypeConstraint { sub_type: iterator, super_type: table }), at.module_name)
+            if !c.variables.is_empty() { s.bind(mut types, at, c.variables[0], indexer.index_type) }
+            if c.variables.len() > 1 { s.bind(mut types, at, c.variables[1], indexer.index_result_type) }
+            return true
+        }
+        .Any => .Some(ANY_TYPE)
+        .Error(_) => .Some(ERROR_TYPE)
+        .Never => .Some(NEVER_TYPE)
+        // Irksome: I don't think we have any way to guarantee that this table
+        // type never has a metatable.
+        .Table(t) => {
+            // We try not to dispatch IterableConstraints over free tables because
+            // it's possible that there are other constraints on the table that will
+            // clarify what we should do.
+            //
+            // We should eventually introduce a type function to talk about iteration.
+            if types.tables[t.raw].state == .Free { return s.block(types, at, iterator) }
+            if types.tables[t.raw].indexer is .Some(indexer) {
+                bind_to_indexer(mut s, mut types, at, indexer, c)?
+                return true
+            }
+            .Some(ERROR_TYPE)
+        }
+        _ => .None
+    }
+    if element is .Some(ty) {
+        for variable in c.variables { s.bind(mut types, at, variable, ty) }
+        return true
+    }
+
+    if types.find_metatable_entry(mut s.errors, iterator, META_ITER, luau.ast.Location {}) is .Some(iter_fn) {
+        if s.is_blocked(types, iter_fn) { return s.block(types, at, iter_fn) }
+        iterate_with_metamethod(mut s, mut types, at, iterator, iter_fn, c)?
+        return true
+    }
+    let ty = match types.get(iterator) {
+        .Metatable(m) => {
+            // If the metatable does not contain a `__iter` metamethod, then we iterate over the table part of the metatable.
+            // If we encounter a degenerate metatable, where table points to the original type, then don't recurse.
+            if types.follow(m.table) != iterator { return iterate_table(mut s, mut types, at, m.table, c)? }
+            ERROR_TYPE
+        }
+        .Primitive(p) => if p.kind == .Table { UNKNOWN_TYPE } else { ERROR_TYPE }
+        _ => ERROR_TYPE
+    }
+    for variable in c.variables { s.bind(mut types, at, variable, ty) }
+    true
+}
+
+priv fn bind_to_indexer(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, indexer: TableIndexer, c: IterableConstraint) fails { InternalCompilerError } {
+    // Add an intersection ReduceConstraint for the indexer result type to denote it can't be nil
+    let element = types.add_type_function(s.arena, .Refine, [indexer.index_result_type, NOT_NIL_TYPE], [])
+    let _ = s.push_constraint(at.scope, at.location, .Reduce(ReduceConstraint { ty: element }), at.module_name)
+    for i in 0..c.variables.len() {
+        let ty = if i == 0 { indexer.index_type } else if i == 1 { element } else { ERROR_TYPE }
+        let _ = s.unify_types(mut types, at, c.variables[i], ty)?
+        s.bind(mut types, at, c.variables[i], ty)
+    }
+}
+
+priv fn iterate_with_metamethod(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, iterator: TypeId, iter_fn: TypeId, c: IterableConstraint) fails { InternalCompilerError } {
+    let .Some(instantiated_iter) = types.instantiate(s.arena, s.limits, at.scope, iter_fn) else {
+        s.report(.UnificationTooComplex, at.location, at.module_name)
+        return
+    }
+    // TODO: Support __call and function overloads (what does an overload even mean for this?)
+    let .Function(iter) = types.get(instantiated_iter) else { return }
+
+    let expected_args = types.add_type_pack(s.arena, [iterator], .None)
+    let arg_types = types.functions[iter.raw].arg_types
+    let _ = s.unify_packs(mut types, at, arg_types, expected_args)?
+    let rets = types.extend_type_pack(s.arena, types.functions[iter.raw].ret_types, 2)
+    // We've done what we can; this will get reported as an
+    // error by the type checker.
+    if rets.head.is_empty() { return }
+
+    let .Some(instantiated_next) = types.instantiate(s.arena, s.limits, at.scope, rets.head[0]) else {
+        s.report(.UnificationTooComplex, at.location, at.module_name)
+        return
+    }
+    // If this isn't a function, then the iterator function has an improper signature.
+    if types.get(instantiated_next) is .Function(next) {
+        let _ = unpack_and_assign(mut s, mut types, at, c.variables, types.functions[next.raw].ret_types)
+    }
+}
+
+/// for a, ... in next_function, t, ... do
+priv fn iterate_function(mut s: ConstraintSolver, mut types: TypeStore, mut modules: [SolverModule], at: Dispatch, next: TypeId, table: TypeId, c: IterableConstraint) {
+    // the type of the `next_ast_fragment` is the `next`.
+    if c.next_ast_fragment is .Some(node) && module_index(modules, at.module_name) is .Some(m) { modules[m].types.ast_for_in_next_types.insert(node, next) }
+
+    // Construct a FunctionCallConstraint, to help us learn about the type of the loop variables being assigned to in this iterable
+    let args_pack = types.add_type_pack(s.arena, [table], .None)
+    let variables = types.add_pack(s.arena, types.make_blocked_pack())
+    let call = s.push_constraint(at.scope, at.location, .FunctionCall(FunctionCallConstraint { fn_type: next, args_pack, result: variables }), at.module_name)
+    if types.get_pack(variables) is .Blocked(b) { types.set_pack(variables, .Blocked(BlockedTypePack { owner: .Some(call), ..b })) }
+
+    let unpack = unpack_and_assign(mut s, mut types, at, c.variables, variables)
+    s.graph.inherit_blocks(at.id, call)
+    s.graph.inherit_blocks(unpack, call)
+}
+
+/// Generate constraints to unpack the types of `source` and assign each
+/// value to the corresponding BlockedType in `targets`.
+///
+/// This function also overwrites the owners of each BlockedType.  This is
+/// okay because this function is only used to decompose IterableConstraint
+/// into an UnpackConstraint.
+///
+/// @returns The underlying UnpackConstraint.  There's a bit of code in
+/// iteration that needs to pass blocks on to this constraint.
+priv fn unpack_and_assign(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, targets: [TypeId], source: TypePackId) -> ConstraintId {
+    let id = s.push_constraint(at.scope, at.location, .Unpack(UnpackConstraint { result_pack: targets.to_vec(), source_pack: source }), at.module_name)
+    for ty in targets { if types.get(ty) is .Blocked(b) { types.set(ty, .Blocked(BlockedType { owner: .Some(id), ..b })) } }
+    id
+}

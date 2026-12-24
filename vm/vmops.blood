@@ -1,0 +1,1047 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// The parts of the interpreter's instructions that need all of the VM (from upstream `lvmexecute.cpp`).
+///
+/// `insn` is the instruction and `pc` the position after it and its AUX word. Every function that can fail or run other code
+/// saves `pc` first, because error messages and tracebacks are based on it. The interpreter loads its views of the stack and the
+/// function again after each of these.
+namespace luau.vm
+
+/// Marks a call through a cached slot that doesn't exist.
+pub const FBSLOT_SEALED: u32 = 0xffffffff
+
+@inline(always) fn insn_a(insn: u32) -> u64 { ((insn >> 8) & 0xff).to_u64() }
+@inline(always) fn insn_b(insn: u32) -> u64 { ((insn >> 16) & 0xff).to_u64() }
+@inline(always) fn insn_c(insn: u32) -> u64 { (insn >> 24).to_u64() }
+@inline(always) fn insn_d(insn: u32) -> i32 { insn.to_i32() >> 16 }
+
+/// Saves the position for error messages.
+@inline(always)
+fn Vm.save_pc(mut vm: Vm, pc: u64) { vm.cur.base_ci[vm.cur.ci].savedpc = pc.to_u32() }
+
+@inline(always)
+fn Vm.set_reg(mut vm: Vm, r: u64, v: Value) { vm.cur.stack[vm.cur.base + r] = v }
+
+/// Remembers a slot in the C operand of the instruction at `pc - 2`.
+@inline(always)
+fn Vm.patch_c(mut vm: Vm, pc: u64, slot: i32) {
+    let p = vm.cur.base_ci[vm.cur.ci].p.raw
+    vm.heap.protos[p].code[pc - 2] = (vm.heap.protos[p].code[pc - 2] & 0x00ffffff) | (slot.to_u32() << 24)
+}
+
+/// The running Luau function's code.
+@inline(always)
+fn Vm.running(vm: Vm) -> u32 { vm.cur.base_ci[vm.cur.ci].p.raw }
+
+/// A register of the running function.
+@inline(always)
+fn Vm.reg(vm: Vm, r: u64) -> Value { vm.cur.stack[vm.cur.base + r] }
+
+/// Constant `i` of the running function.
+fn Vm.constant(vm: Vm, i: u32) -> Value { vm.heap.protos[vm.cur.base_ci[vm.cur.ci].p.raw].k[i] }
+
+/// A word of the running function's code.
+fn Vm.code_at(vm: Vm, pc: u64) -> u32 { vm.heap.protos[vm.cur.base_ci[vm.cur.ci].p.raw].code[pc] }
+
+/// The interrupt hook is called at a safe point. Returns whether the thread has to stop.
+@cold
+fn Vm.op_interrupt(mut vm: Vm, pc: u64) -> bool needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    if vm.hooks.interrupt {
+        Host.interrupt(mut vm, -1)?
+        if vm.cur.status != LUA_OK {
+            vm.save_pc(pc - 1)
+            return true
+        }
+    }
+    false
+}
+
+@inline(never)
+fn Vm.op_get_global(mut vm: Vm, insn: u32, pc: u64, cl: u32) needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let env = vm.heap.closures[cl].env
+    let key = vm.constant(vm.code_at(pc - 1))
+    vm.cur.cachedslot = insn_c(insn).to_i32()
+    let v = vm.val_get(Value.table(env), key)?
+    vm.set_reg(insn_a(insn), v)
+    // save cachedslot to accelerate future lookups
+    vm.patch_c(pc, vm.cur.cachedslot)
+}
+
+@inline(never)
+fn Vm.op_set_global(mut vm: Vm, insn: u32, pc: u64, cl: u32) needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let env = vm.heap.closures[cl].env
+    let key = vm.constant(vm.code_at(pc - 1))
+    vm.cur.cachedslot = insn_c(insn).to_i32()
+    vm.val_set(Value.table(env), key, vm.cur.stack[vm.cur.base + insn_a(insn)])?
+    vm.patch_c(pc, vm.cur.cachedslot)
+}
+
+/// SETUPVAL for an open upvalue or one that needs a barrier.
+@inline(never)
+fn Vm.op_set_upval(mut vm: Vm, insn: u32, uv: u32) needs { Host } {
+    let v = vm.reg(insn_a(insn))
+    vm.set_upval_value(UpvalId { raw: uv }, v)
+    vm.barrier(LUA_TUPVAL, uv, v)
+}
+
+@inline(never)
+fn Vm.op_get_import(mut vm: Vm, insn: u32, pc: u64, cl: u32) needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let env = vm.heap.closures[cl].env
+    let (path, count) = import_path(vm.heap.protos[vm.cur.base_ci[vm.cur.ci].p.raw].k, vm.code_at(pc - 1))
+    let v = vm.get_import(env, path, count, false)?
+    vm.set_reg(insn_a(insn), v)
+}
+
+/// The table that `__index` or `__newindex` of userdata leads to, `NONE` if it isn't a table.
+@inline(always)
+fn Vm.table_behind(vm: Vm, obj: Value, event: u32) -> u64 {
+    let mt = vm.heap.udata[obj.bits].metatable.raw
+    if mt == NONE { return NONE.to_u64() }
+    let name = vm.tmname[event]
+    let tm = vm.heap.tables[mt].get_str(name, vm.heap.strings[name.raw].hash)
+    if tm.tag == LUA_TTABLE { tm.bits } else { NONE.to_u64() }
+}
+
+/// Assigns to a key of a table, or of one that `__newindex` leads to, if no metamethod has to be called. Gives the slot, `ASK_SLOT`
+/// if there may be a metamethod to call or the table is read-only, and `NO_SLOT` if it can't grow or the key isn't allowed.
+fn Heap.set_in_chain(mut h: Heap, newindex: StrId, from: u64, key: Value, v: Value) -> u64 {
+    let (t, slot) = newindex_chain(h.tables, h.strings, newindex, from, key)
+    if slot == NO_SLOT {
+        slot = h.tables[t].insert_key(mut h.spare, mut h.totalbytes, mut h.memcatbytes, h.strings, h.alloc_limit, key)
+        if key.tag >= LUA_TSTRING && is_black(h.table_slots.marks[t]) { mark_table_again(mut h.table_slots, mut h.grayagain, t) }
+    }
+    if slot < ASK_SLOT {
+        h.tables[t].tmcache = 0
+        h.tables[t].set_slot_value(slot, v)
+        if v.tag >= LUA_TSTRING && is_black(h.table_slots.marks[t]) { mark_table_again(mut h.table_slots, mut h.grayagain, t) }
+    }
+    slot
+}
+
+/// GETTABLEKS where the value isn't in the expected slot of a table.
+@inline(never)
+fn Vm.op_get_field(mut vm: Vm, insn: u32, pc: u64, owner: u64) -> bool needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let obj = vm.reg(insn_b(insn))
+    let key = vm.constant(vm.code_at(pc - 1))
+    let a = insn_a(insn)
+    let ci = vm.cur.ci
+    if obj.is_table() {
+        if vm.enter_index_tm(owner, key, a.to_u32()) { return true }
+        // slow-path, may invoke Lua calls via __index metamethod
+        vm.cur.cachedslot = insn_c(insn).to_i32()
+        let v = vm.val_get_to(obj, key, a.to_u32())?
+        if vm.cur.ci != ci { return true }
+        vm.set_reg(a, v)
+        vm.patch_c(pc, vm.cur.cachedslot)
+        return false
+    }
+    if obj.tag == LUA_TUSERDATA {
+        // fast-path: registered direct field handler
+        let fields = vm.udatadirectfields[vm.heap.udata[obj.bits].tag]
+        if !fields.is_none() {
+            let f = vm.heap.tables[fields.raw].get(vm.heap.strings, key)
+            if !f.is_nil() {
+                let v = Host.direct_field(f.bits.to_u32(), vm.heap.udata[obj.bits].data)
+                vm.set_reg(a, v)
+                return false
+            }
+        }
+        // fast-path: __index leads to a table that has the key
+        let behind = vm.table_behind(obj, TM_INDEX)
+        if behind != NONE.to_u64() {
+            let (t, slot) = index_chain_str(vm.heap.tables, vm.heap.strings, vm.tmname[TM_INDEX], behind, key.bits, insn_c(insn))
+            if slot < ASK_SLOT {
+                vm.set_reg(a, vm.heap.tables[t].node[slot - NODE_SLOT].val)
+                if node_of_slot(slot).to_u32() & 0xff != insn >> 24 { vm.patch_c(pc, node_of_slot(slot)) }
+                return false
+            }
+        }
+    } else if obj.tag == LUA_TOBJECT {
+        // fast-path: the cached slot is an offset that points to the class member with the same name.
+        let class = vm.heap.objects[obj.bits].class.raw
+        let slot = insn_c(insn)
+        if slot < vm.heap.classes[class].offsettomember.len() && vm.heap.classes[class].offsettomember[slot].raw.to_u64() == key.bits {
+            vm.set_reg(a, vm.member_at(obj.as_object(), slot.to_u32()))
+            return false
+        }
+        // the slot mismatched so we fall back to looking up the offset from the string.
+        let offset = vm.member_offset(ClassId { raw: class }, key)
+        if offset.is_nil() { fail vm.missing_member_error(obj, key) }
+        let i = offset.as_num().to_u32()
+        vm.set_reg(a, vm.member_at(obj.as_object(), i))
+        vm.patch_c(pc, i.to_i32())
+        return false
+    }
+    let v = vm.val_get_to(obj, key, a.to_u32())?
+    if vm.cur.ci != ci { return true }
+    vm.set_reg(a, v)
+    false
+}
+
+/// SETTABLEKS where the value isn't in the expected slot of a table.
+@inline(never)
+fn Vm.op_set_field(mut vm: Vm, insn: u32, pc: u64, owner: u64) -> bool needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let obj = vm.reg(insn_b(insn))
+    let key = vm.constant(vm.code_at(pc - 1))
+    let v = vm.cur.stack[vm.cur.base + insn_a(insn)]
+    if obj.tag == LUA_TUSERDATA {
+        // fast-path: __newindex leads to a table
+        let behind = vm.table_behind(obj, TM_NEWINDEX)
+        if behind != NONE.to_u64() && vm.heap.set_in_chain(vm.tmname[TM_NEWINDEX], behind, key, v) < ASK_SLOT { return false }
+    }
+    if obj.is_table() {
+        if vm.enter_newindex_tm(owner, key, v) { return true }
+        let t = obj.as_table()
+        if vm.fast_no_tm(vm.heap.tables[t.raw].metatable, TM_NEWINDEX) && !vm.heap.tables[t.raw].is_readonly() {
+            let slot = vm.heap.tables[t.raw].find_str(key.as_str(), vm.heap.strings[key.bits].hash)
+            vm.heap.tables[t.raw].tmcache = 0
+            if slot == NO_SLOT { slot = vm.table_new_key(t, key)? }
+            vm.heap.tables[t.raw].set_slot_value(slot, v)
+            vm.barrier_table(t, v)
+            vm.patch_c(pc, node_of_slot(slot))
+            return false
+        }
+        // slow-path, may invoke Lua calls via __newindex metamethod
+        let ci = vm.cur.ci
+        vm.cur.cachedslot = insn_c(insn).to_i32()
+        vm.val_set_to(obj, key, v, 0)?
+        if vm.cur.ci != ci { return true }
+        vm.patch_c(pc, vm.cur.cachedslot)
+        return false
+    }
+    let ci = vm.cur.ci
+    vm.val_set_to(obj, key, v, 0)?
+    vm.cur.ci != ci
+}
+
+@inline(never)
+fn Vm.op_get_table(mut vm: Vm, insn: u32, pc: u64, owner: u64) -> bool needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let obj = vm.reg(insn_b(insn))
+    if obj.tag == LUA_TTABLE { if vm.enter_index_tm(owner, vm.reg(insn_c(insn)), insn_a(insn).to_u32()) { return true } }
+    if obj.tag == LUA_TUSERDATA {
+        let behind = vm.table_behind(obj, TM_INDEX)
+        if behind != NONE.to_u64() {
+            let (t, slot) = index_chain(vm.heap.tables, vm.heap.strings, vm.tmname[TM_INDEX], behind, vm.reg(insn_c(insn)))
+            if slot < ASK_SLOT {
+                vm.set_reg(insn_a(insn), vm.heap.tables[t].slot_value(slot))
+                return false
+            }
+        }
+    }
+    let ci = vm.cur.ci
+    let v = vm.val_get_to(vm.reg(insn_b(insn)), vm.reg(insn_c(insn)), insn_a(insn).to_u32())?
+    if vm.cur.ci != ci { return true }
+    vm.set_reg(insn_a(insn), v)
+    false
+}
+
+@inline(never)
+fn Vm.op_set_table(mut vm: Vm, insn: u32, pc: u64, owner: u64) -> bool needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let obj = vm.reg(insn_b(insn))
+    if obj.tag == LUA_TTABLE { if vm.enter_newindex_tm(owner, vm.reg(insn_c(insn)), vm.reg(insn_a(insn))) { return true } }
+    if obj.tag == LUA_TUSERDATA {
+        let behind = vm.table_behind(obj, TM_NEWINDEX)
+        if behind != NONE.to_u64() && vm.heap.set_in_chain(vm.tmname[TM_NEWINDEX], behind, vm.reg(insn_c(insn)), vm.reg(insn_a(insn))) < ASK_SLOT { return false }
+    }
+    let ci = vm.cur.ci
+    vm.val_set_to(vm.reg(insn_b(insn)), vm.reg(insn_c(insn)), vm.reg(insn_a(insn)), 0)?
+    vm.cur.ci != ci
+}
+
+/// GETTABLEN and SETTABLEN outside of the array.
+@inline(never)
+fn Vm.op_get_table_n(mut vm: Vm, insn: u32, pc: u64) -> bool needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let obj = vm.reg(insn_b(insn))
+    if obj.tag == LUA_TUSERDATA {
+        let behind = vm.table_behind(obj, TM_INDEX)
+        if behind != NONE.to_u64() {
+            let (owner, slot) = index_chain(vm.heap.tables, vm.heap.strings, vm.tmname[TM_INDEX], behind, Value.num((insn_c(insn) + 1).to_f64()))
+            if slot < ASK_SLOT {
+                vm.set_reg(insn_a(insn), vm.heap.tables[owner].slot_value(slot))
+                return false
+            }
+        }
+    }
+    let ci = vm.cur.ci
+    let v = vm.val_get_to(vm.reg(insn_b(insn)), Value.num((insn_c(insn) + 1).to_f64()), insn_a(insn).to_u32())?
+    if vm.cur.ci != ci { return true }
+    vm.set_reg(insn_a(insn), v)
+    false
+}
+
+@inline(never)
+fn Vm.op_set_table_n(mut vm: Vm, insn: u32, pc: u64) -> bool needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let obj = vm.reg(insn_b(insn))
+    let to = if obj.tag == LUA_TTABLE { obj.bits } else if obj.tag == LUA_TUSERDATA { vm.table_behind(obj, TM_NEWINDEX) } else { NONE.to_u64() }
+    if to != NONE.to_u64() && vm.heap.set_in_chain(vm.tmname[TM_NEWINDEX], to, Value.num((insn_c(insn) + 1).to_f64()), vm.reg(insn_a(insn))) < ASK_SLOT { return false }
+    let ci = vm.cur.ci
+    vm.val_set_to(vm.reg(insn_b(insn)), Value.num((insn_c(insn) + 1).to_f64()), vm.reg(insn_a(insn)), 0)?
+    vm.cur.ci != ci
+}
+
+/// NEWCLOSURE. Returns the position after its CAPTURE instructions.
+@inline(never)
+fn Vm.op_new_closure(mut vm: Vm, insn: u32, from: u64, cl: u32) -> u64 needs { Host } {
+    let p = vm.cur.base_ci[vm.cur.ci].p.raw
+    let pc = from
+    let pv = vm.heap.protos[p].p[insn_d(insn).to_u32()]
+    let nups = vm.heap.protos[pv.raw].nups
+    let ncl = vm.new_lclosure(nups, vm.heap.closures[cl].env, pv)
+    // note: we save closure to stack early in case the code below wants to capture it by value
+    vm.set_reg(insn_a(insn), Value.closure(ncl))
+    for ui in 0..nups.to_u64() {
+        let uinsn = vm.heap.protos[p].code[pc]
+        pc += 1
+        let r = insn_b(uinsn)
+        let v = match insn_a(uinsn).to_u32() {
+            luau.bytecode.LCT_VAL => vm.cur.stack[vm.cur.base + r],
+            luau.bytecode.LCT_REF => Value.upval(vm.find_upval(vm.cur.base + r)),
+            _ => vm.heap.closures[cl].upvals[r],
+        }
+        vm.heap.closures[ncl.raw].upvals[ui] = v
+    }
+    vm.save_pc(pc)
+    vm.check_gc()
+    pc
+}
+
+/// DUPCLOSURE. Returns the position after its CAPTURE instructions.
+@inline(never)
+fn Vm.op_dup_closure(mut vm: Vm, insn: u32, pc: u64, cl: u32) -> u64 needs { Host } {
+    let p = vm.cur.base_ci[vm.cur.ci].p.raw
+    let kcl = vm.heap.protos[p].k[insn_d(insn).to_u32()].as_closure()
+    let nups = vm.heap.closures[kcl.raw].nupvalues
+    let env = vm.heap.closures[cl].env
+    // clone closure if the environment is not shared
+    // note: we save closure to stack early in case the code below wants to capture it by value
+    let ncl = if vm.heap.closures[kcl.raw].env.raw == env.raw { kcl } else { vm.new_lclosure(nups, env, vm.heap.promote_proto(kcl.raw)) }
+    vm.set_reg(insn_a(insn), Value.closure(ncl))
+    // this loop does three things:
+    // - if the closure was created anew, it just fills it with upvalues
+    // - if the closure from the constant table is used, it fills it with upvalues so that it can be shared in the future
+    // - if the closure is reused, it checks if the reuse is safe via rawequal, and falls back to duplicating the closure
+    let ui: u64 = 0
+    while ui < nups.to_u64() {
+        let uinsn = vm.heap.protos[p].code[pc + ui]
+        let r = insn_b(uinsn)
+        let uv = if insn_a(uinsn).to_u32() == luau.bytecode.LCT_VAL { vm.cur.stack[vm.cur.base + r] } else { vm.heap.closures[cl].upvals[r] }
+        if ncl.raw == kcl.raw {
+            // check if the existing closure is safe to reuse
+            if vm.heap.closures[ncl.raw].upvals[ui].raw_equal(uv) {
+                ui += 1
+                continue
+            }
+            // lazily clone the closure and update the upvalues
+            if !vm.heap.closures[kcl.raw].preload {
+                ncl = vm.new_lclosure(nups, env, vm.heap.promote_proto(kcl.raw))
+                vm.set_reg(insn_a(insn), Value.closure(ncl))
+                ui = 0 // restart the loop to fill all upvalues
+                continue
+            }
+        }
+        // this updates a newly created closure, or an existing closure created during preload, in which case we need a barrier
+        vm.heap.closures[ncl.raw].upvals[ui] = uv
+        vm.barrier(LUA_TFUNCTION, ncl.raw, uv)
+        ui += 1
+    }
+    // this is a noop if ncl is newly created or shared successfully, but it has to run after the closure is preloaded for the
+    // first time
+    vm.heap.closures[ncl.raw].preload = false
+    let next = pc + nups.to_u64()
+    if kcl.raw != ncl.raw {
+        vm.save_pc(next)
+        vm.check_gc()
+    }
+    next
+}
+
+/// NAMECALL where the method isn't in an expected slot.
+@inline(never)
+fn Vm.op_namecall(mut vm: Vm, insn: u32, pc: u64) needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let obj = vm.reg(insn_b(insn))
+    let key = vm.constant(vm.code_at(pc - 1))
+    let a = insn_a(insn)
+    if !obj.is_table() {
+        let mt = if obj.tag == LUA_TUSERDATA { vm.heap.udata[obj.bits].metatable } else { vm.mt[obj.tag] }
+        // fast-path: metatable with __namecall
+        let fn_ = vm.fast_tm(mt, TM_NAMECALL)
+        if !fn_.is_nil() {
+            vm.set_reg(a + 1, obj)
+            vm.set_reg(a, fn_)
+            vm.cur.namecall = key.as_str()
+            return
+        }
+        if obj.tag == LUA_TOBJECT {
+            let class = vm.heap.objects[obj.bits].class.raw
+            let slot = insn_c(insn)
+            let found = slot < vm.heap.classes[class].offsettomember.len() && vm.heap.classes[class].offsettomember[slot].raw.to_u64() == key.bits
+            if !found {
+                // try to fetch the field manually.
+                let offset = vm.member_offset(ClassId { raw: class }, key)
+                if offset.is_nil() { fail vm.missing_member_error(obj, key) }
+                slot = offset.as_num().to_u64()
+                vm.patch_c(pc, slot.to_i32())
+            }
+            vm.set_reg(a + 1, obj)
+            vm.set_reg(a, vm.member_at(obj.as_object(), slot.to_u32()))
+            return
+        }
+        // fast-path: metatable with __index that has method in expected slot
+        let tmi = vm.fast_tm(mt, TM_INDEX)
+        if tmi.is_table() {
+            let slot = insn_c(insn) & vm.heap.tables[tmi.bits].nodemask8.to_u64()
+            if slot < vm.heap.tables[tmi.bits].node.len() {
+                let n = vm.heap.tables[tmi.bits].node[slot]
+                if n.kn & 15 == LUA_TSTRING && n.kbits == key.bits && !n.val.is_nil() {
+                    vm.set_reg(a + 1, obj)
+                    vm.set_reg(a, n.val)
+                    return
+                }
+            }
+        }
+    }
+    // slow-path: handles full table lookup
+    vm.set_reg(a + 1, obj)
+    vm.cur.cachedslot = insn_c(insn).to_i32()
+    let v = vm.val_get(obj, key)?
+    vm.patch_c(pc, vm.cur.cachedslot)
+    if v.is_nil() { fail vm.method_error(obj, key.as_str()) }
+    vm.set_reg(a, v)
+}
+
+/// Copies `n` values within the stack and fills up with nil to `wanted` values.
+///
+/// The loop of the interpreter calls this instead of having small loops of its own: the compiler takes the body of an inner loop
+/// for the hottest code and gives it the registers that decoding instructions needs.
+@inline(never) @overflow(wrap)
+fn move_values(mut stack: Vec<Value>, to: u64, from: u64, n: u64, wanted: u64) {
+    let all: [Value] = stack.slice_mut(0, stack.len())
+    for i in 0..wanted { all[to + i] = if i < n { all[from + i] } else { NIL } }
+}
+
+/// CALL of anything but a Luau function that fits the stack. Returns false if the thread yielded.
+@inline(never)
+fn Vm.op_call(mut vm: Vm, ra: u64, argtop: u64, nresults: i32, pc: u64) -> bool needs { Host } fails { LuaError } {
+    vm.cur.top = argtop
+    let ci = vm.cur.ci
+    if vm.cur.stack[ra].tag == LUA_TFUNCTION && ci + 1 < vm.cur.base_ci.len() {
+        let cl = vm.cur.stack[ra].bits
+        let top = argtop + vm.heap.closures[cl].stacksize.to_u64()
+        if vm.heap.closures[cl].is_c && top + EXTRA_STACK < vm.cur.stacksize {
+            let f = vm.heap.closures[cl].f
+            let frames: [CallInfo] = vm.cur.base_ci.slice_mut(ci, ci + 2)
+            frames[0].savedpc = pc.to_u32()
+            frames[1] = CallInfo { base: (ra + 1).to_u32(), func: ra.to_u32(), top: top.to_u32(), p: NO_PROTO, savedpc: 0, nresults, flags: 0 }
+            vm.cur.ci = ci + 1
+            vm.cur.base = ra + 1
+            let n = vm.run_native(f)?
+            if n < 0 { return false }
+            vm.finish_native(ci, ra, n.to_u64(), nresults)
+            return true
+        }
+    }
+    vm.save_pc(pc)
+    let r = vm.precall(ra, nresults)?
+    if r == PCRYIELD { return false }
+    if r == PCRC && nresults != LUA_MULTRET { vm.cur.top = vm.cur.base_ci[vm.cur.ci].top.to_u64() }
+    true
+}
+
+/// Moves the `n` results of a native function from the top of the stack to `res`, and goes back to the frame `ci`.
+@inline(always)
+fn Vm.finish_native(mut vm: Vm, ci: u64, res: u64, n: u64, nresults: i32) {
+    let stack: [Value] = vm.cur.stack.slice_mut(0, vm.cur.stack.len())
+    let first = vm.cur.top - n
+    if nresults == 1 {
+        stack[res] = if n > 0 { stack[first] } else { NIL }
+    } else {
+        let wanted = if nresults == LUA_MULTRET { n } else { nresults.to_u64() }
+        for i in 0..wanted { stack[res + i] = if i < n { stack[first + i] } else { NIL } }
+    }
+    let frame = vm.cur.base_ci[ci]
+    vm.cur.ci = ci
+    vm.cur.base = frame.base.to_u64()
+    vm.cur.top = if nresults == LUA_MULTRET { res + n } else { frame.top.to_u64() }
+}
+
+/// Conditional jumps whose operands aren't both numbers. Here `pc` is the position of the AUX word, the second register.
+@inline(never)
+fn Vm.op_equal(mut vm: Vm, insn: u32, pc: u64) -> bool needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    vm.equal_val(vm.reg(insn_a(insn)), vm.reg(vm.code_at(pc).to_u64()))?
+}
+
+@inline(never)
+fn Vm.op_less_than(mut vm: Vm, insn: u32, pc: u64) -> bool needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    vm.val_less_than(vm.reg(insn_a(insn)), vm.reg(vm.code_at(pc).to_u64()))?
+}
+
+@inline(never)
+fn Vm.op_less_equal(mut vm: Vm, insn: u32, pc: u64) -> bool needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    vm.val_less_equal(vm.reg(insn_a(insn)), vm.reg(vm.code_at(pc).to_u64()))?
+}
+
+/// Arithmetic on something other than two numbers. This and the other instructions that can call a metamethod return true if they
+/// entered it as a new call frame, for the loop to go on with.
+@inline(never)
+fn Vm.op_arith(mut vm: Vm, event: u32, insn: u32, pc: u64) -> bool needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    if vm.enter_bin_tm(event, vm.reg(insn_b(insn)), vm.reg(insn_c(insn)), insn_a(insn).to_u32()) { return true }
+    let ci = vm.cur.ci
+    let v = vm.val_arith_to(event, vm.reg(insn_b(insn)), vm.reg(insn_c(insn)), insn_a(insn).to_u32())?
+    if vm.cur.ci != ci { return true }
+    vm.set_reg(insn_a(insn), v)
+    false
+}
+
+/// The same with a constant on the right.
+@inline(never)
+fn Vm.op_arith_k(mut vm: Vm, event: u32, insn: u32, pc: u64) -> bool needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    if vm.enter_bin_tm(event, vm.reg(insn_b(insn)), vm.constant(insn >> 24), insn_a(insn).to_u32()) { return true }
+    let ci = vm.cur.ci
+    let v = vm.val_arith_to(event, vm.reg(insn_b(insn)), vm.constant(insn >> 24), insn_a(insn).to_u32())?
+    if vm.cur.ci != ci { return true }
+    vm.set_reg(insn_a(insn), v)
+    false
+}
+
+/// The same with a constant on the left.
+@inline(never)
+fn Vm.op_arith_rk(mut vm: Vm, event: u32, insn: u32, pc: u64) -> bool needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    if vm.enter_bin_tm(event, vm.constant((insn >> 16) & 0xff), vm.reg(insn_c(insn)), insn_a(insn).to_u32()) { return true }
+    let ci = vm.cur.ci
+    let v = vm.val_arith_to(event, vm.constant((insn >> 16) & 0xff), vm.reg(insn_c(insn)), insn_a(insn).to_u32())?
+    if vm.cur.ci != ci { return true }
+    vm.set_reg(insn_a(insn), v)
+    false
+}
+
+@inline(never)
+fn Vm.op_minus(mut vm: Vm, insn: u32, pc: u64) -> bool needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let ci = vm.cur.ci
+    let b = vm.reg(insn_b(insn))
+    let v = vm.val_arith_to(TM_UNM, b, b, insn_a(insn).to_u32())?
+    if vm.cur.ci != ci { return true }
+    vm.set_reg(insn_a(insn), v)
+    false
+}
+
+@inline(never)
+fn Vm.op_len(mut vm: Vm, insn: u32, pc: u64) needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let v = vm.val_len(vm.reg(insn_b(insn)))?
+    vm.set_reg(insn_a(insn), v)
+}
+
+@inline(never)
+fn Vm.op_concat(mut vm: Vm, insn: u32, pc: u64) needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let b = insn_b(insn)
+    let c = insn_c(insn)
+    vm.concat_values(c - b + 1, c)?
+    vm.set_reg(insn_a(insn), vm.cur.stack[vm.cur.base + b])
+    vm.check_gc()
+}
+
+@inline(never)
+fn Vm.op_new_table(mut vm: Vm, insn: u32, pc: u64, narray: u32) needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let b = insn_b(insn)
+    let t = vm.table_new(narray.to_u64(), if b == 0 { 0 } else { 1u64 << (b - 1) })?
+    vm.set_reg(insn_a(insn), Value.table(t))
+    vm.check_gc()
+}
+
+/// Runs the collector after an instruction that allocated.
+@cold
+fn Vm.op_collect(mut vm: Vm, pc: u64) needs { Host } {
+    vm.save_pc(pc)
+    vm.check_gc()
+}
+
+@inline(never)
+fn Vm.op_set_list(mut vm: Vm, insn: u32, pc: u64, index: u32) fails { LuaError } {
+    vm.save_pc(pc)
+    let rb = vm.cur.base + insn_b(insn)
+    let c = insn_c(insn)
+    let count: u64 = 0
+    if c == 0 {
+        count = vm.cur.top - rb
+        vm.cur.top = vm.cur.base_ci[vm.cur.ci].top.to_u64()
+    } else {
+        count = c - 1
+    }
+    let t = vm.cur.stack[vm.cur.base + insn_a(insn)].as_table()
+    let first = index.to_u64() - 1
+    if first + count > vm.heap.tables[t.raw].array.len() { vm.table_resize_array(t, first + count)? }
+    let copied = std.slice.copy_from(mut vm.heap.tables[t.raw].array.slice_mut(first, first + count), vm.cur.stack.view_of()[rb..rb + count])
+    assert copied == count
+    vm.heap.barrier_fast(t)
+}
+
+/// FORGPREP for anything but functions and plain tables.
+@inline(never)
+fn Vm.op_forg_prep(mut vm: Vm, insn: u32, pc: u64) needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let ra = vm.cur.base + insn_a(insn)
+    let v = vm.cur.stack[ra]
+    let mt = if v.is_table() || v.tag == LUA_TUSERDATA { vm.metatable_of(v) } else { NO_TABLE }
+    let tm = vm.fast_tm(mt, TM_ITER)
+    if v.tag == LUA_TOBJECT {
+        tm = vm.tm_of(v, TM_ITER)
+        // if the metamethod is not present, error.
+        if tm.is_nil() { fail vm.op_type_error(v, "iterate over") }
+    }
+    if !tm.is_nil() {
+        vm.cur.stack[ra + 1] = v
+        vm.cur.stack[ra] = tm
+        vm.cur.top = ra + 2 // func + self arg
+        vm.call_at(ra, 3)?
+        vm.cur.top = vm.cur.base_ci[vm.cur.ci].top.to_u64()
+        // protect against __iter returning nil, since nil is used as a marker for builtin iteration in FORGLOOP
+        if vm.cur.stack[ra].is_nil() { fail vm.op_type_error(NIL, "call") }
+    } else if !vm.fast_tm(mt, TM_CALL).is_nil() {
+        // table or userdata with __call, will be called during FORGLOOP
+    } else if v.is_table() {
+        // set up registers for builtin iteration
+        vm.cur.stack[ra + 1] = v
+        vm.cur.stack[ra + 2] = Value.light(0, LU_TAG_ITERATOR)
+        vm.cur.stack[ra] = NIL
+    } else {
+        fail vm.op_type_error(v, "iterate over")
+    }
+}
+
+/// The error for FORGPREP_NEXT and FORGPREP_INEXT with something that can't be iterated.
+@cold
+fn Vm.op_iterate_error(mut vm: Vm, insn: u32, pc: u64) -> LuaError {
+    vm.save_pc(pc)
+    vm.op_type_error(vm.reg(insn_a(insn)), "iterate over")
+}
+
+/// FORGLOOP that calls an iterator function. Returns whether the thread yielded.
+@inline(never)
+fn Vm.op_forg_call(mut vm: Vm, insn: u32, pc: u64, aux: u32) -> bool needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let ra = vm.cur.base + insn_a(insn)
+    // note: it's safe to push arguments past top because of EXTRA_STACK
+    vm.cur.stack[ra + 5] = vm.cur.stack[ra + 2]
+    vm.cur.stack[ra + 4] = vm.cur.stack[ra + 1]
+    vm.cur.stack[ra + 3] = vm.cur.stack[ra]
+    vm.cur.top = ra + 6 // func + 2 args (state and index)
+    if vm.perform_cally(ra + 3, (aux & 0xff).to_i32())? { return true }
+    vm.cur.top = vm.cur.base_ci[vm.cur.ci].top.to_u64()
+    // copy first variable back into the iteration index
+    vm.cur.stack[ra + 2] = vm.cur.stack[ra + 3]
+    false
+}
+
+/// Finishes a FORGLOOP whose iterator function yielded: `luau_finishop`.
+fn Vm.finish_op(mut vm: Vm) {
+    let ci = vm.cur.ci
+    vm.cur.base_ci[ci].flags &= ~LUA_CALLINFO_OPYIELD
+    let pc = vm.cur.base_ci[ci].savedpc
+    let insn = vm.heap.protos[vm.cur.base_ci[ci].p.raw].code[pc - 1] // the interrupted instruction
+    let ra = vm.cur.base + insn_a(insn)
+    // copy first variable back into the iteration index
+    vm.cur.stack[ra + 2] = vm.cur.stack[ra + 3]
+    // note that we need to increment pc by 1 to exit the loop since we need to skip over aux
+    let d: i32 = if vm.cur.stack[ra + 3].is_nil() { 1 } else { insn_d(insn) }
+    vm.cur.base_ci[ci].savedpc = (pc.to_i32() + d).to_u32()
+}
+
+@inline(never)
+fn Vm.op_get_varargs(mut vm: Vm, insn: u32, pc: u64) fails { LuaError } {
+    let ci = vm.cur.base_ci[vm.cur.ci]
+    let base = vm.cur.base
+    let ra = base + insn_a(insn)
+    let n = base - ci.func.to_u64() - vm.heap.protos[ci.p.raw].numparams.to_u64() - 1
+    let b = insn_b(insn)
+    if b == 0 {
+        vm.save_pc(pc)
+        vm.reserve_stack(n)?
+        vm.cur.stack.copy_within(ra, base - n, n)
+        vm.cur.top = ra + n
+    } else {
+        for j in 0..b - 1 { vm.cur.stack[ra + j] = if j < n { vm.cur.stack[base - n + j] } else { NIL } }
+    }
+}
+
+@inline(never)
+fn Vm.op_prep_varargs(mut vm: Vm, insn: u32, pc: u64, cl: u32) fails { LuaError } {
+    vm.save_pc(pc)
+    let numparams = insn_a(insn)
+    let stacksize = vm.heap.closures[cl].stacksize.to_u64()
+    // all fixed parameters are copied after the top so we need more stack space
+    vm.reserve_stack(stacksize + numparams)?
+    // move fixed parameters to final position
+    let fixed = vm.cur.base // first fixed argument
+    let base = vm.cur.top // final position of first argument
+    for i in 0..numparams {
+        vm.cur.stack[base + i] = vm.cur.stack[fixed + i]
+        vm.cur.stack[fixed + i] = NIL
+    }
+    // rewire our stack frame to point to the new base
+    vm.cur.base_ci[vm.cur.ci].base = base.to_u32()
+    vm.cur.base_ci[vm.cur.ci].top = (base + stacksize).to_u32()
+    vm.cur.base = base
+    vm.cur.top = base + stacksize
+}
+
+/// FASTPCALL: calls the target of `pcall` or `xpcall` without a native call. Returns 0 to take the fallback path, 1 after
+/// entering a Luau function, 2 when a native function is done and 3 if it yielded.
+@inline(never)
+fn Vm.op_fast_pcall(mut vm: Vm, insn: u32, pc: u64, cl: u32) -> u32 needs { Host } fails { LuaError } {
+    let skip = insn_c(insn)
+    let call = vm.heap.protos[vm.cur.base_ci[vm.cur.ci].p.raw].code[pc + skip]
+    let ra = vm.cur.base + insn_a(call)
+    let nparams = if insn_b(call) == 0 { (vm.cur.top - ra - 1).to_i32() } else { insn_b(call).to_i32() - 1 }
+    let nresults = insn_c(call).to_i32() - 1
+    // fast protected calls are only supported in safe environments and in yieldable contexts
+    if !vm.heap.tables[vm.heap.closures[cl].env.raw].safeenv || vm.cur.nccalls > vm.cur.baseccalls { return 0 }
+    let errfunc = vm.prepare_fast_pcall(insn_a(insn).to_u32(), ra, nparams)
+    if errfunc < 0 { return 0 }
+    vm.save_pc(pc + skip + 1) // return skips the fallback path
+    vm.cur.top = ra + 1 + nparams.to_u64()
+    vm.push_handler_ci(ra, errfunc.to_u32(), nresults)?
+    // prepare target call, note that we request fewer results from the target as pcalls provide 'status'
+    let callerfunc = vm.cur.base_ci[vm.cur.ci].base.to_u64() + errfunc.to_u64()
+    let r = vm.precall(callerfunc, if nresults > 0 { nresults - 1 } else { nresults })?
+    if r == PCRLUA {
+        // target Luau function must return so that the continuation can be processed
+        vm.cur.base_ci[vm.cur.ci].flags |= LUA_CALLINFO_RETURN | LUA_CALLINFO_PROTECTED
+        return 1
+    }
+    if r == PCRC {
+        vm.poscall_success()
+        return 2
+    }
+    3
+}
+
+/// Sets up the frame of a native function that is called directly: `luau_setupcci`.
+fn Vm.setup_cci(mut vm: Vm, nresults: i32, fun: u64) fails { LuaError } {
+    vm.push_ci(CallInfo {
+        base: (fun + 1).to_u32(), func: fun.to_u32(), top: (vm.cur.top + LUA_MINSTACK).to_u32(), p: NO_PROTO, savedpc: 0, nresults, flags: 0,
+    })?
+    vm.cur.base = fun + 1
+    vm.reserve_stack_for_call(LUA_MINSTACK)?
+}
+
+/// Puts back the instruction that a direct userdata access replaced, at `pc - 2`.
+fn Vm.deoptimize(mut vm: Vm, pc: u64, op: u32) {
+    let p = vm.cur.base_ci[vm.cur.ci].p.raw
+    vm.heap.protos[p].code[pc - 2] = (vm.heap.protos[p].code[pc - 2] & 0xffffff00) | op
+    vm.heap.protos[p].code[pc - 1] &= 0xffff
+}
+
+/// Remembers the slot that a direct access handler asked for, unless the instruction was deoptimized meanwhile.
+fn Vm.patch_direct_slot(mut vm: Vm, p: u32, pc: u64, op: u32, slot: u16) {
+    if vm.heap.protos[p].code[pc - 2] & 0xff == op { vm.heap.protos[p].code[pc - 1] = (vm.heap.protos[p].code[pc - 1] & 0xffff) | (slot.to_u32() << 16) }
+}
+
+/// GETUDATAKS. Returns false if it has to be replaced by GETTABLEKS.
+@inline(never)
+fn Vm.op_get_udata(mut vm: Vm, insn: u32, pc: u64, aux: u32) -> bool needs { Host } fails { LuaError } {
+    let obj = vm.cur.stack[vm.cur.base + insn_b(insn)]
+    if obj.tag != LUA_TUSERDATA { return false }
+    let utag = vm.heap.udata[obj.bits].tag
+    let d = vm.udatadirect[utag]
+    if d.index == 0 || d.indextm.is_nil() { return false }
+    let p = vm.cur.base_ci[vm.cur.ci].p.raw
+    let key = vm.heap.protos[p].k[aux & 0xffff]
+    let top = vm.cur.top
+    vm.cur.stack[top] = d.indextm
+    vm.cur.stack[top + 1] = obj
+    vm.cur.stack[top + 2] = key
+    vm.cur.top += 3
+    vm.save_pc(pc)
+    vm.enter_ccall()?
+    vm.setup_cci(1, top)?
+    let slot = (aux >> 16).to_u16()
+    let old = slot
+    Host.direct_access(mut vm, d.index, obj.as_udata(), vm.heap.strings[key.bits].atom, mut slot, utag)?
+    if slot != old { vm.patch_direct_slot(p, pc, luau.bytecode.LOP_GETUDATAKS, slot) }
+    vm.cur.ci -= 1
+    vm.cur.base = vm.cur.base_ci[vm.cur.ci].base.to_u64()
+    vm.cur.nccalls -= 1
+    // grab result while top is still pointed to the previous function frame
+    vm.set_reg(insn_a(insn), vm.cur.stack[vm.cur.top - 1])
+    vm.cur.top = vm.cur.base_ci[vm.cur.ci].top.to_u64()
+    true
+}
+
+/// SETUDATAKS. Returns false if it has to be replaced by SETTABLEKS.
+@inline(never)
+fn Vm.op_set_udata(mut vm: Vm, insn: u32, pc: u64, aux: u32) -> bool needs { Host } fails { LuaError } {
+    let obj = vm.cur.stack[vm.cur.base + insn_b(insn)]
+    if obj.tag != LUA_TUSERDATA { return false }
+    let utag = vm.heap.udata[obj.bits].tag
+    let d = vm.udatadirect[utag]
+    if d.newindex == 0 || d.newindextm.is_nil() { return false }
+    let p = vm.cur.base_ci[vm.cur.ci].p.raw
+    let key = vm.heap.protos[p].k[aux & 0xffff]
+    let top = vm.cur.top
+    vm.cur.stack[top] = d.newindextm
+    vm.cur.stack[top + 1] = obj
+    vm.cur.stack[top + 2] = key
+    vm.cur.stack[top + 3] = vm.cur.stack[vm.cur.base + insn_a(insn)]
+    vm.cur.top += 4
+    vm.save_pc(pc)
+    vm.enter_ccall()?
+    vm.setup_cci(0, top)?
+    let slot = (aux >> 16).to_u16()
+    let old = slot
+    Host.direct_access(mut vm, d.newindex, obj.as_udata(), vm.heap.strings[key.bits].atom, mut slot, utag)?
+    if slot != old { vm.patch_direct_slot(p, pc, luau.bytecode.LOP_SETUDATAKS, slot) }
+    vm.cur.ci -= 1
+    vm.cur.base = vm.cur.base_ci[vm.cur.ci].base.to_u64()
+    vm.cur.top = vm.cur.base_ci[vm.cur.ci].top.to_u64()
+    vm.cur.nccalls -= 1
+    true
+}
+
+/// NAMECALLUDATA and the call after it. Returns 0 if it has to be replaced by NAMECALL, 1 when it is done, with the position
+/// saved, and 2 if the thread yielded.
+@inline(never)
+fn Vm.op_namecall_udata(mut vm: Vm, insn: u32, pc: u64, aux: u32) -> u32 needs { Host } fails { LuaError } {
+    let ra = vm.cur.base + insn_a(insn)
+    let obj = vm.cur.stack[vm.cur.base + insn_b(insn)]
+    if obj.tag != LUA_TUSERDATA { return 0 }
+    let utag = vm.heap.udata[obj.bits].tag
+    let d = vm.udatadirect[utag]
+    if d.namecall == 0 || d.namecalltm.is_nil() { return 0 }
+    let p = vm.cur.base_ci[vm.cur.ci].p.raw
+    let key = vm.heap.protos[p].k[aux & 0xffff]
+    vm.cur.stack[ra + 1] = obj
+    vm.cur.stack[ra] = d.namecalltm
+    let call = vm.heap.protos[p].code[pc]
+    let nparams = insn_b(call)
+    let nresults = insn_c(call).to_i32() - 1
+    vm.save_pc(if call & 0xff == luau.bytecode.LOP_CALLFB { pc + 2 } else { pc + 1 })
+    vm.cur.namecall = key.as_str()
+    if nparams != 0 { vm.cur.top = ra + nparams }
+    // note: namecalls do not increase the depth of native calls and allow yielding
+    vm.setup_cci(nresults, ra)?
+    let slot = (aux >> 16).to_u16()
+    let old = slot
+    let n = Host.direct_access(mut vm, d.namecall, obj.as_udata(), vm.heap.strings[key.bits].atom, mut slot, utag)?
+    if slot != old { vm.patch_direct_slot(p, pc, luau.bytecode.LOP_NAMECALLUDATA, slot) }
+    if n < 0 { return 2 }
+    vm.poscall(vm.cur.top - n.to_u64())
+    1
+}
+
+@inline(never)
+fn Vm.op_new_class_member(mut vm: Vm, insn: u32, pc: u64, aux: u32) needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let class = vm.cur.stack[vm.cur.base + insn_a(insn)].as_class()
+    let v = vm.cur.stack[vm.cur.base + insn_c(insn)]
+    if insn_b(insn).to_u32() == luau.bytecode.LCMV_PUBLIC {
+        let name = vm.heap.protos[vm.cur.base_ci[vm.cur.ci].p.raw].k[aux].as_str()
+        vm.add_public_static_member(class, name, v)?
+    } else {
+        vm.add_private_static_member(class, aux & 0xff, v)
+    }
+}
+
+/// CONSTRUCT.
+@inline(never)
+fn Vm.op_construct(mut vm: Vm, insn: u32, pc: u64) {
+    vm.save_pc(pc)
+    vm.try_construct_object(vm.cur.base + insn_a(insn), vm.reg(insn_b(insn)), vm.code_at(pc - 1).to_u64())
+}
+
+@inline(never)
+fn Vm.op_new_class(mut vm: Vm, insn: u32, pc: u64) needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let kv = vm.constant(vm.code_at(pc - 1))
+    vm.set_reg(insn_a(insn), kv)
+    let class = kv.as_class()
+    vm.heap.classes[class.raw].isopen = insn_c(insn) & 1 != 0 // bottom bit of C is the isopen flag
+    let super = insn_b(insn)
+    if super != 0xff {
+        let parent = vm.cur.stack[vm.cur.base + super]
+        if parent.tag != LUA_TCLASS { fail vm.op_type_error(parent, "extend") }
+        let inherited = vm.inherit_class(class, parent.as_class())?
+        vm.set_reg(insn_a(insn), Value.class(inherited))
+    }
+}
+
+/// The class that private field instructions refer to in an upvalue.
+fn Vm.class_upvalue(vm: Vm, cl: u32, i: u64) -> Value {
+    let uv = vm.heap.closures[cl].upvals[i]
+    if uv.tag == LUA_TUPVAL { vm.upval_value(uv.as_upval()) } else { uv }
+}
+
+@inline(never)
+fn Vm.op_get_private_field(mut vm: Vm, insn: u32, pc: u64, aux: u32, cl: u32) fails { LuaError } {
+    vm.save_pc(pc)
+    let a = insn_a(insn)
+    let obj = vm.cur.stack[vm.cur.base + insn_b(insn)]
+    if obj.tag != LUA_TOBJECT && obj.tag != LUA_TCLASS { fail vm.op_type_error(obj, "access private field of") }
+    let cv = vm.class_upvalue(cl, insn_c(insn))
+    if cv.tag != LUA_TCLASS { fail vm.op_type_error(cv, "verify object is an instance of") }
+    let class = cv.as_class()
+    let is_static = (aux >> 8) & 1 != 0
+    let pindex = aux & 0xff
+    if obj.tag == LUA_TOBJECT {
+        if !vm.is_instance(obj.as_object(), class) { fail vm.run_error("attempt to illegally access private field") }
+    } else {
+        if !vm.is_subclass(obj.as_class(), class) { fail vm.run_error("attempt to illegally access private field of a class") }
+        if !is_static { fail vm.run_error("attempt to access private instance field of a class") }
+    }
+    let v = if is_static {
+        vm.heap.classes[class.raw].staticmembers[vm.heap.classes[class.raw].privatestatics + pindex]
+    } else {
+        vm.heap.objects[obj.bits].members[pindex + vm.heap.classes[class.raw].ownprivatefieldsstart]
+    }
+    // If namecall flag is set, put class instance/object into register after target
+    if (aux >> 9) & 1 != 0 { vm.set_reg(a + 1, obj) }
+    vm.set_reg(a, v)
+}
+
+@inline(never)
+fn Vm.op_set_private_field(mut vm: Vm, insn: u32, pc: u64, aux: u32, cl: u32) needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let obj = vm.cur.stack[vm.cur.base + insn_b(insn)]
+    if obj.tag != LUA_TOBJECT { fail vm.op_type_error(obj, "assign private field of") }
+    let cv = vm.class_upvalue(cl, insn_c(insn))
+    if cv.tag != LUA_TCLASS { fail vm.op_type_error(cv, "assign private field of") }
+    let class = cv.as_class()
+    if !vm.is_instance(obj.as_object(), class) { fail vm.run_error("attempt to assign private field of an object with a different class") }
+    let v = vm.cur.stack[vm.cur.base + insn_a(insn)]
+    vm.heap.objects[obj.bits].members[(aux & 0xff) + vm.heap.classes[class.raw].ownprivatefieldsstart] = v
+    vm.barrier(LUA_TOBJECT, obj.bits.to_u32(), v)
+}
+
+/// FASTCALL2K and FASTCALL3 for builtins that need all of the VM. Returns where execution goes on: after the call if the builtin
+/// worked, and otherwise at the instructions of the regular call.
+@inline(never)
+fn Vm.op_builtin(mut vm: Vm, insn: u32, pc: u64) -> u64 needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let aux = vm.code_at(pc - 1)
+    let skip = insn_c(insn) - 1 // it counts the AUX word
+    let call = vm.code_at(pc + skip)
+    let ra = vm.cur.base + insn_a(call)
+    let nresults = insn_c(call).to_i32() - 1
+    // the other arguments have to be next to each other; it's safe to push them past top because of EXTRA_STACK
+    let rest = vm.cur.top
+    let nparams: i32 = 2
+    if insn & 0xff == luau.bytecode.LOP_FASTCALL2K {
+        vm.cur.stack[rest] = vm.constant(aux)
+    } else {
+        vm.cur.stack[rest] = vm.reg((aux & 0xff).to_u64())
+        vm.cur.stack[rest + 1] = vm.reg(((aux >> 8) & 0xff).to_u64())
+        nparams = 3
+    }
+    let n = vm.slow_builtin(insn_a(insn).to_u32(), ra, vm.cur.base + insn_b(insn), rest, nresults, nparams)?
+    if n < 0 { return pc }
+    if nresults == LUA_MULTRET { vm.cur.top = ra + n.to_u64() }
+    pc + skip + 1
+}
+
+// Calls
+
+/// Starts a call of the function at `func` whose arguments go up to the top: `luau_precall`. A Luau function is ready to be
+/// executed afterwards; a native one has run.
+pub fn Vm.precall(mut vm: Vm, func: u64, nresults: i32) -> u32 needs { Host } fails { LuaError } {
+    if !vm.cur.stack[func].is_function() { vm.try_func_tm(func)? }
+    let cl = vm.cur.stack[func].as_closure().raw
+    let p = vm.heap.promote_proto(cl)
+    let stacksize = vm.heap.closures[cl].stacksize.to_u64()
+    vm.push_ci(CallInfo {
+        base: (func + 1).to_u32(), func: func.to_u32(), top: (vm.cur.top + stacksize).to_u32(), p, savedpc: 0, nresults, flags: 0,
+    })?
+    vm.cur.base = func + 1
+    vm.reserve_stack_for_call(stacksize)?
+    if !vm.heap.closures[cl].is_c {
+        vm.fill_arguments(p)
+        return PCRLUA
+    }
+    let n = vm.run_native(vm.heap.closures[cl].f)?
+    if n < 0 { return PCRYIELD }
+    vm.poscall(vm.cur.top - n.to_u64())
+    if nresults != LUA_MULTRET { vm.cur.top = func + nresults.to_u64() }
+    PCRC
+}
+
+/// Sets up the frame of `pcall` or `xpcall` for FASTPCALL: `luau_pushhandlerci`.
+fn Vm.push_handler_ci(mut vm: Vm, func: u64, errfunc: u32, nresults: i32) fails { LuaError } {
+    let stacksize = vm.heap.closures[vm.cur.stack[func].bits].stacksize.to_u64()
+    vm.push_ci(CallInfo {
+        base: (func + 1).to_u32(), func: func.to_u32(), top: (vm.cur.top + stacksize).to_u32(), p: NO_PROTO, savedpc: errfunc, nresults,
+        flags: LUA_CALLINFO_HANDLE | LUA_CALLINFO_PCALL,
+    })?
+    vm.reserve_stack_for_call(stacksize)?
+}
+
+/// Finishes a call: moves the results from `first` on to where the caller expects them and pops the frame: `luau_poscall`.
+@inline
+fn Vm.poscall(mut vm: Vm, first: u64) {
+    let ci = vm.cur.base_ci[vm.cur.ci]
+    // copy return values into parent stack (but only up to nresults!), fill the rest with nil
+    let res = ci.func.to_u64()
+    let vali = first
+    let valend = vm.cur.top
+    let i = ci.nresults
+    while i != 0 && vali < valend {
+        vm.cur.stack[res] = vm.cur.stack[vali]
+        res += 1
+        vali += 1
+        i -= 1
+    }
+    while i > 0 {
+        vm.cur.stack[res] = NIL
+        res += 1
+        i -= 1
+    }
+    // pop the stack frame
+    vm.cur.ci -= 1
+    let cip = vm.cur.base_ci[vm.cur.ci]
+    vm.cur.base = cip.base.to_u64()
+    vm.cur.top = if ci.nresults == LUA_MULTRET { res } else { cip.top.to_u64() }
+}
+
+/// Finishes a fast protected call that succeeded: `luau_pospcallsuccess`.
+@inline(never)
+fn Vm.poscall_success(mut vm: Vm) {
+    let ci = vm.cur.base_ci[vm.cur.ci]
+    let calleeresults = if ci.nresults > 0 { ci.nresults - 1 } else { ci.nresults }
+    // return 'status' value in-place
+    let res = ci.func.to_u64()
+    vm.cur.stack[res] = Value.boolean(true)
+    res += 1
+    if ci.savedpc != 0 {
+        // for functions with an error handler (e.g. xpcall), shift results one left over it
+        let vali = vm.cur.base + ci.savedpc.to_u64()
+        let valend = if calleeresults == LUA_MULTRET { vm.cur.top } else { vali + calleeresults.to_u64() }
+        while vali < valend {
+            vm.cur.stack[res] = vm.cur.stack[vali]
+            res += 1
+            vali += 1
+        }
+    } else {
+        res += if calleeresults == LUA_MULTRET { vm.cur.top - vm.cur.base } else { calleeresults.to_u64() }
+    }
+    // pop the stack frame
+    vm.cur.ci -= 1
+    let cip = vm.cur.base_ci[vm.cur.ci]
+    vm.cur.base = cip.base.to_u64()
+    vm.cur.top = if calleeresults == LUA_MULTRET { res } else { cip.top.to_u64() }
+}

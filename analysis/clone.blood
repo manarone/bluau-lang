@@ -1,0 +1,192 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// For each `clone` call, we will clone only up to N amount of types _and_ packs, as controlled by this limit.
+pub const TYPE_CLONE_ITERATION_LIMIT: u64 = 100_000
+
+/// What was cloned so far, and to what. Keep it between calls to have them share their clones.
+pub struct CloneState {
+    pub seen_types: Map<TypeId, TypeId> = Map.new()
+    pub seen_type_packs: Map<TypePackId, TypePackId> = Map.new()
+}
+
+/// Copies types to another arena.
+///
+/// `shallow_clone` will make a copy of only the _top level_ constructor of the type,
+/// while `clone` will make a deep copy of the entire type and its every component.
+///
+/// Be mindful about which behavior you actually _want_.
+///
+/// Persistent types are not cloned as an optimization.
+/// If a type is cloned in order to mutate it, 'clone_persistent_types' has to be set
+pub struct TypeCloner {
+    priv arena: ArenaId
+    /// The scope that clones of free types and tables get. Upstream's `FragmentAutocompleteTypeCloner` sets it, for
+    /// `cloneIncremental`.
+    priv free_scope: Option<ScopeId>
+    priv state: CloneState
+    /// A queue of kinds where we cloned it, but whose interior types hasn't
+    /// been updated to point to new clones. Once all of its interior types
+    /// has been updated, it gets removed from the queue.
+    priv queue: Vec<TypeOrPack> = []
+    priv force: Option<TypeOrPack> = .None
+    priv steps: u64 = 0
+}
+
+impl TypeMapper for TypeCloner {
+    fn map_type(mut m: Self, mut types: TypeStore, ty: TypeId) -> TypeId { cloner_shallow(mut m, mut types, ty) }
+    fn map_pack(mut m: Self, mut types: TypeStore, tp: TypePackId) -> TypePackId { cloner_shallow_pack(mut m, mut types, tp) }
+}
+
+priv fn TypeCloner.find(c: TypeCloner, types: TypeStore, ty: TypeId) -> Option<TypeId> {
+    if c.state.seen_types.get_cloned(ty) is .Some(x) { return .Some(x) }
+    if types.nodes[ty.raw].persistent && c.force != .Some(.Type(ty)) { .Some(ty) } else { .None }
+}
+
+priv fn TypeCloner.find_pack(c: TypeCloner, types: TypeStore, tp: TypePackId) -> Option<TypePackId> {
+    if c.state.seen_type_packs.get_cloned(tp) is .Some(x) { return .Some(x) }
+    if types.pack_nodes[tp.raw].persistent && c.force != .Some(.Pack(tp)) { .Some(tp) } else { .None }
+}
+
+priv fn cloner_shallow(mut c: TypeCloner, mut types: TypeStore, start: TypeId) -> TypeId {
+    let ty = types.follow(start)
+    if c.find(types, ty) is .Some(x) { return x }
+    let copy = types.copy_type(types.get(ty))
+    match copy {
+        .Generic(g) => types.generics[g.raw].scope = .None
+        .Free(f) => types.frees[f.raw].scope = c.free_scope
+        .Table(t) => types.tables[t.raw].scope = c.free_scope
+        _ => ()
+    }
+    let target = types.add_type(c.arena, copy)
+    types.nodes[target.raw].documentation_symbol = types.nodes[ty.raw].documentation_symbol
+    c.state.seen_types.insert(ty, target)
+    c.queue.push(.Type(target))
+    target
+}
+
+priv fn cloner_shallow_pack(mut c: TypeCloner, mut types: TypeStore, start: TypePackId) -> TypePackId {
+    let tp = types.follow_pack(start)
+    if c.find_pack(types, tp) is .Some(x) { return x }
+    let copy = types.copy_pack(types.get_pack(tp))
+    match copy {
+        .Generic(g) => types.generic_packs[g.raw].scope = .None
+        .Free(f) => types.free_packs[f.raw].scope = c.free_scope
+        _ => ()
+    }
+    let target = types.add_pack(c.arena, copy)
+    c.state.seen_type_packs.insert(tp, target)
+    c.queue.push(.Pack(target))
+    target
+}
+
+priv fn TypeCloner.has_exceeded_iteration_limit(c: TypeCloner) -> bool { c.steps + c.queue.len() >= TYPE_CLONE_ITERATION_LIMIT }
+
+priv fn TypeCloner.run(mut c: TypeCloner, mut types: TypeStore) {
+    while !c.queue.is_empty() {
+        c.steps += 1
+        if c.has_exceeded_iteration_limit() { break }
+        let kind = c.queue[c.queue.len() - 1]
+        c.queue.truncate(c.queue.len() - 1)
+        match kind {
+            .Type(ty) => {
+                if c.find(types, ty).is_some() || types.get(ty) is .PendingExpansion(_) { continue }
+                types.map_children(ty, mut c)
+            }
+            .Pack(tp) => { if c.find_pack(types, tp).is_none() { types.map_pack_children(tp, mut c) } }
+        }
+    }
+}
+
+pub fn TypeCloner.clone_type(mut c: TypeCloner, mut types: TypeStore, ty: TypeId) -> TypeId {
+    cloner_shallow(mut c, mut types, ty)
+    c.run(mut types)
+    if c.has_exceeded_iteration_limit() {
+        c.state.seen_types.insert(ty, ERROR_TYPE)
+        return ERROR_TYPE
+    }
+    c.find(types, types.follow(ty)) ?? ERROR_TYPE
+}
+
+pub fn TypeCloner.clone_pack(mut c: TypeCloner, mut types: TypeStore, tp: TypePackId) -> TypePackId {
+    cloner_shallow_pack(mut c, mut types, tp)
+    c.run(mut types)
+    if c.has_exceeded_iteration_limit() {
+        c.state.seen_type_packs.insert(tp, ERROR_TYPE_PACK)
+        return ERROR_TYPE_PACK
+    }
+    c.find_pack(types, types.follow_pack(tp)) ?? ERROR_TYPE_PACK
+}
+
+/// `free_scope` is `freshScopeForFreeTypes` of upstream's `cloneIncremental`, and nothing for the other functions.
+pub fn TypeCloner.new(arena: ArenaId, free_scope: Option<ScopeId>, move state: CloneState) -> TypeCloner {
+    TypeCloner { arena, free_scope, state: move state }
+}
+
+/// Takes the state out of the caller's hands for the time of a call.
+priv fn borrow_cloner(arena: ArenaId, free_scope: Option<ScopeId>, mut state: CloneState) -> TypeCloner {
+    TypeCloner.new(arena, free_scope, std.mem.replace(mut state, CloneState {}))
+}
+
+pub fn TypeStore.shallow_clone(mut types: TypeStore, dest: ArenaId, mut state: CloneState, ty: TypeId, clone_persistent_types: bool) -> TypeId {
+    if types.nodes[ty.raw].persistent && !clone_persistent_types { return ty }
+    let c = borrow_cloner(dest, .None, mut state)
+    if clone_persistent_types { c.force = .Some(.Type(ty)) }
+    let result = cloner_shallow(mut c, mut types, ty)
+    state = c.state
+    result
+}
+
+pub fn TypeStore.shallow_clone_pack(mut types: TypeStore, dest: ArenaId, mut state: CloneState, tp: TypePackId, clone_persistent_types: bool) -> TypePackId {
+    if types.pack_nodes[tp.raw].persistent && !clone_persistent_types { return tp }
+    let c = borrow_cloner(dest, .None, mut state)
+    if clone_persistent_types { c.force = .Some(.Pack(tp)) }
+    let result = cloner_shallow_pack(mut c, mut types, tp)
+    state = c.state
+    result
+}
+
+/// `clone`, and `cloneIncremental` if there is a `free_scope`.
+pub fn TypeStore.clone_type(mut types: TypeStore, dest: ArenaId, mut state: CloneState, ty: TypeId, free_scope: Option<ScopeId>) -> TypeId {
+    if types.nodes[ty.raw].persistent { return ty }
+    let c = borrow_cloner(dest, free_scope, mut state)
+    let result = c.clone_type(mut types, ty)
+    state = c.state
+    result
+}
+
+pub fn TypeStore.clone_pack(mut types: TypeStore, dest: ArenaId, mut state: CloneState, tp: TypePackId, free_scope: Option<ScopeId>) -> TypePackId {
+    if types.pack_nodes[tp.raw].persistent { return tp }
+    let c = borrow_cloner(dest, free_scope, mut state)
+    let result = c.clone_pack(mut types, tp)
+    state = c.state
+    result
+}
+
+pub fn TypeCloner.clone_type_fun(mut c: TypeCloner, mut types: TypeStore, fun: TypeFun) -> TypeFun {
+    let copy = fun.clone()
+    for p in mut copy.type_params {
+        p.ty = c.clone_type(mut types, p.ty)
+        if p.default_value is .Some(d) { p.default_value = .Some(c.clone_type(mut types, d)) }
+    }
+    for p in mut copy.type_pack_params {
+        p.tp = c.clone_pack(mut types, p.tp)
+        if p.default_value is .Some(d) { p.default_value = .Some(c.clone_pack(mut types, d)) }
+    }
+    copy.ty = c.clone_type(mut types, copy.ty)
+    copy
+}
+
+pub fn TypeStore.clone_type_fun(mut types: TypeStore, dest: ArenaId, mut state: CloneState, fun: TypeFun, free_scope: Option<ScopeId>) -> TypeFun {
+    let c = borrow_cloner(dest, free_scope, mut state)
+    let copy = c.clone_type_fun(mut types, fun)
+    state = c.state
+    copy
+}
+
+pub fn TypeStore.clone_binding(mut types: TypeStore, dest: ArenaId, mut state: CloneState, binding: Binding, free_scope: Option<ScopeId>) -> Binding {
+    let c = borrow_cloner(dest, free_scope, mut state)
+    let type_id = c.clone_type(mut types, binding.type_id)
+    state = c.state
+    Binding { type_id, ..binding }
+}

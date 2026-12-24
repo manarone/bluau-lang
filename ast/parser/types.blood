@@ -1,0 +1,353 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.ast
+
+priv fn type_follow(k: Token) -> bool { k is .Char('|') | .Char('?') | .Char('&') }
+
+priv fn should_parse_pack(mut p: Parser) -> bool {
+    p.l.current.kind == .Dot3 || (p.l.current.kind == .Name && look_token(mut p).kind == .Dot3)
+}
+
+priv fn type_pack(mut p: Parser) -> TypePackId fails { ParseAbort } {
+    let start = p.l.current.loc
+    if consume(mut p, .Dot3) {
+        let ty = type_annotation(mut p, false)?
+        return p.ast.add_type_pack(Location.join(start, p.ast.ty(ty).loc), .Variadic(ty))
+    }
+    let n = parse_name(mut p, "generic name", false)?
+    let end = p.l.current.loc
+    let _ = expect(mut p, .Dot3, "generic type pack annotation")?
+    let id = p.ast.add_type_pack(Location.join(n.loc, end), .Generic(n.name))
+    if p.options.store_cst_data { p.cst.nodes.insert(.TypePack(id), .TypePackGeneric(end.begin)) }
+    id
+}
+
+priv fn variadic_argument(mut p: Parser) -> TypePackId fails { ParseAbort } {
+    if p.l.current.kind == .Name && look_token(mut p).kind == .Dot3 { return type_pack(mut p)? }
+    let ty = type_annotation(mut p, false)?
+    p.ast.add_type_pack(p.ast.types[ty.raw].loc, .Variadic(ty))
+}
+
+priv fn type_annotation(mut p: Parser, declaration_context: bool) -> TypeId fails { ParseAbort } {
+    let old = p.depth
+    let start = p.l.current.loc
+    let first: Option<TypeId> = .None
+    if !(p.l.current.kind is .Char('|') | .Char('&')) {
+        let t = simple_type(mut p, false, declaration_context)?
+        if t is .Type(id) { first = .Some(id) }
+        p.depth = old
+    }
+    let ty = type_suffix(mut p, first, start)?
+    p.depth = old
+    ty
+}
+
+priv fn type_suffix(mut p: Parser, first: Option<TypeId>, start: Location) -> TypeId fails { ParseAbort } {
+    recurse(mut p, "type annotation")?
+    let types: Vec<TypeId> = []
+    let positions: Vec<Position> = []
+    let leading = MISSING
+    let union = false
+    let intersection = false
+    let optional: u64 = 0
+    if first is .Some(t) {
+        if !type_follow(p.l.current.kind) && p.l.current.kind != .Dot3 { return t }
+        types.push(t)
+    }
+    loop {
+        let token = p.l.current
+        match p.l.current.kind {
+            .Char('|') | .Char('&') => {
+                next_lexeme(mut p)
+                let old = p.depth
+                let t = simple_type(mut p, false, false)?
+                if t is .Type(x) { types.push(x) }
+                p.depth = old
+                if token.kind == .Char('|') { union = true } else { intersection = true }
+                if p.options.store_cst_data {
+                    if first.is_none() && leading == MISSING { leading = token.loc.begin }
+                    else { positions.push(token.loc.begin) }
+                }
+            }
+            .Char('?') => {
+                next_lexeme(mut p)
+                types.push(p.ast.add_ty(token.loc, .Optional))
+                optional += 1
+                union = true
+            }
+            .Dot3 => {
+                report(mut p, p.l.current.loc, "Unexpected '...' after type annotation")?
+                next_lexeme(mut p)
+            }
+            _ => break
+        }
+        if types.len() > TYPE_LENGTH_LIMIT + optional {
+            p.errors.push(ParseError { loc: p.ast.ty(types[types.len() - 1]).loc,
+                message: "Exceeded allowed type length; simplify your type annotation to make the code compile" })
+            fail ParseAbort {}
+        }
+    }
+    if !union && !intersection {
+        if types.len() == 1 { return types[0] }
+        p.errors.push(ParseError { loc: start, message: "Composite type was not an intersection or union." })
+        fail ParseAbort {}
+    }
+    let loc = Location.join(start, p.ast.ty(types[types.len() - 1]).loc)
+    if union && intersection {
+        return type_error(mut p, loc, move types, "Mixing union and intersection types is not allowed; consider wrapping in parentheses.")?
+    }
+    let id = p.ast.add_ty(loc, if union { .Union(p.ast.add_list(types)) } else { .Intersection(p.ast.add_list(types)) })
+    if p.options.store_cst_data {
+        if union { p.cst.nodes.insert(.Type(id), .TypeUnion { leading_position: leading, separator_positions: positions }) }
+        else { p.cst.nodes.insert(.Type(id), .TypeIntersection { leading_position: leading, separator_positions: positions }) }
+    }
+    id
+}
+
+priv fn bare_type(mut p: Parser, loc: Location, spelling: str) -> TypeId {
+    let name = p.ast.names.intern(spelling)
+    p.ast.add_ty(loc, .Reference { name, name_location: loc, prefix: .None, has_parameter_list: false, parameters: List {} })
+}
+
+priv fn simple_type(mut p: Parser, allow_pack: bool, decl: bool) -> TypeOrPack fails { ParseAbort } {
+    recurse(mut p, "type annotation")?
+    match p.l.current.kind {
+        .Attribute | .AttributeOpen => attributed_type(mut p, allow_pack, decl)?
+        .Name => .Type(type_reference(mut p)?)
+        .Char('{') => .Type(table_type(mut p, decl)?)
+        .Char('(') | .Char('<') => function_type(mut p, allow_pack, [])?
+        _ => .Type(simple_type_literal(mut p)?)
+    }
+}
+
+@inline(never)
+priv fn attributed_type(mut p: Parser, allow_pack: bool, decl: bool) -> TypeOrPack fails { ParseAbort } {
+    if !decl {
+        return .Type(type_error(mut p, p.l.current.loc, [], "attributes are not allowed in declaration context")?)
+    }
+    let attrs = parse_attributes(mut p)?
+    function_type(mut p, allow_pack, attrs.ids)?
+}
+
+@inline(never)
+priv fn simple_type_literal(mut p: Parser) -> TypeId fails { ParseAbort } {
+    let start = p.l.current.loc
+    let t = p.l.current
+    match p.l.current.kind {
+        .ReservedNil => {
+            next_lexeme(mut p)
+            bare_type(mut p, start, "nil")
+        }
+        .ReservedTrue | .ReservedFalse => {
+            next_lexeme(mut p)
+            p.ast.add_ty(start, .SingletonBool(t.kind == .ReservedTrue))
+        }
+        .RawString | .QuotedString => {
+            let .Some(value) = char_array(mut p) else {
+                return type_error(mut p, start, [], MALFORMED_ESCAPE.clone())?
+            }
+            let id = p.ast.add_ty(start, .SingletonString(value))
+            if p.options.store_cst_data { p.cst.nodes.insert(.Type(id), .TypeSingletonString(string_details(p, t))) }
+            id
+        }
+        .InterpStringBegin | .InterpStringSimple => {
+            let _ = interp_string(mut p)?
+            type_error(mut p, start, [], "Interpolated string literals cannot be used as types")?
+        }
+        .BrokenString => {
+            next_lexeme(mut p)
+            type_error(mut p, start, [], BROKEN_STRING.clone())?
+        }
+        .ReservedFunction => {
+            next_lexeme(mut p)
+            type_error(mut p, start, [], "Using 'function' as a type annotation is not supported, consider replacing with a function type annotation e.g. '(...any) -> ...any'")?
+        }
+        _ => {
+            // The diagnostic includes the next token. The AST records only
+            // the space where the missing annotation would have been.
+            let begin = p.l.previous.end
+            report(mut p, Location { begin, end: start.end }, "Expected type, got ${describe(p)}")?
+            p.ast.add_ty(Location { begin, end: start.begin }, .Error {
+                types: List {}, is_missing: true, message_index: p.errors.len().to_u32() - 1
+            })
+        }
+    }
+}
+
+priv fn type_reference(mut p: Parser) -> TypeId fails { ParseAbort } {
+    let start = p.l.current.loc
+    let n = parse_name(mut p, "type name", false)?
+    let prefix: Option<TypePrefixId> = .None
+    let prefix_point_position = MISSING
+    if consume(mut p, .Char('.')) {
+        let local = p.local_map.lookup(n.name)
+        prefix = .Some(p.ast.add_type_prefix(TypePrefix { name: n.name, loc: n.loc, local }))
+        prefix_point_position = p.l.previous.begin
+        n = parse_index_name(mut p, "field name", prefix_point_position)?
+    } else if p.l.current.kind == .Dot3 {
+        report(mut p, p.l.current.loc, "Unexpected '...' after type name; type pack is not allowed in this context")?
+        next_lexeme(mut p)
+    } else if p.ast.names.bytes(n.name).eq("typeof") {
+        return typeof_type(mut p, start)?
+    }
+    let has_parameter_list = p.l.current.kind == .Char('<')
+    let args = if has_parameter_list { type_params(mut p)? } else { TypeParams {} }
+    finish_reference(mut p, start, n, prefix, prefix_point_position, has_parameter_list, move args)
+}
+
+@inline(never)
+priv fn typeof_type(mut p: Parser, start: Location) -> TypeId fails { ParseAbort } {
+    let open = p.l.current
+    let found = expect(mut p, .Char('('), "typeof type")?
+    let expr = expression(mut p, 0)?
+    let end = p.l.current.loc
+    let closed = expect_match(mut p, ')', open, false)?
+    let id = p.ast.add_ty(Location.join(start, end), .Typeof(expr))
+    if p.options.store_cst_data {
+        p.cst.nodes.insert(.Type(id), .TypeTypeof { open_position: stored_pos(found, open.loc.begin), close_position: stored_pos(closed, end.begin) })
+    }
+    id
+}
+
+@inline(never)
+priv fn finish_reference(mut p: Parser, start: Location, n: ArgumentName, prefix: Option<TypePrefixId>,
+    prefix_point_position: Position, has_parameter_list: bool, move args: TypeParams) -> TypeId {
+    let id = p.ast.add_ty(Location.join(start, p.l.previous), .Reference { prefix, name: n.name,
+        name_location: n.loc, has_parameter_list, parameters: p.ast.add_list(args.list) })
+    if p.options.store_cst_data {
+        p.cst.nodes.insert(.Type(id), .TypeReference { prefix_point_position, open_parameters_position: args.open,
+            parameters_comma_positions: args.commas, close_parameters_position: args.close })
+    }
+    id
+}
+
+priv struct Generics {
+    types: Vec<GenericTypeId> = []
+    packs: Vec<GenericTypePackId> = []
+    open: Position = MISSING
+    close: Position = MISSING
+    commas: Vec<Position> = []
+}
+
+priv fn generic_list(mut p: Parser, defaults: bool) -> Generics fails { ParseAbort } {
+    let g = Generics {}
+    let open = p.l.current
+    if !consume(mut p, .Char('<')) { return g }
+    g.open = open.loc.begin
+    let seen_default = false
+    loop {
+        let loc = p.l.current.loc
+        let n = parse_name(mut p, "", false)?
+        let name = n.name
+        let equals = MISSING
+        if p.l.current.kind == .Dot3 || !g.packs.is_empty() {
+            let dots = MISSING
+            if consume(mut p, .Dot3) { dots = p.l.previous.begin }
+            else { report(mut p, p.l.current.loc, "Generic types come before generic type packs")? }
+            let value: Option<TypePackId> = .None
+            if defaults && consume(mut p, .Char('=')) {
+                equals = p.l.previous.begin
+                seen_default = true
+                if should_parse_pack(mut p) { value = .Some(type_pack(mut p)?) }
+                else {
+                    let old = p.depth
+                    let start = p.l.current.loc
+                    match simple_type(mut p, true, false)? {
+                        .TypePack(pack) => { value = .Some(pack) }
+                        .Type(t) => {
+                            p.depth = old
+                            let ty = type_suffix(mut p, .Some(t), start)?
+                            report(mut p, p.ast.types[ty.raw].loc, "Expected type pack after '=', got type")?
+                        }
+                    }
+                }
+            } else if seen_default { report(mut p, p.l.current.loc, "Expected default type pack after type pack name")? }
+            let id = p.ast.add_generic_type_pack(GenericTypePack { loc, name, default_value: value })
+            if p.options.store_cst_data {
+                p.cst.nodes.insert(.GenericTypePack(id), .GenericTypePack { ellipsis_position: dots, default_equals_position: equals })
+            }
+            g.packs.push(id)
+        } else {
+            let value: Option<TypeId> = .None
+            if defaults && consume(mut p, .Char('=')) {
+                equals = p.l.previous.begin
+                seen_default = true
+                value = .Some(type_annotation(mut p, false)?)
+            } else if seen_default { report(mut p, p.l.current.loc, "Expected default type after type name")? }
+            let id = p.ast.add_generic_type(GenericType { loc, name, default_value: value })
+            if p.options.store_cst_data { p.cst.nodes.insert(.GenericType(id), .GenericType(equals)) }
+            g.types.push(id)
+        }
+        if !consume(mut p, .Char(',')) { break }
+        if p.options.store_cst_data { g.commas.push(p.l.previous.begin) }
+        if p.l.current.kind == .Char('>') {
+            report(mut p, p.l.current.loc, "Expected type after ',' but got '>' instead")?
+            break
+        }
+    }
+    if expect_match(mut p, '>', open, false)? { g.close = p.l.previous.begin }
+    g
+}
+
+priv struct TypeParams {
+    list: Vec<TypeOrPack> = []
+    open: Position = MISSING
+    close: Position = MISSING
+    commas: Vec<Position> = []
+}
+
+priv fn grouped_parameter(mut p: Parser) -> TypeOrPack fails { ParseAbort } {
+    let start = p.l.current.loc
+    let ty = match simple_type(mut p, true, false)? {
+        .Type(x) => x
+        .TypePack(pack) => {
+            // X<(T)> is a one-element pack unless a suffix follows.
+            if !type_follow(p.l.current.kind) { return .TypePack(pack) }
+            let .Explicit(list) = p.ast.type_pack_kind(pack) else { return .TypePack(pack) }
+            if list.tail_type.is_some() || list.types.len() != 1 { return .TypePack(pack) }
+            let t = p.ast.list(list.types)[0]
+            let group = p.ast.add_ty(Location.join(start, p.l.previous), .Group(t))
+            if p.options.store_cst_data {
+                let close = match p.cst.nodes.get_view(.TypePack(pack)) {
+                    .Some(.TypePackExplicit { close_parentheses_position, .. }) => close_parentheses_position
+                    _ => MISSING
+                }
+                p.cst.nodes.insert(.Type(group), .TypeGroup(close))
+            }
+            group
+        }
+    }
+    .Type(type_suffix(mut p, .Some(ty), start)?)
+}
+
+priv fn type_params(mut p: Parser) -> TypeParams fails { ParseAbort } {
+    let open = p.l.current
+    let args = TypeParams { open: open.loc.begin }
+    next_lexeme(mut p)
+    loop {
+        if should_parse_pack(mut p) { args.list.push(.TypePack(type_pack(mut p)?)) }
+        else if p.l.current.kind == .Char('(') { args.list.push(grouped_parameter(mut p)?) }
+        else if p.l.current.kind == .Char('>') && args.list.is_empty() { break }
+        else { args.list.push(.Type(type_annotation(mut p, false)?)) }
+        if !consume(mut p, .Char(',')) { break }
+        if p.options.store_cst_data { args.commas.push(p.l.previous.begin) }
+    }
+    if expect_match(mut p, '>', open, false)? { args.close = p.l.previous.begin }
+    args
+}
+
+priv struct Instantiation {
+    args: Vec<TypeOrPack> = []
+    syntax: CstTypeInstantiation = CstTypeInstantiation {}
+    end: Position = MISSING
+}
+
+priv fn type_instantiation(mut p: Parser) -> Instantiation fails { ParseAbort } {
+    let open = p.l.current
+    let _ = p.l.next(mut p.ast.names)
+    let args = type_params(mut p)?
+    let end = p.l.current.loc.end
+    let last = stored_pos(p.l.current.kind == .Char('>'), p.l.current.loc.begin)
+    let _ = expect_match(mut p, '>', open, false)?
+    Instantiation { args: args.list, end, syntax: CstTypeInstantiation { left_arrow1_position: open.loc.begin,
+        left_arrow2_position: args.open, comma_positions: args.commas, right_arrow1_position: args.close, right_arrow2_position: last } }
+}

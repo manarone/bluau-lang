@@ -1,0 +1,238 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.compiler
+
+// The public entry points always use the upstream defaults. Keeping the
+// two cutoffs together lets the cost-model tests exercise their boundaries.
+@derive(Copy)
+priv struct OptimizationLimits {
+    inline_depth: u64 = 5
+    unroll_threshold: i32 = 25
+}
+
+priv const INLINE_THRESHOLD: i32 = 25
+priv const MAX_BOOST: i32 = 300
+
+priv fn profit(baseline: i32, cost: i32) -> i32 {
+    if cost == 0 { MAX_BOOST } else { std.num.min(MAX_BOOST, 100 * baseline / cost) }
+}
+
+priv fn show_profit(n: i32) -> str {
+    let fraction = n % 100
+    if fraction < 10 { "${n / 100}.0${fraction}x" } else { "${n / 100}.${fraction}x" }
+}
+
+priv fn inline_cost(mut c: Compiler, a: luau.ast.Ast, args: [luau.ast.ExprId], f: luau.ast.Function) -> u64 {
+    for i in 0..f.args.len() {
+        if i + 1 == args.len() && f.args.len() > args.len() && is_mult_ret(c, a, args[i]) { break }
+        let v = a.list(f.args)[i]
+        if c.p.variables[v.raw].written { continue }
+        if i >= args.len() { c.p.locals[v.raw] = .Nil }
+        else if known(c.p.constants[args[i].raw]) { c.p.locals[v.raw] = c.p.constants[args[i].raw] }
+    }
+    let offset = c.p.changes.len()
+    fold_constants(mut c.p, a, f.body, true)
+    let cost = model_cost(mut c.costs, c.p, a, f.body, a.list(f.args))
+    for v in a.list(f.args) { c.p.locals[v.raw] = .Unknown }
+    undo_changes(mut c.p, offset)
+    cost
+}
+
+priv fn classes_match(c: Compiler, id: luau.ast.FunctionId) -> bool {
+    let .Some(callee) = c.classes.enclosing.get_view(id) else { return true }
+    let .Some(caller) = c.classes.enclosing.get_view(c.current_classes) else { return false }
+    if callee.len() > caller.len() { return false }
+    for i in 0..callee.len() { if callee[i] != caller[i] { return false } }
+    true
+}
+
+priv fn try_inline(mut c: Compiler, a: luau.ast.Ast, x: luau.ast.ExprId, id: luau.ast.FunctionId, target: u32, count: u32, mult: bool) -> bool fails { CompileAbort } {
+    let .Call { func, args, .. } = a.expr_kind(x) else { return false }
+    let args = a.list(args)
+    let f = a.function(id)
+    if c.top > 128 || c.functions[id.raw].stack_size > 32 {
+        c.b.add_debug_remark("inlining failed: high register pressure")
+        return false
+    }
+    if c.frames.len() >= c.limits.inline_depth {
+        c.b.add_debug_remark("inlining failed: too many inlined frames")
+        return false
+    }
+    for frame in c.frames {
+        if frame.func == id {
+            c.b.add_debug_remark("inlining failed: can't inline recursive calls")
+            return false
+        }
+    }
+    if !classes_match(c, id) {
+        c.b.add_debug_remark("inlining failed: mismatched enclosing classes")
+        return false
+    }
+    // Inline returns become jumps. There is no instruction to adjust the stack
+    // top to the number of values returned by an arbitrary control flow path.
+    if mult {
+        c.b.add_debug_remark("inlining failed: can't convert fixed returns to multret")
+        return false
+    }
+    let constant: [bool; 8] = [false; 8]
+    let has_constant = false
+    let fixed = !args.is_empty() && !is_mult_ret(c, a, args[args.len() - 1])
+    for i in 0..std.num.min(f.args.len(), 8) {
+        if (i < args.len() && known(c.p.constants[args[i].raw])) || (i >= args.len() && fixed) {
+            constant[i] = true
+            has_constant = true
+        }
+    }
+    let model = c.functions[id.raw].cost
+    let specialized = if has_constant { inline_cost(mut c, a, args, f) } else { model }
+    let cost = compute_cost(specialized, constant)
+    let boost = profit(compute_cost(model, []) + 3, cost)
+    if cost > INLINE_THRESHOLD * boost / 100 && !(a.expr_kind(unwrap_expr(a, func)) is .Function(_)) {
+        if c.b.needs_debug_remarks() { c.b.add_debug_remark("inlining failed: too expensive (cost $cost, profit ${show_profit(boost)})") }
+        return false
+    }
+    if c.b.needs_debug_remarks() {
+        c.b.add_debug_remark("inlining succeeded (cost $cost, profit ${show_profit(boost)}, depth ${c.frames.len()})")
+    }
+    compile_inline(mut c, a, a.expr(x).loc, args, id, target, count)?
+    true
+}
+
+@derive(Copy)
+priv struct InlineArg {
+    reg: u32 = INVALID
+    value: Constant = .Unknown
+    pc: u32 = DEFAULT_PC
+    init: Option<luau.ast.ExprId> = .None
+}
+
+priv fn used_by_args(c: Compiler, a: luau.ast.Ast, args: [luau.ast.ExprId], start: u64, reg: u32) -> bool {
+    let used = false
+    for i in start..args.len() {
+        if i == start && expr_reg(c, a, args[i]) == reg { continue }
+        a.visit(.Expr(args[i])) { node =>
+            if node is .Expr(x) && a.expr_kind(x) is .Local { local, .. } && local_reg(c, local) == reg { used = true }
+            !used && (node is .Expr(_) | .Stat(_))
+        }
+        if used { return true }
+    }
+    false
+}
+
+priv fn inline_args(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, args: [luau.ast.ExprId], id: luau.ast.FunctionId, target: u32, elide: bool) fails { CompileAbort } {
+    let f = a.function(id)
+    let evaluated = Vec.with_capacity<InlineArg>(f.args.len())
+    // Evaluate before binding any parameters. Nested calls can use these same variables.
+    for i in 0..f.args.len() {
+        let v = a.list(f.args)[i]
+        if i + 1 == args.len() && f.args.len() > args.len() && is_mult_ret(c, a, args[i]) {
+            let tail = (f.args.len() - i).to_u32()
+            let reg = alloc(mut c, a.expr(args[i]).loc, tail)?
+            let pc = c.b.get_debug_pc()
+            temp_n(mut c, a, args[i], reg, tail, true)?
+            for j in i..f.args.len() { evaluated.push(InlineArg { reg: reg + (j - i).to_u32(), pc }) }
+            break
+        }
+        let written = c.p.variables[v.raw].written
+        if !written {
+            if i >= args.len() {
+                evaluated.push(InlineArg { value: .Nil })
+                continue
+            }
+            let k = c.p.constants[args[i].raw]
+            if known(k) {
+                evaluated.push(InlineArg { value: k })
+                continue
+            }
+            if a.expr_kind(unwrap_expr(a, args[i])) is .Local { local, .. } {
+                let reg = local_reg(c, local)
+                if reg != INVALID && !c.p.variables[local.raw].written {
+                    evaluated.push(InlineArg { reg, init: c.p.variables[local.raw].init })
+                    continue
+                }
+            }
+        }
+        let reuse = elide && c.functions[id.raw].kind == .Parameter(v) && !used_by_args(c, a, args, i, target)
+        let arg_loc = if i < args.len() { a.expr(args[i]).loc } else { loc }
+        let reg = if reuse { target } else { alloc(mut c, arg_loc, 1)? }
+        let pc = if reuse { DEFAULT_PC } else { c.b.get_debug_pc() }
+        let init: Option<luau.ast.ExprId> = .None
+        if i >= args.len() { c.b.emit_abc(luau.bytecode.LOP_LOADNIL, reg, 0, 0) }
+        else if written || reuse { compile_expr(mut c, a, args[i], reg, true)? }
+        else {
+            reg = auto_temp(mut c, a, args[i], reg, target)?
+            init = .Some(args[i])
+        }
+        evaluated.push(InlineArg { reg, pc, init })
+    }
+    for i in f.args.len()..args.len() { side_expr(mut c, a, args[i])? }
+    for i in 0..evaluated.len() {
+        let v = a.list(f.args)[i]
+        let arg = evaluated[i]
+        if known(arg.value) { c.p.locals[v.raw] = arg.value }
+        else {
+            push_local(mut c, a, v, arg.reg, arg.pc)?
+            if arg.init.is_some() { c.p.variables[v.raw].init = arg.init }
+        }
+    }
+}
+
+// Whether a call in the body can turn out to be one of a builtin, because get_builtin follows a parameter to one.
+priv fn passes_builtin(p: Analysis, a: luau.ast.Ast, params: [luau.ast.LocalId]) -> bool {
+    for v in params {
+        if p.variables[v.raw].init is .Some(x) && a.expr_kind(x) is .Local { .. } | .Global(_) | .IndexName { .. } | .Binary { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn compile_inline(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, args: [luau.ast.ExprId], id: luau.ast.FunctionId, original: u32, count: u32) fails { CompileAbort } {
+    let scope = c.top
+    let f = a.function(id)
+    let target = original
+    for i in 0..count.to_u64() {
+        if c.captured[target + i.to_u32()] {
+            target = alloc(mut c, loc, count)?
+            break
+        }
+    }
+    let elide = !c.functions[id.raw].return_captured && count != 0 && !c.captured[target]
+    let offset = c.stack.len()
+    inline_args(mut c, a, loc, args, id, target, elide)?
+    let result = if c.functions[id.raw].kind is .Local(v) && elide { v } else { NO_LOCAL }
+    let index = c.frames.len()
+    c.frames.push(InlineFrame { func: id, offset, target, count, result })
+    let changes: Vec<(luau.ast.ExprId, u32)> = []
+    if passes_builtin(c.p, a, a.list(f.args)) { analyze_builtins(mut c.p, a, f.body, mut changes, true) }
+    let saved = c.p.changes.len()
+    fold_constants(mut c.p, a, f.body, true)
+    let caller = c.current_classes
+    if c.classes.enclosing.contains(id) { c.current_classes = id }
+    let terminated = compile_body(mut c, a, f.body)?
+    c.current_classes = caller
+    if terminated {
+        let n = c.frames[index].jumps.len()
+        if n > 0 && c.frames[index].jumps[n - 1] + 1 == c.b.emit_label() {
+            c.b.undo_emit(luau.bytecode.LOP_JUMP)
+            c.frames[index].jumps.truncate(n - 1)
+        }
+    } else {
+        for i in 0..count.to_u64() { c.b.emit_abc(luau.bytecode.LOP_LOADNIL, target + i.to_u32(), 0, 0) }
+        close_locals(mut c, offset)
+    }
+    pop_locals(mut c, a, offset)
+    let end = c.b.emit_label()
+    let jumps = std.mem.take(mut c.frames[index].jumps)
+    patch_all(mut c, loc, jumps, end)?
+    c.frames.truncate(index)
+    if target != original {
+        for i in 0..count.to_u64() { c.b.emit_abc(luau.bytecode.LOP_MOVE, original + i.to_u32(), target + i.to_u32(), 0) }
+    }
+    for v in a.list(f.args) {
+        c.p.locals[v.raw] = .Unknown
+        c.p.variables[v.raw].init = .None
+    }
+    for entry in changes { c.p.builtins[entry.0.raw] = entry.1.to_u8() }
+    undo_changes(mut c.p, saved)
+    c.top = scope
+}

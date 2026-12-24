@@ -1,0 +1,221 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+priv fn emit_exit_a64(mut build: AssemblyBuilderA64, continue_in_vm: bool) {
+    build.mov_imm(X0, if continue_in_vm { 1 } else { 0 })
+    build.ldr(X1, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_GATE_EXIT))
+    build.br(X1)
+}
+
+priv fn emit_update_pc_for_exit_a64(mut build: AssemblyBuilderA64) {
+    // x0 = pcpos * sizeof(Instruction)
+    build.add(X0, R_CODE, X0)
+    build.ldr(X1, mem(R_STATE_A64, LUA_STATE_CI))
+    build.str(X0, mem(X1, CALL_INFO_SAVEDPC))
+}
+
+priv fn emit_clear_native_flag_a64(mut build: AssemblyBuilderA64) {
+    build.ldr(X0, mem(R_STATE_A64, LUA_STATE_CI))
+    build.ldr(W1, mem(X0, CALL_INFO_FLAGS))
+    build.mov_imm(W2, ~LUA_CALLINFO_NATIVE)
+    build.and_(W1, W1, W2)
+    build.str(W1, mem(X0, CALL_INFO_FLAGS))
+}
+
+priv fn emit_interrupt_a64(mut build: AssemblyBuilderA64) {
+    // x0 = pc offset
+    // x1 = return address in native code
+    let skip = Label {}
+    // Stash return address in rBase; we need to reload rBase anyway
+    build.mov(R_BASE_A64, X1)
+
+    // Load interrupt handler; it may be nullptr in case the update raced with the check before we got here
+    build.ldr(X2, mem(R_STATE_A64, LUA_STATE_GLOBAL))
+    build.ldr(X2, mem(X2, GLOBAL_STATE_CB_INTERRUPT))
+    build.cbz(X2, mut skip)
+
+    // Update savedpc; required in case interrupt errors
+    build.add(X0, R_CODE, X0)
+    build.ldr(X1, mem(R_STATE_A64, LUA_STATE_CI))
+    build.str(X0, mem(X1, CALL_INFO_SAVEDPC))
+
+    // Call interrupt
+    build.mov(X0, R_STATE_A64)
+    build.mov_imm(W1, -1)
+    build.blr(X2)
+
+    // Check if we need to exit
+    build.ldrb(W0, mem(R_STATE_A64, LUA_STATE_STATUS))
+    build.cbz(W0, mut skip)
+
+    // L->ci->savedpc--
+    // note: recomputing this avoids having to stash x0
+    build.ldr(X1, mem(R_STATE_A64, LUA_STATE_CI))
+    build.ldr(X0, mem(X1, CALL_INFO_SAVEDPC))
+    build.sub_imm(X0, X0, SIZEOF_INSTRUCTION.to_u16())
+    build.str(X0, mem(X1, CALL_INFO_SAVEDPC))
+    emit_exit_a64(mut build, false)
+    build.set_label(mut skip)
+
+    // Return back to caller; rBase has stashed return address
+    build.mov(X0, R_BASE_A64)
+    emit_update_base_a64(mut build) // interrupt may have reallocated stack
+    build.br(X0)
+}
+
+priv fn emit_continue_call_a64(mut build: AssemblyBuilderA64, mut helpers: ModuleHelpers) {
+    // x0 = closure object to reentry (equal to clvalue(L->ci->func))
+    // If the fallback yielded, we need to do this right away
+    // note: it's slightly cheaper to check x0 LSB; a valid Closure pointer must be aligned to 8 bytes
+    build.tbnz(X0, 0, mut helpers.exit_no_continue_vm)
+
+    // Need to update state of the current function before we jump away
+    build.ldr(X1, mem(R_STATE_A64, LUA_STATE_CI))
+    build.ldr(X1, mem(X1, CALL_INFO_P)) // L->ci->p aka proto
+    build.ldr(X2, mem(X1, PROTO_EXECTARGET))
+    build.cbz(X2, mut helpers.exit_continue_vm)
+    build.mov(R_CLOSURE, X0)
+    build.ldp(R_CONSTANTS_A64, R_CODE, mem(X1, PROTO_K)) // proto->k, proto->code
+    build.br(X2)
+}
+
+pub fn emit_return_a64(mut build: AssemblyBuilderA64, mut helpers: ModuleHelpers) {
+    // x1 = res
+    // w2 = number of written values
+    // x0 = ci
+    build.ldr(X0, mem(R_STATE_A64, LUA_STATE_CI))
+
+    // w3 = ci->nresults
+    build.ldr(W3, mem(X0, CALL_INFO_NRESULTS))
+    let skip_result_copy = Label {}
+    // Fill the rest of the expected results (nresults - written) with 'nil'
+    build.cmp(W2, W3)
+    build.b_cond(.GreaterEqual, mut skip_result_copy)
+
+    // TODO: cmp above could compute this and flags using subs
+    build.sub(W2, W3, W2) // counter = nresults - written
+    build.mov_imm(W4, LUA_TNIL.to_i32())
+    let repeat_nil_loop = build.new_label()
+    build.str(W4, mem(X1, TVALUE_TT))
+    build.add_imm(X1, X1, SIZEOF_TVALUE.to_u16())
+    build.sub_imm(W2, W2, 1)
+    build.cbnz(W2, mut repeat_nil_loop)
+    build.set_label(mut skip_result_copy)
+
+    // x2 = cip = ci - 1
+    build.sub_imm(X2, X0, SIZEOF_CALL_INFO.to_u16())
+
+    // res = cip->top when nresults >= 0
+    let skip_fixed_ret_top = Label {}
+    build.tbnz(W3, 31, mut skip_fixed_ret_top)
+    build.ldr(X1, mem(X2, CALL_INFO_TOP)) // res = cip->top
+    build.set_label(mut skip_fixed_ret_top)
+
+    // Update VM state (ci, base, top)
+    build.str(X2, mem(R_STATE_A64, LUA_STATE_CI)) // L->ci = cip
+    build.ldr(R_BASE_A64, mem(X2, CALL_INFO_BASE)) // sync base = L->base while we have a chance
+    build.str(R_BASE_A64, mem(R_STATE_A64, LUA_STATE_BASE)) // L->base = cip->base
+    build.str(X1, mem(R_STATE_A64, LUA_STATE_TOP)) // L->top = res
+    // Unlikely, but this might be the last return from VM
+    build.ldr(W4, mem(X0, CALL_INFO_FLAGS))
+    build.tbnz(W4, 0, mut helpers.exit_no_continue_vm)
+
+    // Continue in interpreter if function has no native data
+    build.ldr(W4, mem(X2, CALL_INFO_FLAGS))
+    build.tbz(W4, 2, mut helpers.exit_continue_vm)
+
+    // Need to update state of the current function before we jump away
+    build.ldr(R_CLOSURE, mem(X2, CALL_INFO_FUNC))
+    build.ldr(R_CLOSURE, mem(R_CLOSURE, TVALUE_VALUE_GC))
+    build.ldr(X1, mem(X2, CALL_INFO_P)) // ci->p aka proto
+    build.ldp(R_CONSTANTS_A64, R_CODE, mem(X1, PROTO_K)) // proto->k, proto->code
+    // Get instruction index from instruction pointer
+    // To get instruction index from instruction pointer, we need to divide byte offset by 4
+    // But we will actually need to scale instruction index by 4 back to byte offset later so it cancels out
+    build.ldr(X2, mem(X2, CALL_INFO_SAVEDPC)) // cip->savedpc
+    build.sub(X2, X2, R_CODE)
+
+    // Get new instruction location and jump to it
+    build.ldp(X3, X4, mem(X1, PROTO_EXECDATA))
+    build.ldr(W2, mem_reg(X3, X2))
+    build.add(X4, X4, X2)
+    build.br(X4)
+}
+
+/// The gate that native code is entered through and returns to: `fn(L, proto, target, context)`.
+pub fn build_entry_function_a64<U: UnwindBuilder>(mut build: AssemblyBuilderA64, mut unwind: U) -> EntryLocations {
+    // Arguments: x0 = lua_State*, x1 = Proto*, x2 = native code pointer to jump to, x3 = NativeContext*
+    let start = build.new_label()
+
+    // prologue
+    if (build.features & FEATURE_A64_PTR_AUTH_RET) != 0 { build.pacibsp() }
+    build.sub_imm(SP, SP, STACK_SIZE_A64.to_u16())
+    build.stp(X29, X30, mem(SP)) // fp, lr
+    // stash non-volatile registers used for execution environment
+    build.stp(X19, X20, mem(SP, 16))
+    build.stp(X21, X22, mem(SP, 32))
+    build.stp(X23, X24, mem(SP, 48))
+    build.str(X25, mem(SP, 64))
+    build.mov(X29, SP) // this is only necessary if we maintain frame pointers, which we do in the JIT for now
+    let prologue_end = build.new_label()
+    let prologue_size = build.get_label_offset(prologue_end) - build.get_label_offset(start)
+
+    // Setup native execution environment
+    build.mov(R_STATE_A64, X0)
+    build.mov(R_NATIVE_CONTEXT_A64, X3)
+    build.ldr(R_GLOBAL_STATE, mem(X0, LUA_STATE_GLOBAL))
+    build.ldr(R_BASE_A64, mem(X0, LUA_STATE_BASE)) // L->base
+    build.ldp(R_CONSTANTS_A64, R_CODE, mem(X1, PROTO_K)) // proto->k, proto->code
+    build.ldr(X9, mem(X0, LUA_STATE_CI)) // L->ci
+    build.ldr(X9, mem(X9, CALL_INFO_FUNC)) // L->ci->func
+    build.ldr(R_CLOSURE, mem(X9, TVALUE_VALUE_GC)) // L->ci->func->value.gc aka cl
+    // Jump to the specified instruction; further control flow will be handled with custom ABI with register setup from EmitCommonA64.h
+    build.br(X2)
+
+    // Even though we jumped away, we will return here in the end
+    let epilogue_start = build.new_label()
+
+    // Cleanup and exit
+    build.ldr(X25, mem(SP, 64))
+    build.ldp(X23, X24, mem(SP, 48))
+    build.ldp(X21, X22, mem(SP, 32))
+    build.ldp(X19, X20, mem(SP, 16))
+    build.ldp(X29, X30, mem(SP)) // fp, lr
+    build.add_imm(SP, SP, STACK_SIZE_A64.to_u16())
+    if (build.features & FEATURE_A64_PTR_AUTH_RET) != 0 { build.retab() }
+    else {
+        // Authenticate the LR signed by pacibsp in the prologue, then return
+        build.ret()
+    }
+
+    // Our entry function is special, it spans the whole remaining code area
+    unwind.start_function()
+    unwind.prologue_a64(prologue_size, STACK_SIZE_A64.to_u32(), [X29, X30, X19, X20, X21, X22, X23, X24, X25])
+    unwind.finish_function(build.get_label_offset(start), FULL_BLOCK_FUNCTION)
+    EntryLocations { start, prologue_end, epilogue_start }
+}
+
+/// The code that all functions of a module share.
+pub fn assemble_helpers_a64(mut build: AssemblyBuilderA64, mut helpers: ModuleHelpers) {
+    if build.log_text { build.logger.text.push_str("; updatePcAndContinueInVm\n") }
+    build.set_label(mut helpers.update_pc_and_continue_in_vm)
+    emit_update_pc_for_exit_a64(mut build)
+    if build.log_text { build.logger.text.push_str("; exitContinueVmClearNativeFlag\n") }
+    build.set_label(mut helpers.exit_continue_vm_clear_native_flag)
+    emit_clear_native_flag_a64(mut build)
+    if build.log_text { build.logger.text.push_str("; exitContinueVm\n") }
+    build.set_label(mut helpers.exit_continue_vm)
+    emit_exit_a64(mut build, true)
+    if build.log_text { build.logger.text.push_str("; exitNoContinueVm\n") }
+    build.set_label(mut helpers.exit_no_continue_vm)
+    emit_exit_a64(mut build, false)
+    if build.log_text { build.logger.text.push_str("; interrupt\n") }
+    build.set_label(mut helpers.interrupt)
+    emit_interrupt_a64(mut build)
+    if build.log_text { build.logger.text.push_str("; return\n") }
+    build.set_label(mut helpers.return_)
+    emit_return_a64(mut build, mut helpers)
+    if build.log_text { build.logger.text.push_str("; continueCall\n") }
+    build.set_label(mut helpers.continue_call)
+    emit_continue_call_a64(mut build, mut helpers)
+}

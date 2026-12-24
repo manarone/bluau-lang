@@ -1,0 +1,239 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn ti_has_meta(types: TypeStore, ty: TypeId) -> bool { types.followed(ty) is .Table(_) | .Metatable(_) | .Extern(_) }
+
+priv fn ti_unary(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, loc: luau.ast.Location, op: luau.ast.UnaryOp, expr: luau.ast.ExprId) -> WithPredicate<TypeId> needs { TypeCheckInterrupt } {
+    let arg = ti_expr(mut c, mut types, tree, s, expr)
+    let ty = types.follow(arg.ty)
+    if op == .Not { return WithPredicate { ty: BOOLEAN_TYPE, predicates: [.Not { predicates: arg.predicates }] } }
+    if op == .Minus {
+        if types.get(ty) is .Any | .Error(_) | .Never { return WithPredicate { ty } }
+        if ti_has_meta(types, ty) {
+            if ti_meta(mut c, types, ty, META_UNM, loc, true) is .Some(f) {
+                return WithPredicate { ty: ti_meta_op(mut c, mut types, s, loc, f, [ty], false) }
+            }
+            ti_operator_error(mut c, types, loc, [.Text("Unary operator '-' not supported by type '"), .Type(ty), .Text("'")])
+            return WithPredicate { ty: ERROR_TYPE }
+        }
+        let errors = ti_attempt(mut c, mut types, s, ty, NUMBER_TYPE, loc, .Success, false)
+        ti_report(mut c, move errors)
+    } else {
+        ti_tablify(mut types, ty)
+        ty = ti_strip(mut c, mut types, ty, loc)
+        if !(types.get(ty) is .Any | .Error(_) | .Never) {
+            if ti_has_meta(types, ty) && ti_meta(mut c, types, ty, META_LEN, loc, true) is .Some(f) {
+                let _ = ti_meta_op(mut c, mut types, s, loc, f, [ty], true)
+            }
+            let seen: Set<TypeId> = Set.new()
+            if !(types.has_length(ty, mut seen, 0) ?? false) { ti_error(mut c, loc, .NotATable(ty)) }
+        }
+    }
+    WithPredicate { ty: NUMBER_TYPE }
+}
+
+priv fn ti_meta_op(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, loc: luau.ast.Location, fn_ty: TypeId, args: [TypeId], len: bool) -> TypeId {
+    let actual = ti_instantiate(mut c, mut types, s, fn_ty, loc, NO_LOG)
+    let arg_types = types.add_type_pack(c.arena, args.to_vec(), .None)
+    let ret_types = if len { types.add_type_pack(c.arena, [NUMBER_TYPE], .None) } else { ti_fresh_pack(c, mut types, s) }
+    let expected = types.add_function(c.arena, FunctionType { level: types.scopes[s.raw].level, arg_types, ret_types })
+    let errors = ti_attempt(mut c, mut types, s, actual, expected, loc, if args.len() == 1 { .Always } else { .Success }, true)
+    if !errors.is_empty() {
+        ti_report(mut c, move errors)
+        if args.len() > 1 {
+            let loose = ti_fresh_pack(c, mut types, s)
+            let fallback = types.add_function(c.arena, FunctionType { level: types.scopes[s.raw].level, arg_types: loose, ret_types })
+            let _ = ti_attempt(mut c, mut types, s, actual, fallback, loc, .Success, true)
+        }
+    }
+    types.first_of_pack(ret_types, true) ?? NIL_TYPE
+}
+
+priv fn ti_type_guard(mut types: TypeStore, tree: luau.ast.Ast, location: luau.ast.Location, left: luau.ast.ExprId, right: luau.ast.ExprId) -> Option<Predicate> {
+    let swap = tree.expr_kind(left) is .ConstantString { .. }
+    let .ConstantString { value, .. } = tree.expr_kind(if swap { left } else { right }) else { return .None }
+    let .Call { func, args, .. } = tree.expr_kind(if swap { right } else { left }) else { return .None }
+    let args = tree.list(args)
+    let .Global(n) = tree.expr_kind(func) else { return .None }
+    let is_typeof = tree.names.bytes(n).eq("typeof")
+    if (!is_typeof && !tree.names.bytes(n).eq("type")) || args.len() != 1 { return .None }
+    let lvalue = types.try_get_lvalue(tree, args[0])?
+    .Some(.TypeGuard { lvalue, location, is_typeof, kind: types.names.intern(tree.bytes(value)) })
+}
+
+priv fn ti_binary(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, loc: luau.ast.Location, op: luau.ast.BinaryOp, left: luau.ast.ExprId, right: luau.ast.ExprId, expected: Option<TypeId>) -> WithPredicate<TypeId> needs { TypeCheckInterrupt } {
+    if op == .And || op == .Or {
+        let a = ti_expected(mut c, mut types, tree, s, left, expected, false)
+        let inner = ti_child(mut c, mut types, s, loc)
+        ti_refine(mut c, mut types, inner, a.predicates, op == .And)
+        let b = ti_expected(mut c, mut types, tree, inner, right, expected, false)
+        let ty = ti_op(mut c, mut types, tree, s, loc, op, left, right, a.ty, b.ty, a.predicates)
+        if op == .And { return WithPredicate { ty, predicates: [.And { lhs: a.predicates, rhs: b.predicates }] } }
+        return WithPredicate { ty, predicates: [.Or { lhs: a.predicates, rhs: b.predicates }] }
+    }
+    if op == .CompareEq || op == .CompareNe {
+        let a = ti_expected(mut c, mut types, tree, s, left, .None, true).ty
+        let b = ti_expected(mut c, mut types, tree, s, right, .None, true).ty
+        let predicates: Vec<Predicate> = []
+        let ty = if ti_type_guard(mut types, tree, loc, left, right) is .Some(guard) {
+            predicates.push(move guard)
+            BOOLEAN_TYPE
+        } else {
+            if types.try_get_lvalue(tree, left) is .Some(v) { predicates.push(.Eq { lvalue: move v, ty: b, location: loc }) }
+            if types.try_get_lvalue(tree, right) is .Some(v) { predicates.push(.Eq { lvalue: move v, ty: a, location: loc }) }
+            ti_op(mut c, mut types, tree, s, loc, op, left, right, a, b, [])
+        }
+        if !predicates.is_empty() && op == .CompareNe { return WithPredicate { ty, predicates: [.Not { predicates }] } }
+        return WithPredicate { ty, predicates }
+    }
+    let lhs = ti_expr(mut c, mut types, tree, s, left)
+    let rhs = ti_expr(mut c, mut types, tree, s, right)
+    WithPredicate { ty: ti_op(mut c, mut types, tree, s, loc, op, left, right, lhs.ty, rhs.ty, lhs.predicates) }
+}
+
+priv fn ti_op(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, loc: luau.ast.Location, op: luau.ast.BinaryOp, left: luau.ast.ExprId, right: luau.ast.ExprId, l: TypeId, r: TypeId, preds: [Predicate]) -> TypeId needs { TypeCheckInterrupt } {
+    let a = types.follow(l)
+    let b = types.follow(r)
+    if op == .And || op == .Or || is_comparison(op) {
+        if c.nonstrict || op == .Or { a = types.strip_nil(c.arena, a) }
+        if c.nonstrict { b = types.strip_nil(c.arena, b) }
+        if is_comparison(op) {
+            ti_compare(mut c, mut types, tree, s, loc, op, left, a, b)
+            return BOOLEAN_TYPE
+        }
+        if op == .Or && tree.expr_kind(left) is .Binary { op: .And, right: branch, .. } {
+            let inner = ti_child(mut c, mut types, s, tree.expr(left).loc)
+            ti_refine(mut c, mut types, inner, preds, true)
+            let ty = ti_expr(mut c, mut types, tree, inner, branch).ty
+            let cleaned = types.strip_nil(c.arena, ty)
+            return ti_union_pair(mut c, mut types, inner, b, cleaned, loc, true)
+        }
+        if types.get(a) is .Any | .Error(_) | .Never { return a }
+        if op == .And && types.get(a) is .Free(_) {
+            let falsy = types.add_union(c.arena, [NIL_TYPE, FALSE_TYPE])
+            return ti_union_pair(mut c, mut types, s, falsy, b, loc, false)
+        }
+        let result = ti_pick(mut types, c.arena, a, op == .Or, NEVER_TYPE)
+        if types.get(result) is .Never { return b }
+        if (types.is_prim(result, .Boolean) && types.followed(b) is .Singleton(.Bool(_))) ||
+            (types.is_prim(b, .Boolean) && types.followed(result) is .Singleton(.Bool(_))) { return BOOLEAN_TYPE }
+        return ti_union_pair(mut c, mut types, s, result, b, loc, op == .Or)
+    }
+    if !c.nonstrict && types.get(a) is .Free(_) {
+        ti_error(mut c, loc, .CannotInferBinaryOperation { op, suggested_to_annotate: identifier_of_base_var(tree, left), kind: .Operation })
+    }
+    if types.get(a) is .Any | .Error(_) | .Never { return a }
+    if types.get(b) is .Any | .Error(_) | .Never { return b }
+    if types.get(a) is .Free(_) { return ANY_TYPE }
+    if types.get(b) is .Free(_) { ti_unify(mut c, mut types, s, b, a, loc) }
+    if ti_has_meta(types, a) || ti_has_meta(types, b) {
+        let key = binary_metamethod(op) ?? EMPTY_NAME
+        if ti_meta(mut c, types, a, key, loc, true) is .Some(f) { return ti_meta_op(mut c, mut types, s, loc, f, [a, b], false) }
+        if ti_meta(mut c, types, b, key, loc, true) is .Some(f) { return ti_meta_op(mut c, mut types, s, loc, f, [b, a], false) }
+        ti_operator_error(mut c, types, loc, [.Text("Binary operator '${op.spelling()}' not supported by types '"), .Type(a), .Text("' and '"), .Type(b), .Text("'")])
+        return ERROR_TYPE
+    }
+    for pair in [(a, left), (b, right)] {
+        let target = if op == .Concat { types.add_union(c.arena, [STRING_TYPE, NUMBER_TYPE]) } else { NUMBER_TYPE }
+        let errors = ti_attempt(mut c, mut types, s, pair.0, target, tree.expr(pair.1).loc, .Success, false)
+        ti_report(mut c, move errors)
+    }
+    if op == .Concat { STRING_TYPE } else { NUMBER_TYPE }
+}
+
+priv fn ti_union_pair(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, left: TypeId, right: TypeId, loc: luau.ast.Location, bind: bool) -> TypeId {
+    let a = types.follow(left)
+    let b = types.follow(right)
+    if bind && (types.get(a) is .Free(_) || types.get(b) is .Free(_)) {
+        let errors = ti_attempt(mut c, mut types, s, b, a, loc, .Always, false)
+        if errors.is_empty() { return a }
+        ti_report(mut c, move errors)
+        return ANY_TYPE
+    }
+    if types.are_equal(a, b) { a } else { ti_reduce(mut types, c.arena, [a, b]) }
+}
+
+priv fn ti_compare(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, loc: luau.ast.Location, op: luau.ast.BinaryOp, left: luau.ast.ExprId, a: TypeId, b: TypeId) {
+    let equality = op == .CompareEq || op == .CompareNe
+    if types.get(a) is .Never || types.get(b) is .Never { return }
+    if equality {
+        if c.nonstrict && (types.is_nil(a) || types.is_nil(b)) { return }
+        if (types.get(a) is .Any | .Error(_)) || (types.get(b) is .Any | .Error(_)) { return }
+        if !types.is_nil(a) && !types.is_nil(b) && !(types.get(a) is .Free(_)) && !(types.get(b) is .Free(_)) {
+            let overlap = types.add_intersection(c.arena, [a, b])
+            let normalized = c.unifier.normalizer.normalize(mut types, overlap) ?? .None
+            let inhabited = if normalized is .Some(n) {
+                let result = c.unifier.normalizer.is_normal_inhabited(mut types, n) ?? .HitLimits
+                c.unifier.normalizer.release(n)
+                result
+            } else { NormalizationResult.HitLimits }
+            if inhabited == .HitLimits { return ti_error(mut c, loc, .CodeTooComplex) }
+            if inhabited == .False {
+                return ti_operator_error(mut c, types, loc, [.Text("Type "), .Type(a), .Text(" cannot be compared with "), .Type(b)])
+            }
+        }
+    }
+    let errors: Vec<TypeError> = if equality { [] } else { ti_attempt(mut c, mut types, s, b, a, loc, .Always, false) }
+    let lhs = types.follow(a)
+    if types.get(lhs) is .Primitive(_) | .Any | .Error(_) | .Union(_) {
+        let ok = errors.is_empty()
+        ti_report(mut c, move errors)
+        if !equality && ok && types.is_boolean(lhs) {
+            ti_operator_error(mut c, types, loc, [.Text("Type '"), .Type(lhs), .Text("' cannot be compared with relational operator ${op.spelling()}")])
+        }
+        return
+    }
+    let key = binary_metamethod(op) ?? EMPTY_NAME
+    let lm: Option<TypeId> = if types.is_string(a) { .None } else { types.get_metatable(a) }
+    let rm: Option<TypeId> = if types.is_string(b) { .None } else { types.get_metatable(b) }
+    if lm != rm {
+        let matches = equality && lm.is_some() && types.get(b) is .Union(u) &&
+            types.union_options(u).any({ option => types.get_metatable(option) == lm })
+        if !matches {
+            return ti_operator_error(mut c, types, loc, [.Text("Types "), .Type(a), .Text(" and "), .Type(b), .Text(" cannot be compared with ${op.spelling()} because they do not have the same metatable")])
+        }
+    }
+    if lm.is_some() {
+        if ti_meta(mut c, types, a, key, loc, true) is .Some(method) {
+            if equality && types.followed(method) is .Function(f) {
+                let save = ti_begin(mut c, mut types, s, loc)
+                let actual = types.add_type_pack(c.arena, [BOOLEAN_TYPE], .None)
+                let returns = types.functions[f.raw].ret_types
+                c.unifier.try_unify_pack(mut types, actual, returns, false)
+                let ok = c.unifier.state.errors.is_empty()
+                let _ = c.unifier.finish(mut types, ok)
+                let _ = ti_end(mut c, move save)
+                if !ok { return ti_message(mut c, loc, "Metamethod '${types.names.text(key)}' must return type 'boolean'") }
+            }
+            ti_report(mut c, errors.clone())
+            let arg_types = types.add_type_pack(c.arena, [a, b], .None)
+            let ret_types = types.add_type_pack(c.arena, [BOOLEAN_TYPE], .None)
+            let actual = types.add_function(c.arena, FunctionType { level: types.scopes[s.raw].level, arg_types, ret_types })
+            let sub = ti_instantiate(mut c, mut types, s, actual, loc, NO_LOG)
+            let super = ti_instantiate(mut c, mut types, s, method, loc, NO_LOG)
+            errors.append_move(ti_attempt(mut c, mut types, s, sub, super, loc, .Always, true))
+            return ti_report(mut c, move errors)
+        }
+        if !equality {
+            return ti_operator_error(mut c, types, loc, [.Text("Table "), .Type(a), .Text(" does not offer metamethod ${types.names.text(key)}")])
+        }
+    }
+    if !equality {
+        if types.followed(a) is .Free(_) {
+            ti_error(mut c, loc, .CannotInferBinaryOperation { op, suggested_to_annotate: identifier_of_base_var(tree, left), kind: .Comparison })
+        } else {
+            ti_operator_error(mut c, types, loc, [.Text("Type "), .Type(a), .Text(" cannot be compared with ${op.spelling()} because it has no metatable")])
+        }
+    }
+}
+
+// Singleton strings may contain arbitrary bytes. Format each type
+// independently, as in the individual calls to toString in TypeInfer.
+priv fn ti_operator_error(mut c: TypeChecker, types: TypeStore, loc: luau.ast.Location, move parts: Vec<TextPart>) {
+    let message: Vec<u8> = []
+    for part in move parts {
+        let opts = ToStringOptions { max_table_length: types.max_table_length }
+        message.push_bytes(join_text(types, [move part], mut opts) ?? [])
+    }
+    ti_error(mut c, loc, .GenericError(move message))
+}

@@ -1,0 +1,689 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+@derive(Copy, Eq, Hash) pub struct CfgBlockId { pub raw: u32 }
+@derive(Copy, Eq, Hash) pub struct SsaId { pub raw: u32 }
+@derive(Copy, Eq, Hash)
+pub enum CfgLhs { Symbol(FlowSymbol), Expr(luau.ast.ExprId) }
+
+@derive(Eq, Hash)
+pub enum CfgSingleton { String(Vec<u8>), Boolean(bool), Nil }
+@derive(Eq, Hash)
+pub enum LeafConstraint {
+    Truthy
+    Falsy
+    TypeEq { ty: Vec<u8>, is_typeof: bool }
+    TypeNeq { ty: Vec<u8>, is_typeof: bool }
+    SingletonEq(CfgSingleton)
+    SingletonNeq(CfgSingleton)
+}
+
+/// A nonempty path represents HasShape. A guard refines the root variable
+/// via the leaf at that path, e.g. type(x.a.b) == "string".
+@derive(Eq, Hash)
+pub struct NarrowingConstraint {
+    pub path: Vec<Vec<u8>> = []
+    pub leaf: LeafConstraint = .Truthy
+}
+
+pub fn NarrowingConstraint.invert(c: NarrowingConstraint) -> NarrowingConstraint {
+    let leaf: LeafConstraint = match c.leaf {
+        .Truthy => .Falsy
+        .Falsy => .Truthy
+        .TypeEq { ty: t, is_typeof: f } => .TypeNeq { ty: t.clone(), is_typeof: f }
+        .TypeNeq { ty: t, is_typeof: f } => .TypeEq { ty: t.clone(), is_typeof: f }
+        .SingletonEq(v) => .SingletonNeq(v.clone())
+        .SingletonNeq(v) => .SingletonEq(v.clone())
+    }
+    NarrowingConstraint { path: c.path.clone(), leaf: move leaf }
+}
+
+pub struct CfgIndex {
+    pub source: FlowSymbol
+    pub source_expr: luau.ast.ExprId
+    pub path: Vec<Vec<u8>>
+}
+
+pub fn CfgIndex.from_expr(tree: luau.ast.Ast, expr: luau.ast.ExprId) -> Option<CfgIndex> {
+    let parts: Vec<Vec<u8>> = []
+    let source_expr = expr
+    let source = FlowSymbol.None
+    while true {
+        match tree.expr_kind(source_expr) {
+            .IndexName { expr: base, index, .. } => {
+                parts.push(tree.names.bytes(index).to_vec())
+                source_expr = base
+            }
+            .IndexExpr { expr: base, index } => {
+                let .ConstantString { value, .. } = tree.expr_kind(index) else { return .None }
+                parts.push(tree.bytes(value).to_vec())
+                source_expr = base
+            }
+            .Global(name) => {
+                source = .Global(name)
+                break
+            }
+            .Local { local, .. } => {
+                source = .Local(local)
+                break
+            }
+            _ => return .None
+        }
+    }
+    let path: Vec<Vec<u8>> = []
+    while (try parts.pop()).ok() is .Some(p) { path.push(move p) }
+    .Some(CfgIndex { source, source_expr, path: move path })
+}
+
+pub enum CfgInstruction {
+    Declare
+    LocalFunction
+    GlobalFunction
+    Arg
+    Upvalue
+    Assign
+    Join { operands: Vec<SsaId> }
+    Refine { target: SsaId, constraint: NarrowingConstraint }
+    Dead { redirect: SsaId }
+}
+
+/// Each instruction defines exactly one SSA value. Its id indexes both.
+pub struct CfgDefinition {
+    pub symbol: FlowSymbol
+    pub version: u32
+    pub instruction: CfgInstruction
+}
+
+@derive(Copy, Eq)
+pub enum CfgBlockKind { Entry, Linear, Condition }
+
+pub struct CfgBlock {
+    pub kind: CfgBlockKind
+    pub debug_name: str
+    pub instructions: Vec<SsaId> = []
+    pub predecessors: Vec<CfgBlockId> = []
+    pub successors: Vec<CfgBlockId> = []
+    pub reaching: Map<FlowSymbol, SsaId> = Map.new()
+    sealed: bool = false
+}
+
+pub struct ControlFlowGraph {
+    pub blocks: Vec<CfgBlock> = []
+    pub definitions: Vec<CfgDefinition> = []
+    pub function_blocks: Vec<CfgBlockId> = []
+    pub entry: CfgBlockId = CfgBlockId { raw: 0 }
+    pub rpo: Vec<CfgBlockId> = []
+    use_defs: Map<luau.ast.ExprId, SsaId> = Map.new()
+    lhs_defs: Map<CfgLhs, SsaId> = Map.new()
+}
+
+pub fn ControlFlowGraph.get_use_def(g: ControlFlowGraph, expr: luau.ast.ExprId) -> Option<SsaId> { g.use_defs.lookup(expr) }
+pub fn ControlFlowGraph.get_lhs_def(g: ControlFlowGraph, lhs: CfgLhs) -> Option<SsaId> { g.lhs_defs.lookup(lhs) }
+pub fn ControlFlowGraph.materialize(g: ControlFlowGraph, id: SsaId) -> SsaId {
+    let d = id
+    while g.definitions[d.raw].instruction is .Dead(next) { d = next }
+    d
+}
+
+pub fn ControlFlowGraph.versioned_name(g: ControlFlowGraph, tree: luau.ast.Ast, id: SsaId) -> str {
+    let def = g.definitions[id.raw]
+    // 0.751 constructs a string from a null name when dumping a method.
+    // Keep the same fallback as the block label in CFGBuilder instead.
+    let name = if def.symbol == .None { "empty global" } else { tree.names.text(def.symbol.name(tree)) }
+    "$name-${def.version}"
+}
+
+priv struct CfgBuilder {
+    graph: ControlFlowGraph = ControlFlowGraph {}
+    current: CfgBlockId = CfgBlockId { raw: 0 }
+    versions: Map<FlowSymbol, u32> = Map.new()
+    loops: Vec<CfgLoop> = []
+}
+
+@derive(Copy) priv struct CfgLoop { header: CfgBlockId, exit: CfgBlockId }
+@derive(Copy, Eq) priv enum CfgFlow { Normal, Returns, Breaks, Continues }
+
+priv fn cfg_edge(mut b: CfgBuilder, start: CfgBlockId, end: CfgBlockId) {
+    b.graph.blocks[start.raw].successors.push(end)
+    b.graph.blocks[end.raw].predecessors.push(start)
+}
+
+priv fn cfg_block(mut b: CfgBuilder, kind: CfgBlockKind, name: str) -> CfgBlockId {
+    let id = CfgBlockId { raw: b.graph.blocks.len().to_u32() }
+    b.graph.blocks.push(CfgBlock { kind, debug_name: name.clone() })
+    id
+}
+
+priv fn cfg_emit(mut b: CfgBuilder, block: CfgBlockId, symbol: FlowSymbol, move instruction: CfgInstruction) -> SsaId {
+    let def = SsaId { raw: b.graph.definitions.len().to_u32() }
+    let version = b.versions.lookup(symbol) ?? 0
+    b.versions.insert(symbol, version + 1)
+    b.graph.definitions.push(CfgDefinition { symbol, version, instruction: move instruction })
+    b.graph.blocks[block.raw].instructions.push(def)
+    b.graph.blocks[block.raw].reaching.insert(symbol, def)
+    def
+}
+
+// Publish the join before recursing. A loop back-edge may read this same
+// symbol while we are still collecting its operands.
+priv fn cfg_read(mut b: CfgBuilder, block: CfgBlockId, sym: FlowSymbol) -> SsaId {
+    if b.graph.blocks[block.raw].reaching.lookup(sym) is .Some(def) { return def }
+    if !b.graph.blocks[block.raw].sealed { return cfg_emit(mut b, block, sym, .Join([])) }
+    let def = if b.graph.blocks[block.raw].predecessors.len() == 1 {
+        let pred = b.graph.blocks[block.raw].predecessors[0]
+        cfg_read(mut b, pred, sym)
+    } else {
+        let join = cfg_emit(mut b, block, sym, .Join([]))
+        cfg_fill_join(mut b, block, join)
+    }
+    b.graph.blocks[block.raw].reaching.insert(sym, def)
+    def
+}
+
+priv fn cfg_fill_join(mut b: CfgBuilder, block: CfgBlockId, id: SsaId) -> SsaId {
+    let sym = b.graph.definitions[id.raw].symbol
+    let operands: Vec<SsaId> = []
+    let unique: Vec<SsaId> = []
+    for i in 0..b.graph.blocks[block.raw].predecessors.len() {
+        let pred = b.graph.blocks[block.raw].predecessors[i]
+        let d = cfg_read(mut b, pred, sym)
+        operands.push(d)
+        if d != id && !unique.contains(d) { unique.push(d) }
+    }
+    if unique.len() == 1 {
+        b.graph.definitions[id.raw].instruction = .Dead(unique[0])
+        return unique[0]
+    }
+    b.graph.definitions[id.raw].instruction = if unique.is_empty() { .Join(move operands) } else { .Join(move unique) }
+    id
+}
+
+// Incomplete joins are independent. The C++ set orders them by heap
+// address, so even identical inputs give different dump orders there.
+// Walk them in emission order for stable SSA dumps.
+// Indexing the block afresh also avoids the C++ iterator invalidation
+// when sealing a join recursively creates joins in a predecessor.
+priv fn cfg_seal(mut b: CfgBuilder, block: CfgBlockId) {
+    for i in 0..b.graph.blocks[block.raw].instructions.len() {
+        let d = b.graph.blocks[block.raw].instructions[i]
+        if b.graph.definitions[d.raw].instruction is .Join(_) { let _ = cfg_fill_join(mut b, block, d) }
+    }
+    b.graph.blocks[block.raw].sealed = true
+}
+
+priv fn cfg_successor(mut b: CfgBuilder, start: CfgBlockId, name: str) -> CfgBlockId {
+    let id = cfg_block(mut b, .Linear, name)
+    cfg_edge(mut b, start, id)
+    cfg_seal(mut b, id)
+    id
+}
+
+priv fn cfg_finalize(mut g: ControlFlowGraph) {
+    for i in 0..g.blocks.len() {
+        let live: Vec<SsaId> = []
+        for id in g.blocks[i].instructions {
+            match g.definitions[id.raw].instruction {
+                .Dead(_) => continue
+                .Join(ops) => {
+                    let resolved: Vec<SsaId> = []
+                    for d in ops { resolved.push(g.materialize(d)) }
+                    g.definitions[id.raw].instruction = .Join(move resolved)
+                }
+                .Refine { target: d, constraint: c } => {
+                    let target = g.materialize(d)
+                    g.definitions[id.raw].instruction = .Refine { target, constraint: c.clone() }
+                }
+                _ => ()
+            }
+            live.push(id)
+        }
+        g.blocks[i].instructions = move live
+    }
+    for i in 0..g.use_defs.len() {
+        let d = g.materialize(g.use_defs.values_view()[i])
+        let values = g.use_defs.values_view_mut()
+        values[i] = d
+    }
+    for i in 0..g.lhs_defs.len() {
+        let d = g.materialize(g.lhs_defs.values_view()[i])
+        let values = g.lhs_defs.values_view_mut()
+        values[i] = d
+    }
+}
+
+priv fn cfg_reverse_postorder(mut g: ControlFlowGraph) {
+    let roots: Vec<CfgBlockId> = [g.entry]
+    roots.append_copy(g.function_blocks)
+    let seen: Set<CfgBlockId> = Set.new()
+    let order: Vec<CfgBlockId> = []
+    for root in roots {
+        let stack: Vec<CfgBlockId> = [root]
+        while !stack.is_empty() {
+            let n = stack.len()
+            let block = stack[n - 1]
+            let _ = seen.insert(block)
+            for child in g.blocks[block.raw].successors {
+                if !seen.contains(child) { stack.push(child) }
+            }
+            if stack.len() == n {
+                order.push(block)
+                stack.truncate(n - 1)
+            }
+        }
+    }
+    while (try order.pop()).ok() is .Some(block) { g.rpo.push(block) }
+}
+
+pub fn make_cfg(tree: luau.ast.Ast, root: luau.ast.StatId) -> ControlFlowGraph {
+    let b = CfgBuilder {}
+    let entry = cfg_block(mut b, .Entry, "Entry Block")
+    cfg_seal(mut b, entry)
+    let _ = cfg_stat(mut b, tree, root)
+    cfg_finalize(mut b.graph)
+    cfg_reverse_postorder(mut b.graph)
+    b.graph
+}
+
+@derive(Copy)
+priv struct CfgBranch { yes: CfgBlockId, no: CfgBlockId }
+@derive(Copy)
+priv struct CfgContext { branch: Option<CfgBranch> = .None, sense: bool = true }
+priv struct CfgResult { def: SsaId, constraint: Option<NarrowingConstraint> = .None }
+
+priv fn cfg_refine(mut b: CfgBuilder, dest: CfgBlockId, d: SsaId, c: NarrowingConstraint, sense: bool) {
+    let sym = b.graph.definitions[d.raw].symbol
+    let constraint = if sense { c.clone() } else { c.invert() }
+    let _ = cfg_emit(mut b, dest, sym, .Refine { target: d, constraint: move constraint })
+}
+
+priv fn cfg_wire(mut b: CfgBuilder, dest: CfgBranch, d: SsaId, constraint: NarrowingConstraint) {
+    let start = b.current
+    cfg_edge(mut b, start, dest.yes)
+    cfg_edge(mut b, start, dest.no)
+    cfg_refine(mut b, dest.yes, d, constraint, true)
+    cfg_refine(mut b, dest.no, d, constraint, false)
+}
+
+priv fn cfg_fallback(mut b: CfgBuilder, dest: CfgBranch) {
+    let start = b.current
+    if b.graph.blocks[start.raw].successors.is_empty() {
+        cfg_edge(mut b, start, dest.yes)
+        cfg_edge(mut b, start, dest.no)
+    }
+}
+
+priv fn cfg_guard(mut b: CfgBuilder, tree: luau.ast.Ast, expr: luau.ast.ExprId, dest: CfgBranch, local: Option<luau.ast.LocalId>) -> Option<CfgResult> {
+    let ctx = CfgContext { branch: .Some(dest) }
+    let result = cfg_expr(mut b, tree, expr, mut ctx)
+    if result is .Some(r) && r.constraint is .Some(c) {
+        cfg_wire(mut b, dest, r.def, c)
+    } else if local is .Some(l) {
+        let start = b.current
+        let def = cfg_read(mut b, start, .Local(l))
+        b.graph.lhs_defs.insert(.Symbol(.Local(l)), def)
+        cfg_wire(mut b, dest, def, NarrowingConstraint {})
+    } else { cfg_fallback(mut b, dest) }
+    result
+}
+
+priv fn cfg_branch(mut b: CfgBuilder, tree: luau.ast.Ast, condition: luau.ast.ExprId, local: Option<luau.ast.LocalId>, expr: bool) -> CfgBranch {
+    let yes = cfg_block(mut b, .Linear, if expr { "if-else expr then" } else { "then block" })
+    let no = cfg_block(mut b, .Linear, if expr { "if-else expr else" } else { "else block" })
+    let branch = CfgBranch { yes, no }
+    let _ = cfg_guard(mut b, tree, condition, branch, local)
+    cfg_seal(mut b, yes)
+    cfg_seal(mut b, no)
+    branch
+}
+
+priv fn cfg_merge(mut b: CfgBuilder, name: str, yes: Option<CfgBlockId>, no: Option<CfgBlockId>) {
+    let merge = cfg_block(mut b, .Linear, name)
+    if yes is .Some(from_yes) { cfg_edge(mut b, from_yes, merge) }
+    if no is .Some(from_no) { cfg_edge(mut b, from_no, merge) }
+    cfg_seal(mut b, merge)
+    b.current = merge
+}
+
+priv fn cfg_function(mut b: CfgBuilder, tree: luau.ast.Ast, sym: FlowSymbol, func: luau.ast.ExprId) {
+    let .Function(f) = tree.expr_kind(func) else { return }
+    let outer = b.current
+    let def = cfg_emit(mut b, outer, sym, if sym is .Local(_) { .LocalFunction } else { .GlobalFunction })
+    // Non-global method declarations have no symbol in this version of Luau.
+    let name = if sym == .None { "empty global" } else { tree.names.text(sym.name(tree)) }
+    let block = cfg_block(mut b, .Linear, "function $name")
+    cfg_seal(mut b, block)
+    b.current = block
+    b.graph.blocks[block.raw].reaching.insert(sym, def)
+    for arg in tree.list(tree.function(f).args) {
+        let d = cfg_emit(mut b, block, .Local(arg), .Arg)
+        b.graph.lhs_defs.insert(.Symbol(.Local(arg)), d)
+    }
+    let _ = cfg_stat(mut b, tree, tree.function(f).body)
+    b.current = outer
+    b.graph.function_blocks.push(block)
+}
+
+priv fn cfg_body(mut b: CfgBuilder, tree: luau.ast.Ast, body: luau.ast.StatId, block: CfgBlockId, loop_info: CfgLoop) -> CfgFlow {
+    b.current = block
+    b.loops.push(loop_info)
+    let flow = cfg_stat(mut b, tree, body)
+    b.loops.truncate(b.loops.len() - 1)
+    let end = b.current
+    if flow == .Normal { cfg_edge(mut b, end, loop_info.header) }
+    flow
+}
+
+priv fn cfg_repeat(mut b: CfgBuilder, tree: luau.ast.Ast, body: luau.ast.StatId, condition: luau.ast.ExprId) -> CfgFlow {
+    let start = b.current
+    let block = cfg_block(mut b, .Linear, "repeat-loop body")
+    cfg_edge(mut b, start, block)
+    let header = cfg_block(mut b, .Condition, "repeat-loop condition")
+    let exit = cfg_block(mut b, .Linear, "repeat-loop exit")
+    let flow = cfg_body(mut b, tree, body, block, CfgLoop { header, exit })
+    cfg_seal(mut b, header)
+    if !b.graph.blocks[header.raw].predecessors.is_empty() {
+        let yes = cfg_block(mut b, .Linear, "repeat-loop condition truthy")
+        let no = cfg_block(mut b, .Linear, "repeat-loop condition falsy")
+        b.current = header
+        let _ = cfg_guard(mut b, tree, condition, CfgBranch { yes, no }, .None)
+        cfg_edge(mut b, yes, exit)
+        cfg_edge(mut b, no, block)
+        cfg_seal(mut b, yes)
+        cfg_seal(mut b, no)
+    }
+    cfg_seal(mut b, block)
+    cfg_seal(mut b, exit)
+    b.current = exit
+    if flow is .Breaks | .Continues { .Normal } else { flow }
+}
+
+priv fn cfg_loop(mut b: CfgBuilder, tree: luau.ast.Ast, id: luau.ast.StatId, body: luau.ast.StatId) {
+    let start = b.current
+    let ctx = CfgContext {}
+    let name = match tree.stat_kind(id) {
+        .For { r#from, to, step, .. } => {
+            let _ = cfg_expr(mut b, tree, r#from, mut ctx)
+            let _ = cfg_expr(mut b, tree, to, mut ctx)
+            if step is .Some(e) { let _ = cfg_expr(mut b, tree, e, mut ctx) }
+            "for-loop"
+        }
+        .ForIn { values, .. } => {
+            for e in tree.list(values) { let _ = cfg_expr(mut b, tree, e, mut ctx) }
+            "for-in-loop"
+        }
+        _ => "while-loop"
+    }
+    let header = cfg_block(mut b, .Condition, "$name condition")
+    cfg_edge(mut b, start, header)
+    let loop_info = if tree.stat_kind(id) is .While { condition, .. } {
+        let block = cfg_block(mut b, .Linear, "$name body")
+        let exit = cfg_block(mut b, .Linear, "$name exit")
+        b.current = header
+        let _ = cfg_guard(mut b, tree, condition, CfgBranch { yes: block, no: exit }, .None)
+        cfg_seal(mut b, block)
+        let _ = cfg_body(mut b, tree, body, block, CfgLoop { header, exit })
+        CfgLoop { header, exit }
+    } else {
+        let exit = cfg_block(mut b, .Linear, "$name exit")
+        cfg_edge(mut b, header, exit)
+        let block = cfg_successor(mut b, header, "$name body")
+        if tree.stat_kind(id) is .For { var, .. } { let _ = cfg_emit(mut b, block, .Local(var), .Declare) }
+        if tree.stat_kind(id) is .ForIn { vars, .. } {
+            for l in tree.list(vars) { let _ = cfg_emit(mut b, block, .Local(l), .Declare) }
+        }
+        let _ = cfg_body(mut b, tree, body, block, CfgLoop { header, exit })
+        CfgLoop { header, exit }
+    }
+    cfg_seal(mut b, header)
+    cfg_seal(mut b, loop_info.exit)
+    b.current = loop_info.exit
+}
+
+priv fn cfg_value(mut b: CfgBuilder, tree: luau.ast.Ast, expr: luau.ast.ExprId) {
+    let ctx = CfgContext {}
+    let _ = cfg_expr(mut b, tree, expr, mut ctx)
+}
+
+priv fn cfg_stat(mut b: CfgBuilder, tree: luau.ast.Ast, id: luau.ast.StatId) -> CfgFlow {
+    match tree.stat_kind(id) {
+        .Block { body, .. } => {
+            for s in tree.list(body) {
+                let flow = cfg_stat(mut b, tree, s)
+                if flow != .Normal { return flow }
+            }
+        }
+        .Local { vars, values, .. } => {
+            let vars = tree.list(vars)
+            let values = tree.list(values)
+            for i in 0..vars.len() {
+                if i < values.len() { cfg_value(mut b, tree, values[i]) }
+                let current = b.current
+                let sym = FlowSymbol.Local(vars[i])
+                let def = cfg_emit(mut b, current, sym, .Declare)
+                b.graph.lhs_defs.insert(.Symbol(sym), def)
+            }
+        }
+        .Assign { vars, values } => {
+            let ctx = CfgContext {}
+            for e in tree.list(values) { let _ = cfg_expr(mut b, tree, e, mut ctx) }
+            for e in tree.list(vars) {
+                let sym = match tree.expr_kind(e) {
+                    .Local { local, .. } => FlowSymbol.Local(local)
+                    .Global(n) => FlowSymbol.Global(n)
+                    _ => continue
+                }
+                let current = b.current
+                let def = cfg_emit(mut b, current, sym, .Assign)
+                b.graph.lhs_defs.insert(.Expr(e), def)
+            }
+        }
+        .If { condition, thenbody, elsebody, condition_local, .. } => {
+            let branch = cfg_branch(mut b, tree, condition, condition_local, false)
+            b.current = branch.yes
+            let a = cfg_stat(mut b, tree, thenbody)
+            let yes: Option<CfgBlockId> = if a == .Normal { Option.Some(b.current) } else { .None }
+            b.current = branch.no
+            let c = if elsebody is .Some(s) { cfg_stat(mut b, tree, s) } else { CfgFlow.Normal }
+            let no: Option<CfgBlockId> = if c == .Normal { Option.Some(b.current) } else { .None }
+            cfg_merge(mut b, "merge", yes, no)
+            if a == c { return a }
+        }
+        .While { body, .. } | .For { body, .. } | .ForIn { body, .. } => cfg_loop(mut b, tree, id, body)
+        .Repeat { body, condition, .. } => return cfg_repeat(mut b, tree, body, condition)
+        .Break | .Continue => {
+            let stops = tree.stat_kind(id) is .Break
+            if !b.loops.is_empty() {
+                let loop_info = b.loops[b.loops.len() - 1]
+                let current = b.current
+                cfg_edge(mut b, current, if stops { loop_info.exit } else { loop_info.header })
+            }
+            return if stops { .Breaks } else { .Continues }
+        }
+        .Return(list) => {
+            for e in tree.list(list) { cfg_value(mut b, tree, e) }
+            return .Returns
+        }
+        .Expr(e) => cfg_value(mut b, tree, e)
+        .Function { name, func } => {
+            let sym = if tree.expr_kind(name) is .Global(n) { FlowSymbol.Global(n) } else { FlowSymbol.None }
+            cfg_function(mut b, tree, sym, func)
+        }
+        .LocalFunction { name, func, .. } => cfg_function(mut b, tree, .Local(name), func)
+        .Error { statements, expressions, .. } => {
+            for s in tree.list(statements) { let _ = cfg_stat(mut b, tree, s) }
+            let ctx = CfgContext {}
+            for e in tree.list(expressions) { let _ = cfg_expr(mut b, tree, e, mut ctx) }
+        }
+        // Luau 0.751 has no CFG instructions for compound assignment or type declarations.
+        _ => ()
+    }
+    .Normal
+}
+
+priv struct CfgGuard { target: luau.ast.ExprId, leaf: LeafConstraint }
+
+priv fn cfg_singleton(tree: luau.ast.Ast, expr: luau.ast.ExprId) -> Option<CfgSingleton> {
+    let e = expr
+    while tree.expr_kind(e) is .Group(inner) { e = inner }
+    match tree.expr_kind(e) {
+        .ConstantString { value, .. } => .Some(.String(tree.bytes(value).to_vec()))
+        .ConstantBool(value) => .Some(.Boolean(value))
+        .ConstantNil => .Some(.Nil)
+        _ => .None
+    }
+}
+
+priv fn cfg_match_guard(tree: luau.ast.Ast, op: luau.ast.BinaryOp, left: luau.ast.ExprId, right: luau.ast.ExprId) -> Option<CfgGuard> {
+    if op != .CompareEq && op != .CompareNe { return .None }
+    let equal = op == .CompareEq
+    let swap = tree.expr_kind(right) is .Call { .. }
+    let call = if swap { right } else { left }
+    let literal = if swap { left } else { right }
+    if tree.expr_kind(call) is .Call { func, args, .. } && args.len() == 1 &&
+        tree.expr_kind(func) is .Global(n) && tree.expr_kind(literal) is .ConstantString { value, .. } {
+        let name = tree.names.text(n)
+        let typeof = name == "typeof"
+        if typeof || name == "type" {
+            let leaf = if equal { LeafConstraint.TypeEq { ty: tree.bytes(value).to_vec(), is_typeof: typeof } } else { LeafConstraint.TypeNeq { ty: tree.bytes(value).to_vec(), is_typeof: typeof } }
+            return .Some(CfgGuard { target: tree.list(args)[0], leaf: move leaf })
+        }
+    }
+    let sides: [luau.ast.ExprId; 2] = [left, right]
+    for i in 0..2 {
+        if cfg_singleton(tree, sides[i]) is .Some(v) {
+            let leaf = if equal { LeafConstraint.SingletonEq(move v) } else { LeafConstraint.SingletonNeq(move v) }
+            return .Some(CfgGuard { target: sides[1 - i], leaf: move leaf })
+        }
+    }
+    .None
+}
+
+priv fn cfg_index(mut b: CfgBuilder, move index: CfgIndex, move leaf: LeafConstraint) -> CfgResult {
+    let current = b.current
+    let def = cfg_read(mut b, current, index.source)
+    b.graph.use_defs.insert(index.source_expr, def)
+    CfgResult { def, constraint: .Some(NarrowingConstraint { path: move index.path, leaf: move leaf }) }
+}
+
+// Conditional and/or: the short-circuit edge carries its own refinement.
+// If the RHS is itself compound it will wire the outgoing edges directly.
+priv fn cfg_conditional(mut b: CfgBuilder, tree: luau.ast.Ast, left: luau.ast.ExprId, right: luau.ast.ExprId,
+    conjunction: bool, dest: CfgBranch, mut ctx: CfgContext) {
+    let name = if conjunction { "and" } else { "or" }
+    let short = if conjunction { "falsy" } else { "truthy" }
+    let other = if conjunction { "truthy" } else { "falsy" }
+    let truth = if ctx.sense { dest.yes } else { dest.no }
+    let falsehood = if ctx.sense { dest.no } else { dest.yes }
+    let stop = if conjunction { falsehood } else { truth }
+    let next = if conjunction { truth } else { falsehood }
+    let rhs = cfg_block(mut b, .Linear, "$name-rhs")
+    let lhs_stop = cfg_block(mut b, .Linear, "$name-lhs-$short")
+    let branch = if conjunction { CfgBranch { yes: rhs, no: lhs_stop } } else { CfgBranch { yes: lhs_stop, no: rhs } }
+    let _ = cfg_guard(mut b, tree, left, branch, .None)
+    cfg_edge(mut b, lhs_stop, stop)
+    cfg_seal(mut b, lhs_stop)
+    cfg_seal(mut b, rhs)
+    let saved = b.current
+    b.current = rhs
+    let result = cfg_expr(mut b, tree, right, mut ctx)
+    if result is .Some(r) && r.constraint is .Some(c) {
+        let start = b.current
+        let first = cfg_successor(mut b, start, "$name-rhs-$short")
+        cfg_refine(mut b, first, r.def, c, !conjunction)
+        cfg_edge(mut b, first, stop)
+        let second = cfg_successor(mut b, start, "$name-rhs-$other")
+        cfg_refine(mut b, second, r.def, c, conjunction)
+        cfg_edge(mut b, second, next)
+    } else { cfg_fallback(mut b, CfgBranch { yes: truth, no: falsehood }) }
+    b.current = saved
+}
+
+priv fn cfg_logical_value(mut b: CfgBuilder, tree: luau.ast.Ast, left: luau.ast.ExprId, right: luau.ast.ExprId, conjunction: bool) -> Option<CfgResult> {
+    let start = b.current
+    let ctx = CfgContext {}
+    let result = cfg_expr(mut b, tree, left, mut ctx)
+    if result is .Some(r) && r.constraint is .Some(c) {
+        let yes = cfg_successor(mut b, start, if conjunction { "and-rhs" } else { "or-short-circuit" })
+        let no = cfg_successor(mut b, start, if conjunction { "and-short-circuit" } else { "or-rhs" })
+        cfg_refine(mut b, yes, r.def, c, true)
+        let rhs: Option<CfgResult> = .None
+        if conjunction {
+            b.current = yes
+            rhs = cfg_expr(mut b, tree, right, mut ctx)
+        }
+        cfg_refine(mut b, no, r.def, c, false)
+        if !conjunction {
+            b.current = no
+            rhs = cfg_expr(mut b, tree, right, mut ctx)
+        }
+        cfg_merge(mut b, if conjunction { "and-merge" } else { "or-merge" }, .Some(yes), .Some(no))
+        return rhs
+    }
+    let _ = cfg_expr(mut b, tree, right, mut ctx)
+    .None
+}
+
+priv fn cfg_expr(mut b: CfgBuilder, tree: luau.ast.Ast, id: luau.ast.ExprId, mut ctx: CfgContext) -> Option<CfgResult> {
+    let current = b.current
+    match tree.expr_kind(id) {
+        .Group(e) => return cfg_expr(mut b, tree, e, mut ctx)
+        .Local { local, upvalue: true } => {
+            let def = cfg_emit(mut b, current, .Local(local), .Upvalue)
+            return .Some(CfgResult { def })
+        }
+        .Local { .. } | .Global(_) | .IndexName { .. } => {
+            if CfgIndex.from_expr(tree, id) is .Some(index) { return .Some(cfg_index(mut b, move index, .Truthy)) }
+            if tree.expr_kind(id) is .IndexName { expr, .. } { cfg_value(mut b, tree, expr) }
+        }
+        .Call { func, args, .. } => {
+            let args = tree.list(args)
+            if !args.is_empty() && tree.expr_kind(func) is .Global(n) && tree.names.text(n) == "assert" {
+                let yes = cfg_block(mut b, .Condition, "assertion-finish")
+                let no = cfg_block(mut b, .Condition, "assertion-err-else")
+                let result = cfg_guard(mut b, tree, args[0], CfgBranch { yes, no }, .None)
+                cfg_seal(mut b, yes)
+                cfg_seal(mut b, no)
+                b.current = yes
+                if result.is_some() { return result }
+            }
+            let _ = cfg_expr(mut b, tree, func, mut ctx)
+            for arg in args { let _ = cfg_expr(mut b, tree, arg, mut ctx) }
+        }
+        .Unary { op: .Not, expr } => {
+            ctx.sense = !ctx.sense
+            let result = cfg_expr(mut b, tree, expr, mut ctx)
+            if result is .Some(r) && r.constraint is .Some(c) { return .Some(CfgResult { def: r.def, constraint: .Some(c.invert()) }) }
+            return result
+        }
+        .Unary { expr, .. } | .TypeAssertion { expr, .. } => cfg_value(mut b, tree, expr)
+        .Binary { op, left, right } => {
+            if cfg_match_guard(tree, op, left, right) is .Some(guard) {
+                if CfgIndex.from_expr(tree, guard.target) is .Some(index) { return .Some(cfg_index(mut b, move index, move guard.leaf)) }
+                cfg_value(mut b, tree, guard.target)
+            } else if op is .And | .Or {
+                if ctx.branch is .Some(branch) {
+                    cfg_conditional(mut b, tree, left, right, op == .And, branch, mut ctx)
+                } else { return cfg_logical_value(mut b, tree, left, right, op == .And) }
+            } else {
+                let sub = CfgContext {}
+                let _ = cfg_expr(mut b, tree, left, mut sub)
+                let _ = cfg_expr(mut b, tree, right, mut sub)
+            }
+        }
+        .IfElse { condition, condition_local, true_expr, false_expr, .. } => {
+            let branch = cfg_branch(mut b, tree, condition, condition_local, true)
+            b.current = branch.yes
+            cfg_value(mut b, tree, true_expr)
+            b.current = branch.no
+            cfg_value(mut b, tree, false_expr)
+            cfg_merge(mut b, "if-else expr merge", .Some(branch.yes), .Some(branch.no))
+        }
+        .InterpString { expressions, .. } | .Error { expressions, .. } => {
+            for e in tree.list(expressions) { let _ = cfg_expr(mut b, tree, e, mut ctx) }
+        }
+        .Instantiate { expr, .. } => { let _ = cfg_expr(mut b, tree, expr, mut ctx) }
+        // Leaves and expressions with no lowering in 0.751.
+        _ => ()
+    }
+    .None
+}

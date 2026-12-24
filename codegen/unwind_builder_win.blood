@@ -1,0 +1,149 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+// Information about the Windows x64 unwinding data setup can be found at:
+// https://docs.microsoft.com/en-us/cpp/build/exception-handling-x64 [x64 exception handling]
+
+const UWOP_PUSH_NONVOL: u8 = 0
+const UWOP_ALLOC_LARGE: u8 = 1
+const UWOP_ALLOC_SMALL: u8 = 2
+const UWOP_SET_FPREG: u8 = 3
+const UWOP_SAVE_XMM128: u8 = 8
+
+/// The size of a RUNTIME_FUNCTION from winnt.h: three `u32` fields.
+const RUNTIME_FUNCTION_SIZE: u32 = 12
+
+@derive(Copy)
+priv struct UnwindFunctionWin { begin_offset: u32, end_offset: u32, unwind_info_offset: u32 }
+
+pub struct UnwindBuilderWin {
+    priv raw: Vec<u8> = []
+    priv functions: Vec<UnwindFunctionWin> = []
+    /// Windows unwind codes are written in reverse, so we have to collect them all first.
+    /// Each is an UNWIND_CODE from ehdata.h: the offset in the low byte, then four bits of opcode and four of info.
+    priv codes: Vec<u16> = []
+    priv prolog_size: u8 = 0
+    /// rax has register index 0, which in Windows unwind info means that frame register is not used
+    priv frame_reg: RegisterX64 = RAX
+}
+
+priv fn unwind_code(offset: u32, opcode: u8, opinfo: u8) -> u16 {
+    offset.to_u8().to_u16() | (opcode.to_u16() << 8) | (opinfo.to_u16() << 12)
+}
+
+impl UnwindBuilder for UnwindBuilderWin {
+    fn start_info(mut _: Self, arch: UnwindArch) -> () { assert arch == .X64 }
+
+    fn start_function(mut u: Self) -> () {
+        // End offset is filled in later and everything gets adjusted at the end
+        u.functions.push(UnwindFunctionWin { begin_offset: 0, end_offset: 0, unwind_info_offset: u.raw.len().to_u32() })
+        u.codes.clear()
+        u.prolog_size = 0
+        u.frame_reg = RAX
+    }
+
+    fn finish_function(mut u: Self, begin_offset: u32, end_offset: u32) -> () {
+        let last = u.functions.len() - 1
+        u.functions[last].begin_offset = begin_offset
+        u.functions[last].end_offset = end_offset
+
+        // Windows unwind code count is stored in uint8_t, so we can't have more
+        assert u.codes.len() < 256
+
+        // An UNWIND_INFO from ehdata.h: version 1 and no flags (No EH), then the frame register at offset 0
+        u.raw.push(1)
+        u.raw.push(u.prolog_size)
+        u.raw.push(u.codes.len().to_u8())
+        assert u.frame_reg.index() < 16
+        u.raw.push(u.frame_reg.index())
+
+        // Copy unwind codes in reverse order
+        // Some unwind codes take up two array slots, we write those in reverse order
+        for i in 0..u.codes.len() { u.raw.push_u16_le(u.codes[u.codes.len() - 1 - i]) }
+
+        // Size has to be even, but unwind code count doesn't have to
+        if u.codes.len() % 2 != 0 { u.raw.push_u16_le(0) }
+    }
+
+    fn finish_info(mut _: Self) -> () {}
+
+    fn prologue_a64(mut _: Self, _: u32, _: u32, _: [RegisterA64]) -> () {
+        assert false // Not implemented
+    }
+
+    fn prologue_x64(mut u: Self, prologue_size: u32, stack_size: u32, setup_frame: bool, gpr: [RegisterX64], simd: [RegisterX64]) -> () {
+        assert stack_size > 0 && stack_size < 4096 && stack_size % 8 == 0
+        assert prologue_size < 256
+        let stack_offset: u32 = 8 // Return address was pushed by calling the function
+        let prologue_offset: u32 = 0
+        if setup_frame {
+            // push rbp
+            stack_offset += 8
+            prologue_offset += 2
+            u.codes.push(unwind_code(prologue_offset, UWOP_PUSH_NONVOL, RBP.index()))
+
+            // mov rbp, rsp
+            prologue_offset += 3
+            u.frame_reg = RBP
+            u.codes.push(unwind_code(prologue_offset, UWOP_SET_FPREG, 0))
+        }
+
+        // push reg
+        for reg in gpr {
+            assert reg.size() == .Qword
+            stack_offset += 8
+            prologue_offset += 2
+            u.codes.push(unwind_code(prologue_offset, UWOP_PUSH_NONVOL, reg.index()))
+        }
+
+        // If frame pointer is used, simd register storage is not implemented, it will require reworking store offsets
+        assert !setup_frame || simd.is_empty()
+        let simd_storage_size = simd.len().to_u32() * 16
+
+        // It's the responsibility of the caller to provide simd register storage in 'stackSize', including alignment to 16 bytes
+        if !simd.is_empty() && stack_offset % 16 == 8 { simd_storage_size += 8 }
+
+        // sub rsp, stackSize
+        stack_offset += stack_size
+        if stack_size <= 128 {
+            prologue_offset += if stack_size == 128 { 7 } else { 4 }
+            u.codes.push(unwind_code(prologue_offset, UWOP_ALLOC_SMALL, ((stack_size - 8) / 8).to_u8()))
+        } else {
+            // This command can handle allocations up to 512K-8 bytes, but that potentially requires stack probing
+            prologue_offset += 7
+            u.codes.push((stack_size / 8).to_u16())
+            u.codes.push(unwind_code(prologue_offset, UWOP_ALLOC_LARGE, 0))
+        }
+
+        // It's the responsibility of the caller to provide simd register storage in 'stackSize'
+        let xmm_store_offset = stack_size - simd_storage_size
+
+        // vmovaps [rsp+n], xmm
+        for reg in simd {
+            assert reg.size() == .Xmmword
+            assert xmm_store_offset % 16 == 0 // simd stores have to be performed to aligned locations
+            prologue_offset += if xmm_store_offset >= 128 { 10 } else { 7 }
+            u.codes.push(unwind_code(xmm_store_offset / 16, 0, 0))
+            u.codes.push(unwind_code(prologue_offset, UWOP_SAVE_XMM128, reg.index()))
+            xmm_store_offset += 16
+        }
+        assert stack_offset % 16 == 0
+        assert prologue_offset == prologue_size
+        u.prolog_size = prologue_size.to_u8()
+    }
+
+    fn finalize(u: Self, offset: u64, _: u64, block_size: u64) -> Vec<u8> {
+        let out: Vec<u8> = []
+        // Copy adjusted function information
+        for f in u.functions {
+            // Code will start after the unwind info
+            out.push_u32_le(f.begin_offset + offset.to_u32())
+            // Whole block is a part of a 'single function'
+            out.push_u32_le(if f.end_offset == FULL_BLOCK_FUNCTION { block_size.to_u32() } else { f.end_offset + offset.to_u32() })
+            // Unwind data is placed right after the RUNTIME_FUNCTION data
+            out.push_u32_le(f.unwind_info_offset + RUNTIME_FUNCTION_SIZE * u.functions.len().to_u32())
+        }
+        out.push_bytes(u.raw)
+        out
+    }
+}

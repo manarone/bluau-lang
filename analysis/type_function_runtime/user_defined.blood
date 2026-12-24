@@ -1,0 +1,79 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn rt_error_message(types: TypeStore, error: TypeFunctionError) -> Vec<u8> fails { InternalCompilerError } {
+    types.error_to_string(TypeError { location: error.location, data: .BuiltInTypeFunctionError(error.clone()) })?
+}
+
+priv fn rt_invoke(mut e: TypeExecution, user: UserFuncId, name: str, args: [TypeId]) -> TypeFunctionReductionResult fails { InternalCompilerError } {
+    // The budgets are for all that a call does, so with one it has to start from nothing.
+    let limited = e.runtime.instruction_limit != 0 || e.runtime.memory_limit != 0
+    let start = rt_pool_size(e.runtime.pool)
+    let session = (if limited { Option<RuntimeSession>.None } else { e.runtime.idle.try_pop() }) ?? RuntimeSession { vm: luau.vm.Vm.new() }
+    let failure: Option<TypeFunctionError> = .None
+    let is_reusable = !limited
+    let ty = provide { luau.vm.NoHost } {
+        rt_execute(mut session, mut e, user, name, args) catch {
+            luau.vm.LuaError { status } => {
+                failure = .Some(rt_failure(mut session.vm, name, status))
+                is_reusable = false
+                ERROR_TYPE
+            }
+            TypeFunctionError { data: detail, .. } => { failure = .Some(TypeFunctionError { data: move detail }); ERROR_TYPE }
+        }
+    }
+    rt_cut_pool(mut e.runtime.pool, if e.runtime.pool_kept.nodes > start.nodes { e.runtime.pool_kept } else { start })
+    if e.timed_out { fail InternalCompilerError { kind: .TimeLimit, message: "Typeinfer failed to complete in allotted time" } }
+    if is_reusable && session.is_ready {
+        let _ = session.vm.enter_thread(session.vm.mainthread)
+        session.vm.pop(session.vm.get_top().to_u64())
+        e.runtime.idle.push(move session)
+    }
+    if failure is .Some(error) {
+        let message = rt_error_message(e.types, error)?
+        return TypeFunctionReductionResult { reduction_status: .Erroneous, error: .Some(move message), messages: std.mem.take(mut e.messages) }
+    }
+    TypeFunctionReductionResult { result: .Some(ty), messages: std.mem.take(mut e.messages) }
+}
+
+priv fn user_defined_type_function(
+    mut types: TypeStore, mut runtime: TypeFunctionRuntime, graph: ConstraintGraph, ctx: TypeFunctionContext, i: InstanceId, args: [TypeId]
+) -> TypeFunctionReductionResult fails { InternalCompilerError } {
+    let .Some(user) = types.instances[i.raw].user_func_data else {
+        fail InternalCompilerError { message: "all user-defined type functions must have an associated function definition" }
+    }
+    let .Some(name_id) = types.instances[i.raw].user_func_name else {
+        fail InternalCompilerError { message: "all user-defined type functions must have an associated function definition" }
+    }
+    if !runtime.allow_evaluation { return reduced(ERROR_TYPE) }
+    let name = types.names.text(name_id)
+    let owner = types.user_funcs[user.raw].owner
+    let .Some(code) = runtime.functions.get_view((owner, types.user_funcs[user.raw].definition)) else {
+        let message = "'$name' type function: cannot be evaluated in this context"
+        return TypeFunctionReductionResult { reduction_status: .Erroneous, error: .Some(rt_bytes(message)) }
+    }
+    if code.has_errors { return reduced(ERROR_TYPE) }
+    let visible = args.to_vec()
+    for (alias, _) in types.user_funcs[user.raw].environment_alias.values_view() {
+        let f = types.type_funs[alias.raw]
+        if f.type_params.is_empty() && f.type_pack_params.is_empty() { visible.push(f.ty) }
+    }
+    let blocked_types = find_pending_types(types, graph, mut runtime.walk, visible)?
+    if !blocked_types.is_empty() { return TypeFunctionReductionResult { blocked_types: move blocked_types } }
+    for (def, _) in types.user_funcs[user.raw].environment_function.values_view() {
+        let .Some(body) = runtime.functions.get_view((owner, def)) else {
+            fail InternalCompilerError { message: "user-defined type function reference cannot be registered" }
+        }
+        if body.has_errors { return reduced(ERROR_TYPE) }
+    }
+
+    // Native alias calls may in turn call the reducer. They share the type store and
+    // bytecode cache, but start a new normalizer with a clear reduction guard.
+    let e = TypeExecution {
+        types: std.mem.replace(mut types, TypeStore { names: NameTable.new() }),
+        runtime: std.mem.replace(mut runtime, TypeFunctionRuntime {}),
+        ctx
+    }
+    defer { std.mem.swap(mut types, mut e.types); std.mem.swap(mut runtime, mut e.runtime) }
+    rt_invoke(mut e, user, name, args)?
+}

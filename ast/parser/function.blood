@@ -1,0 +1,363 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.ast
+
+priv struct Bindings {
+    list: Vec<Binding> = []
+    commas: Vec<Position> = []
+    vararg: bool = false
+    vararg_location: Location = Location {}
+    vararg_annotation: Option<TypePackId> = .None
+    vararg_colon: Position = MISSING
+}
+
+priv fn parse_binding(mut p: Parser, is_const: bool) -> Binding fails { ParseAbort } {
+    let name = parse_name(mut p, "variable name", true)?
+    if !consume(mut p, .Char(':')) { return Binding { name, is_const } }
+    let colon = p.l.previous.begin
+    let ty = type_annotation(mut p, false)?
+    Binding { name, is_const, annotation: .Some(ty), colon }
+}
+
+priv fn binding_list(mut p: Parser, mut args: Bindings, allow_vararg: bool, is_const: bool) fails { ParseAbort } {
+    loop {
+        if allow_vararg && consume(mut p, .Dot3) {
+            args.vararg = true
+            args.vararg_location = p.l.previous
+            if consume(mut p, .Char(':')) {
+                args.vararg_colon = p.l.previous.begin
+                args.vararg_annotation = .Some(variadic_argument(mut p)?)
+            }
+            break
+        }
+        args.list.push(parse_binding(mut p, is_const)?)
+        if !consume(mut p, .Char(',')) { break }
+        if p.options.store_cst_data { args.commas.push(p.l.previous.begin) }
+    }
+}
+
+priv fn push_bindings(mut p: Parser, bindings: Bindings) -> Vec<LocalId> {
+    let ids = Vec.with_capacity<LocalId>(bindings.list.len())
+    for b in bindings.list { ids.push(push_local(mut p, b)) }
+    ids
+}
+
+priv fn colons(b: Bindings) -> Vec<Position> { b.list.map { arg => arg.colon } }
+
+priv struct FunctionHead {
+    open: Lexeme
+    has_self: bool = false
+    debugname: Name = NO_NAME
+    local_name: Option<ArgumentName> = .None
+    is_const: bool = false
+    attributes: Vec<AttrId> = []
+    lists: Vec<CstAttrList> = []
+}
+
+// Parse the signature into a single destination before descending into
+// the body. Only that data, not the temporary binding lists, stays live.
+priv struct FunctionSignature {
+    generics: Generics = Generics {}
+    receiver: Option<LocalId> = .None
+    args: Vec<LocalId> = []
+    vararg: bool = false
+    vararg_location: Location = Location {}
+    vararg_annotation: Option<TypePackId> = .None
+    arg_location: Option<Location> = .None
+    return_annotation: Option<TypePackId> = .None
+    local: Option<LocalId> = .None
+    base: u64 = 0
+    function_depth: u32 = 0
+    colons: Vec<Position> = []
+    commas: Vec<Position> = []
+    vararg_colon: Position = MISSING
+    return_specifier: Position = MISSING
+}
+
+@inline(never)
+priv fn function_signature(mut p: Parser, h: FunctionHead, start: Location, mut sig: FunctionSignature) fails { ParseAbort } {
+    sig.generics = generic_list(mut p, false)?
+    let open = p.l.current
+    let _ = expect(mut p, .Char('('), "function")?
+    // Let an incomplete table type stop at the enclosing parameter list.
+    p.stop_paren += 1
+    let names = Bindings {}
+    if p.l.current.kind != .Char(')') { binding_list(mut p, mut names, true, false)? }
+    sig.arg_location = if open.kind == .Char('(') && p.l.current.kind == .Char(')') {
+        .Some(Location.join(open.loc, p.l.current.loc))
+    } else { .None }
+    let _ = expect_match(mut p, ')', open, true)?
+    p.stop_paren -= 1
+    let (return_annotation, return_specifier_position) = optional_return_type(mut p)?
+    sig.local = if h.local_name is .Some(name) {
+        .Some(push_local(mut p, Binding { name, is_const: h.is_const }))
+    } else { .None }
+    sig.base = p.locals.len()
+    sig.function_depth = p.scopes.len().to_u32()
+    p.scopes.push(FunctionScope { vararg: names.vararg })
+    if h.has_self {
+        let name = ArgumentName { name: p.ast.names.intern("self"), loc: start }
+        sig.receiver = .Some(push_local(mut p, Binding { name }))
+    }
+    sig.args = push_bindings(mut p, names)
+    sig.vararg = names.vararg
+    sig.vararg_location = names.vararg_location
+    sig.vararg_annotation = names.vararg_annotation
+    sig.return_annotation = return_annotation
+    if p.options.store_cst_data {
+        sig.colons = colons(names)
+        sig.commas = names.commas
+        sig.vararg_colon = names.vararg_colon
+        sig.return_specifier = return_specifier_position
+    }
+}
+
+priv fn function_body(mut p: Parser, move h: FunctionHead) -> (ExprId, Option<LocalId>) fails { ParseAbort } {
+    let start = if h.attributes.is_empty() { h.open.loc } else { p.ast.attr(h.attributes[0]).loc }
+    let sig = FunctionSignature {}
+    function_signature(mut p, h, start, mut sig)?
+    let body = parse_block(mut p, true)?
+    p.scopes.truncate(sig.function_depth.to_u64())
+    restore_locals(mut p, sig.base)
+    let end = p.l.current.loc
+    let found = expect_end(mut p, .ReservedEnd, h.open)?
+    mark_end(mut p, body, found)
+    let local = sig.local
+    let id = finish_function(mut p, Location.join(start, end), mut h, mut sig, body)
+    (id, local)
+}
+
+@inline(never)
+priv fn finish_function(mut p: Parser, loc: Location, mut h: FunctionHead, mut sig: FunctionSignature, body: StatId) -> ExprId {
+    let g = std.mem.replace(mut sig.generics, Generics {})
+    let f = p.ast.add_function(Function { attributes: p.ast.add_list(h.attributes), generics: p.ast.add_list(g.types), generic_packs: p.ast.add_list(g.packs),
+        r#self: sig.receiver, args: p.ast.add_list(sig.args), vararg: sig.vararg, vararg_location: sig.vararg_location, body,
+        function_depth: sig.function_depth, debugname: h.debugname, return_annotation: sig.return_annotation,
+        vararg_annotation: sig.vararg_annotation, arg_location: sig.arg_location })
+    let id = p.ast.add_expr(loc, .Function(f))
+    if p.options.store_cst_data {
+        p.cst.nodes.insert(.Expr(id), .ExprFunction(CstExprFunction {
+            attr_lists: std.mem.take(mut h.lists), function_keyword_position: h.open.loc.begin, open_generics_position: g.open,
+            generics_comma_positions: g.commas, close_generics_position: g.close, args_annotation_colon_positions: std.mem.take(mut sig.colons),
+            args_comma_positions: std.mem.take(mut sig.commas), vararg_annotation_colon_position: sig.vararg_colon,
+            return_specifier_position: sig.return_specifier
+        }))
+    }
+    id
+}
+
+priv fn function_expr(mut p: Parser) -> ExprId fails { ParseAbort } {
+    let start = p.l.current.loc
+    let attrs = parse_attributes(mut p)?
+    let open = p.l.current
+    if !consume(mut p, .ReservedFunction) {
+        return expr_error(mut p, start, [], "Expected 'function' declaration after attribute, but got ${describe(p)} instead")?
+    }
+    let (node, _) = function_body(mut p, FunctionHead { open, attributes: attrs.ids, lists: attrs.lists })?
+    node
+}
+
+@inline(never)
+priv fn function_name(mut p: Parser) -> (ExprId, Name, bool) fails { ParseAbort } {
+    let debugname = if p.l.current.kind == .Name { p.l.current.name } else { NO_NAME }
+    let name = name_expr(mut p, "function name")?
+    let old = p.depth
+    let has_self = false
+    while p.l.current.kind is .Char('.') | .Char(':') {
+        has_self = p.l.current.kind == .Char(':')
+        let op_position = p.l.current.loc.begin
+        next_lexeme(mut p)
+        let n = parse_name(mut p, if has_self { "method name" } else { "field name" }, false)?
+        debugname = n.name
+        name = p.ast.add_expr(Location.join(p.ast.expr(name).loc, n.loc), .IndexName {
+            expr: name, index: n.name, index_position: n.loc.begin, op_position, op: if has_self { ':' } else { '.' }
+        })
+        if has_self { break }
+        recurse(mut p, "function name")?
+    }
+    p.depth = old
+    name = lvalue(mut p, name)?
+    (name, debugname, has_self)
+}
+
+priv fn function_stat(mut p: Parser, move attrs: Attributes) -> StatId fails { ParseAbort } {
+    let start = attribute_start(p, attrs, p.l.current.loc)
+    let open = p.l.current
+    next_lexeme(mut p)
+    let (name, debugname, has_self) = function_name(mut p)?
+    p.stop_end += 1
+    let (func, _) = function_body(mut p, FunctionHead { open, debugname, has_self, attributes: attrs.ids })?
+    p.stop_end -= 1
+    finish_function_stat(mut p, start, name, func, attrs.lists, open.loc.begin)
+}
+
+@inline(never)
+priv fn finish_function_stat(mut p: Parser, start: Location, name: ExprId, func: ExprId, move lists: Vec<CstAttrList>,
+    function_keyword_position: Position) -> StatId {
+    let id = p.ast.add_stat(Location.join(start, p.ast.expr(func).loc), .Function { name, func })
+    if p.options.store_cst_data { p.cst.nodes.insert(.Stat(id), .StatFunction { attr_lists: lists, function_keyword_position }) }
+    id
+}
+
+priv fn export_local(mut p: Parser, id: LocalId, function: bool) fails { ParseAbort } {
+    let local = p.ast.locals[id.raw]
+    if !p.exports.insert(local.name) {
+        report(mut p, local.loc, "Duplicate exported identifier '${p.ast.names.text(local.name)}'")?
+        if !function { return }
+    }
+    p.ast.locals[id.raw].is_exported = true
+}
+
+priv fn local_stat(mut p: Parser, start: Location, keyword: Position, move attrs: Attributes,
+    is_const: bool, exported_keyword: Option<Location>) -> StatId fails { ParseAbort } {
+    if !is_const { next_lexeme(mut p) }
+    if at_class_keyword(mut p) {
+        let open = at_name(p, "open")
+        if open { next_lexeme(mut p) }
+        next_lexeme(mut p)
+        if !attrs.ids.is_empty() { report(mut p, start, "Attributes are not supported on class declarations")? }
+        return class_stat(mut p, start, if is_const { .Const } else { .Local }, open)?
+    }
+    if p.l.current.kind == .ReservedFunction {
+        let open = p.l.current
+        next_lexeme(mut p)
+        let function_keyword_position = open.loc.begin
+        // Indentation diagnostics use the column of local.
+        if open.loc.begin.line == start.begin.line { open.loc.begin.column = start.begin.column }
+        let name = parse_name(mut p, "variable name", false)?
+        p.stop_end += 1
+        let (func, binding) = function_body(mut p, FunctionHead { open, debugname: name.name,
+            local_name: .Some(name), is_const, attributes: attrs.ids })?
+        p.stop_end -= 1
+        return finish_local_function(mut p, start, keyword, function_keyword_position, func, binding, is_const,
+            exported_keyword.is_some(), attrs.lists)?
+    }
+    if !attrs.ids.is_empty() { return invalid_local_attribute(mut p)? }
+    local_variables(mut p, start, is_const, exported_keyword)?
+}
+
+@inline(never)
+priv fn finish_local_function(mut p: Parser, start: Location, keyword: Position, function_keyword_position: Position, func: ExprId,
+    binding: Option<LocalId>, is_const: bool, exported: bool, move lists: Vec<CstAttrList>) -> StatId fails { ParseAbort } {
+    let .Some(local) = binding else {
+        p.errors.push(ParseError { loc: start, message: "Missing local function name" })
+        fail ParseAbort {}
+    }
+    let id = p.ast.add_stat(Location.join(start, p.ast.expr(func).loc), .LocalFunction { name: local, func,
+        is_const, const_keyword_begin: stored_pos(is_const, keyword) })
+    if p.options.store_cst_data {
+        p.cst.nodes.insert(.Stat(id), .StatLocalFunction { attr_lists: lists, local_keyword_position: keyword, function_keyword_position })
+    }
+    if exported { export_local(mut p, local, true)? }
+    id
+}
+
+@cold
+priv fn invalid_local_attribute(mut p: Parser) -> StatId fails { ParseAbort } {
+    stat_error(mut p, p.l.current.loc, [], [], "Expected 'function' after local declaration with attribute, but got ${describe(p)} instead")?
+}
+
+@inline(never)
+priv fn local_variables(mut p: Parser, start: Location, is_const: bool, exported_keyword: Option<Location>) -> StatId fails { ParseAbort } {
+    let names = Bindings {}
+    p.stop_equals += 1
+    binding_list(mut p, mut names, false, is_const)?
+    p.stop_equals -= 1
+    let assigned = consume(mut p, .Char('='))
+    let equals_position = stored_pos(assigned, p.l.previous.begin)
+    let list = if assigned { expr_list(mut p)? } else { ExprList {} }
+    let vars = push_bindings(mut p, names)
+    let end = if list.values.is_empty() { p.l.previous } else { p.ast.expr(list.values[list.values.len() - 1]).loc }
+    let loc = Location.join(start, end)
+    if is_const && list.values.len() != vars.len() {
+        // Calls and varargs can initialize any number of names.
+        if list.values.is_empty() || !(p.ast.expr_kind(list.values[list.values.len() - 1]) is .Call { .. } | .Varargs) {
+            report(mut p, loc, "Missing initializer in const declaration")?
+        }
+    }
+    let is_exported = exported_keyword.is_some()
+    if is_exported { for x in vars { export_local(mut p, x, false)? } }
+    let id = p.ast.add_stat(loc, .Local { vars: p.ast.add_list(vars), values: p.ast.add_list(list.values), is_const, is_exported,
+        keyword_position: if exported_keyword is .Some(k) { k.begin } else { MISSING }, equals_position })
+    if p.options.store_cst_data {
+        p.cst.nodes.insert(.Stat(id), .StatLocal { vars_annotation_colon_positions: colons(names),
+            vars_comma_positions: names.commas, values_comma_positions: list.commas })
+    }
+    id
+}
+
+priv fn export_value(mut p: Parser, start: Location, keyword: Position, move attrs: Attributes) -> StatId fails { ParseAbort } {
+    if p.scopes.len() != 1 || p.depth != 1 { report(mut p, start, "'export' may only be applied to top-level statements")? }
+    if p.has_module_return { report(mut p, start, EXPORT_CONFLICT.clone())? }
+    if !attrs.ids.is_empty() && p.l.current.kind != .ReservedFunction {
+        report(mut p, p.l.current.loc, "Expected 'function' after export declaration with attribute, but got ${describe(p)} instead")?
+    }
+    let loc = p.l.current.loc
+    if at_class_keyword(mut p) {
+        let open = at_name(p, "open")
+        if open { next_lexeme(mut p) }
+        next_lexeme(mut p)
+        return class_stat(mut p, start, .Export, open)?
+    }
+    if p.l.current.kind == .ReservedLocal {
+        let token = look_token(mut p)
+        if p.options.user_defined_classes && token.kind == .Name && p.ast.names.bytes(token.name).eq("class") {
+            report(mut p, start, "'export' must be followed by an identifier, 'function', or a class declaration; try removing 'local'")?
+        }
+        if token.kind == .ReservedFunction {
+            report(mut p, start, "'export' must be followed by an identifier or 'function'; try removing 'local'")?
+            return local_stat(mut p, start, loc.begin, Attributes {}, true, .None)?
+        }
+        return local_stat(mut p, start, keyword, Attributes {}, false, .Some(loc))?
+    }
+    if p.l.current.kind == .ReservedFunction { return local_stat(mut p, start, keyword, move attrs, true, .Some(loc))? }
+    if at_name(p, "const") {
+        next_lexeme(mut p)
+        if at_class_keyword(mut p) {
+            report(mut p, start, "'export' must be followed by an identifier, 'function', or a class declaration; try removing 'const'")?
+            return local_stat(mut p, start, loc.begin, Attributes {}, true, .None)?
+        }
+        if p.l.current.kind == .ReservedFunction {
+            report(mut p, start, "'export' must be followed by an identifier or 'function'")?
+            return local_stat(mut p, start, loc.begin, Attributes {}, true, .None)?
+        }
+        return local_stat(mut p, start, loc.begin, Attributes {}, true, .Some(loc))?
+    }
+    stat_error(mut p, start, [], [], "'export' must be followed by an identifier or 'function'")?
+}
+
+priv fn type_alias(mut p: Parser, start: Location, exported: bool, keyword: Position) -> StatId fails { ParseAbort } {
+    let open = p.l.current
+    if consume(mut p, .ReservedFunction) {
+        let count = p.errors.len()
+        let n = parse_name(mut p, "type function name", true)?
+        p.stop_end += 1
+        let old_method = p.in_class_method
+        p.in_class_method = false
+        let old = p.type_function_depth
+        p.type_function_depth = p.scopes.len().to_u32()
+        let (body, _) = function_body(mut p, FunctionHead { open, debugname: n.name })?
+        p.type_function_depth = old
+        p.in_class_method = old_method
+        p.stop_end -= 1
+        let id = p.ast.add_stat(Location.join(start, p.ast.expr(body).loc), .TypeFunction {
+            name: n.name, name_location: n.loc, body, exported, has_errors: p.errors.len() > count
+        })
+        if p.options.store_cst_data {
+            p.cst.nodes.insert(.Stat(id), .StatTypeFunction { type_keyword_position: keyword, function_keyword_position: open.loc.begin })
+        }
+        return id
+    }
+    let n = parse_name(mut p, "type name", true)?
+    let g = generic_list(mut p, true)?
+    let found = expect(mut p, .Char('='), "type alias")?
+    let equals_position = stored_pos(found, p.l.previous.begin)
+    let ty = type_annotation(mut p, false)?
+    let id = p.ast.add_stat(Location.join(start, p.ast.ty(ty).loc), .TypeAlias {
+        name: n.name, name_location: n.loc, generics: p.ast.add_list(g.types), generic_packs: p.ast.add_list(g.packs), ty, exported
+    })
+    if p.options.store_cst_data {
+        p.cst.nodes.insert(.Stat(id), .StatTypeAlias { type_keyword_position: keyword, generics_open_position: g.open,
+            generics_comma_positions: g.commas, generics_close_position: g.close, equals_position })
+    }
+    id
+}

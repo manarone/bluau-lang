@@ -1,0 +1,206 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// Old-solver builtins run before an overload is selected. They may refine
+/// the calling scope or defer to ordinary argument checking.
+priv fn ti_magic(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, magic: MagicFunction, call: OldCall, args: [luau.ast.ExprId]) -> Option<WithPredicate<TypePackId>> {
+    let pack = call.arguments.ty
+    let ty = match magic {
+        .Pcall | .Freeze => return .None
+        .IsA => {
+            if args.len() != 1 { return .None }
+            let .IndexName { expr, .. } = tree.expr_kind(call.func) else { return .None }
+            let .ConstantString { value, .. } = tree.expr_kind(args[0]) else { return .None }
+            let value = tree.bytes(value)
+            let lvalue = types.try_get_lvalue(tree, expr)?
+            let name = types.names.intern(value)
+            let tf = s.lookup_type(types, name)?
+            let result = types.add_type_pack(c.arena, [BOOLEAN_TYPE], .None)
+            return .Some(WithPredicate { ty: result, predicates: [.IsA { lvalue, location: call.loc, ty: tf.ty }] })
+        }
+        .Select => {
+            if args.is_empty() {
+                ti_message(mut c, call.loc, "select should take 1 or more arguments")
+                return .None
+            }
+            match tree.expr_kind(args[0]) {
+                .ConstantNumber { value, .. } => {
+                    if value >= 1.0 && value < 2147483648.0 {
+                        let (head, tail) = types.flatten(pack)
+                        let offset = value.to_u64()
+                        if offset < head.len() { return .Some(WithPredicate { ty: types.add_type_pack(c.arena, head.slice(offset, head.len()), tail) }) }
+                        if tail is .Some(tp) { return .Some(WithPredicate { ty: tp }) }
+                    }
+                    ti_message(mut c, tree.expr(args[0]).loc, "bad argument #1 to select (index out of range)")
+                    return .None
+                }
+                .ConstantString { value, .. } => {
+                    if !tree.bytes(value).eq("#") { return .None }
+                    types.add_type_pack(c.arena, [NUMBER_TYPE], .None)
+                }
+                _ => return .None
+            }
+        }
+        .Assert => {
+            let (head, tail) = types.flatten(pack)
+            if head.is_empty() && tail is .Some(t) {
+                let .Some(first) = types.first_of_pack(t, true) else { return .Some(WithPredicate { ty: pack }) }
+                head.push(first)
+            }
+            ti_refine(mut c, mut types, s, call.arguments.predicates, true)
+            if !head.is_empty() {
+                head[0] = ti_pick(mut types, c.arena, head[0], true, NIL_TYPE)
+                if types.get(head[0]) is .Never { head.truncate(1) }
+            }
+            types.add_type_pack(c.arena, move head, tail)
+        }
+        .SetMetatable => ti_set_meta(mut c, mut types, tree, s, call, args)?
+        .Pack => {
+            let level = types.scopes[s.raw].level
+            magic_pack(mut types, c.arena, pack, level)
+        }
+        .Clone => {
+            let params = types.extend_type_pack(c.arena, pack, 1)
+            if params.head.is_empty() || args.is_empty() {
+                ti_error(mut c, call.arg_loc, .CountMismatch { expected: 1, actual: 0 })
+                return .None
+            }
+            let input = types.follow(params.head[0])
+            if types.get(input) is .Intersection(i) {
+                for part in types.intersection_parts(i) { if !(types.get(part) is .Table(_)) { return .None } }
+            } else if !(types.get(input) is .Table(_)) { return .None }
+            let state = CloneState {}
+            let result = types.shallow_clone(c.arena, mut state, input, false)
+            types.add_type_pack(c.arena, [result], .None)
+        }
+        .Format => ti_format(mut c, mut types, tree, s, call, args)?
+        .Find | .Gmatch | .Match => ti_pattern(mut c, mut types, tree, s, call, magic, args)?
+        .Require => {
+            if args.len() != 1 {
+                ti_message(mut c, call.loc, "require takes 1 argument")
+                return .None
+            }
+            let current = args[0]
+            let bad = false
+            while tree.expr_kind(current) is .IndexName { index, expr, .. } {
+                let index_location = tree.index_location(current)
+                if tree.names.bytes(index).eq("parent") {
+                    ti_error(mut c, index_location, .DeprecatedApiUsed { symbol: types.name_of(tree, index), use_instead: types.names.intern("Parent") })
+                    bad = true
+                }
+                current = expr
+            }
+            if bad { return .None }
+            let id = call.id?
+            let dep = c.imports.get_cloned(id)?
+            let result = ti_require(mut c, types, dep, call.loc)
+            types.add_type_pack(c.arena, [result], .None)
+        }
+    }
+    .Some(WithPredicate { ty })
+}
+
+priv fn ti_require(mut c: TypeChecker, types: TypeStore, dep: OldRequire, loc: luau.ast.Location) -> TypeId {
+    if dep.name == EMPTY_NAME {
+        if c.module.mode == .Strict { ti_error(mut c, loc, .UnknownRequire([])) }
+        return ANY_TYPE
+    }
+    if dep.cyclic { return ANY_TYPE }
+    let module_name = std.bytes.of_str(dep.human_name)
+    let .Some(pack) = dep.return_type else {
+        if !dep.exists && !dep.optional { ti_error(mut c, loc, .UnknownRequire(move module_name)) }
+        return ERROR_TYPE
+    }
+    if dep.kind != .Module {
+        ti_error(mut c, loc, .IllegalRequire { module_name, reason: b"Module is not a ModuleScript.  It cannot be required." })
+        return ERROR_TYPE
+    }
+    if types.get_pack(pack) is .Error(_) { return ERROR_TYPE }
+    if types.first_of_pack(pack, true) is .Some(first) { return first }
+    ti_error(mut c, loc, .IllegalRequire { module_name, reason: b"Module does not return exactly 1 value.  It cannot be required." })
+    ERROR_TYPE
+}
+
+priv fn ti_set_meta(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, call: OldCall, args: [luau.ast.ExprId]) -> Option<TypePackId> {
+    let pack = call.arguments.ty
+    if types.pack_size(pack) < 2 && types.is_finite_pack(pack) { return .None }
+    let a = ti_fresh(c, mut types, s)
+    let b = ti_fresh(c, mut types, s)
+    let expected = types.add_type_pack(c.arena, [a, b], .None)
+    // Keep the bindings even when the length mismatches.
+    let old = c.module.errors.len()
+    ti_unify_pack(mut c, mut types, s, pack, expected, call.loc, .Arg)
+    c.module.errors.truncate(old)
+    let table = types.follow(a)
+    let metatable = types.follow(b)
+    ti_tablify(mut types, table)
+    ti_tablify(mut types, metatable)
+    let result = table
+    if types.get(table) is .Table(_) {
+        if types.nodes[table.raw].persistent { ti_error(mut c, call.loc, .CannotExtendTable { table_type: table, context: .Metatable }) }
+        else {
+            let name = types.get_name(table)
+            let synthetic_name: Option<Name> = if types.get(metatable) is .Table(_) && types.get_name(metatable) == name { name } else { .None }
+            result = types.add_type(c.arena, .Metatable(MetatableType { table, metatable, synthetic_name }))
+            if args.is_empty() { return .None }
+            if !call.method && tree.expr_kind(args[0]) is .Local { local, .. } {
+                let sym = types.symbol_of_local(tree, local)
+                types.scopes[s.raw].bindings.insert(sym, Binding { type_id: result, location: call.loc })
+            }
+        }
+    } else if !(types.get(table) is .Any | .Error(_)) && !types.is_table_intersection(table) {
+        if types.is_table_union(table) && types.get(table) is .Union(u) {
+            let parts: Vec<TypeId> = []
+            for part in types.union_options(u) { parts.push(types.add_type(c.arena, .Metatable(MetatableType { table: part, metatable }))) }
+            result = types.add_union(c.arena, move parts)
+        } else { ti_message(mut c, call.loc, "setmetatable should take a table") }
+    }
+    .Some(types.add_type_pack(c.arena, [result], .None))
+}
+
+priv fn ti_format(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, call: OldCall, args: [luau.ast.ExprId]) -> Option<TypePackId> {
+    let format = if call.method && tree.expr_kind(call.func) is .IndexName { expr, .. } {
+        if tree.expr_kind(expr) is .Group(inner) { inner } else { expr }
+    } else if !call.method && !args.is_empty() { args[0] } else { return .None }
+    let .ConstantString { value, .. } = tree.expr_kind(format) else { return .None }
+    let want = parse_format_string(tree.bytes(value))
+    let (head, tail) = types.flatten(call.arguments.ty)
+    let offset: u64 = if call.method { 0 } else { 1 }
+    for i in 0..want.len() {
+        if i + 1 >= head.len() || args.is_empty() { break }
+        let at = tree.expr(args[std.num.min(i + offset, args.len() - 1)]).loc
+        ti_unify(mut c, mut types, s, head[i + 1], want[i], at)
+    }
+    let expected = want.len() + 1
+    if expected != head.len() && (tail.is_none() || expected < head.len()) {
+        ti_error(mut c, call.loc, .CountMismatch { expected, actual: head.len() })
+    }
+    .Some(types.add_type_pack(c.arena, [STRING_TYPE], .None))
+}
+
+priv fn ti_pattern(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, call: OldCall, magic: MagicFunction, args: [luau.ast.ExprId]) -> Option<TypePackId> {
+    let (params, _) = types.flatten(call.arguments.ty)
+    let max: u64 = if magic is .Gmatch { 2 } else if magic is .Match { 3 } else { 4 }
+    let index: u64 = if call.method { 0 } else { 1 }
+    if params.len() < 2 || params.len() > max || args.len() <= index { return .None }
+    let .ConstantString { value, .. } = tree.expr_kind(args[index]) else { return .None }
+    let plain = magic is .Find && args.len() > index + 2 && tree.expr_kind(args[index + 2]) is .ConstantBool(true)
+    let captures: Vec<TypeId> = if plain { [] } else { parse_pattern_string(tree.bytes(value)) }
+    if !plain && captures.is_empty() { return .None }
+    ti_unify(mut c, mut types, s, params[0], STRING_TYPE, tree.expr(args[0]).loc)
+    if magic is .Gmatch {
+        let arg_types = types.add_type_pack(c.arena, [], .None)
+        let ret_types = types.add_type_pack(c.arena, move captures, .None)
+        let iterator = types.add_function(c.arena, FunctionType { arg_types, ret_types })
+        return .Some(types.add_type_pack(c.arena, [iterator], .None))
+    }
+    let number = types.make_option(c.arena, NUMBER_TYPE)
+    if params.len() >= 3 && args.len() > index + 1 { ti_unify(mut c, mut types, s, params[2], number, tree.expr(args[index + 1]).loc) }
+    if magic is .Find {
+        let boolean = types.make_option(c.arena, BOOLEAN_TYPE)
+        if params.len() == 4 && args.len() > index + 2 { ti_unify(mut c, mut types, s, params[3], boolean, tree.expr(args[index + 2]).loc) }
+        captures.insert_copy(0, number) ?? ()
+        captures.insert_copy(0, number) ?? ()
+    }
+    .Some(types.add_type_pack(c.arena, move captures, .None))
+}

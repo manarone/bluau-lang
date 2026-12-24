@@ -1,0 +1,276 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// Upstream's per-process settings, scoped to one checker here so two
+/// frontends can run with independent limits.
+@derive(Copy)
+pub struct TypeInferOptions {
+    pub check_recursion_limit: u32 = 300
+    pub recursion_limit: u32 = TYPE_INFER_RECURSION_LIMIT
+    pub iteration_limit: u32 = TYPE_INFER_ITERATION_LIMIT
+    pub pack_loop_limit: u32 = TYPE_INFER_TYPE_PACK_LOOP_LIMIT
+    pub tarjan_child_limit: u32 = TARJAN_CHILD_LIMIT
+    pub normalize_cache_limit: u64 = NORMALIZE_CACHE_LIMIT
+    pub initial_fuel: i32 = NORMALIZER_INITIAL_FUEL
+    pub instantiate_in_subtyping: bool = false
+    pub fix_indexer_order: bool = false
+}
+
+pub fn TypeInferOptions.configure_normalizer(options: TypeInferOptions, mut n: Normalizer) {
+    n.counters.recursion_limit = options.recursion_limit
+    n.cache_limit = options.normalize_cache_limit
+    n.initial_fuel = options.initial_fuel
+}
+
+/// A require traced by the frontend. An absent return pack means the
+/// module did not check (for example a missing file or a require cycle).
+pub struct OldRequire {
+    pub name: Name
+    pub human_name: str = ""
+    pub optional: bool = false
+    pub exists: bool = false
+    pub cyclic: bool = false
+    pub kind: SourceCodeType = .Module
+    pub return_type: Option<TypePackId> = .None
+    pub exported_types: Map<Name, TypeFun> = Map.new()
+}
+
+/// The level-based checker owns one module for its lifetime. The frontend
+/// can prepare root_scope and supply imports before calling check.
+pub struct TypeChecker {
+    pub arena: ArenaId
+    pub global_scope: ScopeId
+    pub root_scope: ScopeId
+    pub module: Module
+    pub imports: Map<luau.ast.ExprId, OldRequire> = Map.new()
+    pub options: TypeInferOptions = TypeInferOptions {}
+    pub limits: TypeCheckLimits = TypeCheckLimits {}
+    priv nonstrict: bool
+    priv unifier: Unifier
+    priv instantiation: Substitution
+    priv duplicate_aliases: Set<(bool, Name)> = Set.new()
+    priv incorrect_externs: Set<luau.ast.StatId> = Set.new()
+    priv calls: CallFinder = CallFinder {}
+    priv check_depth: u32 = 0
+    priv depth: u32 = 0
+}
+
+pub fn TypeChecker.new(mut types: TypeStore, global_scope: ScopeId, environment: Option<ScopeId>, name: Name, mode: luau.ast.Mode) -> TypeChecker {
+    let arena = types.new_arena()
+    let root_scope = types.new_child_scope(environment ?? global_scope, 0)
+    let module = Module { name, mode, internal_types: arena, interface_types: types.new_arena() }
+    let level = types.scopes[root_scope.raw].level
+    let ret = ti_free_pack(mut types, arena, level)
+    types.scopes[root_scope.raw].return_type = ret
+    types.scopes[root_scope.raw].vararg_pack = .Some(ANY_TYPE_PACK)
+    TypeChecker {
+        arena, global_scope, root_scope, module, nonstrict: mode is .Nonstrict | .NoCheck,
+        unifier: Unifier.new(arena, root_scope), instantiation: Substitution.new(NO_LOG, arena)
+    }
+}
+
+pub fn TypeChecker.check(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, root: luau.ast.StatId) needs { TypeCheckInterrupt } fails { InternalCompilerError } {
+    let s = c.root_scope
+    c.module.scopes.push((tree.stat(root).loc, s))
+    c.unifier.options = c.options
+    c.unifier.normalizer.counters.iteration_limit = c.limits.unifier_iteration_limit ?? c.options.iteration_limit
+    c.options.configure_normalizer(mut c.unifier.normalizer)
+    let _ = ti_block(mut c, mut types, tree, s, root)
+    if !c.module.timeout && !c.module.cancelled { c.module.synthesize_export_return(mut types, tree, root) }
+    let ret = types.scopes[s.raw].return_type
+    if types.followed_pack(ret) is .Free(_) {
+        types.scopes[s.raw].return_type = types.add_type_pack(c.arena, [], .None)
+    } else {
+        let subst = Substitution.new(NO_LOG, c.arena)
+        let any = Anyification {}
+        let tp = if subst.substitute_pack(mut types, mut any, ret) is .Some(tp) { tp } else {
+            ti_error(mut c, luau.ast.Location {}, .UnificationTooComplex)
+            ANY_TYPE_PACK
+        }
+        types.scopes[s.raw].return_type = ti_anyify_generics(mut types, c.arena, tp)
+    }
+    for i in 0..types.scopes[s.raw].exported_type_bindings.len() {
+        let ty = types.scopes[s.raw].exported_type_bindings.values_view()[i].ty
+        let subst = Substitution.new(NO_LOG, c.arena)
+        let any = Anyification {}
+        let result = subst.substitute(mut types, mut any, ty)
+        if result.is_none() { ti_error(mut c, luau.ast.Location {}, .UnificationTooComplex) }
+        let bindings = types.scopes[s.raw].exported_type_bindings.values_view_mut()
+        bindings[i].ty = result ?? ANY_TYPE
+    }
+    c.module.errors.retain { e => !types.contains_parse_error_name(e) }
+    for e in mut c.module.errors {
+        if e.data is .UnknownProperty { table, key } {
+            let candidates = ti_similar_keys(types, table, key)
+            if !candidates.is_empty() { e.data = .UnknownPropButFoundLikeProp { table, key, candidates } }
+        }
+    }
+    c.unifier.normalizer.clear_caches()
+    c.module.clone_public_interface(mut types, .Old, c.options.tarjan_child_limit)?
+}
+
+priv fn ti_anyify_generics(mut types: TypeStore, arena: ArenaId, start: TypePackId) -> TypePackId {
+    let tp = types.follow_pack(start)
+    if types.get_pack(tp) is .Variadic(v) && types.followed(v.ty) is .Generic(_) { return ANY_TYPE_PACK }
+    if !(types.get_pack(tp) is .Pack(_)) { return tp }
+    let (head, tail) = types.flatten(tp)
+    for ty in mut head {
+        ty = types.follow(ty)
+        if types.get(ty) is .Generic(_) { ty = ANY_TYPE }
+    }
+    let rest: Option<TypePackId> = if tail is .Some(t) { Option.Some(ti_anyify_generics(mut types, arena, t)) } else { .None }
+    types.add_type_pack(arena, move head, rest)
+}
+
+priv fn ti_similar_keys(types: TypeStore, table: TypeId, key: Name) -> Vec<Name> {
+    let result = Props {}
+    if types.get_table_type(table) is .Some(t) {
+        ti_collect_keys(types, types.tables[t.raw].props, key, mut result)
+    } else {
+        let ty = types.follow(table)
+        while types.get(ty) is .Extern(e) {
+            ti_collect_keys(types, types.externs[e.raw].props, key, mut result)
+            let .Some(parent) = types.externs[e.raw].parent else { break }
+            ty = parent
+        }
+    }
+    let keys: Vec<Name> = []
+    for p in result.entries { keys.push(p.name) }
+    keys
+}
+
+priv fn ti_collect_keys(types: TypeStore, props: Props, key: Name, mut out: Props) {
+    let a = types.names.bytes(key)
+    for entry in props.entries {
+        let b = types.names.bytes(entry.name)
+        if entry.name == key || b.len() != a.len() { continue }
+        let same = for i in 0..a.len() {
+            let x = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32 } else { a[i] }
+            let y = if b[i] >= 'A' && b[i] <= 'Z' { b[i] + 32 } else { b[i] }
+            if x != y { break false }
+        } else { true }
+        if same { out.insert(types.names, entry.name, entry.prop) }
+    }
+}
+
+priv fn ti_error(mut c: TypeChecker, location: luau.ast.Location, move data: TypeErrorData) {
+    if c.module.mode != .NoCheck && !c.unifier.recursion_exceeded { c.module.errors.push(TypeError { location, module_name: c.module.name, data }) }
+}
+
+priv fn ti_message(mut c: TypeChecker, loc: luau.ast.Location, message: str) { ti_error(mut c, loc, .GenericError(std.bytes.of_str(message))) }
+
+priv fn ti_report(mut c: TypeChecker, move errors: Vec<TypeError>) {
+    if c.module.mode == .NoCheck || c.unifier.recursion_exceeded { return }
+    for e in move errors {
+        e.module_name = c.module.name
+        c.module.errors.push(move e)
+    }
+}
+
+priv fn ti_child(mut c: TypeChecker, mut types: TypeStore, parent: ScopeId, loc: luau.ast.Location) -> ScopeId {
+    let s = ti_function_scope(mut c, mut types, parent, loc, 0)
+    types.scopes[s.raw].level = types.scopes[parent.raw].level
+    types.scopes[s.raw].vararg_pack = types.scopes[parent.raw].vararg_pack
+    s
+}
+
+priv fn ti_function_scope(mut c: TypeChecker, mut types: TypeStore, parent: ScopeId, loc: luau.ast.Location, sub_level: i32) -> ScopeId {
+    let s = types.new_child_scope(parent, sub_level)
+    types.scopes[s.raw].location = loc
+    types.scopes[parent.raw].children.push(s)
+    c.module.scopes.push((loc, s))
+    s
+}
+
+priv fn ti_fresh(c: TypeChecker, mut types: TypeStore, s: ScopeId) -> TypeId {
+    types.fresh_type_at(c.arena, .None, types.scopes[s.raw].level)
+}
+
+priv fn ti_free_pack(mut types: TypeStore, arena: ArenaId, level: TypeLevel) -> TypePackId {
+    types.add_pack(arena, types.make_free_pack(.None, level, Polarity.UNKNOWN))
+}
+
+priv fn ti_fresh_pack(c: TypeChecker, mut types: TypeStore, s: ScopeId) -> TypePackId {
+    let level = types.scopes[s.raw].level
+    ti_free_pack(mut types, c.arena, level)
+}
+
+priv fn ti_tablify(mut types: TypeStore, id: TypeId) {
+    let ty = types.follow(id)
+    if types.get(ty) is .Free(f) {
+        let t = types.make_table(TableType { state: .Free, level: types.frees[f.raw].level })
+        types.set(ty, t)
+    }
+}
+
+priv fn ti_instantiate(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, id: TypeId, loc: luau.ast.Location, log: LogId) -> TypeId {
+    let ty = types.follow(id)
+    if types.get(ty) is .Function(f) && types.functions[f.raw].has_no_free_or_generic_types { return ty }
+    c.instantiation.reset(log, c.arena)
+    c.instantiation.child_limit = c.limits.instantiation_child_limit ?? c.options.tarjan_child_limit
+    let inst = Instantiation { level: types.scopes[s.raw].level, scope: .None }
+    if c.instantiation.substitute(mut types, mut inst, ty) is .Some(x) { return x }
+    ti_error(mut c, loc, .UnificationTooComplex)
+    ERROR_TYPE
+}
+
+priv fn ti_quantify(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, id: TypeId, loc: luau.ast.Location) -> TypeId {
+    let ty = types.follow(id)
+    if types.get(ty) is .Function(_) && (try types.quantify(ty, types.scopes[s.raw].level)).is_err() { ti_error(mut c, loc, .CodeTooComplex) }
+    ty
+}
+
+/// Save an active unifier when argument checking needs an independent
+/// unification. Only the cache and counters are shared.
+priv fn ti_begin(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, loc: luau.ast.Location) -> (ScopeId, Unification) {
+    let parent = std.mem.replace(mut c.unifier.state, Unification { location: loc, log: types.new_log(NO_LOG) })
+    let old = c.unifier.scope
+    c.unifier.scope = s
+    (old, move parent)
+}
+
+priv fn ti_end(mut c: TypeChecker, move save: (ScopeId, Unification)) -> Unification {
+    c.unifier.scope = save.0
+    std.mem.replace(mut c.unifier.state, save.1)
+}
+
+@derive(Copy, Eq) priv enum OldCommit { Always, Success, Never }
+
+priv fn ti_attempt(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, sub: TypeId, super: TypeId, loc: luau.ast.Location, how: OldCommit, call: bool) -> Vec<TypeError> {
+    let save = ti_begin(mut c, mut types, s, loc)
+    if how == .Never { unify_pair(mut c.unifier, mut types, sub, super) }
+    else { unify_attempt(mut c.unifier, mut types, sub, super, call, false, []) }
+    let keep = how == .Always || (how == .Success && c.unifier.state.errors.is_empty())
+    let errors = c.unifier.finish(mut types, keep)
+    let _ = ti_end(mut c, move save)
+    errors
+}
+
+priv fn ti_unify(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, sub: TypeId, super: TypeId, loc: luau.ast.Location) {
+    let errors = ti_attempt(mut c, mut types, s, sub, super, loc, .Always, false)
+    ti_report(mut c, move errors)
+}
+
+priv fn ti_can(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, sub: TypeId, super: TypeId, loc: luau.ast.Location) -> bool {
+    ti_attempt(mut c, mut types, s, sub, super, loc, .Never, false).is_empty()
+}
+
+priv fn ti_unify_pack(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, sub: TypePackId, super: TypePackId, loc: luau.ast.Location, context: CountMismatchContext) {
+    let save = ti_begin(mut c, mut types, s, loc)
+    c.unifier.state.context = context
+    c.unifier.try_unify_pack(mut types, sub, super, false)
+    let errors = c.unifier.finish(mut types, true)
+    let _ = ti_end(mut c, move save)
+    ti_report(mut c, move errors)
+}
+
+priv fn ti_union(mut types: TypeStore, arena: ArenaId, move options: Vec<TypeId>) -> TypeId {
+    if options.is_empty() { return NEVER_TYPE }
+    if options.len() == 1 { return options[0] }
+    types.add_union(arena, move options)
+}
+
+priv fn ti_reduce(mut types: TypeStore, arena: ArenaId, options: [TypeId]) -> TypeId {
+    let reduced = types.reduce_union(options)
+    ti_union(mut types, arena, move reduced)
+}

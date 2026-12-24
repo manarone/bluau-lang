@@ -1,0 +1,236 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// The top-level resolver resets polarity. Recursive calls preserve it except
+/// through function parameters and table properties.
+priv fn cg_resolve_type(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.TypeId, in_arguments: bool, replace_error: bool, polarity: Polarity) -> TypeId fails { InternalCompilerError } {
+    c.polarity = polarity
+    cg_resolve(mut c, mut types, tree, s, id, in_arguments, replace_error)?
+}
+
+priv fn cg_annotation(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.TypeId) -> TypeId fails { InternalCompilerError } {
+    cg_resolve_type(mut c, mut types, tree, s, id, false, false, Polarity.POSITIVE)?
+}
+
+priv fn cg_resolve(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.TypeId, nested: bool, fresh: bool) -> TypeId fails { InternalCompilerError } {
+    let result = match tree.type_kind(id) {
+        .Reference { name, prefix, parameters, has_parameter_list, .. } => {
+            let alias = types.name_of(tree, name)
+            let module: Option<Name> = if tree.type_prefix(prefix) is .Some(p) { .Some(types.name_of(tree, p.name)) } else { .None }
+            cg_reference(mut c, mut types, tree, s, id, nested, fresh, module, alias, tree.list(parameters), has_parameter_list)?
+        }
+        .Table { props, indexer } => cg_table_annotation(mut c, mut types, tree, s, id, nested, tree.list(props), tree.indexer(indexer))?
+        .Function { attributes, generics, generic_packs, arg_types, arg_names, return_types } => {
+            let sig = if generics.is_empty() && generic_packs.is_empty() { s } else { cg_child(mut c, mut types, tree, s, .Type(id)) }
+            let params = cg_generics(mut c, mut types, tree, sig, tree.list(generics), tree.list(generic_packs), false)
+            let p = c.polarity
+            c.polarity = p.invert()
+            let args = cg_resolve_list(mut c, mut types, tree, sig, arg_types, nested, fresh)?
+            c.polarity = p
+            let returns = cg_resolve_pack(mut c, mut types, tree, sig, return_types, nested, fresh)?
+            let f = FunctionType { arg_types: args, ret_types: returns, generics: params.0, generic_packs: params.1 }
+            cg_attributes(mut types, tree, mut f, tree.list(attributes))
+            for item in tree.list(arg_names) {
+                if item is .Some(a) {
+                    f.arg_names.push(.Some(FunctionArgument { name: types.name_of(tree, a.name), location: a.loc }))
+                } else { f.arg_names.push(.None) }
+            }
+            types.add_function(c.arena, move f)
+        }
+        .Typeof(expr) => cg_expr(mut c, mut types, tree, s, expr)?.ty
+        .Optional => NIL_TYPE
+        .Union(parts) => cg_parts(mut c, mut types, tree, s, tree.list(parts), nested, true)?
+        .Intersection(parts) => cg_parts(mut c, mut types, tree, s, tree.list(parts), nested, false)?
+        .Group(inner) => cg_resolve(mut c, mut types, tree, s, inner, nested, false)?
+        .SingletonBool(value) => if value { TRUE_TYPE } else { FALSE_TYPE }
+        .SingletonString(value) => types.add_type(c.arena, types.make_string_singleton(tree.bytes(value)))
+        .Error { .. } => if fresh { cg_fresh(mut c, mut types, s, c.polarity) } else { ERROR_TYPE }
+    }
+    c.module.ast_resolved_types.insert(id, result)
+    result
+}
+
+priv fn cg_parts(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, parts: [luau.ast.TypeId], nested: bool, union: bool) -> TypeId fails { InternalCompilerError } {
+    let resolved: Vec<TypeId> = []
+    for part in parts { resolved.push(cg_resolve(mut c, mut types, tree, s, part, nested, false)?) }
+    if resolved.len() == 1 { return resolved[0] }
+    if union { types.add_union(c.arena, move resolved) } else { types.add_intersection(c.arena, move resolved) }
+}
+
+priv fn cg_reference(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.TypeId, nested: bool, fresh: bool, prefix: Option<Name>, name: Name,
+    params: [luau.ast.TypeOrPack], has_list: bool) -> TypeId fails { InternalCompilerError } {
+    let loc = tree.ty(id).loc
+    let alias = if prefix is .Some(n) { s.lookup_imported_type(types, n, name) } else { s.lookup_type(types, name) }
+    let type_arguments: Vec<TypeId> = []
+    let pack_arguments: Vec<TypePackId> = []
+    for item in params {
+        match item {
+            .Type(t) => type_arguments.push(cg_resolve(mut c, mut types, tree, s, t, true, false)?)
+            .TypePack(p) => {
+                let tp = cg_resolve_pack(mut c, mut types, tree, s, p, true, false)?
+                // A finite one-element pack can supply a missing type.
+                if alias is .Some(f) && type_arguments.len() < f.type_params.len() &&
+                    types.pack_size(tp) == 1 && types.is_finite_pack(tp) && types.first_of_pack(tp, true) is .Some(t) {
+                    type_arguments.push(t)
+                } else { pack_arguments.push(tp) }
+            }
+        }
+    }
+    let result = if alias is .Some(f) {
+        if f.type_params.is_empty() && f.type_pack_params.is_empty() && !has_list { f.ty }
+        else {
+            let target = types.add_type(c.arena, types.make_pending_expansion(PendingExpansionType {
+                prefix, name, type_arguments: move type_arguments, pack_arguments: move pack_arguments
+            }))
+            // The outer expansion will enqueue its own nested applications.
+            if !nested { let _ = cg_add(mut c, s, loc, .TypeAliasExpansion(TypeAliasExpansionConstraint { target })) }
+            target
+        }
+    } else {
+        let _ = c.module.ast_type_reference_lookup_failures.insert(id)
+        if fresh { cg_fresh(mut c, mut types, s, Polarity.MIXED) } else { ERROR_TYPE }
+    }
+    if types.followed(result) is .TypeFunctionInstance(_) {
+        cg_report(mut c, loc, .UnappliedTypeFunction)
+        let _ = cg_add(mut c, s, loc, .Reduce(ReduceConstraint { ty: result }))
+    }
+    if types.followed(result) is .Generic(g) {
+        types.generics[g.raw].polarity = types.generics[g.raw].polarity.intersection(Polarity.MIXED).union(c.polarity)
+    }
+    result
+}
+
+priv fn cg_table_annotation(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.TypeId, nested: bool, props: [luau.ast.TableProp], indexer: Option<luau.ast.TableIndexer>) -> TypeId fails { InternalCompilerError } {
+    let p = c.polarity
+    let t = TableType { state: .Sealed, scope: .Some(s), level: types.scopes[s.raw].level, definition_module_name: c.module_name,
+        definition_location: tree.ty(id).loc }
+    for prop in props {
+        let name = types.name_of(tree, prop.name)
+        let entry = t.props.get(types.names, name) ?? Property {}
+        c.polarity = match prop.access {
+            .Read => p
+            .Write => p.invert()
+            .ReadWrite => Polarity.MIXED
+        }
+        let ty = cg_resolve(mut c, mut types, tree, s, prop.ty, nested, false)?
+        entry.type_location = .Some(prop.loc)
+        if prop.access != .Write { entry.read_ty = .Some(ty) }
+        if prop.access != .Read { entry.write_ty = .Some(ty) }
+        t.props.insert(types.names, name, entry)
+    }
+    if indexer is .Some(i) {
+        if i.access is .Write {
+            cg_report(mut c, i.access_location ?? luau.ast.Location {}, .GenericError(b"write keyword is illegal here"))
+        } else {
+            let is_read_only = i.access is .Read
+            c.polarity = if is_read_only { p } else { Polarity.MIXED }
+            let index_type = cg_resolve(mut c, mut types, tree, s, i.index_type, nested, false)?
+            let index_result_type = cg_resolve(mut c, mut types, tree, s, i.result_type, nested, false)?
+            t.indexer = .Some(TableIndexer { index_type, index_result_type, is_read_only })
+        }
+    }
+    c.polarity = p
+    types.add_table(c.arena, move t)
+}
+
+priv fn cg_resolve_list(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, list: luau.ast.TypeList, nested: bool, fresh: bool) -> TypePackId fails { InternalCompilerError } {
+    let head: Vec<TypeId> = []
+    for t in tree.list(list.types) { head.push(cg_resolve(mut c, mut types, tree, s, t, nested, fresh)?) }
+    let tail: Option<TypePackId> = .None
+    if list.tail_type is .Some(p) { tail = .Some(cg_resolve_pack(mut c, mut types, tree, s, p, nested, fresh)?) }
+    cg_pack(mut types, c.arena, move head, tail)
+}
+
+priv fn cg_resolve_pack(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.TypePackId, nested: bool, fresh: bool) -> TypePackId fails { InternalCompilerError } {
+    let result = match tree.type_pack_kind(id) {
+        .Explicit(list) => cg_resolve_list(mut c, mut types, tree, s, list, nested, fresh)?
+        .Variadic(t) => {
+            let ty = cg_resolve(mut c, mut types, tree, s, t, nested, fresh)?
+            types.add_variadic_pack(c.arena, ty, false)
+        }
+        .Generic(n) => {
+            let name = types.name_of(tree, n)
+            if s.lookup_pack(types, name) is .Some(tp) { tp } else {
+                let _ = c.module.ast_type_pack_reference_lookup_failures.insert(id)
+                ERROR_TYPE_PACK
+            }
+        }
+    }
+    if types.followed_pack(result) is .Generic(g) {
+        types.generic_packs[g.raw].polarity = types.generic_packs[g.raw].polarity.intersection(Polarity.MIXED).union(c.polarity)
+    }
+    c.module.ast_resolved_type_packs.insert(id, result)
+    result
+}
+
+priv fn cg_arguments(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, args: [luau.ast.TypeOrPack]) -> (Vec<TypeId>, Vec<TypePackId>) fails { InternalCompilerError } {
+    let tys: Vec<TypeId> = []
+    let packs: Vec<TypePackId> = []
+    for arg in args {
+        match arg {
+            .Type(id) => tys.push(cg_annotation(mut c, mut types, tree, s, id)?)
+            .TypePack(id) => {
+                c.polarity = Polarity.POSITIVE
+                packs.push(cg_resolve_pack(mut c, mut types, tree, s, id, false, false)?)
+            }
+        }
+    }
+    (move tys, move packs)
+}
+
+priv fn cg_attributes(mut types: TypeStore, tree: luau.ast.Ast, mut f: FunctionType, attrs: [luau.ast.AttrId]) {
+    f.is_checked_function = tree.get_attribute(attrs, .Checked).is_some()
+    if tree.get_attribute(attrs, .Deprecated) is .Some(id) {
+        f.is_deprecated_function = true
+        types.has_deprecated_functions = true
+        f.deprecated_info = .Some(deprecated_info_of(mut types, tree, id))
+    }
+}
+
+/// `AstAttr::deprecatedInfo`, with its text interned.
+priv fn deprecated_info_of(mut types: TypeStore, tree: luau.ast.Ast, id: luau.ast.AttrId) -> DeprecatedInfo {
+    let info = tree.deprecated_info(id)
+    let data = DeprecatedInfo { deprecated: info.deprecated }
+    if info.use is .Some(bytes) { data.use = .Some(types.names.intern(bytes)) }
+    if info.reason is .Some(bytes) { data.reason = .Some(types.names.intern(bytes)) }
+    data
+}
+
+priv fn cg_generic_defs(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, gens: [luau.ast.GenericTypeId], packs: [luau.ast.GenericTypePackId], cached: bool, mut f: TypeFun) {
+    let parent = s.parent(types) ?? s
+    for id in gens {
+        let g = tree.generic_type(id)
+        let name = types.name_of(tree, g.name)
+        let ty = if cached && types.scopes[parent.raw].type_alias_type_parameters.lookup(name) is .Some(t) { t } else {
+            let t = types.add_type(c.arena, types.make_named_generic(.Some(s), name, Polarity.NONE))
+            types.scopes[parent.raw].type_alias_type_parameters.insert(name, t)
+            t
+        }
+        let default_value: Option<TypeId> = if g.default_value.is_some() { .Some(cg_blocked(mut types, c.arena)) } else { .None }
+        if !cached { types.scopes[s.raw].private_type_bindings.insert(name, TypeFun { ty }) }
+        f.type_params.push(GenericTypeDefinition { ty, default_value })
+    }
+    for id in packs {
+        let g = tree.generic_type_pack(id)
+        let name = types.name_of(tree, g.name)
+        let tp = if cached && types.scopes[parent.raw].type_alias_type_pack_parameters.lookup(name) is .Some(t) { t } else {
+            let t = types.add_pack(c.arena, types.make_named_generic_pack(.Some(s), name, Polarity.NONE))
+            types.scopes[parent.raw].type_alias_type_pack_parameters.insert(name, t)
+            t
+        }
+        let default_value: Option<TypePackId> = .None
+        if g.default_value.is_some() { default_value = .Some(types.add_pack(c.arena, types.make_blocked_pack())) }
+        if !cached { types.scopes[s.raw].private_type_pack_bindings.insert(name, tp) }
+        f.type_pack_params.push(GenericTypePackDefinition { tp, default_value })
+    }
+}
+
+priv fn cg_generics(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, gens: [luau.ast.GenericTypeId], packs: [luau.ast.GenericTypePackId], cached: bool) -> (Vec<TypeId>, Vec<TypePackId>) {
+    let f = TypeFun { ty: NO_TYPE }
+    cg_generic_defs(mut c, mut types, tree, s, gens, packs, cached, mut f)
+    let ts: Vec<TypeId> = []
+    let ps: Vec<TypePackId> = []
+    for item in f.type_params { ts.push(item.ty) }
+    for item in f.type_pack_params { ps.push(item.tp) }
+    (move ts, move ps)
+}

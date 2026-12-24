@@ -1,0 +1,117 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.cli.compile
+
+priv fn assembly_options(o: Options) -> luau.codegen.AssemblyOptions {
+    let options = luau.codegen.AssemblyOptions {
+        target: o.target
+        layout: o.layout
+        compilation_options: luau.codegen.CompilationOptions { flags: luau.codegen.CODEGEN_COLD_FUNCTIONS }
+        output_binary: o.format == .CodegenNull
+    }
+    if !options.output_binary {
+        options.include_assembly = o.format != .CodegenIr
+        options.include_ir = o.format != .CodegenAsm
+        options.include_ir_types = options.include_ir
+        options.include_outlined_code = o.dump_outlined || o.format == .CodegenVerbose
+        options.include_reg_spills = o.dump_reg_spills
+        options.annotate = true
+    }
+    options
+}
+
+priv fn get_codegen_assembly(name: str, b: luau.bytecode.BytecodeBuilder, o: Options, mut stats: luau.codegen.LoweringStats) -> std.bytes.Bytes needs { std.sys.Stdio } {
+    let module = luau.bytecode.read_bytecode(b.get_bytecode()) catch {
+        luau.bytecode.InvalidBytecode { .. } => {
+            std.sys.Stdio.eprintln("Error loading bytecode $name")
+            return std.bytes.Bytes.new()
+        }
+    }
+    provide { luau.codegen.HostIrHooks.Plain } {
+        luau.codegen.get_assembly(module, assembly_options(o), mut stats) { mut out, fid, pc => b.annotate_instruction(mut out, fid, pc) }
+    }
+}
+
+// Upstream prints text with printf("%s"), ending at the first zero byte.
+priv fn print_text(out: [u8]) -> bool needs { std.sys.Stdio } {
+    let end = std.bytes.find_byte_opt(out, 0) ?? out.len()
+    std.sys.Stdio.write_out(out[..end]) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn compile_file(name: str, o: Options, mut stats: Stats) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let t = std.sys.Clock.now()
+    let .Some(source) = luau.cli.common.read_file(name) else {
+        std.sys.Stdio.eprintln("Error opening $name")
+        return false
+    }
+    stats.read_time = delta(mut t)
+    let b = luau.bytecode.BytecodeBuilder.new()
+    if o.format is .Text | .Remarks | .Codegen | .CodegenAsm | .CodegenIr | .CodegenVerbose {
+        let flags = luau.bytecode.DUMP_SOURCE | luau.bytecode.DUMP_REMARKS
+        if o.format != .Remarks { flags |= luau.bytecode.DUMP_CODE | luau.bytecode.DUMP_LOCALS }
+        if o.format == .Text {
+            flags |= luau.bytecode.DUMP_TYPES
+            if o.constants { flags |= luau.bytecode.DUMP_CONSTANTS }
+        }
+        b.set_dump_flags(flags)
+        b.set_dump_source(source)
+    }
+    stats.misc_time = delta(mut t)
+    let parsed = luau.ast.parse_into(luau.ast.Ast {}, move source, luau.ast.ParseOptions { store_cst_data: o.cst })
+    if !parsed.errors.is_empty() {
+        for e in parsed.errors { std.sys.Stdio.write_err_bytes(e.report(name)) ?? {} }
+        return false
+    }
+    stats.lines = parsed.lines.to_u64()
+    stats.parse_time = delta(mut t)
+    if o.parse_only { return true }
+    luau.compiler.compile_or_throw(mut b, parsed, o.compile) catch {
+        luau.compiler.CompileError { loc, message } => {
+            std.sys.Stdio.eprintln("$name(${loc.begin.line + 1},${loc.begin.column + 1}): CompileError: $message")
+            return false
+        }
+    }
+    stats.bytecode = b.get_bytecode().len()
+    stats.instructions = b.get_total_instruction_count()
+    stats.compile_time = delta(mut t)
+    match o.format {
+        .Binary => { std.sys.Stdio.write_out(b.get_bytecode()) catch { std.sys.IoError { .. } => return false } }
+        .Text => return print_text(b.dump_everything())
+        .Remarks => return print_text(b.dump_source_remarks())
+        .Codegen | .CodegenAsm | .CodegenIr | .CodegenVerbose => return print_text(get_codegen_assembly(name, b, o, mut stats.lower))
+        .CodegenNull => {
+            stats.codegen = get_codegen_assembly(name, b, o, mut stats.lower).len()
+            stats.codegen_time = delta(mut t)
+        }
+        .Null => {}
+    }
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    let options = Options {}
+    if parse_options(mut options, args) is .Some(status) { return status }
+    let files = luau.cli.common.get_source_files(args)
+    let total = Stats {}
+    let per_file: Vec<Stats> = []
+    let status: u8 = 0
+    for path in files {
+        let stats = Stats {}
+        if options.record == .Function { stats.lower.function_stats_flags = luau.codegen.FUNCTION_STATS_ENABLE }
+        if options.summary { stats.lower.function_stats_flags |= luau.codegen.FUNCTION_STATS_BYTECODE_SUMMARY }
+        if !compile_file(path, options, mut stats) { status = 1 }
+        add_stats(mut total, stats)
+        if options.record is .File | .Function { per_file.push(move stats) }
+    }
+    if options.format is .Null | .CodegenNull { print_summary(total, options.format) }
+    if !(options.record is .None) {
+        save_stats(options, total, files, per_file) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("Unable to open 'stats.json'")
+                return 1
+            }
+        }
+    }
+    status
+}

@@ -1,0 +1,277 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// The read-only heap walk in lgcdebug.cpp. As in the VM, use a tag and pool index for identity.
+namespace luau.vm
+
+/// Lazy bytecode belongs to several prototypes. Report its shared storage once.
+pub const HEAP_LAZY_CHUNK: u32 = 16
+
+pub fn GcRef.address(id: GcRef) -> u64 {
+    Value { tag: id.tag, bits: id.raw.to_u64(), extra: 0 }.address()
+}
+
+priv fn heap_id(tag: u32, raw: u32) -> GcRef { GcRef { tag, raw } }
+
+priv fn heap_value(value: Value) -> GcRef { heap_id(value.tag, value.bits.to_u32()) }
+
+priv fn thread_bytes(th: Thread) -> u64 { SIZEOF_THREAD + th.stacksize * 16 + th.base_ci.len() * SIZEOF_CALLINFO }
+
+// Match the sizes reported by the heap tools. These intentionally omit type
+// information and feedback in a proto, and auxiliary arrays in a class.
+priv fn proto_bytes(p: Proto) -> u64 {
+    SIZEOF_PROTO + p.code.len() * 4 + p.p.len() * 8 + p.k.len() * 16 + p.sizelineinfo +
+        p.locvars.len() * SIZEOF_LOCVAR + p.upvalues.len() * 8
+}
+
+priv fn visit_objects(vm: Vm, visit: (GcRef, u8, u64) -> ()) {
+    let h = vm.heap
+    visit(heap_id(LUA_TTHREAD, vm.mainthread.raw), h.threads[vm.mainthread.raw].memcat, thread_bytes(vm.thread(vm.mainthread)))
+    // During sweep, dead objects can still be in the pool with dangling references.
+    for tag in LUA_TSTRING..=LUA_TUPVAL {
+        let count = match tag {
+            LUA_TSTRING => h.strings.len()
+            LUA_TTABLE => h.tables.len()
+            LUA_TFUNCTION => h.closures.len()
+            LUA_TUSERDATA => h.udata.len()
+            LUA_TTHREAD => h.threads.len()
+            LUA_TBUFFER => h.buffers.len()
+            LUA_TCLASS => h.classes.len()
+            LUA_TOBJECT => h.objects.len()
+            LUA_TPROTO => h.protos.len()
+            LUA_TUPVAL => h.upvals.len()
+            _ => 0
+        }
+        for i in 0..count {
+            let marked = h.marked_of(tag, i)
+            if marked & FREEBIT != 0 || (h.gcstate == GCS_SWEEP && h.is_dead(marked)) { continue }
+            let id = heap_id(tag, i.to_u32())
+            match tag {
+                LUA_TSTRING => visit(id, h.strings[i].memcat, size_string(h.strings[i].len.to_u64()))
+                LUA_TTABLE => visit(id, h.tables[i].memcat, SIZEOF_TABLE + h.tables[i].mem_bytes())
+                LUA_TFUNCTION => visit(id, h.closures[i].memcat, h.closures[i].mem_bytes())
+                LUA_TUSERDATA => visit(id, h.udata[i].memcat, size_udata(h.udata[i].data.len()))
+                LUA_TTHREAD => {
+                    if id.raw != vm.mainthread.raw { visit(id, h.threads[i].memcat, thread_bytes(vm.thread(ThreadId { raw: id.raw }))) }
+                }
+                LUA_TBUFFER => visit(id, h.buffers[i].memcat, size_buffer(h.buffers[i].data.len()))
+                LUA_TCLASS => visit(id, h.classes[i].memcat, SIZEOF_CLASS)
+                LUA_TOBJECT => visit(id, h.objects[i].memcat, SIZEOF_OBJECT)
+                LUA_TPROTO => visit(id, h.protos[i].memcat, proto_bytes(h.protos[i]))
+                LUA_TUPVAL => visit(id, h.upvals[i].memcat, SIZEOF_UPVAL)
+                _ => {}
+            }
+        }
+    }
+    for i in 0..h.lazychunks.len() {
+        if h.lazychunks[i].refs > 0 {
+            visit(heap_id(HEAP_LAZY_CHUNK, i.to_u32()), h.lazychunks[i].memcat, h.lazy_chunk_bytes(i))
+        }
+    }
+}
+
+priv fn thread_proto(th: Thread) -> ProtoId {
+    for i in 0..=th.ci {
+        if th.stack[th.base_ci[i].func].is_function() { return th.base_ci[i].p }
+    }
+    NO_PROTO
+}
+
+priv fn short_label(s: [u8], max: u64) -> str {
+    let text = cstr(s)
+    std.text.from_utf8_lossy(text[0..std.num.min(text.len(), max)])
+}
+
+priv fn Vm.heap_string(vm: Vm, id: StrId) -> str { std.text.from_utf8_lossy(cstr(vm.str_bytes(id))) }
+
+priv fn Vm.proto_label(vm: Vm, prefix: str, p: Proto) -> str {
+    let name = if p.debugname.is_none() { "unnamed" } else { vm.heap_string(p.debugname) }
+    let label = "$prefix$name:${p.linedefined}"
+    if !p.source.is_none() { label.push(" ${vm.heap_string(p.source)}") }
+    short_label(label, LUA_IDSIZE - 1)
+}
+
+priv fn Vm.heap_label(vm: Vm, id: GcRef) -> Option<str> {
+    let h = vm.heap
+    let i = id.raw
+    match id.tag {
+        LUA_TTABLE => if i == vm.registry.raw { .Some("registry") } else { .None }
+        LUA_TFUNCTION => {
+            let cl = h.closures[i]
+            if !cl.is_c { return .Some(vm.proto_label("", h.protos[cl.p.raw])) }
+            if cl.debugname.is_none() { .None } else { .Some(vm.heap_string(cl.debugname)) }
+        }
+        LUA_TUSERDATA => {
+            let mt = h.udata[i].metatable
+            if !mt.is_none() {
+                for n in h.tables[mt.raw].node {
+                    if n.key().is_str() && n.val.is_str() && vm.heap_string(n.key().as_str()) == "__type" {
+                        return .Some(vm.heap_string(n.val.as_str()))
+                    }
+                }
+            }
+            .None
+        }
+        LUA_TTHREAD => {
+            let p = thread_proto(vm.thread(ThreadId { raw: i }))
+            if p.is_none() || h.protos[p.raw].source.is_none() { .None }
+            else { .Some(vm.proto_label("thread at ", h.protos[p.raw])) }
+        }
+        LUA_TCLASS => .Some(short_label("class ${vm.heap_string(h.classes[i].name)}", LUA_IDSIZE - 1))
+        LUA_TOBJECT => .Some(short_label("object ${vm.heap_string(h.classes[h.objects[i].class.raw].name)}", LUA_IDSIZE - 1))
+        LUA_TPROTO => .Some(vm.proto_label("proto ", h.protos[i]))
+        HEAP_LAZY_CHUNK => .Some("lazy bytecode")
+        _ => .None
+    }
+}
+
+priv fn Vm.key_label(vm: Vm, key: Value) -> str {
+    if key.is_str() { return vm.heap_string(key.as_str()) }
+    if key.is_num() {
+        let at: u64 = 1
+        // The format is a fixed, valid conversion from lgcdebug.cpp.
+        let .Ok(spec) = (try luau.vm.kernel.scan_format("%.14g", mut at)) else { assert false; return "" }
+        let bytes = std.bytes.Bytes.new()
+        spec.push_float(key.as_num(), mut bytes)
+        return bytes.to_str() ?? ""
+    }
+    short_label("[${vm.heap_string(vm.ttname[key.tag])}]", 31)
+}
+
+priv fn Vm.table_edges(vm: Vm, t: Table, edge: (GcRef, str) -> ()) {
+    let weak_key = false
+    let weak_value = false
+    if !t.metatable.is_none() {
+        let name = vm.tmname[TM_MODE]
+        let mode = vm.heap.tables[t.metatable.raw].get_str(name, vm.heap.strings[name.raw].hash)
+        if mode.is_str() {
+            let s = cstr(vm.str_bytes(mode.as_str()))
+            weak_key = has_byte(s, 'k')
+            weak_value = has_byte(s, 'v')
+        }
+    }
+    for n in t.node {
+        if n.val.is_nil() { continue }
+        if !weak_key && n.key().is_collectable() { edge(heap_value(n.key()), "[key]") }
+        if !weak_value && n.val.is_collectable() { edge(heap_value(n.val), vm.key_label(n.key())) }
+    }
+    // Upstream always enumerates the array part, even in weak tables.
+    for v in t.array { if v.is_collectable() { edge(heap_value(v), "array") } }
+    if !t.metatable.is_none() { edge(heap_id(LUA_TTABLE, t.metatable.raw), "metatable") }
+}
+
+/// The string with these bytes, of any length.
+priv fn Vm.find_interned(vm: Vm, s: [u8]) -> u32 {
+    let i = vm.heap.strt[vm.heap.bucket(hash_string(s))]
+    while i != NONE {
+        if std.bytes.eq(vm.str_bytes(StrId { raw: i }), s) { return i }
+        i = vm.heap.strings[i].next
+    }
+    NONE
+}
+
+priv fn Vm.global_edges(vm: Vm, edge: (GcRef, str) -> ()) {
+    if !vm.weakregistry.is_none() { edge(heap_id(LUA_TTABLE, vm.weakregistry.raw), "weakregistry") }
+    for i in 0..LUA_T_COUNT {
+        if !vm.mt[i].is_none() { edge(heap_id(LUA_TTABLE, vm.mt[i].raw), "[type metatable]") }
+        edge(heap_id(LUA_TSTRING, vm.ttname[i].raw), "[type name]")
+    }
+    for name in vm.tmname { edge(heap_id(LUA_TSTRING, name.raw), "[metamethod name]") }
+    for mt in vm.udatamt { if !mt.is_none() { edge(heap_id(LUA_TTABLE, mt.raw), "[userdata metatable]") } }
+    for s in vm.lightuserdataname { if !s.is_none() { edge(heap_id(LUA_TSTRING, s.raw), "[lightuserdata name]") } }
+    for i in 0..vm.udatadirect.len() {
+        let d = vm.udatadirect[i]
+        for v in [d.indextm, d.newindextm, d.namecalltm] { if v.is_collectable() { edge(heap_value(v), "[direct userdata]") } }
+        let fields = vm.udatadirectfields[i]
+        if !fields.is_none() { edge(heap_id(LUA_TTABLE, fields.raw), "[direct userdata]") }
+    }
+    for s in [LUA_MEMERRMSG, LUA_ERRERRMSG] { edge(heap_id(LUA_TSTRING, vm.find_interned(s)), "[fixed string]") }
+}
+
+priv fn Vm.class_edges(vm: Vm, c: Class, edge: (GcRef, str) -> ()) {
+    edge(heap_id(LUA_TSTRING, c.name.raw), "classname")
+    if !c.super.is_none() { edge(heap_id(LUA_TCLASS, c.super.raw), "super") }
+    edge(heap_id(LUA_TTABLE, c.memberstooffset.raw), "classoffsets")
+    let public_count = c.staticmembers.len() - c.numberofprivatestaticmembers.to_u64()
+    for i in 0..c.staticmembers.len() {
+        let member = c.staticmembers[i]
+        if !member.is_collectable() { continue }
+        let label = if i < public_count { short_label(vm.str_bytes(c.offsettomember[i + c.numberofinstancemembers.to_u64()]), 31) }
+            else { "privatestaticmember${i - public_count}" }
+        edge(heap_value(member), label)
+    }
+    for s in c.offsettomember { if !s.is_none() { edge(heap_id(LUA_TSTRING, s.raw), "membername") } }
+    if !c.metatable.is_none() { edge(heap_id(LUA_TTABLE, c.metatable.raw), "metatable") }
+    if !c.instancemetatable.is_none() { edge(heap_id(LUA_TTABLE, c.instancemetatable.raw), "instancemetatable") }
+}
+
+priv fn Vm.object_edges(vm: Vm, obj: Object, edge: (GcRef, str) -> ()) {
+    edge(heap_id(LUA_TCLASS, obj.class.raw), "class")
+    let private_index: u32 = 0
+    for i in 0..obj.members.len() {
+        if !obj.members[i].is_collectable() { continue }
+        let name = vm.heap.classes[obj.class.raw].offsettomember[i]
+        if name.is_none() {
+            edge(heap_value(obj.members[i]), "privatefield$private_index")
+            private_index += 1
+        } else { edge(heap_value(obj.members[i]), short_label(vm.str_bytes(name), 31)) }
+    }
+}
+
+priv fn proto_edges(p: Proto, edge: (GcRef, str) -> ()) {
+    for k in p.k { if k.is_collectable() { edge(heap_value(k), "constants") } }
+    for sub in p.p { if !sub.is_none() { edge(heap_id(LUA_TPROTO, sub.raw), "protos") } }
+    if !p.debugname.is_none() { edge(heap_id(LUA_TSTRING, p.debugname.raw), "name") }
+    if !p.source.is_none() { edge(heap_id(LUA_TSTRING, p.source.raw), "source") }
+    for local in p.locvars { if !local.varname.is_none() { edge(heap_id(LUA_TSTRING, local.varname.raw), "[local name]") } }
+    for name in p.upvalues { if !name.is_none() { edge(heap_id(LUA_TSTRING, name.raw), "[upvalue name]") } }
+    if !p.optimized.is_none() { edge(heap_id(LUA_TPROTO, p.optimized.raw), "optimized") }
+    if !p.deoptimized.is_none() { edge(heap_id(LUA_TPROTO, p.deoptimized.raw), "deoptimized") }
+    if p.lazychunk != NONE { edge(heap_id(HEAP_LAZY_CHUNK, p.lazychunk), "lazy bytecode") }
+}
+
+priv fn Vm.heap_edges(vm: Vm, id: GcRef, edge: (GcRef, str) -> ()) {
+    let h = vm.heap
+    let i = id.raw
+    match id.tag {
+        LUA_TTABLE => vm.table_edges(h.tables[i], edge)
+        LUA_TFUNCTION => {
+            let cl = h.closures[i]
+            if cl.is_c && !cl.debugname.is_none() { edge(heap_id(LUA_TSTRING, cl.debugname.raw), "name") }
+            edge(heap_id(LUA_TTABLE, cl.env.raw), "env")
+            if !cl.is_c { edge(heap_id(LUA_TPROTO, cl.p.raw), "proto") }
+            for v in cl.upvals { if v.is_collectable() { edge(heap_value(v), "upvalue") } }
+        }
+        LUA_TUSERDATA => {
+            let mt = h.udata[i].metatable
+            if !mt.is_none() { edge(heap_id(LUA_TTABLE, mt.raw), "metatable") }
+        }
+        LUA_TTHREAD => {
+            let th = vm.thread(ThreadId { raw: i })
+            edge(heap_id(LUA_TTABLE, th.gt.raw), "globals")
+            if !th.finalizers.is_none() { edge(heap_id(LUA_TTABLE, th.finalizers.raw), "finalizers") }
+            for v in th.stack[0..th.top] { if v.is_collectable() { edge(heap_value(v), "stack") } }
+            if i == vm.mainthread.raw { vm.global_edges(edge) }
+        }
+        LUA_TPROTO => proto_edges(h.protos[i], edge)
+        LUA_TUPVAL => {
+            let value = vm.upval_value(UpvalId { raw: i })
+            if value.is_collectable() { edge(heap_value(value), "value") }
+        }
+        LUA_TCLASS => vm.class_edges(h.classes[i], edge)
+        LUA_TOBJECT => vm.object_edges(h.objects[i], edge)
+        HEAP_LAZY_CHUNK => {
+            edge(heap_id(LUA_TTABLE, h.lazychunks[i].envt.raw), "env")
+            edge(heap_id(LUA_TTABLE, h.lazychunks[i].importenv.raw), "importenv")
+        }
+        _ => {}
+    }
+}
+
+/// Visit each node (id, category, size, optional name) and its outgoing edges.
+/// An edge can refer to a node that has not yet been visited. The registry and
+/// main thread are the two roots. A full collection first drops unreachable objects.
+pub fn Vm.enum_heap(vm: Vm, node: (GcRef, u8, u64, Option<str>) -> (), edge: (GcRef, GcRef, str) -> ()) {
+    visit_objects(vm) { id, cat, size =>
+        node(id, cat, size, vm.heap_label(id))
+        vm.heap_edges(id) { target, label => edge(id, target, label) }
+    }
+}

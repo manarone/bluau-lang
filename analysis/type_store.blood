@@ -1,0 +1,610 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// Every type, type pack and scope of a frontend. This is the model that the whole type checker shares.
+///
+/// Upstream's type graph is made of raw pointers that anyone can write through. Here the store owns the graph, and
+/// everything else holds small `Copy` ids:
+///
+/// | Upstream | Here |
+/// |---|---|
+/// | `TypeId`, `TypePackId` | the same names: an index into `nodes`, `pack_nodes` |
+/// | `ty->ty`, a `TypeVariant` | `types.get(ty)`, a `Type`; for packs `types.get_pack(tp)`, a `TypePackVar` |
+/// | `const TableType*` | a `TableId`: an index into `types.tables`. Likewise for the other big payloads |
+/// | `const MetatableType*` and other small ones | the `Copy` struct itself |
+/// | `get<TableType>(follow(ty))` | `types.followed(ty) is .Table(t)` |
+/// | `NotNull<TypeArena>` | an `ArenaId`, given to `add_type` and `add_pack` |
+/// | `Scope*`, `ScopePtr` | a `ScopeId`: `types.scopes[s.raw]`, and methods such as `s.lookup(types, sym)` |
+/// | `const TxnLog*` | a `LogId`; `NO_LOG` is `TxnLog::empty()` |
+/// | `builtinTypes->nilType` | the constant `NIL_TYPE`, the same in every store. See `builtin_types.blood` |
+/// | `std::string` names | an interned `Name`: `types.names.intern("x")` |
+///
+/// **Read.** `get` copies a small handle and borrows nothing, so match on it and write to the store in the arms:
+///
+/// ```
+/// match types.followed(ty) {
+///     .Table(t) => types.tables[t.raw].state = .Sealed
+///     .Union(u) => { for option in types.union_options(u) { visit(mut c, mut types, option) } }
+///     _ => ()
+/// }
+/// ```
+///
+/// Like upstream's `get<T>`, `get` doesn't follow: an unfollowed type can be `.Bound`. Keep the `follow` calls where
+/// upstream has them.
+///
+/// **Iterate.** `for id in types.functions[f.raw].generics { .. }` borrows that pool until the loop ends. The loop may
+/// call what only touches other pools (adding a union, binding a type), as the checker tracks each field of the store.
+/// If the body calls into the checker at large, loop over indexes instead and take each element out:
+/// `for i in 0..types.tables[t.raw].props.len() { let p = types.tables[t.raw].props.entries[i] .. }`. Everything you
+/// would take out (ids, `Property`, `TableIndexer`, `Binding`) is `Copy`. Never clone a payload to get past a borrow.
+/// `union_options`, `intersection_parts`, `flatten` and `TypePackIterator` stand for upstream's iterators.
+///
+/// **Mutate.** `getMutable<TableType>(ty)->props[name] = p` is `types.tables[t.raw].props.insert(types.names, name, p)`.
+/// To change what a type *is*, use `types.set(ty, type)`, and `types.bind(ty, target)` for `emplaceType<BoundType>`.
+///
+/// **Create.** A `make_*` function puts a payload in its pool and answers the `Type`, which goes into one place:
+/// `types.add_type(arena, types.make_union([a, b]))`, or `types.set(ty, types.make_union([a, b]))`. Small types need no
+/// `make_*`: `types.add_type(arena, .Negation(ty))`. `add_table`, `add_function` and others do both steps.
+///
+/// **One owner for each payload.** A payload belongs to one type, as upstream. So never write
+/// `types.set(a, types.get(b))`: two types would then share one table. Use `types.reassign(a, b)`, or
+/// `types.copy_type(types.get(b))` for a shallow copy with a payload of its own. Binding a type leaves its old payload
+/// behind, unreachable, until its arena is cleared. An id you still hold stays valid, where upstream's pointer dangles.
+///
+/// **Side tables.** `DenseHashMap<TypeId, T>` is `Map<TypeId, T>`; `TypeIds` is the ordered set that follows what it is
+/// given. Neither sees later bindings, so follow before you look up, as upstream does. Upstream's hash maps iterate in
+/// the order of addresses; ours iterate in insertion order as long as you remove with `shift_remove`.
+///
+/// **Errors.** Where upstream throws, functions say `fails { InternalCompilerError }`: this covers the recursion and
+/// time limits. A cycle of bound types traps instead, because `follow` is everywhere and a cycle is always a bug.
+/// `LUAU_ASSERT` does nothing in the upstream commands, so port one only if the code after it relies on it.
+pub struct TypeStore {
+    pub names: NameTable
+    /// Default for the convenience stringifiers used by diagnostics.
+    pub max_table_length: u64 = TABLE_TYPE_MAXIMUM_STRINGIFIER_LENGTH
+    pub visit_recursion_limit: u32 = VISIT_RECURSION_LIMIT
+    pub nodes: Vec<TypeNode> = []
+    pub pack_nodes: Vec<TypePackNode> = []
+
+    // Payloads of types.
+    pub frees: Vec<FreeType> = []
+    pub generics: Vec<GenericType> = []
+    pub pending_expansions: Vec<PendingExpansionType> = []
+    pub functions: Vec<FunctionType> = []
+    pub tables: Vec<TableType> = []
+    pub externs: Vec<ExternType> = []
+    pub unions: Vec<UnionType> = []
+    pub intersections: Vec<IntersectionType> = []
+    pub instances: Vec<TypeFunctionInstanceType> = []
+
+    // Payloads of type packs.
+    pub free_packs: Vec<FreeTypePack> = []
+    pub generic_packs: Vec<GenericTypePack> = []
+    pub packs: Vec<TypePack> = []
+    pub instance_packs: Vec<TypeFunctionInstanceTypePack> = []
+
+    pub arenas: Vec<TypeArena> = []
+    pub scopes: Vec<Scope> = []
+    pub type_funs: Vec<TypeFun> = []
+    pub user_funcs: Vec<UserDefinedFunctionData> = []
+    pub logs: Vec<TxnLog> = []
+    /// The modules that came from other stores, when modules are checked on several threads. See `cmp_age`.
+    pub imports: Vec<Place> = []
+    /// Whether any function type has been marked as deprecated, and the names of the properties that were. They only say where
+    /// it is worth looking.
+    pub has_deprecated_functions: bool = false
+    pub deprecated_properties: Vec<Name> = []
+    /// The first one is empty: it is NO_TAGS.
+    priv tag_lists: Vec<Vec<Name>> = [[]]
+
+    // Upstream's static counters, which show in verbose output only.
+    priv last_index: u32 = 0
+    priv last_error_index: u32 = 0
+    priv last_error_pack_index: u32 = 0
+    priv last_blocked_pack_index: u32 = 0
+    priv last_pending_expansion_index: u32 = 0
+}
+
+/// A `TypeArena`: the types that belong together, such as the interface types of one module.
+///
+/// `runs` and `pack_runs` are the ranges of nodes it owns, `(first, end)`.
+pub struct TypeArena {
+    /// Once published, the module owns a read-only arena.
+    pub frozen: bool = false
+    /// Owning module, if any
+    pub owning_module: Option<ModuleId> = .None
+    pub type_count: u64 = 0
+    pub pack_count: u64 = 0
+    priv runs: Vec<(u32, u32)> = []
+    priv pack_runs: Vec<(u32, u32)> = []
+}
+
+pub fn TypeStore.new() -> TypeStore {
+    let types = TypeStore { names: NameTable.new() }
+    add_builtin_types(mut types)
+    types
+}
+
+// Arenas
+
+pub fn TypeStore.new_arena(mut types: TypeStore) -> ArenaId {
+    types.arenas.push(TypeArena {})
+    ArenaId { raw: types.arenas.len().to_u32() - 1 }
+}
+
+priv fn extend_run(mut runs: Vec<(u32, u32)>, index: u32) {
+    let n = runs.len()
+    if n > 0 && runs[n - 1].1 == index {
+        runs[n - 1].1 = index + 1
+    } else {
+        runs.push((index, index + 1))
+    }
+}
+
+/// `TypeArena::clear`: frees what the arena's types own. Their ids must not be used any more.
+pub fn TypeStore.clear_arena(mut types: TypeStore, arena: ArenaId) {
+    let a = std.mem.replace(mut types.arenas[arena.raw], TypeArena { owning_module: types.arenas[arena.raw].owning_module })
+    for run in a.runs {
+        for i in run.0..run.1 {
+            match types.nodes[i].ty {
+                .PendingExpansion(p) => types.pending_expansions[p.raw] = PendingExpansionType { name: EMPTY_NAME }
+                .Function(f) => types.functions[f.raw] = FunctionType { arg_types: NO_TYPE_PACK, ret_types: NO_TYPE_PACK }
+                .Table(t) => types.tables[t.raw] = TableType {}
+                .Extern(e) => types.externs[e.raw] = ExternType { name: EMPTY_NAME }
+                .Union(u) => types.unions[u.raw] = UnionType {}
+                .Intersection(x) => types.intersections[x.raw] = IntersectionType {}
+                .TypeFunctionInstance(t) => types.instances[t.raw] = TypeFunctionInstanceType { function: .User }
+                _ => ()
+            }
+            types.nodes[i].ty = .Any
+            types.nodes[i].bound_to = NO_TYPE
+        }
+    }
+    for run in a.pack_runs {
+        for i in run.0..run.1 {
+            match types.pack_nodes[i].tp {
+                .Pack(p) => types.packs[p.raw] = TypePack {}
+                .TypeFunctionInstance(t) => types.instance_packs[t.raw] = TypeFunctionInstanceTypePack { function: .User }
+                _ => ()
+            }
+            types.pack_nodes[i].tp = .Variadic(VariadicTypePack { ty: ANY_TYPE })
+        }
+    }
+}
+
+// Nodes
+
+/// `addTV`, and `addType` for a payload that `make_*` or a small variant made.
+pub fn TypeStore.add_type(mut types: TypeStore, arena: ArenaId, ty: Type) -> TypeId {
+    assert !types.arenas[arena.raw].frozen
+    let id = TypeId { raw: types.nodes.len().to_u32() }
+    let bound_to = if ty is .Bound(target) { target } else { NO_TYPE }
+    types.nodes.push(TypeNode { ty, bound_to, arena })
+    types.arenas[arena.raw].type_count += 1
+    extend_run(mut types.arenas[arena.raw].runs, id.raw)
+    id
+}
+
+pub fn TypeStore.add_pack(mut types: TypeStore, arena: ArenaId, tp: TypePackVar) -> TypePackId {
+    assert !types.arenas[arena.raw].frozen
+    let id = TypePackId { raw: types.pack_nodes.len().to_u32() }
+    types.pack_nodes.push(TypePackNode { tp, arena })
+    types.arenas[arena.raw].pack_count += 1
+    extend_run(mut types.arenas[arena.raw].pack_runs, id.raw)
+    id
+}
+
+/// What the type is, without following it.
+@inline
+pub fn TypeStore.get(types: TypeStore, ty: TypeId) -> Type { types.nodes[ty.raw].ty }
+
+@inline
+pub fn TypeStore.get_pack(types: TypeStore, tp: TypePackId) -> TypePackVar { types.pack_nodes[tp.raw].tp }
+
+/// `get(follow(ty))`
+@inline
+pub fn TypeStore.followed(types: TypeStore, ty: TypeId) -> Type { types.nodes[types.follow(ty).raw].ty }
+
+/// `get(follow(tp))`
+@inline
+pub fn TypeStore.followed_pack(types: TypeStore, tp: TypePackId) -> TypePackVar {
+    types.pack_nodes[types.follow_pack(tp).raw].tp
+}
+
+/// `ty->owningArena`
+@inline
+pub fn TypeStore.arena_of(types: TypeStore, ty: TypeId) -> ArenaId { types.nodes[ty.raw].arena }
+
+@inline
+pub fn TypeStore.arena_of_pack(types: TypeStore, tp: TypePackId) -> ArenaId { types.pack_nodes[tp.raw].arena }
+
+/// Changes the kind of a type: `emplaceType` and `asMutable(ty)->ty = ..`. The payload of `ty` is then what the type has,
+/// even if it had one of the same kind before.
+///
+/// Keep binding with `bind`, which checks that the type doesn't become a cycle.
+pub fn TypeStore.set(mut types: TypeStore, id: TypeId, ty: Type) {
+    assert !types.arenas[types.nodes[id.raw].arena.raw].frozen
+    types.nodes[id.raw].ty = ty
+    types.nodes[id.raw].bound_to = if ty is .Bound(target) { target } else { NO_TYPE }
+}
+
+pub fn TypeStore.set_pack(mut types: TypeStore, id: TypePackId, tp: TypePackVar) {
+    assert !types.arenas[types.pack_nodes[id.raw].arena.raw].frozen
+    types.pack_nodes[id.raw].tp = tp
+}
+
+/// `emplaceType<BoundType>(asMutable(ty), target)`
+pub fn TypeStore.bind(mut types: TypeStore, ty: TypeId, target: TypeId) {
+    assert ty != types.follow(target)
+    types.set(ty, .Bound(target))
+}
+
+/// `emplaceTypePack<BoundTypePack>(asMutable(tp), target)`
+pub fn TypeStore.bind_pack(mut types: TypeStore, tp: TypePackId, target: TypePackId) {
+    assert tp != types.follow_pack(target)
+    types.set_pack(tp, .Bound(target))
+}
+
+/// Makes `ty` what `value` is, and takes over its payload. A type that stays the same kind keeps its payload's id, so
+/// that a `TableId` someone holds sees the change, as upstream's pointer would.
+pub fn TypeStore.give_type(mut types: TypeStore, ty: TypeId, value: Type) {
+    match (types.get(ty), value) {
+        (.Free(old), .Free(new)) => types.frees[old.raw] = types.frees[new.raw]
+        (.Generic(old), .Generic(new)) => types.generics[old.raw] = types.generics[new.raw]
+        (.Function(old), .Function(new)) => types.functions.swap(old.raw.to_u64(), new.raw.to_u64())
+        (.Table(old), .Table(new)) => types.tables.swap(old.raw.to_u64(), new.raw.to_u64())
+        (.Union(old), .Union(new)) => types.unions.swap(old.raw.to_u64(), new.raw.to_u64())
+        (.Intersection(old), .Intersection(new)) => types.intersections.swap(old.raw.to_u64(), new.raw.to_u64())
+        _ => types.set(ty, value)
+    }
+}
+
+pub fn TypeStore.give_pack(mut types: TypeStore, tp: TypePackId, value: TypePackVar) {
+    match (types.get_pack(tp), value) {
+        (.Free(old), .Free(new)) => types.free_packs[old.raw] = types.free_packs[new.raw]
+        (.Pack(old), .Pack(new)) => types.packs.swap(old.raw.to_u64(), new.raw.to_u64())
+        _ => types.set_pack(tp, value)
+    }
+}
+
+/// `Type::reassign`: gives `ty` a copy of what `from` is, but doesn't change the owning arena and can't make the type
+/// persistent.
+pub fn TypeStore.reassign(mut types: TypeStore, ty: TypeId, r#from: TypeId) {
+    let copy = types.copy_type(types.get(r#from))
+    types.give_type(ty, copy)
+    types.nodes[ty.raw].bound_to = types.nodes[r#from.raw].bound_to
+    types.nodes[ty.raw].documentation_symbol = types.nodes[r#from.raw].documentation_symbol
+}
+
+pub fn TypeStore.reassign_pack(mut types: TypeStore, tp: TypePackId, r#from: TypePackId) {
+    let copy = types.copy_pack(types.get_pack(r#from))
+    types.give_pack(tp, copy)
+}
+
+/// Copies the payload but not the types it refers to: upstream's copy constructor of a `TypeVariant`.
+pub fn TypeStore.copy_type(mut types: TypeStore, ty: Type) -> Type {
+    match ty {
+        .Free(f) => {
+            types.frees.push(types.frees[f.raw])
+            .Free(FreeId { raw: types.frees.len().to_u32() - 1 })
+        }
+        .Generic(g) => {
+            types.generics.push(types.generics[g.raw])
+            .Generic(GenericId { raw: types.generics.len().to_u32() - 1 })
+        }
+        .PendingExpansion(p) => {
+            types.pending_expansions.push(types.pending_expansions[p.raw].clone())
+            .PendingExpansion(PendingExpansionId { raw: types.pending_expansions.len().to_u32() - 1 })
+        }
+        .Function(f) => types.make_function(types.functions[f.raw].clone())
+        .Table(t) => types.make_table(types.tables[t.raw].clone())
+        .Extern(e) => types.make_extern(types.externs[e.raw].clone())
+        .Union(u) => types.make_union(types.unions[u.raw].options.clone())
+        .Intersection(i) => types.make_intersection(types.intersections[i.raw].parts.clone())
+        .TypeFunctionInstance(t) => types.make_instance(types.instances[t.raw].clone())
+        _ => ty
+    }
+}
+
+pub fn TypeStore.copy_pack(mut types: TypeStore, tp: TypePackVar) -> TypePackVar {
+    match tp {
+        .Free(f) => {
+            types.free_packs.push(types.free_packs[f.raw])
+            .Free(FreePackId { raw: types.free_packs.len().to_u32() - 1 })
+        }
+        .Generic(g) => {
+            types.generic_packs.push(types.generic_packs[g.raw])
+            .Generic(GenericPackId { raw: types.generic_packs.len().to_u32() - 1 })
+        }
+        .Pack(p) => types.make_pack(types.packs[p.raw].head.clone(), types.packs[p.raw].tail)
+        .TypeFunctionInstance(t) => types.make_instance_pack(types.instance_packs[t.raw].clone())
+        _ => tp
+    }
+}
+
+// Following
+
+/// Follow BoundTypes until we get to something real
+@inline
+pub fn TypeStore.follow(types: TypeStore, ty: TypeId) -> TypeId {
+    let next = types.nodes[ty.raw].bound_to
+    if next == NO_TYPE { ty } else { types.follow_chain(next) }
+}
+
+priv fn TypeStore.follow_chain(types: TypeStore, start: TypeId) -> TypeId {
+    let ty = start
+    for step in 0..types.nodes.len() {
+        let next = types.nodes[ty.raw].bound_to
+        if next == NO_TYPE { return ty }
+        ty = next
+    }
+    let follow_detected_a_type_cycle = true
+    assert !follow_detected_a_type_cycle
+    ty
+}
+
+/// Follows bound packs, and packs with only a tail.
+pub fn TypeStore.follow_pack(types: TypeStore, start: TypePackId) -> TypePackId {
+    let tp = start
+    for step in 0..types.pack_nodes.len() + 1 {
+        match types.pack_nodes[tp.raw].tp {
+            .Bound(next) => tp = next
+            .Pack(p) => {
+                if !types.packs[p.raw].head.is_empty() { return tp }
+                let .Some(tail) = types.packs[p.raw].tail else { return tp }
+                tp = tail
+            }
+            _ => return tp
+        }
+    }
+    let follow_detected_a_type_cycle = true
+    assert !follow_detected_a_type_cycle
+    tp
+}
+
+pub fn TypeStore.follow_type_or_pack(types: TypeStore, x: TypeOrPack) -> TypeOrPack {
+    match x {
+        .Type(ty) => .Type(types.follow(ty))
+        .Pack(tp) => .Pack(types.follow_pack(tp))
+    }
+}
+
+// Making types
+
+/// `Unifiable::freshIndex`
+pub fn TypeStore.fresh_index(mut types: TypeStore) -> u32 {
+    types.last_index += 1
+    types.last_index
+}
+
+pub fn TypeStore.make_error(mut types: TypeStore, synthetic: Option<TypeId>) -> Type {
+    types.last_error_index += 1
+    .Error(ErrorType { index: types.last_error_index, synthetic })
+}
+
+pub fn TypeStore.make_blocked(mut types: TypeStore) -> Type { .Blocked(BlockedType { index: types.fresh_index() }) }
+
+/// `FreeType{scope, lowerBound, upperBound, polarity}`
+pub fn TypeStore.make_free(mut types: TypeStore, scope: Option<ScopeId>, lower_bound: TypeId, upper_bound: TypeId, polarity: Polarity) -> Type {
+    let index = types.fresh_index()
+    types.frees.push(FreeType { index, scope, lower_bound, upper_bound, polarity })
+    .Free(FreeId { raw: types.frees.len().to_u32() - 1 })
+}
+
+/// `FreeType{scope, level, lowerBound, upperBound}`, for the old solver.
+pub fn TypeStore.make_free_at(mut types: TypeStore, scope: Option<ScopeId>, level: TypeLevel, lower_bound: TypeId, upper_bound: TypeId) -> Type {
+    let index = types.fresh_index()
+    types.frees.push(FreeType { index, scope, level, lower_bound, upper_bound })
+    .Free(FreeId { raw: types.frees.len().to_u32() - 1 })
+}
+
+/// Every constructor of `GenericType` that takes a scope or a name. `index` is replaced by a fresh one.
+pub fn TypeStore.make_generic(mut types: TypeStore, move g: GenericType) -> Type {
+    g.index = types.fresh_index()
+    types.generics.push(g)
+    .Generic(GenericId { raw: types.generics.len().to_u32() - 1 })
+}
+
+/// `GenericType{scope, name, polarity}`
+pub fn TypeStore.make_named_generic(mut types: TypeStore, scope: Option<ScopeId>, name: Name, polarity: Polarity) -> Type {
+    types.make_generic(GenericType { index: 0, scope, name, explicit_name: true, polarity })
+}
+
+/// `GenericType{}` and `GenericType{level}`: global by default, with a synthetic name.
+pub fn TypeStore.make_synthetic_generic(mut types: TypeStore, level: TypeLevel) -> Type {
+    let index = types.fresh_index()
+    let name = types.names.intern("g${index}")
+    types.generics.push(GenericType { index, level, name })
+    .Generic(GenericId { raw: types.generics.len().to_u32() - 1 })
+}
+
+pub fn TypeStore.make_pending_expansion(mut types: TypeStore, move p: PendingExpansionType) -> Type {
+    types.last_pending_expansion_index += 1
+    p.index = types.last_pending_expansion_index
+    types.pending_expansions.push(move p)
+    .PendingExpansion(PendingExpansionId { raw: types.pending_expansions.len().to_u32() - 1 })
+}
+
+pub fn TypeStore.make_function(mut types: TypeStore, move f: FunctionType) -> Type {
+    types.functions.push(move f)
+    .Function(FunctionId { raw: types.functions.len().to_u32() - 1 })
+}
+
+pub fn TypeStore.make_table(mut types: TypeStore, move t: TableType) -> Type {
+    types.tables.push(move t)
+    .Table(TableId { raw: types.tables.len().to_u32() - 1 })
+}
+
+pub fn TypeStore.make_extern(mut types: TypeStore, move e: ExternType) -> Type {
+    types.externs.push(move e)
+    .Extern(ExternId { raw: types.externs.len().to_u32() - 1 })
+}
+
+pub fn TypeStore.make_union(mut types: TypeStore, move options: Vec<TypeId>) -> Type {
+    types.unions.push(UnionType { options: move options })
+    .Union(UnionId { raw: types.unions.len().to_u32() - 1 })
+}
+
+pub fn TypeStore.make_intersection(mut types: TypeStore, move parts: Vec<TypeId>) -> Type {
+    types.intersections.push(IntersectionType { parts: move parts })
+    .Intersection(IntersectionId { raw: types.intersections.len().to_u32() - 1 })
+}
+
+pub fn TypeStore.make_instance(mut types: TypeStore, move t: TypeFunctionInstanceType) -> Type {
+    types.instances.push(move t)
+    .TypeFunctionInstance(InstanceId { raw: types.instances.len().to_u32() - 1 })
+}
+
+pub fn TypeStore.make_string_singleton(mut types: TypeStore, text: [u8]) -> Type {
+    .Singleton(.String(types.names.intern(text)))
+}
+
+pub fn TypeStore.add_function(mut types: TypeStore, arena: ArenaId, move f: FunctionType) -> TypeId {
+    types.add_type(arena, types.make_function(move f))
+}
+
+pub fn TypeStore.add_table(mut types: TypeStore, arena: ArenaId, move t: TableType) -> TypeId {
+    types.add_type(arena, types.make_table(move t))
+}
+
+pub fn TypeStore.add_extern(mut types: TypeStore, arena: ArenaId, move e: ExternType) -> TypeId {
+    types.add_type(arena, types.make_extern(move e))
+}
+
+/// `arena->addType(UnionType{options})`: there must be two options or more. See also `UnionBuilder`.
+pub fn TypeStore.add_union(mut types: TypeStore, arena: ArenaId, move options: Vec<TypeId>) -> TypeId {
+    types.add_type(arena, types.make_union(move options))
+}
+
+pub fn TypeStore.add_intersection(mut types: TypeStore, arena: ArenaId, move parts: Vec<TypeId>) -> TypeId {
+    types.add_type(arena, types.make_intersection(move parts))
+}
+
+/// `TypeArena::addTypeFunction`
+pub fn TypeStore.add_type_function(mut types: TypeStore, arena: ArenaId, function: TypeFunction, move type_arguments: Vec<TypeId>, move pack_arguments: Vec<TypePackId>) -> TypeId {
+    types.add_type(arena, types.make_instance(TypeFunctionInstanceType { function, type_arguments: move type_arguments, pack_arguments: move pack_arguments }))
+}
+
+/// `Luau::freshType` and `TypeArena::freshType`: a free type between `never` and `unknown`.
+pub fn TypeStore.fresh_type(mut types: TypeStore, arena: ArenaId, scope: Option<ScopeId>, polarity: Polarity) -> TypeId {
+    types.add_type(arena, types.make_free(scope, NEVER_TYPE, UNKNOWN_TYPE, polarity))
+}
+
+/// `TypeArena::freshType` with a level, for the old solver.
+pub fn TypeStore.fresh_type_at(mut types: TypeStore, arena: ArenaId, scope: Option<ScopeId>, level: TypeLevel) -> TypeId {
+    types.add_type(arena, types.make_free_at(scope, level, NEVER_TYPE, UNKNOWN_TYPE))
+}
+
+// Making type packs
+
+pub fn TypeStore.make_error_pack(mut types: TypeStore, synthetic: Option<TypePackId>) -> TypePackVar {
+    types.last_error_pack_index += 1
+    .Error(ErrorTypePack { index: types.last_error_pack_index, synthetic })
+}
+
+pub fn TypeStore.make_blocked_pack(mut types: TypeStore) -> TypePackVar {
+    types.last_blocked_pack_index += 1
+    .Blocked(BlockedTypePack { index: types.last_blocked_pack_index })
+}
+
+pub fn TypeStore.make_free_pack(mut types: TypeStore, scope: Option<ScopeId>, level: TypeLevel, polarity: Polarity) -> TypePackVar {
+    let index = types.fresh_index()
+    types.free_packs.push(FreeTypePack { index, scope, level, polarity })
+    .Free(FreePackId { raw: types.free_packs.len().to_u32() - 1 })
+}
+
+/// Every constructor of `GenericTypePack` that takes a scope or a name. `index` is replaced by a fresh one.
+pub fn TypeStore.make_generic_pack(mut types: TypeStore, move g: GenericTypePack) -> TypePackVar {
+    g.index = types.fresh_index()
+    types.generic_packs.push(g)
+    .Generic(GenericPackId { raw: types.generic_packs.len().to_u32() - 1 })
+}
+
+/// `GenericTypePack{scope, name, polarity}`
+pub fn TypeStore.make_named_generic_pack(mut types: TypeStore, scope: Option<ScopeId>, name: Name, polarity: Polarity) -> TypePackVar {
+    types.make_generic_pack(GenericTypePack { index: 0, scope, name, explicit_name: true, polarity })
+}
+
+/// `GenericTypePack{}`, `GenericTypePack{level}` and `GenericTypePack{polarity}`: with a synthetic name.
+pub fn TypeStore.make_synthetic_generic_pack(mut types: TypeStore, level: TypeLevel, polarity: Polarity) -> TypePackVar {
+    let index = types.fresh_index()
+    let name = types.names.intern("g${index}")
+    types.generic_packs.push(GenericTypePack { index, level, name, polarity })
+    .Generic(GenericPackId { raw: types.generic_packs.len().to_u32() - 1 })
+}
+
+pub fn TypeStore.make_pack(mut types: TypeStore, move head: Vec<TypeId>, tail: Option<TypePackId>) -> TypePackVar {
+    types.packs.push(TypePack { head: move head, tail })
+    .Pack(PackId { raw: types.packs.len().to_u32() - 1 })
+}
+
+pub fn TypeStore.make_instance_pack(mut types: TypeStore, move t: TypeFunctionInstanceTypePack) -> TypePackVar {
+    types.instance_packs.push(move t)
+    .TypeFunctionInstance(InstancePackId { raw: types.instance_packs.len().to_u32() - 1 })
+}
+
+/// `arena->addTypePack(types, tail)`
+pub fn TypeStore.add_type_pack(mut types: TypeStore, arena: ArenaId, move head: Vec<TypeId>, tail: Option<TypePackId>) -> TypePackId {
+    types.add_pack(arena, types.make_pack(move head, tail))
+}
+
+pub fn TypeStore.add_variadic_pack(mut types: TypeStore, arena: ArenaId, ty: TypeId, hidden: bool) -> TypePackId {
+    types.add_pack(arena, .Variadic(VariadicTypePack { ty, hidden }))
+}
+
+/// `TypeArena::freshTypePack`
+pub fn TypeStore.fresh_type_pack(mut types: TypeStore, arena: ArenaId, scope: Option<ScopeId>, polarity: Polarity) -> TypePackId {
+    types.add_pack(arena, types.make_free_pack(scope, TypeLevel {}, polarity))
+}
+
+/// `props[..].deprecated = true`. Mark a property with this, as the linter only looks for the names that were marked.
+pub fn TypeStore.deprecate_property(mut types: TypeStore, t: TableId, i: u64, suggestion: Name) {
+    types.tables[t.raw].props.entries[i].prop.deprecated = true
+    types.tables[t.raw].props.entries[i].prop.deprecated_suggestion = suggestion
+    types.note_deprecated_property(types.tables[t.raw].props.entries[i].name)
+}
+
+pub fn TypeStore.note_deprecated_property(mut types: TypeStore, name: Name) {
+    if !types.deprecated_properties.contains(name) { types.deprecated_properties.push(name) }
+}
+
+// Tags
+
+/// The tags of a type or property: upstream's `std::vector<std::string>`, kept in the store so that `Property` is `Copy`.
+@derive(Copy) pub struct Tags { priv raw: u32 }
+
+pub const NO_TAGS: Tags = Tags { raw: 0 }
+
+pub fn TypeStore.tag_list(types: TypeStore, tags: Tags) -> [Name] from types {
+    types.tag_lists[tags.raw].view_of()
+}
+
+pub fn TypeStore.make_tags(mut types: TypeStore, move list: Vec<Name>) -> Tags {
+    for i in 0..types.tag_lists.len() { if types.tag_lists[i] == list { return Tags { raw: i.to_u32() } } }
+    types.tag_lists.push(move list)
+    Tags { raw: types.tag_lists.len().to_u32() - 1 }
+}
+
+/// `tags.push_back(tag)`
+pub fn TypeStore.with_tag(mut types: TypeStore, tags: Tags, tag: Name) -> Tags {
+    let list = types.tag_list(tags).to_vec()
+    list.push(tag)
+    types.make_tags(move list)
+}
+
+/// `hasTag(const Tags&, tagName)`. Do not use in new work.
+pub fn TypeStore.tags_contain(types: TypeStore, tags: Tags, tag: Name) -> bool {
+    for t in types.tag_list(tags) { if t == tag { return true } }
+    false
+}
+
+/// The name in this store for a name of a syntax tree.
+pub fn TypeStore.name_of(mut types: TypeStore, tree: luau.ast.Ast, name: luau.ast.Name) -> Name {
+    types.names.intern(tree.names.bytes(name))
+}
+
+/// Publish the completed module. Arena disposal does not alter any surviving types.
+pub fn TypeStore.freeze(mut types: TypeStore, arena: ArenaId) { types.arenas[arena.raw].frozen = true }
+
+/// The frontend may still need to copy errors to a published interface.
+pub fn TypeStore.unfreeze(mut types: TypeStore, arena: ArenaId) { types.arenas[arena.raw].frozen = false }

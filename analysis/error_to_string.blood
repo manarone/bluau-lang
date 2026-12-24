@@ -1,0 +1,626 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv const INDENT_TYPE_MISMATCH_MAX_TYPE_LENGTH: u64 = 10
+
+/// `toString(const TypeError&)`
+pub fn TypeStore.error_to_string(types: TypeStore, e: TypeError) -> Vec<u8> fails { InternalCompilerError } {
+    types.error_to_string_with(e) { name => types.names.bytes(name).to_vec() }?
+}
+
+/// `toString(const TypeError&, options)`: `human_name` is `FileResolver::getHumanReadableModuleName`.
+pub fn TypeStore.error_to_string_with(types: TypeStore, e: TypeError, human_name: Name -> Vec<u8>) -> Vec<u8> fails { InternalCompilerError } {
+    let parts: Vec<TextPart> = match e.data {
+        .TypeMismatch { wanted_type, given_type, reason, error, context } => {
+            let out = type_mismatch(types, wanted_type, given_type, context, human_name)?
+            if error is .Some(cause) {
+                out.push_str("\ncaused by:\n  ")
+                if !reason.is_empty() {
+                    out.push_bytes(reason)
+                    out.push('\n')
+                }
+                out.push_bytes(types.error_to_string_with(cause.view(), human_name)?)
+            } else if !reason.is_empty() {
+                out.push_str("; ")
+                out.push_bytes(reason)
+            }
+            return out
+        }
+        .ModuleHasCyclicDependency(cycle) => {
+            let out: Vec<u8> = b"Cyclic dependencies are only supported if all modules in the cycle use 'export' syntax"
+            if cycle.is_empty() { return out }
+            out.push_str(". The following modules do not use 'export': ")
+            for i in 0..cycle.len() {
+                if i > 0 { out.push_str(", ") }
+                out.push_bytes(human_name(cycle[i]))
+            }
+            return out
+        }
+        .CyclicModuleTopLevelAccess { cyclic_module_name, local_name, prop_name } => [
+            .Text("Top-level access '"), .Name(local_name), .Text(if prop_name == EMPTY_NAME { "" } else { "." }), .Name(prop_name)
+            .Text("' from cyclically required module '"), .Bytes(human_name(cyclic_module_name))
+            .Text("' may fail at runtime depending on module initialization order; try moving this access into a function body")
+        ]
+        .UninhabitedTypeFunction(ty) => uninhabited_type_function(types, ty)
+        .GenericBoundsMismatch(bounds) => {
+            let parts: Vec<TextPart> = [.Text("No valid instantiation could be inferred for generic type parameter "), .Name(bounds.generic_name)]
+            parts.push(.Text(". It was expected to be at least:\n\t"))
+            for i in 0..bounds.lower_bounds.len() {
+                if i > 0 { parts.push(.Text(" | ")) }
+                parts.push(.Type(bounds.lower_bounds[i]))
+            }
+            parts.push(.Text("\nand at most:\n\t"))
+            for i in 0..bounds.upper_bounds.len() {
+                if i > 0 { parts.push(.Text(" & ")) }
+                parts.push(.Type(bounds.upper_bounds[i]))
+            }
+            parts.push(.Text("\nbut these types are not compatible with one another."))
+            parts
+        }
+        .CannotCallNonFunction(ty) => cannot_call(types, ty)
+        .UnknownSymbol { .. } | .UnknownProperty { .. } | .NotATable(_) | .CannotExtendTable { .. } | .OnlyTablesCanHaveMethods(_) |
+        .UnknownPropButFoundLikeProp { .. } | .MissingProperties { .. } | .MissingUnionProperty { .. } | .PropertyAccessViolation { .. } |
+        .CannotAssignToNever { .. } | .OptionalValueAccess(_) => property_error(types, e.data)
+        .InvalidClassExtension { .. } | .IncompatibleClassMethodOverride { .. } | .IllegalClassPropertyOverride { .. } |
+        .MissingConstructor { .. } | .IllegalPrivateAccess { .. } | .UninitializedFieldAccess(_) | .ConstructorsShouldNotReturnAnything =>
+            class_error(e.data)
+        .CountMismatch { .. } | .IncorrectGenericParameterCount { .. } | .GenericTypeCountMismatch { .. } |
+        .GenericTypePackCountMismatch { .. } | .MultipleNonviableOverloads(_) | .TypeInstantiationCountMismatch { .. } |
+        .CheckedFunctionIncorrectArgs { .. } => count_error(e.data)
+        _ => other_error(types, e.data)
+    }
+    let out: Vec<u8> = []
+    for part in parts {
+        // Upstream prints each type on its own.
+        let opts = ToStringOptions { max_table_length: types.max_table_length }
+        out.push_bytes(join_text(types, [part.clone()], mut opts)?)
+    }
+    out
+}
+
+priv fn type_mismatch(types: TypeStore, wanted_type: TypeId, given_type: TypeId, context: MismatchContext, human_name: Name -> Vec<u8>) -> Vec<u8> fails { InternalCompilerError } {
+    let given_name = types.to_string(given_type)?
+    let wanted_name = types.to_string(wanted_type)?
+
+    let given: Vec<u8> = b"'"
+    given.push_bytes(given_name)
+    given.push('\'')
+    let wanted: Vec<u8> = b"'"
+    wanted.push_bytes(wanted_name)
+    wanted.push('\'')
+    if given_name == wanted_name
+        && types.get_definition_module_name(given_type) is .Some(given_module)
+        && types.get_definition_module_name(wanted_type) is .Some(wanted_module) {
+        given.push_str(" from '")
+        given.push_bytes(human_name(given_module))
+        given.push('\'')
+        wanted.push_str(" from '")
+        wanted.push_bytes(human_name(wanted_module))
+        wanted.push('\'')
+    }
+
+    let given_is_short = given_name.len() <= INDENT_TYPE_MISMATCH_MAX_TYPE_LENGTH
+    let on_one_line = given_is_short || wanted_name.len() <= INDENT_TYPE_MISMATCH_MAX_TYPE_LENGTH
+    let out: Vec<u8> = []
+    if types.followed(wanted_type) is .Never {
+        out.push_str(if given_is_short { "Expected this to be unreachable, but got " } else { "Expected this to be unreachable, but got\n\t" })
+    } else {
+        out.push_str(if context == .Invariant { "Expected this to be exactly" } else { "Expected this to be" })
+        out.push_str(if on_one_line { " " } else { "\n\t" })
+        out.push_bytes(wanted)
+        out.push_str(if on_one_line { ", but got " } else { "\nbut got\n\t" })
+    }
+    out.push_bytes(given)
+    out
+}
+
+/// Adds `items` with `, ` between them, each in quotes.
+priv fn push_quoted_names(mut parts: Vec<TextPart>, names: [Name]) {
+    for i in 0..names.len() {
+        parts.push(.Text(if i > 0 { ", '" } else { "'" }))
+        parts.push(.Name(names[i]))
+        parts.push(.Text("'"))
+    }
+}
+
+priv fn property_error(types: TypeStore, data: TypeErrorData) -> Vec<TextPart> {
+    match data {
+        .UnknownSymbol { name, context } => match context {
+            .Binding => [.Text("Unknown global '"), .Name(name), .Text("'; consider assigning to it first")]
+            .Type => [.Text("Unknown type '"), .Name(name), .Text("'")]
+        }
+        .UnknownProperty { table, key } => {
+            let t = types.follow(table)
+            match types.get(t) {
+                .Table(_) => [.Text("Key '"), .Name(key), .Text("' not found in table '"), .Type(t), .Text("'")]
+                .Extern(e) => match types.externs[e.raw].relation {
+                    .None => [.Text("Key '"), .Name(key), .Text("' not found in external type '"), .Type(t), .Text("'")]
+                    .Some(.Obj(_)) => [.Text("Property '"), .Name(key), .Text("' not found in class '"), .Type(t), .Text("'")]
+                    .Some(.Klass(_)) => [.Text("Property '"), .Name(key), .Text("' not found in instance of class '"), .Type(t), .Text("'")]
+                }
+                _ => [.Text("Type '"), .Type(table), .Text("' does not have key '"), .Name(key), .Text("'")]
+            }
+        }
+        .NotATable(ty) => [.Text("Expected type table, got '"), .Type(ty), .Text("' instead")]
+        .CannotExtendTable { table_type, context, prop } => match context {
+            .Property => [.Text("Cannot add property '"), .Name(prop), .Text("' to table '"), .Type(table_type), .Text("'")]
+            .Metatable => [.Text("Cannot add metatable to table '"), .Type(table_type), .Text("'")]
+            .Indexer => [.Text("Cannot add indexer to table '"), .Type(table_type), .Text("'")]
+        }
+        .OnlyTablesCanHaveMethods(ty) => [.Text("Cannot add method to non-table type '"), .Type(ty), .Text("'")]
+        .UnknownPropButFoundLikeProp { table, key, candidates } => {
+            let kind = if types.followed(table) is .Extern(_) { "external type" } else { "table" }
+            let parts: Vec<TextPart> = [.Text("Key '"), .Name(key), .Text("' not found in "), .Text(kind), .Text(" '"), .Type(table)]
+            parts.push(.Text(if candidates.len() == 1 { "'.  Did you mean " } else { "'.  Did you mean one of " }))
+            push_quoted_names(mut parts, candidates)
+            parts.push(.Text("?"))
+            parts
+        }
+        .MissingProperties { super_type, sub_type, properties, context } => {
+            let parts: Vec<TextPart> = [.Text("Table type '"), .Type(sub_type), .Text("' not compatible with type '"), .Type(super_type)]
+            parts.push(.Text("' because the former "))
+            parts.push(.Text(if context == .Missing { "is missing field" } else { "has extra field" }))
+            parts.push(.Text(if properties.len() > 1 { "s " } else { " " }))
+            for i in 0..properties.len() {
+                if i > 0 { parts.push(.Text(if i + 1 == properties.len() { ", and " } else { ", " })) }
+                push_quoted_names(mut parts, [properties[i]])
+            }
+            parts
+        }
+        .MissingUnionProperty { ty, missing, key } => {
+            let parts: Vec<TextPart> = [.Text("Key '"), .Name(key), .Text("' is missing from ")]
+            for i in 0..missing.len() {
+                parts.push(.Text(if i > 0 { ", '" } else { "'" }))
+                parts.push(.Type(missing[i]))
+                parts.push(.Text("'"))
+            }
+            parts.push(.Text(" in the type '"))
+            parts.push(.Type(ty))
+            parts.push(.Text("'"))
+            parts
+        }
+        .PropertyAccessViolation { table, key, context } => {
+            let quote = if is_identifier(types.names.bytes(key)) { "" } else { "\"" }
+            let kind = if types.get_table_type(table).is_some() { "table" } else { "type" }
+            [
+                .Text("Property $quote"), .Name(key), .Text("$quote of $kind '"), .Type(table)
+                .Text(if context == .CannotRead { "' is write-only" } else { "' is read-only" })
+            ]
+        }
+        .CannotAssignToNever { rhs_type, cause, reason } => {
+            let parts: Vec<TextPart> = [.Text("Cannot assign a value of type "), .Type(rhs_type), .Text(" to a field of type never")]
+            if cause.is_empty() { return parts }
+            parts.push(.Text(match reason {
+                .PropertyNarrowed => "\ncaused by the property being given the following incompatible types:\n"
+                .IndexerNarrowed => "\n caused by the indexer being given the following incompatible types:\n"
+            }))
+            for ty in cause {
+                parts.push(.Text("    "))
+                parts.push(.Type(ty))
+                parts.push(.Text("\n"))
+            }
+            parts.push(.Text("There are no values that could safely satisfy all of these types at once."))
+            parts
+        }
+        .OptionalValueAccess(ty) => [.Text("Value of type '"), .Type(ty), .Text("' could be nil")]
+        _ => []
+    }
+}
+
+priv fn plural(n: u64) -> str { if n == 1 { "" } else { "s" } }
+
+/// `wrongNumberOfArgsString`
+priv fn wrong_number_of_args(expected: u64, maximum: Option<u64>, actual: u64, prefix: str, is_variadic: bool) -> str {
+    let most = maximum ?? expected
+    let at_least = if is_variadic { "at least " } else { "" }
+    let range = if most != expected { "to $most " } else { "" }
+    let count = if actual == 0 { "none" } else if actual < expected { "only $actual" } else { "$actual" }
+    let verb = if actual == 1 { "is" } else { "are" }
+    "expects $at_least$expected $range${prefix}argument${plural(most)}, but $count $verb specified"
+}
+
+priv fn count_error(data: TypeErrorData) -> Vec<TextPart> {
+    match data {
+        .CountMismatch { expected, maximum, actual, context, is_variadic, function } => {
+            let verb = if actual == 1 { "is" } else { "are" }
+            match context {
+                .Return => [.Text("Expected to return $expected value${plural(expected)}, but $actual $verb returned here")]
+                // It is alright if right hand side produces more values than the
+                // left hand side accepts. In this context consider only the opposite case.
+                .FunctionResult => [.Text("Function only returns $expected value${plural(expected)}, but $actual $verb required here")]
+                .ExprListResult => [.Text("Expression list has $expected value${plural(expected)}, but $actual $verb required here")]
+                .Arg => {
+                    let numbers = wrong_number_of_args(expected, maximum, actual, "", is_variadic)
+                    if function.is_empty() { return [.Text("Argument count mismatch. Function "), .Text(numbers)] }
+                    [.Text("Argument count mismatch. Function '"), .Bytes(function.clone()), .Text("' "), .Text(numbers)]
+                }
+            }
+        }
+        .IncorrectGenericParameterCount { name, type_fun, actual_parameters, actual_pack_parameters } => {
+            let parts: Vec<TextPart> = [.Text("Generic type '"), .Name(name)]
+            let types = type_fun.type_params.len()
+            let packs = type_fun.type_pack_params.len()
+            if types + packs > 0 {
+                parts.push(.Text("<"))
+                for i in 0..types {
+                    if i > 0 { parts.push(.Text(", ")) }
+                    parts.push(.Type(type_fun.type_params[i].ty))
+                }
+                for i in 0..packs {
+                    if i > 0 || types > 0 { parts.push(.Text(", ")) }
+                    parts.push(.Pack(type_fun.type_pack_params[i].tp))
+                }
+                parts.push(.Text(">"))
+            }
+            parts.push(.Text("' "))
+            parts.push(.Text(if types != actual_parameters {
+                wrong_number_of_args(types, .None, actual_parameters, "type ", packs > 0)
+            } else {
+                wrong_number_of_args(packs, .None, actual_pack_parameters, "type pack ", false)
+            }))
+            parts
+        }
+        .GenericTypeCountMismatch { sub_ty_generic_count, super_ty_generic_count } => [
+            .Text("Different number of generic type parameters: subtype had $sub_ty_generic_count, supertype had $super_ty_generic_count.")
+        ]
+        .GenericTypePackCountMismatch { sub_ty_generic_pack_count, super_ty_generic_pack_count } => [
+            .Text("Different number of generic type pack parameters: subtype had $sub_ty_generic_pack_count, supertype had $super_ty_generic_pack_count.")
+        ]
+        .MultipleNonviableOverloads(n) => [.Text("None of the overloads for function that accept $n arguments are compatible.")]
+        .TypeInstantiationCountMismatch { function_name, function_type, provided_types, maximum_types, provided_type_packs, maximum_type_packs } => {
+            let parts: Vec<TextPart> = [.Text("Too many type parameters passed to ")]
+            if function_name is .Some(name) {
+                parts.push(.Text("'"))
+                parts.push(.Bytes(name.clone()))
+                parts.push(.Text("', which is typed as "))
+            } else {
+                parts.push(.Text("function typed as "))
+            }
+            parts.push(.Type(function_type))
+            parts.push(.Text(". Expected "))
+            if provided_types > maximum_types {
+                parts.push(.Text("at most $maximum_types type parameter${plural(maximum_types)}, but $provided_types provided"))
+                if provided_type_packs > maximum_type_packs { parts.push(.Text(". Also expected ")) }
+            }
+            if provided_type_packs > maximum_type_packs {
+                parts.push(.Text("at most $maximum_type_packs type pack${plural(maximum_type_packs)}, but $provided_type_packs provided"))
+            }
+            parts.push(.Text("."))
+            parts
+        }
+        .CheckedFunctionIncorrectArgs { function_name, expected, actual } => [
+            .Text("the function '"), .Bytes(function_name.clone())
+            .Text("' will error at runtime if it is not called with $expected arguments, but we are calling it here with $actual arguments")
+        ]
+        _ => []
+    }
+}
+
+/// `findCallMetamethod`
+priv fn find_call_metamethod(types: TypeStore, ty: TypeId) -> Option<TypeId> {
+    let metatable = match types.followed(ty) {
+        .Metatable(m) => m.metatable
+        .Extern(e) => types.externs[e.raw].metatable?
+        _ => return .None
+    }
+    let unwrapped = types.follow(metatable)
+    if types.get(unwrapped) is .Any { return .Some(unwrapped) }
+    let t = types.get_table_type(unwrapped)?
+    let prop = types.tables[t.raw].props.get(types.names, META_CALL)?
+    prop.read_ty
+}
+
+priv fn cannot_call(types: TypeStore, ty: TypeId) -> Vec<TextPart> {
+    match types.followed(ty) {
+        .Union(u) => {
+            let parts: Vec<TextPart> = [.Text("Cannot call a value of the union type:")]
+            for option in types.union_options(u) {
+                if !(types.get(option) is .Function(_)) && find_call_metamethod(types, option).is_none() {
+                    // early-exit if we find something that isn't callable in the union.
+                    return [.Text("Cannot call a value of type "), .Type(option), .Text(" in union:\n  "), .Type(ty)]
+                }
+                parts.push(.Text("\n  | "))
+                parts.push(.Type(option))
+            }
+            parts.push(.Text("\nWe are unable to determine the appropriate result type for such a call."))
+            parts
+        }
+        .Primitive(PrimitiveType { kind: .Function, .. }) => [
+            .Text("The type "), .Type(ty), .Text(" is not precise enough for us to determine the appropriate result type of this call.")
+        ]
+        _ => [.Text("Cannot call a value of type "), .Type(ty)]
+    }
+}
+
+/// How users write the operator that a type function stands for, and whether it takes one operand.
+priv fn operator_of(f: TypeFunction) -> Option<(str, bool)> {
+    match f {
+        .Add => .Some(("+", false))
+        .Sub => .Some(("-", false))
+        .Mul => .Some(("*", false))
+        .Div => .Some(("/", false))
+        .Idiv => .Some(("//", false))
+        .Pow => .Some(("^", false))
+        .Mod => .Some(("%", false))
+        .Concat => .Some(("..", false))
+        .Eq => .Some(("== or ~=", false))
+        .Lt => .Some(("< or >=", false))
+        .Le => .Some(("<= or >", false))
+        .Unm => .Some(("-", true))
+        .Len => .Some(("#", true))
+        .Not => .Some(("not", true))
+        _ => .None
+    }
+}
+
+priv fn uninhabited_type_function(types: TypeStore, ty: TypeId) -> Vec<TextPart> {
+    let .TypeFunctionInstance(t) = types.get(ty) else {
+        return [.Text("Internal error: Unexpected type "), .Type(ty), .Text(" flagged as an uninhabited type function.")]
+    }
+    let instance = types.instances[t.raw]
+    let name = instance.function.name()
+    let args = instance.type_arguments
+    let packs = instance.pack_arguments
+
+    if operator_of(instance.function) is .Some((operator, is_unary)) {
+        let parts: Vec<TextPart> = [.Text("Operator '$operator' could not be applied to ")]
+        if is_unary && args.len() == 1 && packs.is_empty() {
+            parts.push(.Text("operand of type "))
+            parts.push(.Type(args[0]))
+            if name != "not" { parts.push(.Text("; there is no corresponding overload for __$name")) }
+            return parts
+        }
+        parts.push(.Text("operands of types "))
+        if !is_unary && args.len() == 2 && packs.is_empty() {
+            // this is the expected case.
+            parts.push(.Type(args[0]))
+            parts.push(.Text(" and "))
+            parts.push(.Type(args[1]))
+        } else {
+            // if it's not the expected case, we ought to add a specialization later, but this is a sane default.
+            for i in 0..args.len() {
+                if i > 0 { parts.push(.Text(", ")) }
+                parts.push(.Type(args[i]))
+            }
+            for tp in packs {
+                parts.push(.Text(", "))
+                parts.push(.Pack(tp))
+            }
+        }
+        if !is_unary { parts.push(.Text("; there is no corresponding overload for __$name")) }
+        return parts
+    }
+
+    // miscellaneous
+    match instance.function {
+        .Keyof | .Rawkeyof if args.len() == 1 && packs.is_empty() => [
+            .Text("Type '"), .Type(args[0]), .Text("' does not have keys, so '"), .Type(ty), .Text("' is invalid")
+        ]
+        .Index | .Rawget if args.len() == 2 => {
+            // Second argument to (index | rawget)<_,_> is not a type
+            if types.get(args[1]) is .Error(_) {
+                return [.Text("Second argument to $name<"), .Type(args[0]), .Text(", _> is not a valid index type")]
+            }
+            // Property `indexer` does not exist on type `indexee`
+            [.Text("Property '"), .Type(args[1]), .Text("' does not exist on type '"), .Type(args[0]), .Text("'")]
+        }
+        .Keyof | .Rawkeyof | .Index | .Rawget => [.Text("Type function instance "), .Type(ty), .Text(" is ill-formed, and thus invalid")]
+        // These type functions are expected to _always_ reduce, so the user should file a bug.
+        .Refine | .Singleton | .Union | .Intersect | .And | .Or => [
+            .Text("Type function instance "), .Type(ty), .Text(" is uninhabited\n")
+            .Text("This is likely to be a bug, please report it at https://github.com/luau-lang/luau/issues")
+        ]
+        // Everything should be specialized above to report a more descriptive error that hopefully does not mention "type functions" explicitly.
+        // If we produce this message, it's an indication that we've missed a specialization and it should be fixed!
+        _ => [.Text("Type function instance "), .Type(ty), .Text(" is uninhabited")]
+    }
+}
+
+priv fn class_error(data: TypeErrorData) -> Vec<TextPart> {
+    match data {
+        .UninitializedFieldAccess(field_name) => match field_name {
+            .Some(name) => [.Text("Access to field '"), .Name(name), .Text("' of self before it has been initialized")]
+            .None => [.Text("Access to 'self' before all of its fields have been initialized")]
+        }
+        .ConstructorsShouldNotReturnAnything => [.Text("Class constructors should not return anything.")]
+        .InvalidClassExtension { context, base_class } => match context {
+            .ClassIsNotOpen => [.Text("Non-open class "), .Type(base_class), .Text(" cannot be extended")]
+            .BaseIsClassInstance => [
+                .Text("Object of type "), .Type(base_class), .Text(" cannot be extended because it is an object, not a class")
+            ]
+            .NotAClass => [.Text("Cannot extend non-class of type "), .Type(base_class)]
+        }
+        .IncompatibleClassMethodOverride { method, class_name, super_name } => {
+            if method == META_EQ || method == META_LT || method == META_LE {
+                return [
+                    .Text("Illegal override of comparison metamethod '"), .Name(method), .Text("' on class '"), .Name(class_name)
+                    .Text("' inherited from superclass '"), .Name(super_name), .Text("'")
+                ]
+            }
+            [
+                .Text("Method '"), .Name(method), .Text("' on class '"), .Name(class_name)
+                .Text("' is not a compatible override of the method inherited from superclass '"), .Name(super_name), .Text("'")
+            ]
+        }
+        .IllegalClassPropertyOverride { property, class_name, super_name } => [
+            .Text("Illegal override of property '"), .Name(property), .Text("' on class '"), .Name(class_name)
+            .Text("' inherited from superclass '"), .Name(super_name), .Text("'")
+        ]
+        .MissingConstructor { class_name, super_name, needed_for_private_props } => {
+            if needed_for_private_props {
+                return [.Name(class_name), .Text(" needs to define a constructor because it has private fields")]
+            }
+            [.Text("'"), .Name(class_name), .Text("' inherits a constructor from '"), .Name(super_name), .Text("', so it needs to define one too")]
+        }
+        .IllegalPrivateAccess { class_name, prop_name, reasoning } => match reasoning {
+            .UnknownProp => [.Text("Attempt to access unknown private property '"), .Name(prop_name), .Text("'")]
+            .NonMethodContext => [
+                .Text("Attempt to access private property of class '"), .Name(class_name), .Text("' outside a method of that class")
+            ]
+            .NotAClass => [.Text("Attempt to access private property of a value which is not exactly a class or an instance of a class")]
+            .UnknownPropOnClass => [
+                .Text("Attempt to access unknown private property of class '"), .Name(class_name), .Text("'. Is '"), .Name(prop_name)
+                .Text("' a method?")
+            ]
+            .UnknownPropOnInstance => [
+                .Text("Attempt to access unknown private property '"), .Name(prop_name), .Text("' on an instance of class '"), .Name(class_name)
+                .Text("'")
+            ]
+        }
+        _ => []
+    }
+}
+
+priv fn other_error(types: TypeStore, data: TypeErrorData) -> Vec<TextPart> {
+    match data {
+        .CannotCompareUnrelatedTypes { left, right, op } => [
+            .Text("Cannot compare unrelated types '"), .Type(left), .Text("' and '"), .Type(right), .Text("' with '"), .Text(op.spelling())
+            .Text("'")
+        ]
+        .DuplicateTypeDefinition { name, previous_location } => {
+            let parts: Vec<TextPart> = [.Text("Redefinition of type '"), .Name(name), .Text("'")]
+            if previous_location is .Some(l) { parts.push(.Text(", previously defined at line ${l.begin.line + 1}")) }
+            parts
+        }
+        .FunctionDoesNotTakeSelf => [.Text("This function does not take self. Did you mean to use a dot instead of a colon?")]
+        .FunctionRequiresSelf => [.Text("This function must be called with self. Did you mean to use a colon instead of a dot?")]
+        .OccursCheckFailed => [.Text("Type contains a self-recursive construct that cannot be resolved")]
+        .UnknownRequire(path) => {
+            if path.is_empty() { [.Text("Unknown require: unsupported path")] } else { [.Text("Unknown require: "), .Bytes(path.clone())] }
+        }
+        .SyntaxError(message) | .GenericError(message) | .InternalError(message) | .ExtraInformation(message) |
+        .UserDefinedTypeFunctionError(message) => [.Bytes(message.clone())]
+        .CodeTooComplex | .NormalizationTooComplex => [
+            .Text("Code is too complex to typecheck! Consider simplifying the code around this area")
+        ]
+        .UnificationTooComplex => [
+            .Text("Internal error: Code is too complex to typecheck! Consider adding type annotations around this area")
+        ]
+        .ConstraintSolvingIncompleteError => [
+            .Text("Type inference failed to complete, you may see some confusing types and type errors.")
+        ]
+        .DeprecatedApiUsed { symbol, use_instead } => [
+            .Text("The property ."), .Name(symbol), .Text(" is deprecated.  Use ."), .Name(use_instead), .Text(" instead.")
+        ]
+        .IllegalRequire { module_name, reason } => [
+            .Text("Cannot require module "), .Bytes(module_name.clone()), .Text(": "), .Bytes(reason.clone())
+        ]
+        .FunctionExitsWithoutReturning(tp) => [.Text("Not all codepaths in this function return '"), .Pack(tp), .Text("'.")]
+        .DuplicateGenericParameter(name) => [.Text("Duplicate type parameter '"), .Name(name), .Text("'")]
+        .CannotInferBinaryOperation { op, suggested_to_annotate, kind } => {
+            let parts: Vec<TextPart> = [.Text("Unknown type used in "), .Text(op.spelling())]
+            parts.push(.Text(if kind == .Comparison { " comparison" } else { " operation" }))
+            if suggested_to_annotate is .Some(name) {
+                parts.push(.Text("; consider adding a type annotation to '"))
+                parts.push(.Bytes(name.clone()))
+                parts.push(.Text("'"))
+            }
+            parts
+        }
+        .SwappedGenericTypeParameter { name, kind } => match kind {
+            .Type => [
+                .Text("Variadic type parameter '"), .Name(name), .Text("...' is used as a regular generic type; consider changing '"), .Name(name)
+                .Text("...' to '"), .Name(name), .Text("' in the generic argument list")
+            ]
+            .Pack => [
+                .Text("Generic type '"), .Name(name), .Text("' is used as a variadic type parameter; consider changing '"), .Name(name)
+                .Text("' to '"), .Name(name), .Text("...' in the generic argument list")
+            ]
+        }
+        .TypesAreUnrelated { left, right } => [
+            .Text("Cannot cast '"), .Type(left), .Text("' into '"), .Type(right), .Text("' because the types are unrelated")
+        ]
+        .TypePackMismatch { wanted_tp, given_tp, reason } => {
+            let parts: Vec<TextPart> = [.Text("Expected this to be '"), .Pack(wanted_tp), .Text("', but got '"), .Pack(given_tp), .Text("'")]
+            if !reason.is_empty() {
+                parts.push(.Text("; "))
+                parts.push(.Bytes(reason.clone()))
+            }
+            parts
+        }
+        .DynamicPropertyLookupOnExternTypesUnsafe(ty) => [
+            .Text("Attempting a dynamic property access on type '"), .Type(ty), .Text("' is unsafe and may cause exceptions at runtime")
+        ]
+        .UninhabitedTypePackFunction(tp) => [.Text("Type pack function instance "), .Pack(tp), .Text(" is uninhabited")]
+        .WhereClauseNeeded(ty) => [
+            .Text("Type function instance "), .Type(ty)
+            .Text(" depends on generic function parameters but does not appear in the function signature; this construct cannot be type-checked at this time")
+        ]
+        .PackWhereClauseNeeded(tp) => [
+            .Text("Type pack function instance "), .Pack(tp)
+            .Text(" depends on generic function parameters but does not appear in the function signature; this construct cannot be type-checked at this time")
+        ]
+        .CheckedFunctionCallError { expected, passed, checked_function_name, argument_index } => [
+            .Text("the function '"), .Bytes(checked_function_name.clone()), .Text("' expects to get a "), .Type(expected), .Text(" as its ")
+            .Text(to_human_readable_index(argument_index)), .Text(" argument, but is being given a "), .Type(passed)
+        ]
+        .NonStrictFunctionDefinitionError { function_name, argument, .. } => {
+            let parts: Vec<TextPart> = []
+            if !function_name.is_empty() {
+                parts.push(.Text("in the function '"))
+                parts.push(.Bytes(function_name.clone()))
+                parts.push(.Text("', '"))
+            }
+            parts.push(.Text("the argument '"))
+            parts.push(.Bytes(argument.clone()))
+            parts.push(.Text("' is used in a way that will error at runtime"))
+            parts
+        }
+        .UnexpectedTypeInSubtyping(ty) => [.Text("Encountered an unexpected type in subtyping: "), .Type(ty)]
+        .UnexpectedTypePackInSubtyping(tp) => [.Text("Encountered an unexpected type pack in subtyping: "), .Pack(tp)]
+        .ExplicitFunctionAnnotationRecommended { recommended_args, recommended_return } => {
+            if recommended_args.is_empty() { return [.Text("Consider annotating the return with "), .Type(recommended_return)] }
+            let parts: Vec<TextPart> = [.Text("Consider placing the following annotations on the arguments: ")]
+            for i in 0..recommended_args.len() {
+                if i > 0 { parts.push(.Text(", ")) }
+                parts.push(.Name(recommended_args[i].0))
+                parts.push(.Text(": "))
+                parts.push(.Type(recommended_args[i].1))
+            }
+            parts.push(.Text(" or instead annotating the return as "))
+            parts.push(.Type(recommended_return))
+            parts
+        }
+        .BuiltInTypeFunctionError(error) => type_function_error(error)
+        .ReservedIdentifier(name) => [.Name(name), .Text(" cannot be used as an identifier for a type function or alias")]
+        .UnexpectedArrayLikeTableItem => [
+            .Text("Unexpected array-like table item: the indexer key type of this table is not `number`.")
+        ]
+        .CannotCheckDynamicStringFormatCalls => [
+            .Text("We cannot statically check the type of `string.format` when called with a format string that is not statically known.\n")
+            .Text("If you'd like to use an unchecked `string.format` call, you can cast the format string to `any` using `:: any`.")
+        ]
+        .RecursiveRestraintViolation => [.Text("Recursive type being used with different parameters.")]
+        .UnappliedTypeFunction => [.Text("Type functions always require `<>` when referenced.")]
+        .InstantiateGenericsOnNonFunction(edge_case) => match edge_case {
+            .None => [.Text("Cannot instantiate type parameters on something without type parameters.")]
+            // `__call` is complicated because `f<<T>>()` is interpreted as `f<<T>>` as its own expression that is then called.
+            // This is so that you can write code like `local f2 = f<<number>>`, and then call `f2()`.
+            // With metatables, it's not so obvious what this would result in.
+            //
+            // Upstream's string literal goes on in the next line of its source, so it includes the indentation there.
+            .MetatableCall => [
+                .Text("Luau does not currently support explicitly instantiating a table with a `__call` metamethod.                 ")
+                .Text("You may be able to work around this by creating a function that calls the table, and using that instead.")
+            ]
+            .Intersection => [.Text("Luau does not currently support explicitly instantiating an overloaded function type.")]
+        }
+        .AmbiguousFunctionCall { function, arguments } => [
+            .Text("Calling function "), .Type(function), .Text(" with argument pack "), .Pack(arguments), .Text(" is ambiguous.")
+        ]
+        .NotIterable(ty) => [.Text("`"), .Type(ty), .Text("` is not iterable")]
+        _ => []
+    }
+}
+
+priv fn type_function_error(e: TypeFunctionError) -> Vec<TextPart> {
+    match e.data {
+        .UnsupportedType(ty) => [.Text("Type functions do not currently support types of the form '"), .Type(ty), .Text("'")]
+        .UnsupportedTypePack(tp) => [.Text("Type functions do not currently support types of the form '"), .Pack(tp), .Text("'")]
+        .RuntimeError(message) => [.Bytes(message.clone())]
+        .FailedToCompile { function_name, compile_error } => [
+            .Text("'"), .Name(function_name), .Text("' type function failed to compile with error message: "), .Bytes(compile_error.clone())
+        ]
+        .TypeFunctionMissing(name) => [.Text("Could not find '"), .Name(name), .Text("' type function in the global scope")]
+    }
+}

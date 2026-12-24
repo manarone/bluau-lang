@@ -1,0 +1,156 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.cli.replay
+
+priv fn config_from(a: std.json.Value) -> luau.config.Config {
+    let config = luau.config.Config {
+        mode: match string(a, 0) { "strict" => .Strict, "nocheck" => .NoCheck, "definition" => .Definition, _ => .Nonstrict }
+        enabled_lint: luau.config.LintOptions { warning_mask: std.num.parse_u64(string(a, 1)) ?? std.u64.MAX }
+        fatal_lint: luau.config.LintOptions { warning_mask: std.num.parse_u64(string(a, 2)) ?? 0 }
+        lint_errors: bit(a, 3), type_errors: bit(a, 4)
+        parse_options: luau.ast.ParseOptions { allow_declaration_syntax: bit(a, 7), capture_comments: bit(a, 8), store_cst_data: bit(a, 9), no_error_limit: bit(a, 10) }
+    }
+    let globals = item(a, 5)
+    for i in 0..globals.len() { config.globals.push(string(globals, i)) }
+    let aliases = item(a, 6)
+    for i in 0..aliases.len() {
+        let row = item(aliases, i)
+        config.aliases.insert(string(row, 0), luau.config.AliasInfo { value: string(row, 1), config_location: string(row, 2), original_case: string(row, 3) })
+    }
+    config
+}
+
+priv fn config_json(config: luau.config.Config) -> std.json.Value {
+    let mode = match config.mode { .Strict => "strict", .Nonstrict => "nonstrict", .NoCheck => "nocheck", .Definition => "definition" }
+    let rows: Vec<std.json.Value> = []
+    config.aliases.for_each { key, a => rows.push(array([.Str(key.clone()), .Str(a.value.clone()), .Str(a.config_location.clone()), .Str(a.original_case.clone())])) }
+    let p = config.parse_options
+    array([.Str(mode), .Str("${config.enabled_lint.warning_mask}"), .Str("${config.fatal_lint.warning_mask}"), flag(config.lint_errors),
+        flag(config.type_errors), strings(config.globals), sorted_rows(move rows), flag(p.allow_declaration_syntax), flag(p.capture_comments),
+        flag(p.store_cst_data), flag(p.no_error_limit)])
+}
+
+priv layer FixtureConfig(configs: Map<str, luau.config.Config>, classes: bool): luau.analysis.ConfigResolver {
+    fn get_config(name: str, limits: luau.analysis.TypeCheckLimits) -> luau.config.Config {
+        let config = configs.lookup(name) ?? configs.lookup("") ?? luau.config.Config {}
+        config.parse_options.user_defined_classes = classes
+        config
+    }
+}
+
+priv fn configure_fixture(mut state: Fixture, r: luau.tests.replay.Request) -> Option<std.json.Value> {
+    let key = string(r.args, 0)
+    match r.op {
+        "config" => {
+            let _ = state.configs.remove(key)
+            if !item(r.args, 1).is_null() { state.configs.insert(key.clone(), config_from(item(r.args, 1))) }
+        }
+        "extractConfig" | "extractLuauConfig" => return .Some(extract_config(r))
+        "parseConfig" => {
+            let config = config_from(item(r.args, 1))
+            let error: std.json.Value = .Null
+            luau.config.parse_config(key, mut config, luau.config.ConfigOptions { compat: bit(r.args, 2) }) catch {
+                luau.config.ConfigError { message } => error = .Str(message)
+            }
+            return .Some(array([config_json(config), move error]))
+        }
+        "solver" => state.f.solver = solver_mode(key)
+        "frontend" => {
+            let type_infer = state.f.type_infer
+            let options = state.f.options
+            let table_limit = state.f.types.max_table_length
+            let visit_limit = state.f.types.visit_recursion_limit
+            state.f = new_frontend(solver_mode(key))
+            state.f.options = options
+            state.f.type_infer = type_infer
+            if state.classes { bind_class_types(mut state.f) }
+            state.f.types.max_table_length = table_limit
+            state.f.types.visit_recursion_limit = visit_limit
+            state.prepare_ac = bit(r.args, 1)
+            state.ready = true
+            state.module_bindings.clear()
+            state.handles.clear()
+            state.printed_params.clear()
+            state.next_param = 0
+            state.printed_names = luau.analysis.ToStringNameMap {}
+            state.last = luau.analysis.CheckResult {}
+            for preset in state.pending { if !setup_with_classes(mut state.f, preset, state.prepare_ac, state.classes) { return .None } }
+            state.pending.clear()
+        }
+        "binding" => return install_binding(mut state, r.args)
+        "deprecate" => {
+            let global = state.f.globals.try_get_global_binding(state.f.types, key)?
+            let .Table(t) = state.f.types.get(state.f.types.follow(global.type_id)) else { return .None }
+            let prop = state.f.types.names.intern(string(r.args, 1))
+            let i = state.f.types.tables[t.raw].props.find(state.f.types.names, prop)?
+            let suggestion = state.f.types.names.intern(string(r.args, 2))
+            state.f.types.deprecate_property(t, i, suggestion)
+        }
+        "setup" => {
+            if !state.ready { state.pending.push(key.clone()) }
+            else if !setup_with_classes(mut state.f, key, state.prepare_ac, state.classes) { return .None }
+        }
+        "int" => {
+            let value = integer(r.args, 1)
+            match key {
+                "LuauVisitRecursionLimit" => state.f.types.visit_recursion_limit = value.to_u32()
+                "LuauParseErrorLimit" => state.f.options.fragment_error_limit = value
+                "LuauSolverConstraintLimit" => state.f.options.solver_constraint_limit = value.to_u32()
+                "LuauCheckRecursionLimit" => state.f.type_infer.check_recursion_limit = value.to_u32()
+                "LuauTypeInferRecursionLimit" => state.f.type_infer.recursion_limit = value.to_u32()
+                "LuauTypeInferIterationLimit" => state.f.type_infer.iteration_limit = value.to_u32()
+                "LuauTypeInferTypePackLoopLimit" => state.f.type_infer.pack_loop_limit = value.to_u32()
+                "LuauTarjanChildLimit" => state.f.type_infer.tarjan_child_limit = value.to_u32()
+                "LuauTableTypeMaximumStringifierLength" => state.f.types.max_table_length = value
+                "LuauNormalizeCacheLimit" => state.f.type_infer.normalize_cache_limit = value
+                "LuauNormalizerInitialFuel" => state.f.type_infer.initial_fuel = value.to_i32()
+                _ => ()
+            }
+        }
+        "flag" => match key {
+            "DebugLuauUserDefinedClasses" => state.classes = bit(r.args, 1)
+            "LuauInstantiateInSubtyping" => state.f.type_infer.instantiate_in_subtyping = bit(r.args, 1)
+            "LuauFixIndexerSubtypingOrdering" => state.f.type_infer.fix_indexer_order = bit(r.args, 1)
+            _ => ()
+        }
+        _ => return .None
+    }
+    .Some(.Null)
+}
+priv fn table_json(table: luau.config.ConfigTable) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for field in table.fields {
+        let key: std.json.Value = match field.0 { .String(s) => .Str(s.clone()), .Number(n) => std.json.Value.from_f64(n) }
+        let value: std.json.Value = match field.1 {
+            .String(s) => .Str(s.clone())
+            .Number(n) => std.json.Value.from_f64(n)
+            .Boolean(b) => .Bool(b)
+            .Table(child) => table_json(child)
+        }
+        rows.push(array([move key, move value]))
+    }
+    sorted_rows(move rows)
+}
+
+priv fn extract_config(r: luau.tests.replay.Request) -> std.json.Value {
+    let format = string(r.args, 0)
+    let input = string(r.args, 1)
+    let code = if format == "compile" { luau.compiler.compile(input) } else { std.bytes.of_str(input) }
+    let config = config_from(item(r.args, 2))
+    let value = try {
+        if bit(r.args, 4) { luau.cli.run.evaluate_interruptible_config(code, format != "source")? }
+        else { provide { luau.vm.NoHost, luau.cli.run.VmConfig } { luau.config.ConfigEvaluator.evaluate(code, format != "source")? } }
+    } catch {
+        luau.config.ConfigError { message } => {
+            if r.op == "extractConfig" { return array([.Null, .Str(message)]) }
+            return array([config_json(config), .Str(message)])
+        }
+    }
+    if r.op == "extractConfig" { return array([table_json(value), .Str("")]) }
+    let aliases = item(r.args, 3)
+    let opts: Option<luau.config.AliasOptions> = if aliases.is_null() { .None }
+        else { .Some(luau.config.AliasOptions { config_location: string(aliases, 0), overwrite_aliases: bit(aliases, 1) }) }
+    luau.config.parse_luau_config_table(value, mut config, opts) catch {
+        luau.config.ConfigError { message } => return array([config_json(config), .Str(message)])
+    }
+    array([config_json(config), .Null])
+}

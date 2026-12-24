@@ -1,0 +1,111 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.cli.replay
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Usage: replay [--file SUBSTRING] [--case SUBSTRING] [--solver new|old|both] [--dir DIR]")
+    2
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Tty, std.sys.Signals } {
+    let args = std.os.args()
+    let filter = luau.tests.replay.Filter { solver: "new" }
+    let dir = "tests/golden"
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--help" { let _ = usage(); return 0 }
+        if i + 1 == args.len() { return usage() }
+        let value = args[i+1]
+        match args[i] {
+            "--file" => filter.file = value.clone()
+            "--case" => filter.name = value.clone()
+            "--dir" => dir = value.clone()
+            "--solver" if value == "new" || value == "old" => filter.solver = value.clone()
+            "--solver" if value == "both" => filter.solver = ""
+            _ => return usage()
+        }
+        i += 2
+    }
+    let stats = try {
+        provide { LiveChecker } { luau.tests.replay.run(dir, filter)? }
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Cannot read $dir or write results"); return 2 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("Invalid UTF-8 in $dir"); return 2 }
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("Invalid definitions in $dir"); return 2 }
+        luau.tests.replay.Invalid {} => return 2
+    }
+    if stats.total() == 0 { std.sys.Stdio.eprintln("No matching cases"); return 2 }
+    std.sys.Stdio.eprintln("Total  ${stats.passed} pass  ${stats.failed} fail  ${stats.partial} partial  ${stats.unsupported} unsupported")
+    if stats.failed > 0 { 1 } else { 0 }
+}
+
+priv struct Fixture {
+    f: luau.analysis.Frontend = new_frontend(.New)
+    prepare_ac: bool = false
+    pending: Vec<str> = []
+    ready: bool = false
+    last: luau.analysis.CheckResult = luau.analysis.CheckResult {}
+    handles: Vec<luau.analysis.TypeId> = []
+    printed_params: Vec<luau.analysis.TypeId> = []
+    next_param: u64 = 0
+    printed_names: luau.analysis.ToStringNameMap = luau.analysis.ToStringNameMap {}
+    resolver: Resolver = Resolver {}
+    module_bindings: Vec<(luau.analysis.Name, luau.analysis.Binding)> = []
+    configs: Map<str, luau.config.Config> = Map.new()
+    /// The flag DebugLuauUserDefinedClasses, which has the parser accept classes
+    classes: bool = false
+    parsed: Option<luau.ast.ParseResult<luau.ast.StatId>> = .None
+    cfg: Option<luau.analysis.ControlFlowGraph> = .None
+    dfg: Option<luau.analysis.DataFlowGraph> = .None
+    ids: Map<luau.analysis.DefId, u64> = Map.new()
+}
+
+priv fn solver_mode(name: str) -> luau.analysis.SolverMode { if name == "old" { .Old } else { .New } }
+
+priv layer LiveChecker: luau.tests.replay.Checker needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Tty, std.sys.Signals } {
+    fn lower(r: luau.tests.replay.Request) -> Option<std.json.Value> {
+        if r.args.len() != 15 { return .None }
+        let args: Vec<i64> = []
+        for i in 1..r.args.len() { args.push(item(r.args, i).as_i64()?) }
+        let source = string(r.args, 0)
+        if !luau.ast.parse(source, luau.ast.ParseOptions {}).errors.is_empty() { return .None }
+        .Some(.Str(lower_fixture(source, args, .X64SystemV) ?? return .None))
+    }
+    fn ir(r: luau.tests.replay.Request) -> Option<std.json.Value> { replay_ir(r.args) }
+    let repl: Mutex<Option<luau.cli.run.ReplSession>> = Mutex.new(.None)
+    let fixture: Mutex<Fixture> = Mutex.new(Fixture {})
+    fn reset(solver: str) {
+        repl.with { value => value = .None }
+        fixture.with { state => state = Fixture { f: new_frontend(solver_mode(solver)) } }
+    }
+    fn configure(r: luau.tests.replay.Request) -> Option<std.json.Value> { fixture.with { state => configure_fixture(mut state, r) } }
+    fn source(r: luau.tests.replay.Request) -> Option<std.json.Value> { fixture.with { state => update_source(mut state.resolver, r) } }
+    fn frontend(r: luau.tests.replay.Request) -> Option<std.json.Value> { fixture.with { state => frontend_request(mut state, r) } }
+    fn autocomplete(r: luau.tests.replay.Request) -> Option<std.json.Value> { fixture.with { state => autocomplete_request(mut state, r) } }
+    fn fragment(r: luau.tests.replay.Request) -> Option<std.json.Value> { fixture.with { state => fragment_request(mut state, r) } }
+    fn flow(r: luau.tests.replay.Request) -> Option<std.json.Value> { fixture.with { state => flow_request(mut state, r) } }
+    fn require(r: luau.tests.replay.Request) -> Option<std.json.Value> {
+        if r.op == "normalizePath" || r.op == "resolvePath" || r.op == "traceRequires" {
+            return fixture.with { state => require_request(state.resolver, r) }
+        }
+        let root = std.sys.Env.var("LUAU_REF") ?? "."
+        let saved = repl.with { v => std.mem.take(mut v) }
+        let answer = provide { FixtureDirectory(root) } { repl_request(mut saved, r, root) ?? Option.None }
+        repl.with { v => v = move saved }
+        answer
+    }
+    fn check(r: luau.tests.replay.Request) -> Option<std.json.Value> { fixture.with { state => check_request(mut state, r) } }
+    fn lint(r: luau.tests.replay.Request) -> Option<std.json.Value> { fixture.with { state => check_request(mut state, r) } }
+    fn definition(r: luau.tests.replay.Request) -> Option<std.json.Value> { fixture.with { state => definition_request(mut state, r.args) } }
+    fn decorate_with_types(r: luau.tests.replay.Request) -> Option<std.json.Value> { fixture.with { state => frontend_request(mut state, r) } }
+    fn get_type(r: luau.tests.replay.Request) -> Option<std.json.Value> { fixture.with { state => type_request(mut state, r) } }
+    fn require_type(r: luau.tests.replay.Request) -> Option<std.json.Value> { fixture.with { state => type_request(mut state, r) } }
+    fn require_type_alias(r: luau.tests.replay.Request) -> Option<std.json.Value> { fixture.with { state => type_request(mut state, r) } }
+    fn require_type_at_position(r: luau.tests.replay.Request) -> Option<std.json.Value> { fixture.with { state => type_request(mut state, r) } }
+    fn to_string(r: luau.tests.replay.Request) -> Option<std.json.Value> { fixture.with { state => print_request(mut state, r) } }
+    fn transform(r: luau.tests.replay.Request) -> Option<std.json.Value> { fixture.with { state => transform_request(mut state, r) } }
+    fn subtype(r: luau.tests.replay.Request) -> Option<std.json.Value> { fixture.with { state => transform_request(mut state, r) } }
+}
+
+priv fn new_frontend(solver: luau.analysis.SolverMode) -> luau.analysis.Frontend {
+    luau.analysis.Frontend.new(solver, luau.analysis.FrontendOptions { retain_full_type_graphs: true })
+}

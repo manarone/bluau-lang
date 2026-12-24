@@ -1,0 +1,150 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.cli.analyze
+
+@derive(Copy, Eq) priv enum Format { Default, Luacheck, Gnu }
+
+@derive(Copy)
+priv struct Options {
+    format: Format = .Default
+    mode: luau.ast.Mode = .Nonstrict
+    solver: luau.analysis.SolverMode = .New
+    annotate: bool = false
+    trace: bool = false
+    /// 0 or less: as many as there are processors, up to 8.
+    threads: i32 = 0
+}
+
+priv fn help() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let name = if std.os.argv0_bytes() is .Some(arg) { arg.to_str() ?? "bluau-analyze" } else { "bluau-analyze" }
+    let text = "Usage: $name [--mode] [options] [file list]\n\nAvailable modes:\n"
+    text.push("  omitted: typecheck and lint input files\n")
+    text.push("  --annotate: typecheck input files and output source with type annotations\n\nAvailable options:\n")
+    text.push("  --formatter=plain: report analysis errors in Luacheck-compatible format\n")
+    text.push("  --formatter=gnu: report analysis errors in GNU-compatible format\n")
+    text.push("  --mode={strict|nonstrict}: set the analyzer to use the given mode as the default for typechecking (default: `nonstrict`)\n")
+    text.push("  --solver={new|old}: selects which typechecker to use (default: `new`)\n")
+    text.push("  --timetrace: record compiler time tracing information into trace.json\n")
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn parse_args(mut options: Options, args: [str]) -> Option<u8> needs { std.sys.Stdio, std.sys.Env } {
+    if !args.is_empty() && args[0] == "--help" { return .Some(help()) }
+    for arg in args {
+        if !arg.starts_with("-") { continue }
+        match arg {
+            "--formatter=plain" => options.format = .Luacheck
+            "--formatter=gnu" => options.format = .Gnu
+            "--mode=strict" => options.mode = .Strict
+            "--mode=nonstrict" => options.mode = .Nonstrict
+            "--solver=new" => options.solver = .New
+            "--solver=old" => options.solver = .Old
+            "--annotate" => options.annotate = true
+            "--timetrace" => options.trace = true
+            _ if arg.starts_with("--fflags=") => luau.cli.common.validate_flags(arg[9..], true)
+            _ if arg.starts_with("-j") => options.threads = luau.cli.common.atoi(arg[2..])
+            // JSON logs are debug-only.
+            _ if arg.starts_with("--logbase=") => ()
+            _ => {
+                std.sys.Stdio.eprintln("Error: Unrecognized option '$arg'.\n")
+                let _ = help()
+                return .Some(1)
+            }
+        }
+    }
+    if options.trace {
+        std.sys.Stdio.eprintln("To run with --timetrace, Luau has to be built with LUAU_ENABLE_TIME_TRACE enabled")
+        return .Some(1)
+    }
+    .None
+}
+
+/// A line or column as upstream prints it. It is counted from 0 and can have wrapped around below that.
+priv fn shown(n: u32) -> i32 { n.to_i32() }
+
+priv fn report(format: Format, name: str, loc: luau.ast.Location, kind: str, message: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = shown(loc.begin.line.wrapping_add(1))
+    let column = shown(loc.begin.column.wrapping_add(1))
+    let prefix = match format {
+        .Default => "$name($line,$column): $kind: "
+        .Luacheck => {
+            let end = if loc.end.line == loc.begin.line { shown(loc.end.column) } else { 100 }
+            "$name:$line:$column-$end: (W0) $kind: "
+        }
+        .Gnu => "$name:$line.$column-${shown(loc.end.line.wrapping_add(1))}.${shown(loc.end.column)}: $kind: "
+    }
+    let bytes = std.bytes.of_str(prefix)
+    for c in message { if c == 0 { break }; bytes.push(c) }
+    bytes.push('\n')
+    if format == .Luacheck { std.sys.Stdio.write_out(bytes)? } else { std.sys.Stdio.write_err_bytes(bytes)? }
+}
+
+priv fn report_module(mut f: luau.analysis.Frontend, name: str, options: Options) -> bool needs { std.sys.Stdio }
+    fails { std.sys.IoError, luau.analysis.InternalCompilerError } {
+    let .Some(r) = f.get_check_result(name) else {
+        std.sys.Stdio.eprintln("Failed to find result for $name")
+        return false
+    }
+    for err in r.errors {
+        let path = readable(f.types.names.text(err.module_name))
+        if err.data is .SyntaxError(message) { report(options.format, path, err.location, "SyntaxError", message)? }
+        else {
+            let text = f.types.error_to_string_with(err) { n => std.bytes.of_str(readable(f.types.names.text(n))) }?
+            report(options.format, path, err.location, "TypeError", text)?
+        }
+    }
+    let path = readable(name)
+    for w in r.lint_result.errors { report(options.format, path, w.location, w.code.name(), w.bytes())? }
+    for w in r.lint_result.warnings { report(options.format, path, w.location, w.code.name(), w.bytes())? }
+    if options.annotate && f.decorate_with_types(name) is .Some(text) { std.sys.Stdio.write_out(text)? }
+    r.errors.is_empty() && r.lint_result.errors.is_empty()
+}
+
+priv fn analyze(mut f: luau.analysis.Frontend, options: Options, files: [str], cache: Mutex<ConfigCache>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, luau.analysis.InternalCompilerError } {
+    luau.analysis.register_builtin_globals(mut f.types, f.globals, f.solver)?
+    f.types.freeze(f.globals.arena)
+    for file in files { f.queue_module_check(file) }
+    let checked = provide { luau.analysis.FrontendCallbacks.Default, luau.cli.run.ConfigOutput, luau.cli.run.VmConfig, Files, FilesAhead, Configs(cache) } {
+        let processors = std.tasks.Tasks.width()
+        let threads = if options.threads > 0 { std.num.min(options.threads.to_u64(), processors) } else { std.num.min(processors, 8) }
+        f.check_queued_modules_on(.None, threads)?
+    }
+    let seen: Set<str> = Set.new()
+    let failed = false
+    for name in checked {
+        let _ = seen.insert(name.clone())
+        if !report_module(mut f, name, options)? { failed = true }
+    }
+    for file in files {
+        if !seen.contains(file) { std.sys.Stdio.eprintln("Error opening $file"); failed = true }
+    }
+    cache.with { c =>
+        for (path, message) in c.errors { std.sys.Stdio.eprintln("$path: $message"); failed = true }
+    }
+    if !failed || options.format == .Luacheck { 0 } else { 1 }
+}
+
+priv fn check_files(options: Options, files: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let f = luau.analysis.Frontend.new(options.solver, luau.analysis.FrontendOptions { run_lint_checks: true, retain_full_type_graphs: options.annotate })
+    let cache = Mutex.new(ConfigCache { defaults: luau.config.Config { mode: options.mode } })
+    defer { let _ = Mutex.into_inner(move cache) }
+    try { analyze(mut f, options, files, cache)? } catch {
+        std.sys.IoError { .. } => 1
+        luau.analysis.InternalCompilerError { message, module_name, location, .. } => {
+            let loc = location ?? luau.ast.Location {}
+            let path = if module_name is .Some(n) { readable(f.types.names.text(n)) } else { "<unknown module>" }
+            let err = luau.analysis.TypeError { location: loc, module_name: module_name ?? luau.analysis.EMPTY_NAME, data: .InternalError(std.bytes.of_str(message)) }
+            let text = f.types.error_to_string(err) ?? std.bytes.of_str(message)
+            report(options.format, path, loc, "InternalCompilerError", text) catch { std.sys.IoError { .. } => return 2 }
+            2
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    let options = Options {}
+    if parse_args(mut options, args) is .Some(status) { return status }
+    provide { std.tasks.PoolTasks } { check_files(options, luau.cli.common.get_source_files(args)) }
+}

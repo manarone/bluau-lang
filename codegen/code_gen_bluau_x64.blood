@@ -1,0 +1,376 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+/// Loads what the registers hold for the frame at `ci`, whose address is in rbx. Uses rax, rcx and rdx; rdx has the address of the
+/// function afterwards. The first register of the function has to be known already.
+priv fn emit_enter_frame(mut build: AssemblyBuilderX64) {
+    build.mov(ECX, dword(RBX, BLUAU_CI_FUNC))
+    build.shl(RCX, TVALUE_SIZE_LOG2)
+    build.add(RCX, machine_qword(VM_STACK))
+    build.mov(ECX, dword(RCX, TVALUE_VALUE))
+    emit_object_address(mut build, RCX, RCX, .Closure)
+    build.mov(qword(R_FRAME_X64, FRAME_CLOSURE), RCX)
+    build.mov(RAX, qword(RCX, BLUAU_CLOSURE_UPVALS + VEC_DATA))
+    build.mov(qword(R_FRAME_X64, FRAME_UPVALS), RAX)
+    build.mov(EDX, dword(RBX, BLUAU_CI_P))
+    emit_object_address(mut build, RDX, RDX, .Proto)
+    build.mov(R_CONSTANTS_X64, qword(RDX, BLUAU_PROTO_K + VEC_DATA))
+    build.mov(RAX, qword(RDX, BLUAU_PROTO_CODE + VEC_DATA))
+    build.mov(qword(R_FRAME_X64, FRAME_CODE), RAX)
+}
+
+/// The function that enters machine code: `fn(state: *MachineState, frame: *MachineFrame) -> u32`, with the C calling convention
+/// of x64 Linux. It finds out all addresses again if what they lead to can have moved.
+pub fn build_bluau_gate_x64(mut build: AssemblyBuilderX64) {
+    build.align(FUNCTION_ALIGNMENT_X64, .Ud2)
+    for reg in [RBP, RBX, R12, R13, R14, R15] { build.push(reg) }
+    build.mov(R_MACHINE_X64, RDI)
+    build.mov(R_FRAME_X64, RSI)
+    build.mov(R_TABLES_X64, machine_qword(VM_TABLES))
+    let find_out = Label {}
+    build.cmp(machine_dword(MACHINE_STALE), 0i32)
+    build.jcc(.NotEqual, mut find_out)
+    build.mov(RAX, machine_qword(VM_STACK))
+    build.cmp(RAX, qword(R_FRAME_X64, FRAME_STACK))
+    build.jcc(.NotEqual, mut find_out)
+    build.mov(RAX, machine_qword(VM_BASE_CI))
+    build.cmp(RAX, qword(R_FRAME_X64, FRAME_FRAMES))
+    build.jcc(.NotEqual, mut find_out)
+    build.mov(RAX, machine_qword(VM_CLOSURES))
+    build.cmp(RAX, qword(R_FRAME_X64, FRAME_CLOSURES))
+    build.jcc(.NotEqual, mut find_out)
+    build.mov(R_BASE_X64, qword(R_FRAME_X64, FRAME_BASE))
+    build.mov(R_CONSTANTS_X64, qword(R_FRAME_X64, FRAME_CONSTANTS))
+    build.jmp_to(machine_qword(MACHINE_RESUME))
+
+    build.set_label(mut find_out)
+    build.mov(machine_dword(MACHINE_STALE), 0i32)
+    build.lea(RAX, addr(R_MACHINE_X64, MACHINE_NO_NODE))
+    build.mov(machine_qword(MACHINE_NO_NODE_AT), RAX)
+    build.mov(RAX, machine_qword(VM_STACK))
+    build.mov(qword(R_FRAME_X64, FRAME_STACK), RAX)
+    build.mov(RAX, machine_qword(VM_BASE_CI))
+    build.mov(qword(R_FRAME_X64, FRAME_FRAMES), RAX)
+    build.mov(RAX, machine_qword(VM_CLOSURES))
+    build.mov(qword(R_FRAME_X64, FRAME_CLOSURES), RAX)
+    build.mov(R_BASE_X64, machine_qword(VM_BASE))
+    build.shl(R_BASE_X64, TVALUE_SIZE_LOG2)
+    build.add(R_BASE_X64, machine_qword(VM_STACK))
+    build.mov(RBX, machine_qword(VM_CI))
+    build.shl(RBX, CALL_INFO_SIZE_LOG2)
+    build.add(RBX, machine_qword(VM_BASE_CI))
+    build.mov(qword(R_FRAME_X64, FRAME_CI), RBX)
+    emit_enter_frame(mut build)
+    build.jmp_to(machine_qword(MACHINE_RESUME))
+}
+
+/// The code that all functions of a block share, for execution in this port's VM.
+pub fn assemble_bluau_helpers_x64(mut build: AssemblyBuilderX64, mut helpers: ModuleHelpers) {
+    // edx: the position in the bytecode where the interpreter goes on
+    build.set_label(mut helpers.update_pc_and_continue_in_vm)
+    build.mov(RAX, qword(R_FRAME_X64, FRAME_CI))
+    build.mov(dword(RAX, BLUAU_CI_SAVEDPC), EDX)
+    build.mov(EAX, luau.vm.MC_INTERPRET.to_i32())
+
+    // eax: the request
+    build.set_label(mut helpers.exit_no_continue_vm)
+    build.mov(qword(R_FRAME_X64, FRAME_BASE), R_BASE_X64)
+    build.mov(qword(R_FRAME_X64, FRAME_CONSTANTS), R_CONSTANTS_X64)
+    for reg in [R15, R14, R13, R12, RBX, RBP] { build.pop(reg) }
+    build.ret()
+    emit_bluau_call(mut build, mut helpers)
+    emit_bluau_return(mut build, mut helpers)
+    assemble_bluau_lookups_x64(mut build, mut helpers.lookups)
+}
+
+/// Enters a Luau function. eax: its register, ecx: the number of arguments or -1, edx: the number of results or -1. The position to
+/// return to is saved already.
+priv fn emit_bluau_call(mut build: AssemblyBuilderX64, mut helpers: ModuleHelpers) {
+    let slow = Label {}
+    let no_arguments_missing = Label {}
+    let fixed_top = Label {}
+    let interpret = Label {}
+    let native = Label {}
+    let switch = Label {}
+    let func = RBX // the address of the function in the stack, then the call frame
+    let closure = RSI
+    let new_base = RDI
+    let argtop = R8
+    let top = R9
+    let proto = R11
+    build.set_label(mut helpers.continue_call)
+    build.mov(func, RAX)
+    build.shl(func, TVALUE_SIZE_LOG2)
+    build.add(func, R_BASE_X64)
+    build.cmp(dword(func, TVALUE_TT), LUA_TFUNCTION.to_i32())
+    build.jcc(.NotEqual, mut slow)
+    build.mov(ESI, dword(func, TVALUE_VALUE))
+    emit_object_address(mut build, closure, closure, .Closure)
+    build.cmp(byte_ptr(closure, BLUAU_CLOSURE_IS_C), 0i32)
+    build.jcc(.NotEqual, mut native)
+    build.mov(R11D, dword(closure, BLUAU_CLOSURE_P))
+    emit_object_address(mut build, proto, proto, .Proto)
+    build.cmp(dword(proto, BLUAU_PROTO_OPTIMIZED), -1i32) // the inliner made another version of it
+    build.jcc(.NotEqual, mut slow)
+
+    // how much of the stack is needed; the other path makes it larger
+    build.mov(new_base, machine_qword(VM_BASE))
+    build.lea(new_base, addr(new_base, 1, RAX))
+    build.lea(argtop, addr(new_base, 0, RCX))
+    build.test_(ECX, ECX)
+    build.cmov(.Less, argtop, machine_qword(VM_TOP))
+    build.movzx(R9D, byte_ptr(closure, BLUAU_CLOSURE_STACKSIZE))
+    build.add(top, argtop)
+    build.lea(R10, addr(top, luau.vm.EXTRA_STACK.to_i32()))
+    build.cmp(R10, machine_qword(VM_STACKSIZE))
+    build.jcc(.AboveEqual, mut slow)
+    build.mov(R10, machine_qword(VM_CI))
+    build.inc(R10)
+    build.cmp(R10, machine_qword(VM_BASE_CI + VEC_LEN))
+    build.jcc(.AboveEqual, mut slow)
+
+    // from here on nothing can go wrong
+    build.mov(machine_qword(VM_CI), R10)
+    build.lea(R_BASE_X64, addr(func, SIZEOF_TVALUE))
+    build.mov(machine_qword(VM_BASE), new_base)
+    build.mov(func, qword(R_FRAME_X64, FRAME_CI))
+    build.add(func, 1i32 << CALL_INFO_SIZE_LOG2)
+    build.mov(qword(R_FRAME_X64, FRAME_CI), func)
+    build.mov(dword(func, BLUAU_CI_BASE), EDI)
+    build.lea(EAX, addr(EDI, -1))
+    build.mov(dword(func, BLUAU_CI_FUNC), EAX)
+    build.mov(dword(func, BLUAU_CI_TOP), R9D)
+    build.mov(EAX, dword(closure, BLUAU_CLOSURE_P))
+    build.mov(dword(func, BLUAU_CI_P), EAX)
+    build.mov(dword(func, BLUAU_CI_SAVEDPC), 0i32)
+    build.mov(dword(func, BLUAU_CI_NRESULTS), EDX)
+    build.mov(qword(R_FRAME_X64, FRAME_CLOSURE), closure)
+    build.mov(RAX, qword(closure, BLUAU_CLOSURE_UPVALS + VEC_DATA))
+    build.mov(qword(R_FRAME_X64, FRAME_UPVALS), RAX)
+
+    // missing arguments are nil
+    build.sub(argtop, new_base)
+    build.movzx(ECX, byte_ptr(proto, BLUAU_PROTO_NUMPARAMS))
+    build.cmp(argtop, RCX)
+    build.jcc(.AboveEqual, mut no_arguments_missing)
+    let fill = build.new_label()
+    build.mov(RAX, argtop)
+    build.shl(RAX, TVALUE_SIZE_LOG2)
+    build.mov(dword(R_BASE_X64, TVALUE_TT, RAX), LUA_TNIL.to_i32())
+    build.inc(argtop)
+    build.cmp(argtop, RCX)
+    build.jcc(.Below, mut fill)
+    build.set_label(mut no_arguments_missing)
+
+    // the top is behind the arguments in a function with variable ones, which moves them itself
+    build.cmp(byte_ptr(proto, BLUAU_PROTO_IS_VARARG), 0i32)
+    build.jcc(.Equal, mut fixed_top)
+    build.lea(top, addr(new_base, 0, argtop))
+    build.set_label(mut fixed_top)
+    build.mov(machine_qword(VM_TOP), top)
+    build.mov(R_CONSTANTS_X64, qword(proto, BLUAU_PROTO_K + VEC_DATA))
+    build.mov(RAX, qword(proto, BLUAU_PROTO_CODE + VEC_DATA))
+    build.mov(qword(R_FRAME_X64, FRAME_CODE), RAX)
+    build.mov(RAX, qword(proto, BLUAU_PROTO_EXECTARGET))
+    build.test_(RAX, RAX)
+    build.jcc(.Zero, mut interpret)
+    build.mov(dword(func, BLUAU_CI_FLAGS), LUA_CALLINFO_NATIVE_BIT)
+    build.jmp_to(RAX)
+    build.set_label(mut interpret)
+    build.mov(dword(func, BLUAU_CI_FLAGS), 0i32)
+    build.set_label(mut switch)
+    build.mov(EAX, luau.vm.MC_SWITCH.to_i32())
+    build.jmp(mut helpers.exit_no_continue_vm)
+    build.set_label(mut native)
+    emit_bit_function(mut build, func, closure, mut slow, mut switch)
+    build.set_label(mut slow)
+    build.mov(machine_dword(MACHINE_A), EAX)
+    build.mov(machine_dword(MACHINE_B), ECX)
+    build.mov(machine_dword(MACHINE_C), EDX)
+    build.mov(EAX, luau.vm.MC_CALL.to_i32())
+    build.jmp(mut helpers.exit_no_continue_vm)
+}
+
+/// Calls of a native function that only combines the bits of two numbers for one result. Keeps eax, ecx and edx for `slow`, where all
+/// others go. `gone` is for a function that has no machine code any more to go on in.
+priv fn emit_bit_function(mut build: AssemblyBuilderX64, func: RegisterX64, closure: RegisterX64, mut slow: Label, mut gone: Label) {
+    let functions: [(u32, u32); 5] = [
+        (luau.vm.FN_BIT_BOR, 0u32), (luau.vm.FN_BIT_BXOR, 1), (luau.vm.FN_BIT_BAND, 2), (luau.vm.FN_BIT_LSHIFT, 3), (luau.vm.FN_BIT_RSHIFT, 4),
+    ]
+    let labels: [Label; 5] = [Label {}; 5]
+    let done = Label {}
+    build.cmp(EDX, 1i32)
+    build.jcc(.NotEqual, mut slow)
+    build.cmp(ECX, 2i32)
+    build.jcc(.NotEqual, mut slow)
+    build.cmp(dword(func, 1 * SIZEOF_TVALUE + TVALUE_TT), LUA_TNUMBER.to_i32())
+    build.jcc(.NotEqual, mut slow)
+    build.cmp(dword(func, 2 * SIZEOF_TVALUE + TVALUE_TT), LUA_TNUMBER.to_i32())
+    build.jcc(.NotEqual, mut slow)
+    build.mov(R8D, dword(closure, BLUAU_CLOSURE_F))
+    build.vcvttsd2si(RDI, qword(func, 1 * SIZEOF_TVALUE + TVALUE_VALUE))
+    for i in 0u64..5 {
+        build.cmp(R8D, functions[i].0.to_i32())
+        build.jcc(.Equal, mut labels[i])
+    }
+    build.jmp(mut slow)
+    for i in 0u64..5 {
+        build.set_label(mut labels[i])
+        if i < 3 {
+            build.vcvttsd2si(RSI, qword(func, 2 * SIZEOF_TVALUE + TVALUE_VALUE))
+            if i == 0 { build.or_(EDI, ESI) } else if i == 1 { build.xor_(EDI, ESI) } else { build.and_(EDI, ESI) }
+        } else {
+            build.vcvttsd2si(R9D, qword(func, 2 * SIZEOF_TVALUE + TVALUE_VALUE))
+            build.cmp(R9D, 32i32)
+            build.jcc(.AboveEqual, mut slow)
+            build.mov(ECX, R9D)
+            if i == 3 { build.shl(EDI, byte_reg(RCX)) } else { build.shr(EDI, byte_reg(RCX)) }
+        }
+        if i < 4 { build.jmp(mut done) }
+    }
+    build.set_label(mut done)
+    build.mov(EDI, EDI)
+    build.vcvtsi2sd(XMM0, XMM0, RDI)
+    build.vmovsd(qword(func, TVALUE_VALUE), XMM0)
+    build.mov(dword(func, TVALUE_TT), LUA_TNUMBER.to_i32())
+    build.mov(RBX, qword(R_FRAME_X64, FRAME_CI))
+    build.mov(EDX, dword(RBX, BLUAU_CI_P))
+    emit_object_address(mut build, RDX, RDX, .Proto)
+    emit_go_on(mut build, RBX, RDX, mut gone)
+}
+
+/// Jumps to where the function at `proto` goes on after a call that the frame at `ci` made. Jumps to `gone` if it has no machine code
+/// any more.
+priv fn emit_go_on(mut build: AssemblyBuilderX64, ci: RegisterX64, proto: RegisterX64, mut gone: Label) {
+    build.mov(RAX, qword(proto, BLUAU_PROTO_EXECTARGET))
+    build.test_(RAX, RAX)
+    build.jcc(.Zero, mut gone)
+    build.mov(ECX, dword(ci, BLUAU_CI_SAVEDPC))
+    build.mov(RDX, qword(proto, BLUAU_PROTO_EXECDATA + VEC_DATA))
+    build.mov(ECX, dword(RDX, 0, RCX, 4))
+    build.add(RAX, RCX)
+    build.jmp_to(RAX)
+}
+
+/// Returns from a function. rsi: the address of the first result, ecx: how many there are.
+priv fn emit_bluau_return(mut build: AssemblyBuilderX64, mut helpers: ModuleHelpers) {
+    let ci = RBX
+    let result = RDI
+    let expected = EDX
+    let copied = Label {}
+    let fill = Label {}
+    let top_known = Label {}
+    let interpret = Label {}
+    let over = Label {}
+    let no_metamethod = Label {}
+    let no_result = Label {}
+    build.set_label(mut helpers.return_)
+    build.mov(ci, qword(R_FRAME_X64, FRAME_CI))
+    build.mov(EDI, dword(ci, BLUAU_CI_FUNC))
+    build.shl(result, TVALUE_SIZE_LOG2)
+    build.add(result, machine_qword(VM_STACK))
+    build.mov(expected, dword(ci, BLUAU_CI_NRESULTS))
+    build.test_(expected, expected)
+    build.jcc(.Zero, mut copied)
+
+    // copies as many results as there are and are expected; -1 of them never runs out
+    let copy = build.new_label()
+    build.test_(ECX, ECX)
+    build.jcc(.Zero, mut fill)
+    // in three parts, because that's how they were stored: a load of all 16 bytes would have to wait
+    build.mov(RAX, qword(RSI))
+    build.mov(R8D, dword(RSI, TVALUE_EXTRA))
+    build.mov(R9D, dword(RSI, TVALUE_TT))
+    build.mov(qword(result), RAX)
+    build.mov(dword(result, TVALUE_EXTRA), R8D)
+    build.mov(dword(result, TVALUE_TT), R9D)
+    build.add(RSI, SIZEOF_TVALUE)
+    build.add(result, SIZEOF_TVALUE)
+    build.dec(ECX)
+    build.dec(expected)
+    build.jcc(.NotZero, mut copy)
+    build.jmp(mut copied)
+    build.set_label(mut fill)
+    build.test_(expected, expected)
+    build.jcc(.Less, mut copied)
+    let fill_loop = build.new_label()
+    build.mov(dword(result, TVALUE_TT), LUA_TNIL.to_i32())
+    build.add(result, SIZEOF_TVALUE)
+    build.dec(expected)
+    build.jcc(.NotZero, mut fill_loop)
+    build.set_label(mut copied)
+
+    // pops the frame
+    build.mov(R8D, dword(ci, BLUAU_CI_FLAGS))
+    build.mov(expected, dword(ci, BLUAU_CI_NRESULTS))
+    build.sub(ci, 1i32 << CALL_INFO_SIZE_LOG2)
+    build.mov(qword(R_FRAME_X64, FRAME_CI), ci)
+    build.dec(machine_qword(VM_CI))
+    build.mov(R14D, dword(ci, BLUAU_CI_BASE))
+    build.mov(machine_qword(VM_BASE), R_BASE_X64)
+    build.shl(R_BASE_X64, TVALUE_SIZE_LOG2)
+    build.add(R_BASE_X64, machine_qword(VM_STACK))
+    build.mov(EAX, dword(ci, BLUAU_CI_TOP))
+    build.test_(expected, expected)
+    build.jcc(.GreaterEqual, mut top_known)
+    build.mov(RAX, result)
+    build.sub(RAX, machine_qword(VM_STACK))
+    build.shr(RAX, TVALUE_SIZE_LOG2)
+    build.set_label(mut top_known)
+    build.mov(machine_qword(VM_TOP), RAX)
+    build.test_(R8D, (luau.vm.LUA_CALLINFO_RETURN | luau.vm.LUA_CALLINFO_META).to_i32())
+    build.jcc(.NotZero, mut over)
+    build.test_(byte_ptr(ci, BLUAU_CI_FLAGS), LUA_CALLINFO_NATIVE_BIT)
+    build.jcc(.Zero, mut interpret)
+
+    // goes on in the function that called
+    emit_enter_frame(mut build)
+    emit_go_on(mut build, ci, RDX, mut interpret)
+    build.set_label(mut interpret)
+    build.mov(EAX, luau.vm.MC_SWITCH.to_i32())
+    build.jmp(mut helpers.exit_no_continue_vm)
+
+    // the outermost call here, or a metamethod, whose result is for a register of the function that needed it
+    build.set_label(mut over)
+    build.test_(R8D, luau.vm.LUA_CALLINFO_META.to_i32())
+    build.jcc(.Zero, mut no_metamethod)
+    build.dec(machine_dword(VM_NCCALLS))
+    build.cmp(expected, 1i32)
+    build.jcc(.NotEqual, mut no_result)
+    build.mov(ECX, dword(ci, (1i32 << CALL_INFO_SIZE_LOG2) + BLUAU_CI_DEST))
+    build.shl(RCX, TVALUE_SIZE_LOG2)
+    build.mov(RAX, qword(result, TVALUE_VALUE - SIZEOF_TVALUE))
+    build.mov(ESI, dword(result, TVALUE_EXTRA - SIZEOF_TVALUE))
+    build.mov(R9D, dword(result, TVALUE_TT - SIZEOF_TVALUE))
+    build.mov(qword(R_BASE_X64, TVALUE_VALUE, RCX), RAX)
+    build.mov(dword(R_BASE_X64, TVALUE_EXTRA, RCX), ESI)
+    build.mov(dword(R_BASE_X64, TVALUE_TT, RCX), R9D)
+    build.set_label(mut no_result)
+    build.test_(R8D, luau.vm.LUA_CALLINFO_RETURN.to_i32())
+    build.jcc(.Zero, mut interpret) // machine code always waits for a metamethod, so this wasn't called from any
+    build.set_label(mut no_metamethod)
+    build.test_(R8D, luau.vm.LUA_CALLINFO_PROTECTED.to_i32())
+    build.mov(EAX, luau.vm.MC_RETURNED.to_i32())
+    build.mov(ECX, luau.vm.MC_PCALL_RETURNED.to_i32())
+    build.cmov(.NotZero, EAX, ECX)
+    build.jmp(mut helpers.exit_no_continue_vm)
+}
+
+/// A function with the same signature that reads 8 bytes, to check where fields are. The first two spill slots have a distance from the
+/// state and, unless it is negative, one from the address that is there; the first one gets the answer. Returns where it starts.
+pub fn build_peek_x64(mut build: AssemblyBuilderX64) -> u32 {
+    build.align(FUNCTION_ALIGNMENT_X64, .Ud2)
+    let start = build.new_label()
+    let done = Label {}
+    build.mov(RAX, qword(RSI, FRAME_SPILLS))
+    build.mov(RAX, qword(RDI, 0, RAX))
+    build.mov(RCX, qword(RSI, FRAME_SPILLS + 8))
+    build.test_(RCX, RCX)
+    build.jcc(.Less, mut done)
+    build.mov(RAX, qword(RAX, 0, RCX))
+    build.set_label(mut done)
+    build.mov(qword(RSI, FRAME_SPILLS), RAX)
+    build.xor_(EAX, EAX)
+    build.ret()
+    build.get_label_offset(start)
+}

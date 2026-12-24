@@ -1,0 +1,266 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn cg_block(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.StatId) -> GeneratedFlow fails { InternalCompilerError } {
+    c.recursion_count += 1
+    defer { c.recursion_count -= 1 }
+    if cg_limit(mut c, tree.stat(id).loc) { return .Normal }
+    let .Block { body, .. } = tree.stat_kind(id) else { fail cg_ice(c, tree.stat(id).loc, "Expected a block") }
+    cg_prototype(mut c, mut types, tree, s, tree.list(body))?
+    let flow = GeneratedFlow.Normal
+    for stat in tree.list(body) {
+        // Still populate type information in unreachable statements.
+        let next = cg_visit(mut c, mut types, tree, s, stat)?
+        if flow is .Normal { flow = next }
+    }
+    flow
+}
+
+/// A block with a scope of its own. The bodies of loops and of `then` come here directly, which matters for the recursion limit:
+/// `cg_visit` counts one level more.
+priv fn cg_nested(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.StatId) -> GeneratedFlow fails { InternalCompilerError } {
+    let inner = cg_child(mut c, mut types, tree, s, .Stat(id))
+    let flow = cg_block(mut c, mut types, tree, inner, id)?
+    s.inherit_refinements(mut types, inner)
+    s.inherit_assignments(mut types, inner)
+    flow
+}
+
+priv fn cg_visit(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.StatId) -> GeneratedFlow fails { InternalCompilerError } {
+    c.recursion_count += 1
+    defer { c.recursion_count -= 1 }
+    let loc = tree.stat(id).loc
+    if cg_limit(mut c, loc) { return .Normal }
+    match tree.stat_kind(id) {
+        .Block { .. } => return cg_nested(mut c, mut types, tree, s, id)?
+        .Break => return .Breaks
+        .Continue => return .Continues
+        .Return(list) => {
+            let ret = types.scopes[s.raw].return_type
+            let expected: Vec<Option<TypeId>> = []
+            let it = types.iterate_pack(ret)
+            while it.next(types) is .Some(t) { expected.push(.Some(t)) }
+            let actual = cg_expr_list(mut c, mut types, tree, s, tree.list(list), expected, false)?
+            cg_return(mut c, s, loc, actual, ret, true)
+            return .Returns
+        }
+        .Expr(expr) => {
+            let _ = cg_expr_pack(mut c, mut types, tree, s, expr, .None, true)?
+            if does_call_error(tree, expr) { return .Throws }
+        }
+        .Local { vars, values, .. } => cg_locals(mut c, mut types, tree, s, loc, tree.list(vars), tree.list(values))?
+        .Assign { vars, values } => {
+            let vars = tree.list(vars)
+            let result = cg_expr_list(mut c, mut types, tree, s, tree.list(values), [], true)?
+            let (head, _) = types.flatten(result)
+            if head.len() < vars.len() {
+                head.clear()
+                for _ in vars { head.push(cg_blocked(mut types, c.arena)) }
+                let _ = cg_unpack(mut c, mut types, s, loc, head, result)
+            }
+            for i in 0..vars.len() { cg_lvalue(mut c, mut types, tree, s, vars[i], head[i])? }
+        }
+        .CompoundAssign { op, var, value } => {
+            // Compound assignments deliberately do not update lvalues.
+            let result = cg_binary(mut c, mut types, tree, s, loc, op, var, value, .None)?
+            c.module.ast_compound_assign_result_types.insert(id, result.ty)
+        }
+        .If { condition, condition_local, thenbody, elsebody, .. } => {
+            let yes = cg_child(mut c, mut types, tree, s, .Stat(thenbody))
+            let no = cg_child(mut c, mut types, tree, s, .Stat(elsebody ?? id))
+            if condition_local is .Some(local) {
+                cg_condition_local(mut c, mut types, tree, s, yes, local, condition)?
+            } else {
+                let refi = cg_condition(mut c, mut types, tree, s, condition, .None)?.refinement
+                cg_apply(mut c, mut types, tree, yes, tree.expr(condition).loc, refi)?
+                let negative = c.refinement_arena.negation(refi)
+                cg_apply(mut c, mut types, tree, no, tree.else_location(id) ?? tree.expr(condition).loc, negative)?
+            }
+            let a = cg_nested(mut c, mut types, tree, yes, thenbody)?
+            let b = if elsebody is .Some(other) { cg_visit(mut c, mut types, tree, no, other)? } else { GeneratedFlow.Normal }
+            if a != .Normal && b == .Normal { s.inherit_refinements(mut types, no) }
+            if b != .Normal && a == .Normal { s.inherit_refinements(mut types, yes) }
+            if a == .Normal { s.inherit_assignments(mut types, yes) }
+            if b == .Normal { s.inherit_assignments(mut types, no) }
+            if a == b { return a }
+            if a is .Returns | .Throws && b is .Returns | .Throws { return .Returns }
+        }
+        .While { condition, condition_local, body, .. } => {
+            let inner = cg_child(mut c, mut types, tree, s, .Stat(if condition_local.is_some() { body } else { id }))
+            if condition_local is .Some(local) { cg_condition_local(mut c, mut types, tree, s, inner, local, condition)? }
+            else {
+                let refi = cg_expr(mut c, mut types, tree, s, condition)?.refinement
+                cg_apply(mut c, mut types, tree, inner, tree.expr(condition).loc, refi)?
+            }
+            let _ = cg_nested(mut c, mut types, tree, inner, body)?
+            s.inherit_assignments(mut types, inner)
+        }
+        .Repeat { body, condition, .. } => {
+            let inner = cg_child(mut c, mut types, tree, s, .Stat(id))
+            let _ = cg_block(mut c, mut types, tree, inner, body)?
+            let _ = cg_expr(mut c, mut types, tree, inner, condition)?
+            s.inherit_assignments(mut types, inner)
+        }
+        .For { var, r#from: first, to, step, body, .. } => {
+            let ty = if tree.local(var).annotation is .Some(t) { cg_annotation(mut c, mut types, tree, s, t)? } else { NUMBER_TYPE }
+            cg_number(mut c, mut types, tree, s, first)?
+            cg_number(mut c, mut types, tree, s, to)?
+            if step is .Some(e) { cg_number(mut c, mut types, tree, s, e)? }
+            let inner = cg_child(mut c, mut types, tree, s, .Stat(id))
+            cg_bind_local(c, mut types, tree, inner, var, ty, true)?
+            let _ = cg_nested(mut c, mut types, tree, inner, body)?
+            s.inherit_assignments(mut types, inner)
+        }
+        .ForIn { vars, values, body, .. } => cg_for_in(mut c, mut types, tree, s, id, tree.list(vars), tree.list(values), body)?
+        .LocalFunction { name, func, .. } => cg_local_function(mut c, mut types, tree, s, name, func)?
+        .Function { name, func } => cg_function(mut c, mut types, tree, s, name, func)?
+        .TypeAlias { .. } => cg_alias(mut c, mut types, tree, s, id)?
+        .TypeFunction { name, body, name_location, .. } => cg_type_function(mut c, mut types, tree, s, id, name, body, name_location)?
+        .DeclareGlobal { name, ty, .. } => {
+            let t = cg_annotation(mut c, mut types, tree, s, ty)?
+            let root = c.root_scope
+            cg_declare(mut c, mut types, tree, root, id, name, t)?
+        }
+        .DeclareFunction { .. } => cg_declare_function(mut c, mut types, tree, s, id)?
+        .DeclareExternType { .. } => cg_extern(mut c, mut types, tree, s, id)?
+        .Class { .. } => cg_class(mut c, mut types, tree, s, id)?
+        .Error { expressions, statements, .. } => {
+            for st in tree.list(statements) { let _ = cg_visit(mut c, mut types, tree, s, st)? }
+            for e in tree.list(expressions) { let _ = cg_expr(mut c, mut types, tree, s, e)? }
+        }
+        .TryCatch { .. } => () // Debug-only syntax has no upstream generator case.
+    }
+    .Normal
+}
+
+priv fn cg_condition(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, expr: luau.ast.ExprId, expected: Option<TypeId>) -> Inference fails { InternalCompilerError } {
+    let old = c.in_conditional
+    c.in_conditional = true
+    defer { c.in_conditional = old }
+    cg_check(mut c, mut types, tree, s, expr, expected, false, true)?
+}
+
+priv fn cg_condition_local(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, inner: ScopeId, local: luau.ast.LocalId, condition: luau.ast.ExprId) fails { InternalCompilerError } {
+    let expected: Option<TypeId> = .None
+    if tree.local(local).annotation is .Some(id) { expected = .Some(cg_annotation(mut c, mut types, tree, s, id)?) }
+    let init = cg_condition(mut c, mut types, tree, s, condition, expected)?.ty
+    let type_id = expected ?? init
+    let location = tree.local(local).loc
+    let bound = cg_instance(mut c, mut types, inner, location, .Refine, [type_id, TRUTHY_TYPE])
+    let sym = types.symbol_of_local(tree, local)
+    types.scopes[inner.raw].bindings.insert(sym, Binding { type_id, location })
+    types.scopes[inner.raw].lvalue_types.insert(cg_local_def(c, tree, local)?, bound)
+}
+
+priv fn cg_number(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, expr: luau.ast.ExprId) fails { InternalCompilerError } {
+    let ty = cg_expr(mut c, mut types, tree, s, expr)?.ty
+    cg_subtype(mut c, s, tree.expr(expr).loc, ty, NUMBER_TYPE)
+}
+
+priv fn cg_bind_local(c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, local: luau.ast.LocalId, type_id: TypeId, refine: bool) fails { InternalCompilerError } {
+    let sym = types.symbol_of_local(tree, local)
+    let def = cg_local_def(c, tree, local)?
+    types.scopes[s.raw].bindings.insert(sym, Binding { type_id, location: tree.local(local).loc })
+    types.scopes[s.raw].lvalue_types.insert(def, type_id)
+    if refine { cg_update(c, mut types, tree, s, def, type_id) }
+}
+
+priv fn cg_for_in(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.StatId, vars: [luau.ast.LocalId], values: [luau.ast.ExprId], body: luau.ast.StatId) fails { InternalCompilerError } {
+    let inner = cg_child(mut c, mut types, tree, s, .Stat(id))
+    let iterator = cg_expr_list(mut c, mut types, tree, s, values, [], true)?
+    let variables: Vec<TypeId> = []
+    for var in vars {
+        let ty = cg_blocked(mut types, c.arena)
+        variables.push(ty)
+        let bound = if tree.local(var).annotation is .Some(t) {
+            let annotation = cg_annotation(mut c, mut types, tree, inner, t)?
+            cg_subtype(mut c, s, tree.local(var).loc, ty, annotation)
+            annotation
+        } else { ty }
+        cg_bind_local(c, mut types, tree, inner, var, bound, false)?
+    }
+    if values.is_empty() || vars.is_empty() { return }
+    let loc = luau.ast.Location.join(tree.expr(values[0]).loc, tree.expr(values[values.len() - 1]).loc)
+    let iter = cg_add(mut c, inner, loc, .Iterable(IterableConstraint {
+        iterator, variables: variables.clone(), next_ast_fragment: .Some(.Expr(values[0]))
+    }))
+    let key = vars[0]
+    let def = cg_local_def(c, tree, key)?
+    let ty = types.scopes[inner.raw].lvalue_types.lookup(def) ?? ERROR_TYPE
+    let key_loc = tree.local(key).loc
+    let refined = cg_instance(mut c, mut types, inner, key_loc, .Refine, [ty, NOT_NIL_TYPE])
+    cg_bind_local(c, mut types, tree, inner, key, refined, false)?
+    let reduce = cg_add(mut c, inner, key_loc, .Reduce(ReduceConstraint { ty: refined }))
+    let _ = c.graph.add_dependency_of(iter, reduce)
+    for v in variables { cg_owner(mut types, v, iter) }
+    let start = c.graph.constraints.len()
+    let _ = cg_nested(mut c, mut types, tree, inner, body)?
+    s.inherit_assignments(mut types, inner)
+    cg_reverse(mut c, start, c.graph.constraints.len(), iter)
+}
+
+priv fn cg_locals(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, loc: luau.ast.Location, vars: [luau.ast.LocalId], values: [luau.ast.ExprId]) fails { InternalCompilerError } {
+    let annotated: Vec<TypeId> = []
+    let expected: Vec<Option<TypeId>> = []
+    let assignees: Vec<TypeId> = []
+    let has_annotation = false
+    for var in vars {
+        let location = tree.local(var).loc
+        let ty = cg_blocked(mut types, c.arena)
+        c.local_types.insert(ty, TypeIds {})
+        assignees.push(ty)
+        let sym = types.symbol_of_local(tree, var)
+        if tree.local(var).annotation is .Some(t) {
+            let type_id = cg_annotation(mut c, mut types, tree, s, t)?
+            has_annotation = true
+            annotated.push(type_id)
+            expected.push(.Some(type_id))
+            types.scopes[s.raw].bindings.insert(sym, Binding { type_id, location })
+        } else {
+            annotated.push(UNKNOWN_TYPE)
+            expected.push(.None)
+            types.scopes[s.raw].bindings.insert(sym, Binding { type_id: UNKNOWN_TYPE, location })
+            c.inferred_bindings.insert(sym, InferredBinding { scope: s, location, types: TypeIds.of(types, [ty]) })
+        }
+        types.scopes[s.raw].lvalue_types.insert(cg_local_def(c, tree, var)?, ty)
+    }
+    let start = c.graph.constraints.len()
+    let result = cg_expr_list(mut c, mut types, tree, s, values, expected, true)?
+    let end = c.graph.constraints.len()
+    let (head, tail) = types.flatten(result)
+    let deferred: Vec<TypeId> = []
+    for i in 0..vars.len() {
+        let rhs = if i < head.len() { head[i] } else if tail.is_some() {
+            let blocked = cg_blocked(mut types, c.arena)
+            deferred.push(blocked)
+            blocked
+        } else { NIL_TYPE }
+        let ty = expected[i] ?? rhs
+        let _ = c.local_types.modify(assignees[i]) { d => d.insert(types, ty) }
+    }
+    if has_annotation {
+        let pack = types.add_type_pack(c.arena, move annotated, .None)
+        cg_return(mut c, s, loc, result, pack, false)
+    }
+    if !deferred.is_empty() && tail is .Some(tp) {
+        let unpack = cg_unpack(mut c, mut types, s, loc, deferred, tp)
+        cg_depend(mut c, start, end, unpack, false)
+    }
+    if vars.len() == 1 && values.len() == 1 && s == c.root_scope && !has_annotation {
+        if tree.expr_kind(values[0]) is .Table(_) || match_set_metatable(tree, values[0]) {
+            let name = types.name_of(tree, tree.local(vars[0]).name)
+            let _ = cg_add(mut c, s, tree.expr(values[0]).loc, .Name(NameConstraint { named_type: assignees[0], name, synthetic: true }))
+        }
+    }
+    for i in 0..std.num.min(vars.len(), values.len()) {
+        let .Call { func, args, .. } = tree.expr_kind(values[i]) else { continue }
+        let args = tree.list(args)
+        if args.len() != 1 || !cg_global_named(tree, func, "require") { continue }
+        let .Some(import) = c.imports.get_view(args[0]) else { continue }
+        let name = types.name_of(tree, tree.local(vars[i]).name)
+        let exports = import.exported_type_bindings.clone()
+        if import.cyclic { exports.for_each_mut { _, f => f = TypeFun { ty: ANY_TYPE } } }
+        types.scopes[s.raw].imported_type_bindings.insert(name, move exports)
+        types.scopes[s.raw].imported_modules.insert(name, import.name)
+    }
+}

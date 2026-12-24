@@ -1,0 +1,265 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn run_reduction(mut types: TypeStore, arena: ArenaId, root: TypeOrPack, force: bool) -> FunctionGraphReductionResult fails { InternalCompilerError } {
+    let n = Normalizer.new(arena, .New, false)
+    let s = Subtyping.new(arena)
+    let runtime = TypeFunctionRuntime {}
+    let ctx = TypeFunctionContext { arena, scope: types.new_root_scope(EMPTY_TYPE_PACK) }
+    reduce_type_functions(mut types, mut n, mut s, mut runtime, ConstraintGraph {}, ctx, root, luau.ast.Location {}, force)?
+}
+
+test "reduce shared instances under packs and postpone their parents" {
+    let types = TypeStore.new()
+    let a = types.new_arena()
+    let leaf = types.add_type_function(a, .Singleton, [TRUE_TYPE], [])
+    let outer = types.add_type_function(a, .Weakoptional, [leaf], [])
+    let pack = types.add_type_pack(a, [leaf, outer], .None)
+    let result = run_reduction(mut types, a, .Pack(pack), false)?
+    assert result.errors.is_empty() && result.reduced_types.len() == 2
+    assert types.follow(outer) == TRUE_TYPE
+}
+
+test "forcing a blocked reduction marks it stuck" {
+    let types = TypeStore.new()
+    let a = types.new_arena()
+    let block = types.add_type(a, types.make_blocked())
+    let ty = types.add_type_function(a, .Singleton, [block], [])
+    let r = run_reduction(mut types, a, .Type(ty), false)?
+    assert r.blocked_types.contains(block) && r.errors.is_empty()
+    let forced = run_reduction(mut types, a, .Type(ty), true)?
+    assert forced.errors.len() == 1 && forced.errors[0].data is .UninhabitedTypeFunction(t) && t == ty
+    assert types.get(ty) is .TypeFunctionInstance(i) && types.instances[i.raw].state == .Stuck
+}
+
+test "do not mutate type functions in a foreign arena" {
+    let types = TypeStore.new()
+    let a = types.new_arena()
+    let foreign = types.new_arena()
+    let ty = types.add_type_function(foreign, .Singleton, [NIL_TYPE], [])
+    let r = run_reduction(mut types, a, .Type(ty), false)?
+    assert r.errors.len() == 1 && r.errors[0].data is .InternalError(_)
+    assert types.follow(ty) == ty
+}
+
+test "user type functions with unscoped generics are irreducible" {
+    let types = TypeStore.new()
+    let a = types.new_arena()
+    let t = types.add_type(a, types.make_synthetic_generic(TypeLevel {}))
+    let args = types.add_type_pack(a, [t], .None)
+    let f = types.add_function(a, FunctionType { arg_types: args, ret_types: EMPTY_TYPE_PACK })
+    let ty = types.add_type_function(a, .User, [f], [])
+    let r = run_reduction(mut types, a, .Type(ty), false)?
+    assert r.irreducible_types.contains(ty) && r.errors.is_empty()
+    assert types.get(ty) is .TypeFunctionInstance(i) && types.instances[i.raw].state == .Solved
+}
+
+test "absence cache only records graphs that have no instances" {
+    let types = TypeStore.new()
+    let a = types.new_arena()
+    let n = Normalizer.new(a, .New, false)
+    let s = Subtyping.new(a)
+    let runtime = TypeFunctionRuntime {}
+    let ctx = TypeFunctionContext { arena: a, scope: types.new_root_scope(EMPTY_TYPE_PACK) }
+    let graph = ConstraintGraph {}
+    let cache = TypeFunctionAbsenceCache {}
+    let list = types.add_union(a, [NUMBER_TYPE, STRING_TYPE])
+    let clean = types.add_type_pack(a, [list], .None)
+    let ty = types.add_type_function(a, .Singleton, [TRUE_TYPE], [])
+    let dirty = types.add_type_pack(a, [ty], .Some(clean))
+    for p in [clean, dirty] {
+        let _ = reduce_type_functions_cached(mut types, mut n, mut s, mut runtime, graph, ctx, .Pack(p), luau.ast.Location {}, false, mut cache)?
+    }
+    assert runtime.walk.absent_packs[clean.raw] == cache.number && runtime.walk.absent_types[list.raw] == cache.number
+    assert runtime.walk.absent_packs[dirty.raw] != cache.number && runtime.walk.absent_types[ty.raw] != cache.number
+    assert !runtime.reduce_type_functions(mut types, mut n, mut s, ty, luau.ast.Location {}, ctx.scope)?.is_reduced
+}
+
+test "find instances deepest first, and those that contain themselves" {
+    let types = TypeStore.new()
+    let a = types.new_arena()
+    let leaf = types.add_type_function(a, .Singleton, [TRUE_TYPE], [])
+    let list = types.add_union(a, [leaf, NIL_TYPE])
+    let bound = types.add_type(a, .Bound(list))
+    let outer = types.add_type_function(a, .Union, [bound, list, leaf], [])
+    let w = InstanceWalk {}
+    assert collect_instances(mut w, types, .Type(outer), 0)
+    assert w.found == [leaf, outer] && w.cyclic.is_empty()
+
+    let .TypeFunctionInstance(i) = types.get(outer) else { assert false; return }
+    types.instances[i.raw].type_arguments[1] = types.add_type(a, .Negation(outer))
+    for round in 0..2 {
+        assert collect_instances(mut w, types, .Type(outer), 0)
+        assert w.found == [leaf, outer] && w.cyclic.items() == [outer]
+    }
+    let deep = outer
+    for i in 0..VISIT_RECURSION_LIMIT - 4 { deep = types.add_type(a, .Negation(deep)) }
+    assert collect_instances(mut w, types, .Type(deep), 0) && w.found.len() == 2
+    assert !collect_instances(mut w, types, .Type(types.add_type(a, .Negation(deep))), 0) && w.too_deep
+}
+
+test "refine filters no-refine and strips recursion from the target" {
+    let types = TypeStore.new()
+    let a = types.new_arena()
+    let ty = types.add_type_function(a, .Refine, [NO_TYPE, NO_REFINE_TYPE, NOT_NIL_TYPE], [])
+    let .TypeFunctionInstance(i) = types.get(ty) else { assert false; return }
+    let target = types.add_union(a, [ty, NUMBER_TYPE, NIL_TYPE])
+    types.instances[i.raw].type_arguments[0] = target
+    let result = run_reduction(mut types, a, .Type(ty), false)?
+    assert result.errors.is_empty() && types.follow(ty) == NUMBER_TYPE
+}
+
+test "self reduction cannot bind an instance to itself" {
+    let types = TypeStore.new()
+    let a = types.new_arena()
+    let ty = types.add_type_function(a, .Union, [], [])
+    let .TypeFunctionInstance(i) = types.get(ty) else { assert false; return }
+    types.instances[i.raw].type_arguments.push(ty)
+    let result = run_reduction(mut types, a, .Type(ty), false)?
+    assert result.errors.len() == 1 && types.instances[i.raw].state == .Stuck
+}
+
+test "the equality type function reports disjoint arguments as an operator error" {
+    let types = TypeStore.new()
+    let a = types.new_arena()
+    let eq = types.add_type_function(a, .Eq, [NUMBER_TYPE, STRING_TYPE], [])
+    let r = run_reduction(mut types, a, .Type(eq), false)?
+    assert r.errors.len() == 1
+    assert std.text.from_utf8_lossy(types.error_to_string(r.errors[0])?) ==
+        "Operator '== or ~=' could not be applied to operands of types number and string; there is no corresponding overload for __eq"
+}
+
+test "index and keyof see inherited properties but rawget and rawkeyof do not" {
+    let types = TypeStore.new()
+    let a = types.new_arena()
+    let x = types.names.intern("x")
+    let key = types.add_type(a, .Singleton(.String(x)))
+    let base = TableType { state: .Sealed }
+    base.props.insert(types.names, x, Property.rw(NUMBER_TYPE))
+    let proto = types.add_table(a, move base)
+    let mt = TableType { state: .Sealed }
+    mt.props.insert(types.names, META_INDEX, Property.rw(proto))
+    let meta = types.add_table(a, move mt)
+    let obj = types.add_type_function(a, .Setmetatable, [EMPTY_TABLE_TYPE, meta], [])
+    let get = types.add_type_function(a, .Getmetatable, [obj], [])
+    let index = types.add_type_function(a, .Index, [obj, key], [])
+    let rawget = types.add_type_function(a, .Rawget, [obj, key], [])
+    let keys = types.add_type_function(a, .Keyof, [obj], [])
+    let rawkeys = types.add_type_function(a, .Rawkeyof, [obj], [])
+    let pack = types.add_type_pack(a, [get, index, rawget, keys, rawkeys], .None)
+    let r = run_reduction(mut types, a, .Pack(pack), false)?
+    assert types.follow(get) == meta && types.follow(index) == NUMBER_TYPE
+    assert types.followed(keys) is .Singleton(.String(name)) && name == x
+    assert types.follow(rawkeys) == NEVER_TYPE
+    assert r.errors.is_empty() && types.follow(rawget) == NIL_TYPE
+}
+
+test "arithmetic overloads use the return pack of the selected metamethod" {
+    let types = TypeStore.new()
+    let a = types.new_arena()
+    let args = types.add_type_pack(a, [ANY_TYPE, NUMBER_TYPE], .None)
+    let result = types.add_type_pack(a, [STRING_TYPE], .None)
+    let add = types.add_function(a, FunctionType { arg_types: args, ret_types: result })
+    let mt = TableType { state: .Sealed }
+    mt.props.insert(types.names, META_ADD, Property.rw(add))
+    let meta = types.add_table(a, move mt)
+    let obj = types.add_type(a, .Metatable(MetatableType { table: EMPTY_TABLE_TYPE, metatable: meta }))
+    let sum = types.add_type_function(a, .Add, [obj, NUMBER_TYPE], [])
+    let r = run_reduction(mut types, a, .Type(sum), false)?
+    assert r.errors.is_empty() && types.follow(sum) == STRING_TYPE
+}
+
+test "nested arithmetic propagates the solved or stuck state of its argument" {
+    let types = TypeStore.new()
+    let a = types.new_arena()
+    let left = types.add_type(a, types.make_synthetic_generic(TypeLevel {}))
+    let right = types.add_type(a, types.make_synthetic_generic(TypeLevel {}))
+    for state in [TypeFunctionInstanceState.Solved, TypeFunctionInstanceState.Stuck] {
+        let args: Vec<TypeId> = if state == .Solved { [left, right] } else { [BUFFER_TYPE, BOOLEAN_TYPE] }
+        let inner = types.add_type_function(a, .Add, move args, [])
+        let outer = types.add_type_function(a, .Add, [NUMBER_TYPE, inner], [])
+        let _ = run_reduction(mut types, a, .Type(outer), false)?
+        for ty in [inner, outer] {
+            assert types.get(ty) is .TypeFunctionInstance(i) && types.instances[i.raw].state == state
+        }
+    }
+}
+
+test "refine reduces a generic and or reduces two free types" {
+    let types = TypeStore.new()
+    let a = types.new_arena()
+    let scope = types.new_root_scope(EMPTY_TYPE_PACK)
+    let t = types.add_type(a, types.make_synthetic_generic(TypeLevel {}))
+    let refine = types.add_type_function(a, .Refine, [t, TRUTHY_TYPE], [])
+    let l = types.fresh_type(a, .Some(scope), Polarity.UNKNOWN)
+    let r = types.fresh_type(a, .Some(scope), Polarity.UNKNOWN)
+    let either = types.add_type_function(a, .Or, [l, r], [])
+    for ty in [refine, either] {
+        let result = run_reduction(mut types, a, .Type(ty), false)?
+        assert result.reduced_types.len() == 1 && result.reduced_types.contains(ty)
+        assert result.errors.is_empty() && result.irreducible_types.is_empty() && result.blocked_types.is_empty()
+    }
+}
+
+test "cyclic addition reduces the two unions it creates" {
+    let types = TypeStore.new()
+    let a = types.new_arena()
+    let root = types.add_type(a, types.make_blocked())
+    let left = types.add_union(a, [NUMBER_TYPE, root])
+    let right = types.add_union(a, [NUMBER_TYPE, root])
+    let add = types.add_type_function(a, .Add, [left, right], [])
+    types.bind(root, add)
+    let result = run_reduction(mut types, a, .Type(root), false)?
+    assert types.follow(root) == NUMBER_TYPE
+    assert result.reduced_types.len() == 3 && result.errors.is_empty()
+    assert result.irreducible_types.is_empty() && result.blocked_types.is_empty()
+}
+
+test "setmetatable preserves nested metatables and respects a protected metatable" {
+    let types = TypeStore.new()
+    let a = types.new_arena()
+    let mt = TableType { state: .Sealed }
+    mt.props.insert(types.names, META_INDEX, Property.rw(EMPTY_TABLE_TYPE))
+    let meta = types.add_table(a, move mt)
+    let base = types.add_type_function(a, .Setmetatable, [EMPTY_TABLE_TYPE, meta], [])
+    let nested = types.add_type_function(a, .Setmetatable, [EMPTY_TABLE_TYPE, base], [])
+    let r = run_reduction(mut types, a, .Type(nested), false)?
+    assert r.errors.is_empty()
+    assert types.followed(base) is .Metatable(m) && m.metatable == meta
+    assert types.followed(nested) is .Metatable(m) && m.metatable == types.follow(base)
+
+    let protected = TableType { state: .Sealed }
+    protected.props.insert(types.names, META_METATABLE, Property.rw(FALSE_TYPE))
+    let lock = types.add_table(a, move protected)
+    let locked = types.add_type_function(a, .Setmetatable, [EMPTY_TABLE_TYPE, lock], [])
+    let change = types.add_type_function(a, .Setmetatable, [locked, meta], [])
+    let failure = run_reduction(mut types, a, .Type(change), false)?
+    assert failure.errors.len() == 1 && failure.errors[0].data is .UninhabitedTypeFunction(t) && t == change
+    assert types.followed(locked) is .Metatable(m) && m.metatable == lock
+}
+
+test "getmetatable maps string literals, unions and intersections to their metatables" {
+    let types = TypeStore.new()
+    let _ = GlobalTypes.new(mut types)
+    let a = types.new_arena()
+    let .Some(meta) = types.get_metatable(STRING_TYPE) else { assert false; return }
+    let x = types.names.intern("foo")
+    let literal = types.add_type(a, .Singleton(.String(x)))
+    let obj = types.add_type(a, .Metatable(MetatableType { table: EMPTY_TABLE_TYPE, metatable: EMPTY_TABLE_TYPE }))
+    let either = types.add_union(a, [STRING_TYPE, obj])
+    let both = types.add_intersection(a, [STRING_TYPE, obj])
+    for target in [STRING_TYPE, literal, either, both] {
+        let ty = types.add_type_function(a, .Getmetatable, [target], [])
+        let result = run_reduction(mut types, a, .Type(ty), false)?
+        assert result.errors.is_empty()
+        if target == either {
+            let .Union(u) = types.followed(ty) else { assert false; return }
+            let options = types.unions[u.raw].options
+            assert options.len() == 2 && options[0] == meta && options[1] == EMPTY_TABLE_TYPE
+        } else if target == both {
+            let .Intersection(i) = types.followed(ty) else { assert false; return }
+            let parts = types.intersections[i.raw].parts
+            assert parts.len() == 2 && parts[0] == meta && parts[1] == EMPTY_TABLE_TYPE
+        } else { assert types.follow(ty) == meta }
+    }
+}

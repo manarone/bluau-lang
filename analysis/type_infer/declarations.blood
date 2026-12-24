@@ -1,0 +1,181 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn ti_alias_binding(types: TypeStore, s: ScopeId, name: Name) -> Option<TypeFun> {
+    if types.scopes[s.raw].exported_type_bindings.contains(name) { types.scopes[s.raw].exported_type_bindings.get_cloned(name) }
+    else { types.scopes[s.raw].private_type_bindings.get_cloned(name) }
+}
+
+priv fn ti_alias_prototype(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.StatId, sub_level: i32) needs { TypeCheckInterrupt } {
+    let .TypeAlias { name: n, name_location, generics, generic_packs, exported, .. } = tree.stat_kind(id) else { return }
+    if tree.names.bytes(n).eq(luau.ast.PARSE_NAME_ERROR) || tree.names.bytes(n).eq("typeof") { return }
+    let name = types.name_of(tree, n)
+    let loc = tree.stat(id).loc
+    if ti_alias_binding(types, s, name).is_some() || types.scopes[c.global_scope.raw].builtin_type_names.contains(name) {
+        let previous_location = types.scopes[s.raw].type_alias_locations.lookup(name)
+        ti_error(mut c, loc, .DuplicateTypeDefinition { name, previous_location })
+        let _ = c.duplicate_aliases.insert((exported, name))
+        return
+    }
+    let child = ti_child(mut c, mut types, s, loc)
+    types.scopes[child.raw].level = TypeLevel { sub_level, ..types.scopes[s.raw].level.incr() }
+    let tf = ti_generics(mut c, mut types, tree, child, loc, tree.list(generics), tree.list(generic_packs), true)
+    tf.ty = ti_fresh(c, mut types, child)
+    tf.definition_location = .Some(loc)
+    if types.get(tf.ty) is .Free(f) { types.frees[f.raw].forwarded_type_alias = true }
+    cg_type_binding(mut types, s, name, move tf, exported)
+    types.scopes[s.raw].type_alias_locations.insert(name, loc)
+    types.scopes[s.raw].type_alias_name_locations.insert(name, name_location)
+}
+
+priv fn ti_alias(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.StatId) needs { TypeCheckInterrupt } {
+    let .TypeAlias { name: n, ty: annotation, exported, .. } = tree.stat_kind(id) else { return }
+    let loc = tree.stat(id).loc
+    if tree.names.bytes(n).eq(luau.ast.PARSE_NAME_ERROR) { return }
+    if tree.names.bytes(n).eq("typeof") { return ti_message(mut c, loc, "Type aliases cannot be named typeof") }
+    let name = types.name_of(tree, n)
+    if c.duplicate_aliases.contains((exported, name)) { return }
+    let .Some(tf) = ti_alias_binding(types, s, name) else { return }
+    let child = ti_child(mut c, mut types, s, loc)
+    types.scopes[child.raw].level = types.scopes[s.raw].level.incr()
+    for p in tf.type_params {
+        if types.get(p.ty) is .Generic(g) {
+            let key = types.generics[g.raw].name
+            types.scopes[child.raw].private_type_bindings.insert(key, TypeFun { ty: p.ty })
+        }
+    }
+    for p in tf.type_pack_params {
+        if types.get_pack(p.tp) is .Generic(g) {
+            let key = types.generic_packs[g.raw].name
+            types.scopes[child.raw].private_type_pack_bindings.insert(key, p.tp)
+        }
+    }
+    let ty = ti_type(mut c, mut types, tree, child, annotation)
+    let target = types.follow(ty)
+    if types.get(target) is .Table(t) {
+        let copy = types.tables[t.raw].name.is_some() || types.arena_of(target) != c.arena
+        let same = types.tables[t.raw].name == .Some(name) && ti_same_params(tf,
+            types.tables[t.raw].instantiated_type_params, types.tables[t.raw].instantiated_type_pack_params)
+        if !copy || !same {
+            let table = if copy {
+                // Preserve recursive links to the original table.
+                ty = types.add_table(c.arena, TableType {
+                    props: types.tables[t.raw].props.clone(), indexer: types.tables[t.raw].indexer,
+                    level: types.tables[t.raw].level, state: types.tables[t.raw].state,
+                    definition_module_name: types.tables[t.raw].definition_module_name,
+                    definition_location: types.tables[t.raw].definition_location
+                })
+                types.get_table_type(ty) ?? t
+            } else { t }
+            types.tables[table.raw].name = .Some(name)
+            types.tables[table.raw].instantiated_type_params.clear()
+            types.tables[table.raw].instantiated_type_pack_params.clear()
+            for p in tf.type_params { types.tables[table.raw].instantiated_type_params.push(p.ty) }
+            for p in tf.type_pack_params { types.tables[table.raw].instantiated_type_pack_params.push(p.tp) }
+        }
+    } else if types.get(target) is .Metatable(m) && types.arena_of(target) == c.arena {
+        types.set(target, .Metatable(MetatableType { synthetic_name: .Some(name), ..m }))
+    }
+    ti_unify(mut c, mut types, child, ty, tf.ty, loc)
+    // X <: X | X can succeed without binding X.
+    if types.get(tf.ty) is .Free(_) {
+        ty = ERROR_TYPE
+        ti_unify(mut c, mut types, child, ty, tf.ty, loc)
+        ti_error(mut c, loc, .OccursCheckFailed)
+    }
+    cg_type_binding(mut types, s, name, TypeFun { ty, ..tf }, exported)
+}
+
+priv fn ti_extern_prototype(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.StatId) {
+    let .DeclareExternType { name: n, super_name, .. } = tree.stat_kind(id) else { return }
+    let name = types.name_of(tree, n)
+    let loc = tree.stat(id).loc
+    let parent = EXTERN_TYPE
+    if super_name is .Some(sn) {
+        let base = types.name_of(tree, sn)
+        let .Some(tf) = s.lookup_type(types, base) else {
+            ti_error(mut c, loc, .UnknownSymbol { name: base, context: .Type })
+            let _ = c.incorrect_externs.insert(id)
+            return
+        }
+        parent = tf.ty
+        if !(types.followed(parent) is .Extern(_)) {
+            ti_message(mut c, loc, "Cannot use non-class type '${types.names.text(base)}' as a superclass of class '${types.names.text(name)}'")
+            let _ = c.incorrect_externs.insert(id)
+            return
+        }
+    }
+    let meta = types.add_table(c.arena, TableType { state: .Sealed, level: types.scopes[s.raw].level })
+    let ty = types.add_extern(c.arena, ExternType { name, parent: .Some(parent), metatable: .Some(meta),
+        definition_module_name: c.module.name, definition_location: .Some(loc) })
+    types.scopes[s.raw].exported_type_bindings.insert(name, TypeFun { ty, definition_location: .Some(loc) })
+}
+
+priv fn ti_extern(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.StatId) needs { TypeCheckInterrupt } {
+    if c.incorrect_externs.contains(id) { return }
+    let .DeclareExternType { name: n, props, indexer, .. } = tree.stat_kind(id) else { return }
+    let name = types.name_of(tree, n)
+    let .Some(tf) = types.scopes[s.raw].exported_type_bindings.get_cloned(name) else { return }
+    let ty = tf.ty
+    let .Extern(e) = types.get(ty) else { return }
+    let .Some(meta) = types.externs[e.raw].metatable else { return }
+    let .Table(m) = types.get(meta) else { return }
+    if tree.indexer(indexer) is .Some(i) {
+        // The result comes first: that is the order in which upstream's compiler evaluates these arguments.
+        let index_result_type = ti_type(mut c, mut types, tree, s, i.result_type)
+        let index_type = ti_type(mut c, mut types, tree, s, i.index_type)
+        types.externs[e.raw].indexer = .Some(TableIndexer { index_type, index_result_type })
+    }
+    for p in tree.list(props) {
+        let key = types.name_of(tree, p.name)
+        let prop_ty = ti_type(mut c, mut types, tree, s, p.ty)
+        let metamethod = cg_class_metamethod(types, key) || key == META_INDEX || key == META_NEWINDEX ||
+            key == META_METATABLE || types.names.bytes(key).eq("__mode")
+        if p.is_method && types.get(prop_ty) is .Function(f) {
+            let self_name = types.names.intern("self")
+            let args = types.add_type_pack(c.arena, [ty], .Some(types.functions[f.raw].arg_types))
+            types.functions[f.raw].arg_names.insert_copy(0, .Some(FunctionArgument { name: self_name })) ?? ()
+            types.functions[f.raw].arg_types = args
+            types.functions[f.raw].has_self = true
+            types.functions[f.raw].definition = .Some(FunctionDefinition { definition_module_name: .Some(c.module.name),
+                definition_location: p.loc, original_name_location: p.name_location })
+        }
+        let old = if metamethod { types.tables[m.raw].props.get(types.names, key) }
+            else { types.externs[e.raw].props.get(types.names, key) }
+        let prop = Property { location: .Some(p.loc), ..Property.rw(prop_ty) }
+        if old is .Some(previous) {
+            let .Some(merged) = cg_overload(mut types, c.arena, old_prop_type(previous), prop_ty) else {
+                ti_message(mut c, tree.stat(id).loc, "Cannot overload non-function class member '${types.names.text(key)}'")
+                continue
+            }
+            prop = previous
+            prop.set_type(merged)
+        }
+        if metamethod { types.tables[m.raw].props.insert(types.names, key, prop) }
+        else { types.externs[e.raw].props.insert(types.names, key, prop) }
+    }
+}
+
+priv fn ti_declare(mut c: TypeChecker, mut types: TypeStore, name: Name, type_id: TypeId, location: luau.ast.Location) {
+    c.module.types.declared_globals.insert(name, type_id)
+    types.scopes[c.root_scope.raw].bindings.insert(Symbol.global(name), Binding { type_id, location })
+}
+
+priv fn ti_declare_function(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.StatId) needs { TypeCheckInterrupt } {
+    let .DeclareFunction(function) = tree.stat_kind(id) else { return }
+    let luau.ast.DeclaredFunction { attributes, name, name_location, generics, generic_packs, params, param_names,
+        vararg, vararg_location, ret_types } = tree.declared_function(function)
+    let loc = tree.stat(id).loc
+    let inner = ti_function_scope(mut c, mut types, s, loc, 0)
+    let defs = ti_generics(mut c, mut types, tree, inner, loc, tree.list(generics), tree.list(generic_packs), false)
+    let args = ti_type_list(mut c, mut types, tree, inner, params, true)
+    let returns = ti_type_pack(mut c, mut types, tree, inner, ret_types)
+    let f = ti_function_type(types, inner, defs, args, returns)
+    f.definition = .Some(FunctionDefinition { definition_module_name: .Some(c.module.name), definition_location: loc,
+        original_name_location: name_location, vararg_location: if vararg { .Some(vararg_location) } else { .None } })
+    ti_attributes(mut types, tree, mut f, tree.list(attributes))
+    for a in tree.list(param_names) { f.arg_names.push(.Some(FunctionArgument { name: types.name_of(tree, a.name), location: a.loc })) }
+    let ty = types.add_function(c.arena, move f)
+    let key = types.name_of(tree, name)
+    ti_declare(mut c, mut types, key, ty, loc)
+}

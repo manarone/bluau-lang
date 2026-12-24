@@ -1,0 +1,225 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv layer FrontendFiles(files: Map<str, str>): FileResolver {
+    fn read_source(name: str) -> Option<SourceCode> {
+        .Some(SourceCode { source: std.bytes.of_str(files.lookup(name)?), kind: .Module })
+    }
+    fn resolve_module(context: Option<ModuleInfo>, tree: luau.ast.Ast, expr: luau.ast.ExprId) -> Option<ModuleInfo> {
+        let name = match tree.expr_kind(expr) {
+            .Global(g) => tree.names.text(g)
+            .IndexName { index, .. } => {
+                let .Some(base) = context else { return .None }
+                "${base.name}/${tree.names.text(index)}"
+            }
+            .Call { func, args, r#self: true, .. } if !args.is_empty() => {
+                let args = tree.list(args)
+                let .Some(base) = context else { return .None }
+                let .IndexName { index, .. } = tree.expr_kind(func) else { return .None }
+                if base.name != "game" || tree.names.text(index) != "GetService" { return .None }
+                let .ConstantString { value, .. } = tree.expr_kind(args[0]) else { return .None }
+                "game/${std.text.from_utf8_lossy(tree.bytes(value))}"
+            }
+            _ => return .None
+        }
+        .Some(ModuleInfo { name })
+    }
+}
+
+priv fn frontend_fixture() -> Frontend fails { InternalCompilerError } {
+    let f = Frontend.new(.New, FrontendOptions { retain_full_type_graphs: true })
+    register_builtin_globals(mut f.types, f.globals)?
+    let name = f.types.names.intern("game")
+    f.globals.global_scope.add_global_binding(mut f.types, name, ANY_TYPE, "@test")
+    f
+}
+
+priv fn trace_frontend_script(source: str) -> RequireTraceResult {
+    let files: Map<str, str> = Map.new()
+    let parsed = luau.ast.parse(source, luau.ast.ParseOptions {})
+    assert parsed.errors.is_empty()
+    let root = parsed.root ?? luau.ast.StatId { raw: 0 }
+    provide { FrontendFiles(files) } { trace_requires(parsed.ast, root, "") }
+}
+
+test "find_a_require" {
+    let res = trace_frontend_script("local M = require(Modules.Foo.Bar)")
+    assert res.require_list.len() == 1 && res.require_list[0].0 == "Modules/Foo/Bar"
+}
+
+test "find_a_require_inside_a_function" {
+    let res = trace_frontend_script("function foo() local M = require(Modules.Foo.Bar) end")
+    assert res.require_list.len() == 1
+}
+
+test "real_source" {
+    let res = trace_frontend_script("return function()\n        local Modules = game:GetService('CoreGui').Gui.Modules\n        local Roact = require(Modules.Common.Roact)\n        local Rodux = require(Modules.Common.Rodux)\n        local AppReducer = require(Modules.LuaApp.AppReducer)\n        local AEAppReducer = require(Modules.LuaApp.Reducers.AEReducers.AEAppReducer)\n        local AETabList = require(Modules.LuaApp.Components.Avatar.UI.Views.Portrait.AETabList)\n        local mockServices = require(Modules.LuaApp.TestHelpers.mockServices)\n        local DeviceOrientationMode = require(Modules.LuaApp.DeviceOrientationMode)\n        local MockAvatarEditorTheme = require(Modules.LuaApp.TestHelpers.MockAvatarEditorTheming)\n        local FFlagAvatarEditorEnableThemes = settings():GetFFlag('AvatarEditorEnableThemes2')\n    end")
+    assert res.require_list.len() == 8
+}
+
+test "parse_just_a_type" {
+    let f = frontend_fixture()?
+    let arena = f.types.new_arena()
+    let ty = f.parse_type("(number, string) -> boolean?", arena)?
+    assert std.text.from_utf8_lossy(f.types.to_string(ty)?) == ("(number, string) -> boolean?")
+}
+
+test "parse_types" {
+    let f = frontend_fixture()?
+    let arena = f.types.new_arena()
+    let ty = f.parse_type("(number, boolean?) -> string", arena)?
+    assert std.text.from_utf8_lossy(f.types.to_string(ty)?) == ("(number, boolean?) -> string")
+    assert (try f.parse_type("illegal Luau Syntax here", arena)) is .Err(_)
+    let unknown = f.parse_type("blah<blahblah, number>", arena)?
+    assert f.types.get(unknown) is .Error(_)
+    assert (try f.parse_type("number, boolean?) -> string", arena)) is .Err(_)
+    assert (try f.parse_type("{size: number?", arena)) is .Err(_)
+}
+
+priv fn frontend_chain() -> Map<str, str> {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "return {hello=5, world=true}")
+    files.insert("game/B", "return require(game.A)")
+    files.insert("game/C", "local B = require(game.B) return {c_value = B.hello}")
+    files.insert("game/D", "local C = require(game.C) return {d_value = C.c_value}")
+    files
+}
+
+test "markdirty_early_return" {
+    let f = Frontend.new(.New, FrontendOptions {})
+    let files = frontend_chain()
+    assert f.mark_dirty("game/A").is_empty()
+    provide { FrontendFiles(files), ConfigResolver.Default } { f.parse("game/A") }
+    assert !f.mark_dirty("game/A").is_empty()
+}
+
+test "test_traverse_dependents" {
+    let f = frontend_fixture()?
+    let files = frontend_chain()
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } { let _ = f.check("game/D", .None)? }
+    let visited: Vec<str> = []
+    f.traverse_dependents("game/B") { node => visited.push(node.source.name.clone()); true }
+    assert visited.len() == 3 && visited[0] == "game/B" && visited[1] == "game/C" && visited[2] == "game/D"
+}
+
+test "test_traverse_dependents_early_exit" {
+    let f = frontend_fixture()?
+    let files = frontend_chain()
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } { let _ = f.check("game/C", .None)? }
+    let visited: Vec<str> = []
+    f.traverse_dependents("game/A") { node => visited.push(node.source.name.clone()); node.source.name != "game/B" }
+    assert visited.len() == 2 && visited[0] == "game/A" && visited[1] == "game/B"
+}
+
+test "clearModules_erases_module_and_marks_dependents_dirty" {
+    let f = frontend_fixture()?
+    let files = frontend_chain()
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } {
+        assert f.check("game/C", .None)?.errors.is_empty()
+        assert !f.is_dirty("game/A", false) && !f.is_dirty("game/B", false) && !f.is_dirty("game/C", false)
+        f.clear_modules(["game/A"])
+        assert f.node("game/A") is .None && f.get_module("game/A", false) is .None && f.get_source_module("game/A") is .None
+        assert f.is_dirty("game/B", false) && f.is_dirty("game/C", false)
+        assert f.check("game/C", .None)?.errors.is_empty()
+    }
+}
+
+test "clearModules_cleans_up_reverse_dependency_edges" {
+    let f = frontend_fixture()?
+    let files = frontend_chain()
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } { assert f.check("game/B", .None)?.errors.is_empty() }
+    assert f.node("game/A") is .Some(a) && a.dependents.contains("game/B")
+    f.clear_modules(["game/B"])
+    assert f.node("game/B") is .None
+    assert f.node("game/A") is .Some(a) && !a.dependents.contains("game/B")
+}
+
+test "clearModules_nonexistent_module_is_noop" {
+    let f = frontend_fixture()?
+    let files = frontend_chain()
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } {
+        assert f.check("game/A", .None)?.errors.is_empty()
+        f.clear_modules(["game/DoesNotExist"])
+        assert !f.is_dirty("game/A", false) && f.node("game/A") is .Some(_)
+        assert f.check("game/A", .None)?.errors.is_empty()
+    }
+}
+
+priv fn frontend_stats(clear: bool) fails { InternalCompilerError } {
+    let f = frontend_fixture()?
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "--!strict\nlocal B = require(game.B)\nlocal foo = B.foo + 1")
+    files.insert("game/B", "--!strict\nreturn {foo = 1}")
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } {
+        assert f.check("game/A", .None)?.errors.is_empty()
+        assert f.stats.files == 2
+        let _ = f.mark_dirty("game/A")
+        let _ = f.mark_dirty("game/B")
+        if clear { f.clear_stats() }
+        assert f.check("game/A", .None)?.errors.is_empty()
+        assert f.stats.files == (if clear { 2 } else { 4 })
+    }
+}
+
+test "stats_are_not_reset_between_checks" { frontend_stats(false)? }
+test "clearStats" { frontend_stats(true)? }
+
+test "scc_shared_arena" {
+    let f = frontend_fixture()?
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "local b = require(game.B) export local a = 1")
+    files.insert("game/B", "local a = require(game.A) export local b = 2")
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } { let _ = f.check("game/A", .None)? }
+    assert f.get_module("game/A", false) is .Some(a) && f.get_module("game/B", false) is .Some(b) && a.internal_types == b.internal_types
+}
+
+priv fn checked_for_query(text: str, solver: SolverMode) -> Frontend fails { InternalCompilerError } {
+    let f = Frontend.new(solver, FrontendOptions { retain_full_type_graphs: true })
+    register_builtin_globals(mut f.types, f.globals)?
+    let files: Map<str, str> = Map.new()
+    files.insert("Main", text.clone())
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } {
+        assert f.check("Main", .None)?.errors.is_empty()
+    }
+    f
+}
+
+test "find_binding_at_position_global_start_of_file" {
+    let f = checked_for_query("local x = string.char(1)", .New)?
+    let .Some(m) = f.get_module("Main", false) else { fail NotFound {} }
+    let .Some(source) = f.get_source_module("Main") else { fail NotFound {} }
+    let pos = luau.ast.Position { line: 0, column: 12 }
+    assert find_binding_at_position(f.types, m, source, pos) is .Some(b) && b.location == luau.ast.Location {}
+}
+
+test "find_binding_at_position_inside_initializer" {
+    let f = checked_for_query("local x = 1\nlocal x = x\nreturn x", .New)?
+    let .Some(m) = f.get_module("Main", false) else { fail NotFound {} }
+    let .Some(source) = f.get_source_module("Main") else { fail NotFound {} }
+    let pos = luau.ast.Position { line: 1, column: 6 }
+    assert find_binding_at_position(f.types, m, source, pos) is .None
+    pos.column = 10
+    assert find_binding_at_position(f.types, m, source, pos) is .Some(b) && b.location.begin.line == 0
+    pos = luau.ast.Position { line: 2, column: 7 }
+    assert find_binding_at_position(f.types, m, source, pos) is .Some(b) && b.location.begin.line == 1
+}
+
+test "last_argument_function_call_type" {
+    let f = checked_for_query("--!strict\nlocal function foo() return 2 end\nlocal function bar(a: number) return -a end\nbar(foo())\n    ", .Old)?
+    let .Some(m) = f.get_module("Main", false) else { fail NotFound {} }
+    let .Some(source) = f.get_source_module("Main") else { fail NotFound {} }
+    let pos = luau.ast.Position { line: 3, column: 7 }
+    assert find_type_at_position(m, source, pos) is .Some(ty) && f.types.follow(ty) == NUMBER_TYPE
+    assert find_expected_type_at_position(m, source, pos) is .Some(want) && f.types.follow(want) == NUMBER_TYPE
+}
+
+test "recursive calls resolve to their function declaration" {
+    let f = checked_for_query("\n        local function abcd(arg)\n            abcd(arg)\n        end\n\n        abcd(0)", .New)?
+    let .Some(m) = f.get_module("Main", false) else { fail NotFound {} }
+    let .Some(source) = f.get_source_module("Main") else { fail NotFound {} }
+    let loc = luau.ast.Location.span(luau.ast.Position { line: 1, column: 23 }, 4)
+    let positions: Vec<luau.ast.Position> = [luau.ast.Position { line: 1, column: 26 }, luau.ast.Position { line: 2, column: 15 }, luau.ast.Position { line: 5, column: 8 }]
+    for pos in positions {
+        assert find_binding_at_position(f.types, m, source, pos) is .Some(b) && b.location == loc
+    }
+}

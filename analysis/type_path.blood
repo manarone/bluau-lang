@@ -1,0 +1,672 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// Maximum number of steps to follow when traversing a path. May not always
+/// equate to the number of components in a path, depending on the traversal
+/// logic.
+pub const TYPE_PATH_MAXIMUM_TRAVERSE_STEPS: u64 = 100
+
+/// The sort of thing we're indexing from, this is used in stringifying the type path for errors.
+@derive(Copy, Eq) pub enum PathIndexKind { Pack, Union, Intersection }
+
+/// Represents an index into a type or a pack. For a type, this indexes into a
+/// union or intersection's list. For a pack, this indexes into the pack's nth
+/// element.
+@derive(Copy)
+pub struct PathIndex {
+    /// The 0-based index to use for the lookup.
+    pub index: u64
+    pub kind: PathIndexKind = .Pack
+}
+
+/// The kind doesn't count.
+impl Eq for PathIndex { fn eq(a: PathIndex, b: PathIndex) -> bool { a.index == b.index } }
+impl Hash for PathIndex { fn hash(i: PathIndex) -> u64 { Hash.hash(i.index) } }
+
+/// Represents fields of a type or pack that contain a type.
+@derive(Copy, Eq, Hash)
+pub enum TypeField {
+    /// The table of a metatable type.
+    Table
+    /// The metatable of a type. This could be a metatable type, a primitive
+    /// type, a class type, or perhaps even a string singleton type.
+    Metatable
+    /// The lower bound of this type, if one is present.
+    LowerBound
+    /// The upper bound of this type, if present.
+    UpperBound
+    /// The index type.
+    IndexLookup
+    /// The indexer result type.
+    IndexResult
+    /// The negated type, for negations.
+    Negated
+    /// The variadic type for a type pack.
+    Variadic
+}
+
+/// Represents fields of a type or type pack that contain a type pack.
+@derive(Copy, Eq, Hash)
+pub enum PackField {
+    /// What arguments this type accepts.
+    Arguments
+    /// What this type returns when called.
+    Returns
+    /// The tail of a type pack.
+    Tail
+}
+
+/// A single component of a path, representing one inner type or type pack to
+/// traverse into.
+@derive(Copy, Eq, Hash)
+pub enum PathComponent {
+    /// A property of a class, table, or anything else with a concept of a named property, and whether to look at the
+    /// read or the write type.
+    Property { name: Name, is_read: bool }
+    Index(PathIndex)
+    Type(TypeField)
+    Pack(PackField)
+    /// A one-sided slice of a type pack with a head and a tail. The slice starts at the type at this 0-based index and
+    /// includes the tail.
+    PackSlice(u64)
+    /// The result of a reduction. It is `never` if the reduction could not proceed.
+    Reduction(TypeId)
+    /// A mapped generic pack. Allows traversal into the pack that a generic pack was mapped to.
+    GenericPackMapping(TypePackId)
+}
+
+pub fn PathComponent.read(name: Name) -> PathComponent { .Property { name, is_read: true } }
+pub fn PathComponent.write(name: Name) -> PathComponent { .Property { name, is_read: false } }
+pub fn PathComponent.index(index: u64) -> PathComponent { .Index(PathIndex { index }) }
+pub fn PathComponent.union_index(index: u64) -> PathComponent { .Index(PathIndex { index, kind: .Union }) }
+pub fn PathComponent.intersection_index(index: u64) -> PathComponent { .Index(PathIndex { index, kind: .Intersection }) }
+
+/// A path through a type or type pack accessing a particular type or type pack
+/// contained within.
+///
+/// Paths are always relative; to make use of a Path, you need to specify an
+/// entry point. They are not canonicalized; two Paths may not compare equal but
+/// may point to the same result, depending on the layout of the entry point.
+///
+/// Paths always descend through an entry point. This doesn't mean that they
+/// cannot reach "upwards" in the actual type hierarchy in some cases, but it
+/// does mean that there is no equivalent to `../` in file system paths. This is
+/// intentional and unavoidable, because types and type packs don't have a
+/// concept of a parent - they are a directed cyclic graph, with no hierarchy
+/// that actually holds in all cases.
+///
+/// `TypePath {}` is upstream's `kEmpty`: traversing it results in the type you started with. Where upstream uses a
+/// `PathBuilder`, write the components: `TypePath.of([.Pack(.Returns), PathComponent.index(0)])`.
+@derive(Eq, Hash) pub struct TypePath { pub components: Vec<PathComponent> = [] }
+
+pub fn TypePath.of(components: [PathComponent]) -> TypePath { TypePath { components: components.to_vec() } }
+
+pub fn TypePath.append(path: TypePath, suffix: TypePath) -> TypePath {
+    let joined = path.clone()
+    joined.components.append_copy(suffix.components)
+    joined
+}
+
+pub fn TypePath.push(path: TypePath, c: PathComponent) -> TypePath {
+    let joined = path.clone()
+    joined.components.push(c)
+    joined
+}
+
+pub fn TypePath.push_front(path: TypePath, c: PathComponent) -> TypePath {
+    let joined = TypePath { components: [c] }
+    joined.components.append_copy(path.components)
+    joined
+}
+
+/// Without the last component. An empty path stays empty.
+pub fn TypePath.pop(path: TypePath) -> TypePath {
+    let popped = path.clone()
+    let _ = popped.components.try_pop()
+    popped
+}
+
+pub fn TypePath.last(path: TypePath) -> Option<PathComponent> {
+    if path.components.is_empty() { .None } else { .Some(path.components[path.components.len() - 1]) }
+}
+
+pub fn TypePath.is_empty(path: TypePath) -> bool { path.components.is_empty() }
+
+// Traversal
+
+@derive(Copy) pub struct ReturnTypePackInfo { pub type_pack: TypePackId, pub is_singular: bool }
+
+/// What a traversal finds out that helps `TypePath.render`.
+pub struct PathRenderMetadata {
+    /// Return type packs selected by path component position and whether they contain a single element.
+    pub return_type_packs: Map<u64, ReturnTypePackInfo> = Map.new()
+    /// The negation containing the type at the end of the path, when the path ends by selecting a negated type.
+    pub enclosing_negation: Option<TypeId> = .None
+}
+
+priv fn is_singleton_type_pack(types: TypeStore, start: TypePackId) -> bool {
+    let seen: Set<TypePackId> = Set.new()
+    let found_element = false
+    let pack = start
+    for _ in 0..TYPE_PATH_MAXIMUM_TRAVERSE_STEPS {
+        // if we've already seen it, we can early return
+        if !seen.insert(pack) { return false }
+        match types.get_pack(pack) {
+            .Bound(target) => pack = target
+            .Pack(p) => {
+                let len = types.packs[p.raw].head.len()
+                if len > 1 || found_element && len > 0 { return false }
+                found_element = found_element || len > 0
+                let .Some(tail) = types.packs[p.raw].tail else { return found_element }
+                pack = tail
+            }
+            _ => return false
+        }
+    }
+    false
+}
+
+priv struct PathTraversal {
+    current: TypeOrPack
+    /// For the packs that slices make.
+    arena: ArenaId
+    steps: u64 = 0
+    encountered_error_suppression: bool = false
+    metadata: PathRenderMetadata = PathRenderMetadata {}
+}
+
+priv fn PathTraversal.start(types: TypeStore, arena: ArenaId, root: TypeOrPack) -> PathTraversal {
+    PathTraversal { current: types.follow_type_or_pack(root), arena }
+}
+
+/// Whether the whole path could be followed. `current` is then its end.
+priv fn PathTraversal.run(mut s: PathTraversal, mut types: TypeStore, path: [PathComponent]) -> bool {
+    for i in 0..path.len() {
+        s.note(types, path, i)
+        if !s.step(mut types, path[i]) { return false }
+    }
+    true
+}
+
+/// Records what `TypePath.render` wants to know before component `i` is followed.
+priv fn PathTraversal.note(mut s: PathTraversal, types: TypeStore, path: [PathComponent], i: u64) {
+    match s.current {
+        .Pack(tp) => {
+            if i == 0 || path[i - 1] != .Pack(.Returns) || !(path[i] is .Index(PathIndex { index: 0, kind: .Pack })) { return }
+            s.metadata.return_type_packs.insert(i, ReturnTypePackInfo { type_pack: tp, is_singular: is_singleton_type_pack(types, tp) })
+        }
+        .Type(ty) => {
+            if i + 1 == path.len() && path[i] == .Type(.Negated) && types.get(ty) is .Negation(_) { s.metadata.enclosing_negation = .Some(ty) }
+        }
+    }
+}
+
+priv fn PathTraversal.step(mut s: PathTraversal, mut types: TypeStore, c: PathComponent) -> bool {
+    s.steps += 1
+    if s.steps > TYPE_PATH_MAXIMUM_TRAVERSE_STEPS { return false }
+    let next: Option<TypeOrPack> = match c {
+        .Property { name, is_read } => return s.step_into_property(mut types, name, is_read)
+        .Index(i) => s.at_index(types, i.index)
+        .Type(field) => if type_field(types, s.current, field) is .Some(ty) { .Some(.Type(ty)) } else { .None }
+        .Pack(field) => if pack_field(types, s.current, field) is .Some(tp) { .Some(.Pack(tp)) } else { .None }
+        .PackSlice(start) => {
+            let .Pack(tp) = s.current else { return false }
+            let (head, tail) = types.flatten(tp)
+            if head.len() <= start { return false }
+            .Some(.Pack(types.add_type_pack(s.arena, head[start..].to_vec(), tail)))
+        }
+        .Reduction(ty) => .Some(.Type(ty))
+        .GenericPackMapping(tp) => .Some(.Pack(tp))
+    }
+    let .Some(x) = next else { return false }
+    s.current = types.follow_type_or_pack(x)
+    true
+}
+
+priv fn PathTraversal.step_into_property(mut s: PathTraversal, mut types: TypeStore, name: Name, is_read: bool) -> bool {
+    let .Type(ty) = s.current else { return false }
+    let prop: Option<Property> = match types.get(ty) {
+        .Table(t) => types.tables[t.raw].props.get(types.names, name)
+        .Extern(e) => types.lookup_extern_type_prop(e, name)
+        .Metatable(m) => {
+            // For a metatable type, the table takes priority; check that before
+            // falling through to the metatable entry below.
+            s.current = .Type(types.follow(m.table))
+            if s.step(mut types, .Property { name, is_read }) { return true }
+            .None
+        }
+        _ => .None
+    }
+    if prop is .Some(p) {
+        let .Some(found) = if is_read { p.read_ty } else { p.write_ty } else { return false }
+        s.current = .Type(types.follow(found))
+        return true
+    }
+
+    // Weird: rather than use findMetatableEntry, which requires a lot
+    // of stuff that we don't have and don't want to pull in, we use the
+    // path traversal logic to grab __index and then re-enter the lookup
+    // logic there.
+    let .Some(metatable) = types.get_metatable(ty) else { return false }
+    s.current = .Type(types.follow(metatable))
+    s.step(mut types, PathComponent.read(META_INDEX)) && s.step(mut types, .Property { name, is_read })
+}
+
+priv fn PathTraversal.at_index(mut s: PathTraversal, types: TypeStore, index: u64) -> Option<TypeOrPack> {
+    let ty = match s.current {
+        .Pack(tp) => {
+            if !(types.get_pack(tp) is .Pack(_)) { return .None }
+            let it = types.iterate_pack(tp)
+            for _ in 0..index { if it.next(types).is_none() { return .None } }
+            return .Some(.Type(it.peek(types)?))
+        }
+        .Type(ty) => ty
+    }
+    let options = match types.get(ty) {
+        .Error(_) => {
+            s.encountered_error_suppression = true
+            return .None
+        }
+        .Union(u) => types.union_options(u)
+        .Intersection(i) => types.intersection_parts(i)
+        _ => return .None
+    }
+    // An error anywhere in the list counts, not only at the index.
+    for x in options { if types.get(x) is .Error(_) { s.encountered_error_suppression = true } }
+    .Some(.Type(options.get_cloned(index)?))
+}
+
+priv fn type_field(types: TypeStore, x: TypeOrPack, field: TypeField) -> Option<TypeId> {
+    let ty = match x {
+        .Pack(tp) => {
+            if field is .Variadic && types.get_pack(tp) is .Variadic(v) { return .Some(v.ty) }
+            return .None
+        }
+        .Type(ty) => ty
+    }
+    match field {
+        .Table => if types.get(ty) is .Metatable(m) { .Some(m.table) } else { .None }
+        .Metatable => types.get_metatable(ty)
+        .LowerBound => if types.get(ty) is .Free(f) { .Some(types.frees[f.raw].lower_bound) } else { .None }
+        .UpperBound => if types.get(ty) is .Free(f) { .Some(types.frees[f.raw].upper_bound) } else { .None }
+        .IndexLookup => .Some(indexer_for_path(types, ty)?.index_type)
+        .IndexResult => .Some(indexer_for_path(types, ty)?.index_result_type)
+        .Negated => if types.get(ty) is .Negation(inner) { .Some(inner) } else { .None }
+        .Variadic => .None
+    }
+}
+
+priv fn indexer_for_path(types: TypeStore, ty: TypeId) -> Option<TableIndexer> {
+    match types.get(ty) {
+        .Table(t) => types.tables[t.raw].indexer
+        .Metatable(m) => {
+            if types.followed(m.table) is .Table(t) && types.tables[t.raw].indexer is .Some(indexer) { return .Some(indexer) }
+            if types.followed(m.metatable) is .Table(t) { types.tables[t.raw].indexer } else { .None }
+        }
+        // Note: we don't appear to walk the class hierarchy for indexers
+        .Extern(e) => types.externs[e.raw].indexer
+        _ => .None
+    }
+}
+
+priv fn pack_field(types: TypeStore, x: TypeOrPack, field: PackField) -> Option<TypePackId> {
+    match x {
+        .Pack(tp) => if field is .Tail { types.flatten(tp).1 } else { .None }
+        .Type(ty) => {
+            let .Function(f) = types.get(ty) else { return .None }
+            match field {
+                .Arguments => .Some(types.functions[f.raw].arg_types)
+                .Returns => .Some(types.functions[f.raw].ret_types)
+                .Tail => .None
+            }
+        }
+    }
+}
+
+/// Traverses a path from a type or a type pack to its end point, which is `.None` if the traversal failed. The
+/// metadata describes as much of the path as could be followed.
+///
+/// `arena` gets the packs that slices make.
+pub fn TypeStore.traverse_path(mut types: TypeStore, arena: ArenaId, root: TypeOrPack, path: TypePath) -> (Option<TypeOrPack>, PathRenderMetadata) {
+    let s = PathTraversal.start(types, arena, root)
+    let arrived = s.run(mut types, path.components)
+    // Only a path from a pack answers with an error type for the errors on its way, as upstream does.
+    let end: TypeOrPack = if s.encountered_error_suppression && root is .Pack(_) { .Type(ERROR_TYPE) } else { s.current }
+    (if arrived { .Some(end) } else { .None }, s.metadata)
+}
+
+/// Rendering options for a path from a type or a type pack.
+pub fn TypeStore.derive_render_metadata(mut types: TypeStore, arena: ArenaId, root: TypeOrPack, path: TypePath) -> PathRenderMetadata {
+    types.traverse_path(arena, root, path).1
+}
+
+/// Like `traverse_path`, but the end point must be a type.
+pub fn TypeStore.traverse_for_type(mut types: TypeStore, arena: ArenaId, root: TypeOrPack, path: TypePath) -> Option<TypeId> {
+    let s = PathTraversal.start(types, arena, root)
+    if !s.run(mut types, path.components) { return .None }
+    if s.encountered_error_suppression { return .Some(ERROR_TYPE) }
+    if s.current is .Type(ty) { .Some(ty) } else { .None }
+}
+
+/// Like `traverse_path`, but the end point must be a type pack.
+pub fn TypeStore.traverse_for_pack(mut types: TypeStore, arena: ArenaId, root: TypeOrPack, path: TypePath) -> Option<TypePackId> {
+    let s = PathTraversal.start(types, arena, root)
+    if !s.run(mut types, path.components) { return .None }
+    if s.encountered_error_suppression { return .Some(ERROR_TYPE_PACK) }
+    if s.current is .Pack(tp) { .Some(tp) } else { .None }
+}
+
+/// Flattens a type pack with generic packs into a type pack without generic packs, using the generics mapping encoded
+/// in path, which is assumed to contain only `.Pack(.Tail)` and `.GenericPackMapping` components.
+pub fn TypeStore.flatten_pack_with_path(types: TypeStore, root: TypePackId, path: [PathComponent]) -> TypePack {
+    let flattened = TypePack { tail: .Some(root) }
+    let i: u64 = 0
+    while flattened.tail is .Some(current) {
+        // Push back current's head
+        let (head, tail) = types.flatten(current)
+        flattened.head.append_copy(head)
+        flattened.tail = tail
+
+        // Check if current has a tail, and if the next bit of path is Tail + GenericPackMapping
+        if tail is .Some(tp) && types.get_pack(tp) is .Generic(_) && i + 1 < path.len() && path[i] == .Pack(.Tail) && path[i + 1] is .GenericPackMapping(mapped) {
+            flattened.tail = .Some(mapped)
+            i += 2
+        } else {
+            break
+        }
+    }
+    flattened
+}
+
+/// The pack at the end of the path, without the generic packs that the end of the path maps to something.
+pub fn TypeStore.traverse_for_flattened_pack(mut types: TypeStore, arena: ArenaId, root: TypeId, path: TypePath) -> TypePack {
+    // Iterate over path's components, and figure out when it turns into Tails and GenericPackMappings
+    // We want to split out the part of the path that contains the generic pack mappings we're interested in, so that we can flatten it
+    // path[split_index..] will contain only Tails and GenericPackMappings
+    let split_index = path.components.len()
+    while split_index > 0 && (path.components[split_index - 1] == .Pack(.Tail) || path.components[split_index - 1] is .GenericPackMapping(_)) { split_index -= 1 }
+
+    // Root is a type, not a pack, so split_index should be > 0
+    if split_index == path.components.len() || split_index == 0 { return TypePack {} }
+    let .Some(base) = types.traverse_for_pack(arena, .Type(root), TypePath.of(path.components[..split_index])) else { return TypePack {} }
+    types.flatten_pack_with_path(base, path.components[split_index..])
+}
+
+// Printing
+
+/// `toString(path)`, for debugging purposes. This output may not be
+/// terribly clear to end users of the Luau type system.
+pub fn TypePath.to_string(path: TypePath, names: NameTable) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..path.components.len() {
+        match path.components[i] {
+            .Property { name, is_read } => {
+                out.push_str(if is_read { "[read \"" } else { "[write \"" })
+                out.push_bytes(names.bytes(name))
+                out.push_str("\"]")
+            }
+            .Index(x) => out.push_str("[${x.index}]")
+            .Type(field) => {
+                if i > 0 { out.push('.') }
+                out.push_str(match field {
+                    .Table => "table()"
+                    .Metatable => "metatable()"
+                    .LowerBound => "lowerBound()"
+                    .UpperBound => "upperBound()"
+                    .IndexLookup => "indexer()"
+                    .IndexResult => "indexResult()"
+                    .Negated => "negated()"
+                    .Variadic => "variadic()"
+                })
+            }
+            .Pack(field) => {
+                if i > 0 { out.push('.') }
+                out.push_str(match field {
+                    .Arguments => "arguments()"
+                    .Returns => "returns()"
+                    .Tail => "tail()"
+                })
+            }
+            .PackSlice(start) => out.push_str("[$start:]")
+            // We need to rework the TypePath system to make subtyping failures easier to understand
+            // https://roblox.atlassian.net/browse/CLI-104422
+            .Reduction(_) => out.push_str("~~>")
+            .GenericPackMapping(_) => out.push_str("~")
+        }
+    }
+    out
+}
+
+pub struct RenderedTypePath {
+    /// A noun phrase identifying the type at the end of the path.
+    pub subject: Vec<u8> = []
+    /// A phrase that introduces the type at the end of the path.
+    pub prefix: Vec<u8> = []
+    /// The negation containing the type at the end of the path, when the path ends by selecting a negated type.
+    pub enclosing_negation: Option<TypeId> = .None
+}
+
+@derive(Copy)
+priv enum PhraseKind {
+    None
+    Property { is_read: bool }
+    Metatable
+    Parameter
+    ReturnValue
+    ReturnType
+    ParameterTypes
+    ReturnTypes
+    Tail
+    Variadic
+    PackSlice
+    MappedPack
+    IndexerResult
+    Other
+}
+
+/// Describes in words what the first components of a path select.
+priv struct Phrase {
+    kind: PhraseKind = .None
+    text: Vec<u8> = []
+    /// The names of a property and of the ones before it.
+    property_name: Vec<u8> = []
+    /// What comes after the name of the property.
+    property_prefix: Vec<u8> = []
+    function_owner: Vec<u8> = []
+    /// Whose tail this is.
+    tail_owner: Option<PackField> = .None
+    mapped_pack_entry_owner: Vec<u8> = []
+    mapped_pack_is_tail: bool = false
+    plural: bool = false
+    /// The whole prefix, if this phrase ends the path.
+    terminal_override: Vec<u8> = []
+}
+
+priv const METATABLE_FUNCTION: str = "the metatable function"
+
+priv fn text_bytes(text: [u8]) -> Vec<u8> { text.to_vec() }
+
+/// `before` and `owner`, or nothing if there is no owner.
+priv fn push_owner(mut text: Vec<u8>, before: str, owner: [u8]) {
+    if owner.is_empty() { return }
+    text.push_str(before)
+    text.push_bytes(owner)
+}
+
+priv fn with_owner(what: str, before: str, owner: [u8]) -> Vec<u8> {
+    let text = text_bytes(what)
+    push_owner(mut text, before, owner)
+    text
+}
+
+/// The text to build another phrase on top of: write properties need an alternate form then.
+priv fn Phrase.nested(p: Phrase) -> Vec<u8> {
+    if p.kind is .Property { is_read: false } { with_owner("", "a value assigned to ", p.text) } else { p.text.clone() }
+}
+
+priv fn Phrase.property(current: Phrase, names: NameTable, name: Name, is_read: bool) -> Phrase {
+    let next = Phrase { kind: .Property { is_read } }
+    match current.kind {
+        .Property { is_read: true } => {
+            next.property_prefix = current.property_prefix.clone()
+            next.property_name = current.property_name.clone()
+            next.property_name.push('.')
+        }
+        .Metatable | .IndexerResult => next.property_prefix = with_owner("", "in ", current.text)
+        _ => next.property_prefix = with_owner("", "of ", current.nested())
+    }
+    next.property_name.push_bytes(names.bytes(name))
+    next.text = with_owner("property `", "", next.property_name)
+    next.text.push('`')
+    push_owner(mut next.text, " ", next.property_prefix)
+    next
+}
+
+priv fn Phrase.index(current: Phrase, index: u64, return_type_pack: Option<ReturnTypePackInfo>) -> Phrase {
+    let position = to_human_readable_index(index)
+    match current.kind {
+        .ParameterTypes => Phrase { kind: .Parameter, text: with_owner("the $position parameter", " of ", current.function_owner) }
+        .ReturnTypes => if return_type_pack is .Some(info) && info.is_singular {
+            Phrase { kind: .ReturnType, text: with_owner("the return type", " of ", current.function_owner) }
+        } else {
+            Phrase { kind: .ReturnValue, text: with_owner("the $position return value", " of ", current.function_owner) }
+        }
+        .MappedPack => Phrase { kind: .Other, text: with_owner("the $position entry", " of ", current.mapped_pack_entry_owner) }
+        _ => Phrase { kind: .Other, text: with_owner("the $position type pack entry", " of ", current.nested()) }
+    }
+}
+
+priv fn Phrase.type_field(current: Phrase, field: TypeField) -> Phrase {
+    let context = current.nested()
+    match field {
+        .Table => Phrase { kind: .Other, text: with_owner("the table portion", " of ", context) }
+        .Metatable => {
+            let next = Phrase { kind: .Metatable, text: with_owner("the metatable", " of ", context) }
+            if current.kind is .Property { is_read } {
+                next.terminal_override = current.text.clone()
+                next.terminal_override.push_str(if is_read { " has metatable " } else { " accepts values with metatable " })
+            }
+            next
+        }
+        .LowerBound => Phrase { kind: .Other, text: with_owner("the lower bound", " of ", context) }
+        .UpperBound => Phrase { kind: .Other, text: with_owner("the upper bound", " of ", context) }
+        .IndexLookup => Phrase { kind: .Other, text: with_owner("the indexer key type", " of ", context) }
+        .IndexResult => Phrase { kind: .IndexerResult, text: with_owner("the indexer result", " of ", context) }
+        .Negated => Phrase { kind: .Other, text: with_owner("the negated type", " in ", context) }
+        .Variadic => {
+            let owner: Option<PackField> = if current.kind is .Tail { current.tail_owner } else { .None }
+            let what = match owner {
+                .Some(.Arguments) => "the variadic parameter"
+                .Some(.Returns) => "the variadic return value"
+                _ => "the variadic tail"
+            }
+            Phrase { kind: .Variadic, text: with_owner(what, " of ", current.function_owner), function_owner: current.function_owner.clone() }
+        }
+    }
+}
+
+priv fn Phrase.pack_field(current: Phrase, field: PackField) -> Phrase {
+    if field is .Tail {
+        let function_owner = current.function_owner.clone()
+        return match current.kind {
+            .ParameterTypes => Phrase {
+                kind: .Tail, tail_owner: .Some(.Arguments), text: with_owner("the parameter type pack tail", " of ", function_owner), function_owner
+            }
+            .ReturnTypes => Phrase {
+                kind: .Tail, tail_owner: .Some(.Returns), text: with_owner("the return type pack tail", " of ", function_owner), function_owner
+            }
+            _ => Phrase { kind: .Tail, text: with_owner("the type pack's tail", " of ", current.nested()), function_owner }
+        }
+    }
+
+    let function_owner = match current.kind {
+        .Metatable => text_bytes(METATABLE_FUNCTION)
+        .Property { is_read: false } => {
+            let owner = with_owner("a function assigned to `", "", current.property_name)
+            owner.push('`')
+            push_owner(mut owner, " ", current.property_prefix)
+            owner
+        }
+        .ReturnType => text_bytes("the function returned by this function")
+        _ => current.text.clone()
+    }
+    if field is .Arguments {
+        Phrase { kind: .ParameterTypes, text: with_owner("the parameter types", " of ", function_owner), function_owner }
+    } else {
+        Phrase { kind: .ReturnTypes, text: with_owner("the return types", " of ", function_owner), function_owner }
+    }
+}
+
+priv fn Phrase.pack_slice(current: Phrase, start: u64) -> Phrase {
+    let position = to_human_readable_index(start)
+    let entries = match current.kind {
+        .ParameterTypes => "parameters"
+        .ReturnTypes => "return values"
+        .MappedPack => {
+            let what = match current.tail_owner {
+                .Some(.Arguments) => "the substituted parameter tail"
+                .Some(.Returns) => "the substituted return tail"
+                _ => if current.mapped_pack_is_tail { "the substituted type pack tail" } else { "the substituted type pack" }
+            }
+            let text = with_owner(what, " for ", current.function_owner)
+            text.push_str(", from its $position entry onward,")
+            return Phrase { kind: .PackSlice, text }
+        }
+        _ => return Phrase { kind: .PackSlice, text: text_bytes("the type pack from its $position entry onward") }
+    }
+    let of_metatable = current.function_owner == text_bytes(METATABLE_FUNCTION)
+    let text = if of_metatable { text_bytes("$METATABLE_FUNCTION's $entries") } else { with_owner("the $entries", " of ", current.function_owner) }
+    text.push_str(" from the $position onward")
+    Phrase { kind: .PackSlice, plural: true, text }
+}
+
+priv fn Phrase.mapped_pack(current: Phrase) -> Phrase {
+    if !(current.kind is .Tail) {
+        return Phrase { kind: .MappedPack, text: b"the generic type pack", mapped_pack_entry_owner: b"the substituted type pack" }
+    }
+    let function_owner = current.function_owner.clone()
+    let (text, mapped_pack_entry_owner) = match current.tail_owner {
+        .Some(.Arguments) => (with_owner("the parameter type pack tail", " of ", function_owner), with_owner("the substituted parameter type pack tail", " of ", function_owner))
+        .Some(.Returns) => (with_owner("the return type pack tail", " of ", function_owner), with_owner("the substituted return type pack tail", " of ", function_owner))
+        _ => (text_bytes("the type pack tail"), text_bytes("the substituted type pack tail"))
+    }
+    Phrase { kind: .MappedPack, text, mapped_pack_entry_owner, mapped_pack_is_tail: true, tail_owner: current.tail_owner, function_owner }
+}
+
+/// `renderTypePath`: converts a path into phrases that can be composed into an error message.
+pub fn TypePath.render(path: TypePath, names: NameTable, metadata: PathRenderMetadata) -> RenderedTypePath {
+    let current = Phrase {}
+    for i in 0..path.components.len() {
+        current = match path.components[i] {
+            .Property { name, is_read } => current.property(names, name, is_read)
+            .Index(x) => {
+                if !(x.kind is .Pack) { continue }
+                current.index(x.index, metadata.return_type_packs.get_cloned(i))
+            }
+            .Type(field) => current.type_field(field)
+            .Pack(field) => current.pack_field(field)
+            .PackSlice(start) => current.pack_slice(start)
+            .Reduction(_) => {
+                let what = if current.kind is .None { "the reduced type" } else { "the reduced form" }
+                Phrase { kind: .Other, text: with_owner(what, " of ", current.nested()) }
+            }
+            .GenericPackMapping(_) => current.mapped_pack()
+        }
+    }
+
+    let enclosing_negation = metadata.enclosing_negation
+    if current.kind is .None { return RenderedTypePath { enclosing_negation } }
+    let subject = if current.kind is .Property { is_read: false } { with_owner("", "values assigned to ", current.text) } else { current.text.clone() }
+    if !current.terminal_override.is_empty() { return RenderedTypePath { subject, prefix: current.terminal_override, enclosing_negation } }
+    let prefix = current.text.clone()
+    prefix.push_str(match current.kind {
+        .Property { is_read } => if is_read { " has type " } else { " accepts values of type " }
+        .Parameter | .ReturnValue => " has type "
+        .ParameterTypes | .ReturnTypes => " are "
+        .PackSlice => if current.plural { " are " } else { " is " }
+        .Variadic => if current.text == text_bytes("the variadic tail") { " has element type " } else { " has type " }
+        .MappedPack => " is substituted with "
+        _ => " is "
+    })
+    RenderedTypePath { subject, prefix, enclosing_negation }
+}

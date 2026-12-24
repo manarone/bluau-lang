@@ -1,0 +1,883 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+/// Guards and comparisons that work differently here. Returns whether `inst` is one of them.
+fn IrLoweringX64.lower_bluau_control_inst(mut l: IrLoweringX64, inst: IrInst, index: u32, next: u32) -> bool {
+    match inst.cmd {
+        .CMP_ANY => {
+            assert inst.ops[0].kind == .VmReg && inst.ops[1].kind == .VmReg
+            let cond = condition_op(inst.ops[2])
+            assert cond == .Equal || cond == .Less || cond == .LessEqual
+            l.free_registers(inst, index)
+            let exit = Label {}
+            if cond == .Equal {
+                // values of different types are never equal
+                l.build.xor_(EAX, EAX)
+                l.build.mov(ECX, l.mem_reg_tag_op(inst.ops[0]))
+                l.build.cmp(l.mem_reg_tag_op(inst.ops[1]), ECX)
+                l.build.jcc(.NotEqual, mut exit)
+                emit_operand_address(mut l, RSI, inst.ops[0])
+                emit_operand_address(mut l, RDI, inst.ops[1])
+                l.build.call_label(mut l.helpers.lookups.equal)
+                l.build.test_(EAX, EAX)
+                l.build.jcc(.GreaterEqual, mut exit)
+            }
+            l.set_operand(MACHINE_A, vm_reg_op(inst.ops[0]))
+            l.set_operand(MACHINE_B, vm_reg_op(inst.ops[1]))
+            l.set_operand(MACHINE_C, if cond == .LessEqual { 0 } else if cond == .Less { 1 } else { 2 })
+            emit_request(mut l, luau.vm.MC_COMPARE)
+            l.build.mov(EAX, machine_dword(MACHINE_RESULT))
+            l.build.set_label(mut exit)
+            let _ = l.define(index, l.take_reg(EAX, index))
+        }
+        .CHECK_NO_METATABLE => {
+            l.build.cmp(dword(l.object_ptr(inst.ops[0], .Table), TABLE_METATABLE), -1i32)
+            l.jump_or_abort_on_undef(.NotEqual, inst.ops[1], index, next)
+        }
+        .CHECK_YIELDABLE => {
+            let tmp = l.scoped_reg(.Dword)
+            defer { tmp.drop(mut l) }
+            l.build.mov(tmp.reg, machine_dword(VM_NCCALLS))
+            l.build.cmp(tmp.reg, machine_dword(VM_BASECCALLS))
+            l.jump_or_abort_on_undef(.Above, inst.ops[0], index, next)
+        }
+        .CHECK_GC => {
+            let skip = Label {}
+            {
+                let tmp = l.scoped_reg(.Qword)
+                defer { tmp.drop(mut l) }
+                l.build.mov(tmp.reg, machine_qword(VM_TOTALBYTES))
+                l.build.cmp(tmp.reg, machine_qword(VM_GCTHRESHOLD))
+                l.build.jcc(.Below, mut skip)
+            }
+            l.conditional_request(index, luau.vm.MC_GC, NOREG_X64)
+            l.build.set_label(mut skip)
+        }
+        .JUMP_CMP_PROTOID => {
+            let closure = l.object_ptr(inst.ops[0], .Closure)
+            let proto = l.instruction_temp(.Qword)
+            l.build.cmp(byte_ptr(closure, BLUAU_CLOSURE_IS_C), 0i32)
+            l.build.jcc(.NotEqual, mut l.function.blocks[inst.ops[3].index].label)
+            l.build.mov(dword_reg(proto), dword(closure, BLUAU_CLOSURE_P))
+            emit_object_address(mut l.build, proto, proto, .Proto)
+            l.build.cmp(dword(proto, BLUAU_PROTO_FUNID), l.uint_op(inst.ops[1]).to_i32())
+            l.build.jcc(.NotEqual, mut l.function.blocks[inst.ops[3].index].label)
+            l.jump_or_fallthrough(inst.ops[2].index, next)
+        }
+        _ => { return false }
+    }
+    true
+}
+
+/// `CHECK_SAFE_ENV`. As long as no closure had another environment, one flag of the VM answers this.
+fn IrLoweringX64.guard_bluau_safe_env(mut l: IrLoweringX64, target: IrOp, index: u32, next: u32) {
+    let tmp = l.scoped_reg(.Qword)
+    defer { tmp.drop(mut l) }
+    let safe = Label {}
+    l.build.cmp(byte_ptr(R_MACHINE_X64, VM_SAFE_ENVS), 0i32)
+    l.build.jcc(.NotEqual, mut safe)
+    l.build.mov(tmp.reg, qword(R_FRAME_X64, FRAME_CLOSURE))
+    l.build.mov(dword_reg(tmp.reg), dword(tmp.reg, BLUAU_CLOSURE_ENV))
+    emit_object_address(mut l.build, tmp.reg, tmp.reg, .Table)
+    l.build.cmp(byte_ptr(tmp.reg, TABLE_SAFEENV), 0i32)
+    l.jump_or_abort_on_undef(.Equal, target, index, next)
+    l.build.set_label(mut safe)
+}
+
+/// Calls into the VM and everything that keeps its state up to date. Returns whether `inst` is one of them.
+fn IrLoweringX64.lower_bluau_runtime_inst(mut l: IrLoweringX64, inst: IrInst, index: u32, next: u32) -> bool {
+    match inst.cmd {
+        .TABLE_LEN => {
+            let table = l.reg_op(inst.ops[0])
+            let exit = Label {}
+            l.build.mov(machine_qword(MACHINE_X), table)
+            // (which leaves its contents)
+            l.free_registers(inst, index)
+            emit_object_address(mut l.build, RSI, table, .Table)
+            l.build.call_label(mut l.helpers.lookups.table_length)
+            l.build.test_(EAX, EAX)
+            l.build.jcc(.GreaterEqual, mut exit)
+            emit_request(mut l, luau.vm.MC_TABLE_LEN)
+            l.build.mov(EAX, machine_dword(MACHINE_RESULT))
+            l.build.set_label(mut exit)
+            let _ = l.define(index, l.take_reg(EAX, index))
+        }
+        .TABLE_SETNUM => {
+            // the answer is a position in the array or in the nodes
+            l.build.mov(machine_dword(MACHINE_A), l.reg_op(inst.ops[1]))
+            l.build.mov(machine_qword(MACHINE_X), l.reg_op(inst.ops[0]))
+            l.request(inst, index, luau.vm.MC_TABLE_SLOT)
+            let result = l.define(index, l.alloc_reg(.Qword, index))
+            let table = l.scoped_reg(.Qword)
+            defer { table.drop(mut l) }
+            let in_array = Label {}
+            let done = Label {}
+            l.build.mov(table.reg, machine_qword(MACHINE_X))
+            emit_object_address(mut l.build, table.reg, table.reg, .Table)
+            l.build.mov(dword_reg(result), machine_dword(MACHINE_RESULT))
+            l.build.test_(dword_reg(result), dword_reg(result))
+            l.build.jcc(.GreaterEqual, mut in_array)
+            l.build.and_(dword_reg(result), 0x7fffffffi32)
+            l.build.shl(result, LUA_NODE_SIZE_LOG2)
+            l.build.add(result, qword(table.reg, TABLE_NODE + VEC_DATA))
+            l.build.jmp(mut done)
+            l.build.set_label(mut in_array)
+            l.build.shl(result, TVALUE_SIZE_LOG2)
+            l.build.add(result, qword(table.reg, TABLE_ARRAY + VEC_DATA))
+            l.build.set_label(mut done)
+        }
+        .NEW_TABLE => {
+            l.set_operand(MACHINE_A, l.uint_op(inst.ops[0]).to_i32())
+            l.set_operand(MACHINE_B, l.uint_op(inst.ops[1]).to_i32())
+            l.request_handle(inst, index, luau.vm.MC_NEW_TABLE)
+        }
+        .DUP_TABLE => {
+            l.build.mov(machine_qword(MACHINE_X), l.reg_op(inst.ops[0]))
+            l.request_handle(inst, index, luau.vm.MC_DUP_TABLE)
+        }
+        .NEW_USERDATA => {
+            l.set_operand(MACHINE_A, l.int_op(inst.ops[0]))
+            l.set_operand(MACHINE_B, l.int_op(inst.ops[1]))
+            l.request_handle(inst, index, luau.vm.MC_NEW_USERDATA)
+        }
+        .TRY_CALL_FASTGETTM => {
+            // looks the event's name up in the metatable; the result is the address of the value
+            let fail_block = inst.ops[2].index
+            let object = l.object_ptr(inst.ops[0], .Table)
+            let table = l.instruction_temp(.Qword) // the metatable, then other things
+            let result = l.define(index, l.alloc_reg(.Qword, index))
+            let tmp = l.scoped_reg(.Qword)
+            defer { tmp.drop(mut l) }
+            let event = l.int_op(inst.ops[1])
+            let found = Label {}
+            l.build.mov(dword_reg(table), dword(object, TABLE_METATABLE))
+            l.build.cmp(dword_reg(table), -1i32)
+            l.build.jcc(.Equal, mut l.function.blocks[fail_block].label) // No metatable
+            emit_object_address(mut l.build, table, table, .Table)
+            l.build.test_(byte_ptr(table, TABLE_TMCACHE), 1i32 << event)
+            l.build.jcc(.NotZero, mut l.function.blocks[fail_block].label) // No tag method
+            l.build.cmp(dword(table, TABLE_NODE + VEC_LEN), 0i32)
+            l.build.jcc(.Equal, mut l.function.blocks[fail_block].label)
+
+            // the main position of the name
+            l.build.mov(dword_reg(tmp.reg), machine_dword(VM_TMNAME + event * 4))
+            emit_object_address(mut l.build, tmp.reg, tmp.reg, .Str)
+            l.build.mov(dword_reg(tmp.reg), dword(tmp.reg, STR_HASH))
+            l.build.mov(dword_reg(result), dword(table, TABLE_NODE + VEC_LEN))
+            l.build.dec(dword_reg(result))
+            l.build.and_(dword_reg(result), dword_reg(tmp.reg))
+            l.build.shl(result, LUA_NODE_SIZE_LOG2)
+            l.build.add(result, qword(table, TABLE_NODE + VEC_DATA))
+            l.build.mov(dword_reg(tmp.reg), machine_dword(VM_TMNAME + event * 4))
+
+            // the node with the name in the chain from there on
+            let repeat = l.build.new_label()
+            let skip = Label {}
+            l.build.cmp(tmp.reg, luau_node_key_value(result))
+            l.build.jcc(.NotEqual, mut skip)
+            l.build.mov(dword_reg(table), luau_node_key_tag(result))
+            l.build.and_(dword_reg(table), TKEY_TAG_MASK)
+            l.build.cmp(dword_reg(table), LUA_TSTRING.to_i32())
+            l.build.jcc(.Equal, mut found)
+            l.build.set_label(mut skip)
+            // the distance to the next one is a signed number in the upper bits
+            l.build.mov(dword_reg(table), luau_node_key_tag(result))
+            l.build.shl(table, 32i32)
+            l.build.sar(table, 32i32 + TKEY_TAG_BITS)
+            l.build.jcc(.Zero, mut l.function.blocks[fail_block].label)
+            l.build.shl(table, LUA_NODE_SIZE_LOG2)
+            l.build.add(result, table)
+            l.build.jmp(mut repeat)
+            l.build.set_label(mut found)
+            l.build.cmp(dword(result, LUA_NODE_VAL + TVALUE_TT), LUA_TNIL.to_i32())
+            l.build.jcc(.Equal, mut l.function.blocks[fail_block].label)
+        }
+        .ADJUST_STACK_TO_REG => {
+            let tmp = l.scoped_reg(.Qword)
+            defer { tmp.drop(mut l) }
+            let ra = vm_reg_op(inst.ops[0])
+            if inst.ops[1].kind == .Constant {
+                l.build.mov(tmp.reg, machine_qword(VM_BASE))
+                l.build.add(tmp.reg, ra + l.int_op(inst.ops[1]))
+            } else {
+                l.build.mov(dword_reg(tmp.reg), l.reg_op(inst.ops[1]))
+                l.build.add(tmp.reg, machine_qword(VM_BASE))
+                l.build.add(tmp.reg, ra)
+            }
+            l.build.mov(machine_qword(VM_TOP), tmp.reg)
+        }
+        .ADJUST_STACK_TO_TOP => {
+            let tmp = l.scoped_reg(.Qword)
+            defer { tmp.drop(mut l) }
+            l.build.mov(tmp.reg, qword(R_FRAME_X64, FRAME_CI))
+            l.build.mov(dword_reg(tmp.reg), dword(tmp.reg, BLUAU_CI_TOP))
+            l.build.mov(machine_qword(VM_TOP), tmp.reg)
+        }
+        .FASTCALL => {
+            l.set_operand(MACHINE_A, l.uint_op(inst.ops[0]).to_i32())
+            l.set_operand(MACHINE_B, vm_reg_op(inst.ops[1]))
+            l.set_operand(MACHINE_C, vm_reg_op(inst.ops[2]))
+            l.set_operand(MACHINE_D, 0)
+            l.set_operand(MACHINE_F, 1)
+            l.set_operand(MACHINE_G, l.int_op(inst.ops[3]))
+            l.request(inst, index, luau.vm.MC_FASTCALL)
+        }
+        .INVOKE_FASTCALL => {
+            l.free_registers(inst, index)
+            let exit = Label {}
+            let ask = Label {}
+            emit_inline_builtin(mut l, inst, mut ask, mut exit)
+            l.build.set_label(mut ask)
+            l.set_operand(MACHINE_A, l.uint_op(inst.ops[0]).to_i32())
+            l.set_operand(MACHINE_B, vm_reg_op(inst.ops[1]))
+            l.set_operand(MACHINE_C, vm_reg_op(inst.ops[2]))
+            let args = if inst.ops[3].kind == .Undef { 0 } else { request_operand(inst.ops[3]) }
+            l.set_operand(MACHINE_D, args)
+            // 'E' argument can only be produced by LOP_FASTCALL3
+            l.set_operand(MACHINE_E, if inst.ops[4].kind == .Undef { args + 1 } else { vm_reg_op(inst.ops[4]) })
+            l.set_operand(MACHINE_F, l.int_op(inst.ops[5]))
+            l.set_operand(MACHINE_G, l.int_op(inst.ops[6]))
+            emit_request(mut l, luau.vm.MC_FASTCALL)
+            l.build.mov(EAX, machine_dword(MACHINE_RESULT))
+            l.build.set_label(mut exit)
+            let _ = l.define(index, l.take_reg(EAX, index))
+        }
+        .INVOKE_FASTPCALL => {
+            l.set_operand(MACHINE_A, vm_reg_op(inst.ops[0]))
+            l.set_operand(MACHINE_B, l.uint_op(inst.ops[1]).to_i32())
+            l.set_operand(MACHINE_C, l.int_op(inst.ops[2]))
+            l.set_operand(MACHINE_D, l.int_op(inst.ops[3]))
+            l.request(inst, index, luau.vm.MC_FAST_PCALL)
+        }
+        .INVOKE_NAMECALL => {
+            l.set_operand(MACHINE_A, l.uint_op(inst.ops[0]).to_i32())
+            l.request(inst, index, luau.vm.MC_NAMECALL_UDATA)
+        }
+        .DO_ARITH => {
+            l.set_operand(MACHINE_A, vm_reg_op(inst.ops[0]))
+            l.set_operand(MACHINE_B, request_operand(inst.ops[1]))
+            l.set_operand(MACHINE_C, request_operand(inst.ops[2]))
+            l.set_operand(MACHINE_D, l.int_op(inst.ops[3]))
+            l.request(inst, index, luau.vm.MC_ARITH)
+        }
+        .DO_LEN => {
+            l.free_registers(inst, index)
+            let ask = Label {}
+            let exit = Label {}
+            let ra = vm_reg_op(inst.ops[0])
+            emit_operand_address(mut l, RSI, inst.ops[1])
+            l.build.call_label(mut l.helpers.lookups.length)
+            l.build.test_(EAX, EAX)
+            l.build.jcc(.Less, mut ask)
+            l.build.vcvtsi2sd(XMM0, XMM0, EAX)
+            l.build.vmovsd(luau_reg_value(ra), XMM0)
+            l.build.mov(luau_reg_tag(ra), LUA_TNUMBER.to_i32())
+            l.build.jmp(mut exit)
+            l.build.set_label(mut ask)
+            l.set_operand(MACHINE_A, ra)
+            l.set_operand(MACHINE_B, vm_reg_op(inst.ops[1]))
+            emit_request(mut l, luau.vm.MC_LEN)
+            l.build.set_label(mut exit)
+        }
+        .CONSTRUCT => {
+            l.set_operand(MACHINE_A, vm_reg_op(inst.ops[0]))
+            l.set_operand(MACHINE_B, vm_reg_op(inst.ops[1]))
+            l.set_operand(MACHINE_C, l.uint_op(inst.ops[2]).to_i32())
+            l.request(inst, index, luau.vm.MC_CONSTRUCT)
+        }
+        .GET_TABLE | .SET_TABLE => {
+            l.free_registers(inst, index)
+            let exit = Label {}
+            if inst.ops[2].kind != .Constant {
+                let ask = Label {}
+                l.build.cmp(l.mem_reg_tag_op(inst.ops[2]), LUA_TSTRING.to_i32())
+                l.build.jcc(.NotEqual, mut ask)
+                emit_operand_address(mut l, RSI, inst.ops[1])
+                l.build.mov(EDI, if inst.ops[2].kind == .VmConst { luau_constant_value(vm_const_op(inst.ops[2])).sized(.Dword) } else { luau_reg_value_int(vm_reg_op(inst.ops[2])) })
+                l.build.mov(EBX, -1i32)
+                if inst.cmd == .GET_TABLE {
+                    l.build.call_label(mut l.helpers.lookups.get_field)
+                } else {
+                    emit_operand_address(mut l, R9, inst.ops[0])
+                    l.build.call_label(mut l.helpers.lookups.set_field)
+                }
+                l.build.test_(RAX, RAX)
+                l.build.jcc(.Zero, mut ask)
+                if inst.cmd == .GET_TABLE { emit_copy_found(mut l, vm_reg_op(inst.ops[0])) }
+                l.build.jmp(mut exit)
+                l.build.set_label(mut ask)
+            }
+            l.set_operand(MACHINE_A, vm_reg_op(inst.ops[0]))
+            l.set_operand(MACHINE_B, vm_reg_op(inst.ops[1]))
+            if inst.ops[2].kind == .Constant {
+                let tmp = l.scoped_reg(.Xmmword)
+                defer { tmp.drop(mut l) }
+                l.build.vmovsd(tmp.reg, l.build.f64(l.uint_op(inst.ops[2]).to_f64()))
+                l.build.vmovsd(machine_qword(MACHINE_X), tmp.reg)
+                l.set_operand(MACHINE_D, 1)
+            } else {
+                l.set_operand(MACHINE_C, request_operand(inst.ops[2]))
+                l.set_operand(MACHINE_D, 0)
+            }
+            emit_request(mut l, if inst.cmd == .GET_TABLE { luau.vm.MC_GET_TABLE } else { luau.vm.MC_SET_TABLE })
+            l.build.set_label(mut exit)
+        }
+        .GET_CACHED_IMPORT => {
+            let skip = Label {}
+            let exit = Label {}
+            l.drop_cached_address()
+            l.assert_all_free()
+            l.assert_no_spills()
+            l.build.cmp(luau_constant_tag(vm_const_op(inst.ops[1])), LUA_TNIL.to_i32())
+            l.build.jcc(.NotEqual, mut skip)
+            l.set_operand(MACHINE_A, vm_reg_op(inst.ops[0]))
+            l.set_operand(MACHINE_B, l.import_op(inst.ops[2]).to_i32())
+            l.set_operand(MACHINE_C, l.uint_op(inst.ops[3]).to_i32())
+            emit_request(mut l, luau.vm.MC_IMPORT)
+            l.build.jmp(mut exit)
+            l.build.set_label(mut skip)
+            let tmp = l.scoped_reg(.Xmmword)
+            defer { tmp.drop(mut l) }
+            l.build.vmovups(tmp.reg, luau_constant(vm_const_op(inst.ops[1])))
+            l.build.vmovups(luau_reg(vm_reg_op(inst.ops[0])), tmp.reg)
+            l.build.set_label(mut exit)
+        }
+        .CONCAT => {
+            l.set_operand(MACHINE_A, vm_reg_op(inst.ops[0]))
+            l.set_operand(MACHINE_B, l.uint_op(inst.ops[1]).to_i32())
+            l.request(inst, index, luau.vm.MC_CONCAT)
+        }
+        .INTERRUPT => {
+            // values are spilled anyway, like upstream does, so that the handler can be written later
+            l.preserve_and_free_inst_values()
+            let entry = Label {}
+            l.build.cmp(byte_ptr(R_MACHINE_X64, VM_HOOKS_INTERRUPT), 0i32)
+            l.build.jcc(.NotEqual, mut entry)
+            let resume = l.build.new_label()
+            l.interrupt_handlers.push(InterruptHandlerX64 { entry, pcpos: l.uint_op(inst.ops[0]), resume })
+        }
+        .BARRIER_TABLE_BACK => {
+            let skip = Label {}
+            let table = l.reg_op(inst.ops[0])
+            {
+                let marks = l.scoped_reg(.Qword)
+                defer { marks.drop(mut l) }
+                l.build.mov(marks.reg, machine_qword(VM_TABLE_MARKS))
+                l.build.test_(byte_ptr(marks.reg, 0, qword_reg(table)), BLACK_MARK)
+            }
+            l.build.jcc(.Zero, mut skip)
+            l.build.mov(machine_qword(MACHINE_X), table)
+            l.conditional_request(index, luau.vm.MC_BARRIER_BACK, NOREG_X64)
+            l.build.set_label(mut skip)
+        }
+        .BARRIER_TABLE_FORWARD => {
+            let skip = Label {}
+            let tag = inst.ops[1]
+            let known = inst.ops[2].kind != .Undef && is_gco(l.tag_op(inst.ops[2]))
+            if tag.kind != .VmReg && tag.kind != .VmConst { return l.unsupported() }
+            // registers are taken before the first jump, because what loads or spills a value has to happen on each path
+            let table = l.reg_op(inst.ops[0])
+            {
+                let tmp = l.scoped_reg(.Qword)
+                defer { tmp.drop(mut l) }
+                if !known {
+                    l.build.cmp(l.mem_reg_tag_op(tag), LUA_TSTRING.to_i32())
+                    l.build.jcc(.Less, mut skip)
+                }
+                l.build.mov(tmp.reg, machine_qword(VM_TABLE_MARKS))
+                l.build.test_(byte_ptr(tmp.reg, 0, qword_reg(table)), BLACK_MARK)
+                l.build.jcc(.Zero, mut skip)
+                l.build.mov(machine_qword(MACHINE_X), table)
+                l.build.mov(tmp.reg, if tag.kind == .VmReg { luau_reg_value(vm_reg_op(tag)) } else { luau_constant_value(vm_const_op(tag)) })
+                l.build.mov(machine_qword(MACHINE_Y), tmp.reg)
+                l.build.mov(dword_reg(tmp.reg), l.mem_reg_tag_op(tag))
+                l.build.mov(machine_dword(MACHINE_B), dword_reg(tmp.reg))
+            }
+            l.set_operand(MACHINE_A, LUA_TTABLE.to_i32())
+            l.conditional_request(index, luau.vm.MC_BARRIER, NOREG_X64)
+            l.build.set_label(mut skip)
+        }
+        .SET_SAVEDPC => {
+            let tmp = l.scoped_reg(.Qword)
+            defer { tmp.drop(mut l) }
+            l.build.mov(tmp.reg, qword(R_FRAME_X64, FRAME_CI))
+            l.build.mov(dword(tmp.reg, BLUAU_CI_SAVEDPC), l.uint_op(inst.ops[0]).to_i32())
+        }
+        .CLOSE_UPVALS => {
+            let skip = Label {}
+            {
+                let tmp = l.scoped_reg(.Qword)
+                defer { tmp.drop(mut l) }
+                let level = l.scoped_reg(.Dword)
+                defer { level.drop(mut l) }
+                l.build.mov(dword_reg(tmp.reg), machine_dword(VM_OPENUPVAL))
+                l.build.cmp(dword_reg(tmp.reg), -1i32)
+                l.build.jcc(.Equal, mut skip)
+
+                // the list is sorted, and its first upvalue is the highest
+                emit_object_address(mut l.build, tmp.reg, tmp.reg, .Upval)
+                l.build.mov(level.reg, machine_dword(VM_BASE))
+                l.build.add(level.reg, vm_reg_op(inst.ops[0]))
+                l.build.cmp(dword(tmp.reg, UPVAL_INDEX), level.reg)
+                l.build.jcc(.Below, mut skip)
+            }
+            l.set_operand(MACHINE_A, vm_reg_op(inst.ops[0]))
+            l.conditional_request(index, luau.vm.MC_CLOSE_UPVALUES, NOREG_X64)
+            l.build.set_label(mut skip)
+        }
+        .SETLIST => {
+            l.set_operand(MACHINE_A, vm_reg_op(inst.ops[1]))
+            l.set_operand(MACHINE_B, vm_reg_op(inst.ops[2]))
+            l.set_operand(MACHINE_C, l.int_op(inst.ops[3]))
+            l.set_operand(MACHINE_D, l.uint_op(inst.ops[4]).to_i32())
+            l.request(inst, index, luau.vm.MC_SET_LIST)
+        }
+        .CALL => {
+            l.drop_cached_address()
+            l.assert_all_free()
+            l.assert_no_spills()
+            l.build.mov(EAX, vm_reg_op(inst.ops[0]))
+            l.build.mov(ECX, l.int_op(inst.ops[1]))
+            l.build.mov(EDX, l.int_op(inst.ops[2]))
+            l.build.jmp(mut l.helpers.continue_call)
+        }
+        .RETURN => {
+            l.drop_cached_address()
+            l.assert_all_free()
+            l.assert_no_spills()
+            let ra = vm_reg_op(inst.ops[0])
+            let count = l.int_op(inst.ops[1])
+            l.build.lea(RSI, luau_reg_address(ra))
+            if count >= 0 { l.build.mov(ECX, count) }
+            else {
+                l.build.mov(RCX, machine_qword(VM_TOP))
+                l.build.sub(RCX, machine_qword(VM_BASE))
+                l.build.sub(ECX, ra)
+            }
+            l.build.jmp(mut l.helpers.return_)
+        }
+        .FORGLOOP => {
+            l.drop_cached_address()
+            l.assert_all_free()
+            emit_bluau_forg_loop(mut l, vm_reg_op(inst.ops[0]), l.int_op(inst.ops[1]), inst.ops[2].index, inst.ops[3].index, next)
+        }
+        .FORGLOOP_FALLBACK => {
+            l.set_operand(MACHINE_A, vm_reg_op(inst.ops[0]))
+            l.set_operand(MACHINE_B, l.int_op(inst.ops[1]))
+            l.request(inst, index, luau.vm.MC_FORG_LOOP)
+            l.build.cmp(machine_dword(MACHINE_RESULT), 0i32)
+            l.build.jcc(.NotEqual, mut l.function.blocks[inst.ops[2].index].label)
+            l.jump_or_fallthrough(inst.ops[3].index, next)
+        }
+        .FORGPREP_XNEXT_FALLBACK => {
+            l.set_operand(MACHINE_A, l.uint_op(inst.ops[0]).to_i32() + 1)
+            l.set_operand(MACHINE_B, vm_reg_op(inst.ops[1]))
+            l.request(inst, index, luau.vm.MC_FORG_PREP_XNEXT)
+            l.jump_or_fallthrough(inst.ops[2].index, next)
+        }
+        .COVERAGE => {
+            let tmp1 = l.scoped_reg(.Qword)
+            defer { tmp1.drop(mut l) }
+            let tmp2 = l.scoped_reg(.Dword)
+            defer { tmp2.drop(mut l) }
+            let tmp3 = l.scoped_reg(.Dword)
+            defer { tmp3.drop(mut l) }
+            let insn = l.uint_op(inst.ops[0]).to_i32() * SIZEOF_INSTRUCTION
+            // the hits are in the upper 24 bits and stop at the largest number
+            l.build.mov(tmp1.reg, qword(R_FRAME_X64, FRAME_CODE))
+            l.build.mov(tmp2.reg, dword(tmp1.reg, insn))
+            l.build.sar(tmp2.reg, 8i32)
+            l.build.xor_(tmp3.reg, tmp3.reg)
+            l.build.cmp(tmp2.reg, (1i32 << 23) - 1)
+            l.build.setcc(.NotEqual, byte_reg(tmp3.reg))
+            l.build.add(tmp2.reg, tmp3.reg)
+            l.build.sal(tmp2.reg, 8i32)
+            l.build.movzx(tmp3.reg, byte_ptr(tmp1.reg, insn))
+            l.build.or_(tmp3.reg, tmp2.reg)
+            l.build.mov(dword(tmp1.reg, insn), tmp3.reg)
+        }
+        .FALLBACK_GETTABLEKS | .FALLBACK_SETTABLEKS | .FALLBACK_NAMECALL => {
+            l.free_registers(inst, index)
+            let ask = Label {}
+            let exit = Label {}
+            let pcpos = l.uint_op(inst.ops[0]).to_i32()
+            let ra = vm_reg_op(inst.ops[1])
+            emit_operand_address(mut l, RSI, inst.ops[2])
+            l.build.mov(EDI, luau_constant_value(vm_const_op(inst.ops[3])).sized(.Dword))
+            l.build.mov(EBX, pcpos * SIZEOF_INSTRUCTION)
+            if inst.cmd == .FALLBACK_SETTABLEKS {
+                emit_operand_address(mut l, R9, inst.ops[1])
+                l.build.call_label(mut l.helpers.lookups.set_field)
+            } else if inst.cmd == .FALLBACK_NAMECALL {
+                l.build.call_label(mut l.helpers.lookups.get_method)
+            } else {
+                l.build.call_label(mut l.helpers.lookups.get_field)
+            }
+            l.build.test_(RAX, RAX)
+            l.build.jcc(.Zero, mut ask)
+            if inst.cmd == .FALLBACK_NAMECALL {
+                // note: order of copies allows us to handle when ra+1 is the object register
+                l.build.vmovups(XMM1, luau_reg(vm_reg_op(inst.ops[2])))
+                l.build.vmovups(luau_reg(ra + 1), XMM1)
+            }
+            if inst.cmd != .FALLBACK_SETTABLEKS { emit_copy_found(mut l, ra) }
+            l.build.jmp(mut exit)
+            l.build.set_label(mut ask)
+            l.set_operand(MACHINE_A, pcpos)
+            emit_request(mut l, luau.vm.MC_EXECUTE)
+            l.build.set_label(mut exit)
+        }
+        .FALLBACK_GETGLOBAL | .FALLBACK_SETGLOBAL => {
+            l.free_registers(inst, index)
+            let ask = Label {}
+            let exit = Label {}
+            let pcpos = l.uint_op(inst.ops[0]).to_i32()
+            l.build.mov(EDI, luau_constant_value(vm_const_op(inst.ops[2])).sized(.Dword))
+            l.build.mov(EBX, pcpos * SIZEOF_INSTRUCTION)
+            if inst.cmd == .FALLBACK_GETGLOBAL {
+                l.build.call_label(mut l.helpers.lookups.get_global)
+            } else {
+                emit_operand_address(mut l, R9, inst.ops[1])
+                l.build.call_label(mut l.helpers.lookups.set_global)
+            }
+            l.build.test_(RAX, RAX)
+            l.build.jcc(.Zero, mut ask)
+            if inst.cmd == .FALLBACK_GETGLOBAL { emit_copy_found(mut l, vm_reg_op(inst.ops[1])) }
+            l.build.jmp(mut exit)
+            l.build.set_label(mut ask)
+            l.set_operand(MACHINE_A, pcpos)
+            emit_request(mut l, luau.vm.MC_EXECUTE)
+            l.build.set_label(mut exit)
+        }
+        .FALLBACK_PREPVARARGS => {
+            l.free_registers(inst, index)
+            let exit = Label {}
+            l.build.mov(EAX, l.int_op(inst.ops[1]))
+            l.build.mov(ECX, l.function.proto.maxstacksize.to_i32())
+            l.build.call_label(mut l.helpers.lookups.prepare_varargs)
+            l.build.test_(EAX, EAX)
+            l.build.jcc(.NotZero, mut exit)
+            l.set_operand(MACHINE_A, l.uint_op(inst.ops[0]).to_i32())
+            emit_request(mut l, luau.vm.MC_EXECUTE)
+            l.build.set_label(mut exit)
+        }
+            .FALLBACK_DUPCLOSURE | .FALLBACK_NEWCLASS | .FALLBACK_NEWCLASSMEMBER | .FALLBACK_GETPRIVATEFIELD | .FALLBACK_SETPRIVATEFIELD => {
+            l.set_operand(MACHINE_A, l.uint_op(inst.ops[0]).to_i32())
+            l.request(inst, index, luau.vm.MC_EXECUTE)
+        }
+        .FALLBACK_FORGPREP => {
+            l.set_operand(MACHINE_A, l.uint_op(inst.ops[0]).to_i32())
+            l.request(inst, index, luau.vm.MC_EXECUTE)
+            l.jump_or_fallthrough(inst.ops[2].index, next)
+        }
+        .FALLBACK_GETVARARGS => {
+            l.free_registers(inst, index)
+            let exit = Label {}
+            l.build.mov(EAX, vm_reg_op(inst.ops[1]))
+            l.build.mov(ECX, l.int_op(inst.ops[2]))
+            l.build.mov(EDX, l.function.proto.numparams.to_i32())
+            l.build.call_label(mut l.helpers.lookups.get_varargs)
+            l.build.test_(EAX, EAX)
+            l.build.jcc(.NotZero, mut exit)
+            l.set_operand(MACHINE_A, vm_reg_op(inst.ops[1]))
+            l.set_operand(MACHINE_B, l.int_op(inst.ops[2]))
+            l.set_operand(MACHINE_C, l.uint_op(inst.ops[0]).to_i32() + 1)
+            emit_request(mut l, luau.vm.MC_GET_VARARGS)
+            l.build.set_label(mut exit)
+        }
+        .NEWCLOSURE => {
+            l.set_operand(MACHINE_A, l.uint_op(inst.ops[2]).to_i32())
+            l.set_operand(MACHINE_B, l.uint_op(inst.ops[0]).to_i32())
+            l.build.mov(machine_qword(MACHINE_X), l.reg_op(inst.ops[1]))
+            l.request_handle(inst, index, luau.vm.MC_NEW_CLOSURE)
+        }
+        .FINDUPVAL => {
+            l.set_operand(MACHINE_A, vm_reg_op(inst.ops[0]))
+            l.request_handle(inst, index, luau.vm.MC_FIND_UPVALUE)
+        }
+        .GET_TYPEOF => {
+            l.set_operand(MACHINE_A, vm_reg_op(inst.ops[0]))
+            l.request_handle(inst, index, luau.vm.MC_TYPEOF)
+        }
+        .GET_TYPE => {
+            let result = l.define(index, l.alloc_reg(.Qword, index))
+            if inst.ops[0].kind == .Inst {
+                let tag = qword_reg(l.reg_op(inst.ops[0]))
+                l.build.mov(dword_reg(result), dword(R_MACHINE_X64, VM_TTNAME, tag, 4))
+            } else {
+                l.build.mov(dword_reg(result), machine_dword(VM_TTNAME + l.tag_op(inst.ops[0]).to_i32() * 4))
+            }
+        }
+        .INVOKE_LIBM => {
+            l.set_number_operand(MACHINE_X, inst.ops[1])
+            if inst.has_op(2) {
+                let is_int: bool = if inst.ops[2].kind == .Constant { l.function.as_int_op(inst.ops[2]).is_some() }
+                else { get_cmd_value_kind(l.function.instructions[inst.ops[2].index].cmd) == .Int }
+                if !is_int { l.set_number_operand(MACHINE_Y, inst.ops[2]) }
+                else if inst.ops[2].kind == .Constant { l.set_operand(MACHINE_Y, l.int_op(inst.ops[2])) }
+                else { l.build.mov(machine_dword(MACHINE_Y), l.reg_op(inst.ops[2])) }
+            }
+            l.set_operand(MACHINE_A, l.uint_op(inst.ops[0]).to_i32())
+            l.request(inst, index, luau.vm.MC_MATH)
+            let result = l.define(index, l.alloc_reg(.Xmmword, index))
+            l.build.vmovsd(result, machine_qword(MACHINE_RESULT))
+        }
+        // Instructions that only exist for hosts that extend upstream's code generator
+        .NEW_VECTOR | .BARRIER_OBJ | .CALL_ATOMIC_NOGC_NUM | .CALL_ATOMIC_NOGC_INT | .CALL_ATOMIC_NOGC_VEC | .CALL_ATOMIC_NOGC_BOXED |
+            .CALL_ATOMIC_GC | .CALL_ATOMIC_GC_GATED => { return l.unsupported() }
+        _ => { return false }
+    }
+    true
+}
+
+/// Builtins that are used a lot and need little: these cases have no request. All registers are free. Jumps to `ask` for others,
+/// and to `exit` with the number of results in eax.
+priv fn emit_inline_builtin(mut l: IrLoweringX64, inst: IrInst, mut ask: Label, mut exit: Label) {
+    let ra = vm_reg_op(inst.ops[1])
+    let arg = vm_reg_op(inst.ops[2])
+    let count = l.int_op(inst.ops[5])
+    if l.int_op(inst.ops[6]) > 1 { return }
+    match l.uint_op(inst.ops[0]) {
+        // the byte at a position
+        luau.bytecode.LBF_STRING_BYTE => {
+            if count != 1 && count != 2 { return }
+            l.build.cmp(luau_reg_tag(arg), LUA_TSTRING.to_i32())
+            l.build.jcc(.NotEqual, mut ask)
+            if count == 2 {
+                l.build.cmp(l.mem_reg_tag_op(inst.ops[3]), LUA_TNUMBER.to_i32())
+                l.build.jcc(.NotEqual, mut ask)
+                l.build.vcvttsd2si(ECX, if inst.ops[3].kind == .VmConst { luau_constant_value(vm_const_op(inst.ops[3])) } else { luau_reg_value(vm_reg_op(inst.ops[3])) })
+                l.build.dec(ECX)
+            } else {
+                l.build.xor_(ECX, ECX)
+            }
+            l.build.mov(ESI, luau_reg_value_int(arg))
+            emit_object_address(mut l.build, RSI, RSI, .Str)
+            l.build.mov(EDX, dword(RSI, STR_LEN))
+            l.build.cmp(ECX, EDX)
+            l.build.jcc(.AboveEqual, mut ask)
+            let long = Label {}
+            let loaded = Label {}
+            l.build.cmp(EDX, STR_FEW_BYTES)
+            l.build.jcc(.Above, mut long)
+            l.build.add(RSI, STR_FEW)
+            l.build.jmp(mut loaded)
+            l.build.set_label(mut long)
+            l.build.mov(RSI, qword(RSI, STR_MANY + VEC_DATA))
+            l.build.set_label(mut loaded)
+            l.build.movzx(EAX, byte_ptr(RSI, 0, RCX))
+            l.build.vcvtsi2sd(XMM0, XMM0, EAX)
+            l.build.vmovsd(luau_reg_value(ra), XMM0)
+            l.build.mov(luau_reg_tag(ra), LUA_TNUMBER.to_i32())
+        }
+        // the first metatable of a table
+        luau.bytecode.LBF_SETMETATABLE => {
+            if count != 2 || inst.ops[3].kind != .VmReg { return }
+            let mt = vm_reg_op(inst.ops[3])
+            l.build.cmp(luau_reg_tag(arg), LUA_TTABLE.to_i32())
+            l.build.jcc(.NotEqual, mut ask)
+            l.build.cmp(luau_reg_tag(mt), LUA_TTABLE.to_i32())
+            l.build.jcc(.NotEqual, mut ask)
+            l.build.mov(ECX, luau_reg_value_int(arg))
+            emit_object_address(mut l.build, RSI, RCX, .Table)
+            l.build.cmp(byte_ptr(RSI, TABLE_READONLY), 0i32)
+            l.build.jcc(.NotEqual, mut ask)
+            l.build.cmp(dword(RSI, TABLE_METATABLE), -1i32)
+            l.build.jcc(.NotEqual, mut ask)
+            l.build.mov(RDX, machine_qword(VM_TABLE_MARKS))
+            l.build.test_(byte_ptr(RDX, 0, RCX), BLACK_MARK)
+            l.build.jcc(.NotZero, mut ask)
+            l.build.mov(EDX, luau_reg_value_int(mt))
+            l.build.mov(dword(RSI, TABLE_METATABLE), EDX)
+            l.build.mov(luau_reg_value(ra), RCX)
+            l.build.mov(luau_reg_tag(ra), LUA_TTABLE.to_i32())
+        }
+        // one of the variable arguments, or how many there are
+        luau.bytecode.LBF_SELECT_VARARG => {
+            if count != 1 || l.int_op(inst.ops[6]) != 1 { return }
+            let is_number = Label {}
+            l.build.mov(RSI, qword(R_FRAME_X64, FRAME_CI))
+            l.build.mov(EDX, dword(RSI, BLUAU_CI_BASE))
+            l.build.sub(EDX, dword(RSI, BLUAU_CI_FUNC))
+            l.build.sub(EDX, 1 + l.function.proto.numparams.to_i32())
+            l.build.cmp(luau_reg_tag(arg), LUA_TNUMBER.to_i32())
+            l.build.jcc(.Equal, mut is_number)
+            l.build.cmp(luau_reg_tag(arg), LUA_TSTRING.to_i32())
+            l.build.jcc(.NotEqual, mut ask)
+            l.build.mov(ESI, luau_reg_value_int(arg))
+            emit_object_address(mut l.build, RSI, RSI, .Str)
+            // The interpreter takes the empty string, and one that is too long for its slot
+            l.build.cmp(dword(RSI, STR_LEN), 0i32)
+            l.build.jcc(.Equal, mut ask)
+            l.build.cmp(dword(RSI, STR_LEN), STR_FEW_BYTES)
+            l.build.jcc(.Above, mut ask)
+            l.build.cmp(byte_ptr(RSI, STR_FEW), 35i32) // '#'
+            l.build.jcc(.NotEqual, mut ask)
+            l.build.vcvtsi2sd(XMM0, XMM0, EDX)
+            l.build.vmovsd(luau_reg_value(ra), XMM0)
+            l.build.mov(luau_reg_tag(ra), LUA_TNUMBER.to_i32())
+            l.build.mov(EAX, 1i32)
+            l.build.jmp(mut exit)
+
+            l.build.set_label(mut is_number)
+            l.build.vcvttsd2si(ECX, luau_reg_value(arg))
+            l.build.dec(ECX)
+            l.build.cmp(ECX, EDX)
+            l.build.jcc(.AboveEqual, mut ask) // counting from the end, or none
+            // they are in front of the first register
+            l.build.sub(RCX, RDX)
+            l.build.shl(RCX, TVALUE_SIZE_LOG2)
+            l.build.mov(RAX, qword(R_BASE_X64, TVALUE_VALUE, RCX))
+            l.build.mov(ESI, dword(R_BASE_X64, TVALUE_EXTRA, RCX))
+            l.build.mov(EDX, dword(R_BASE_X64, TVALUE_TT, RCX))
+            l.build.mov(luau_reg_value(ra), RAX)
+            l.build.mov(luau_reg_extra(ra), ESI)
+            l.build.mov(luau_reg_tag(ra), EDX)
+        }
+        // Any number of numbers. Code for a few that are known has no builtin any more, so mostly the last ones are what a call returned.
+        luau.bytecode.LBF_BIT32_BAND | luau.bytecode.LBF_BIT32_BOR | luau.bytecode.LBF_BIT32_BXOR | luau.bytecode.LBF_MATH_MAX | luau.bytecode.LBF_MATH_MIN => {
+            if count == 0 { return }
+            if count >= 2 && (inst.ops[3].kind != .VmReg || vm_reg_op(inst.ops[3]) != arg + 1) { return }
+            if inst.ops[4].kind != .Undef && (inst.ops[4].kind != .VmReg || vm_reg_op(inst.ops[4]) != arg + 2) { return }
+            emit_fold_numbers(mut l.build, l.uint_op(inst.ops[0]), arg, count, mut ask)
+            l.build.vmovsd(luau_reg_value(ra), XMM0)
+            l.build.mov(luau_reg_tag(ra), LUA_TNUMBER.to_i32())
+        }
+        _ => { return }
+    }
+    l.build.mov(EAX, 1i32)
+    l.build.jmp(mut exit)
+}
+
+/// Computes a builtin of `count` numbers, or of the ones up to the top of the stack. The result is in xmm0.
+priv fn emit_fold_numbers(mut build: AssemblyBuilderX64, id: u32, arg: i32, count: i32, mut ask: Label) {
+    let is_float = id == luau.bytecode.LBF_MATH_MAX || id == luau.bytecode.LBF_MATH_MIN
+    let done = Label {}
+    build.lea(RSI, luau_reg_address(arg))
+    if count > 0 { build.lea(RDI, luau_reg_address(arg + count)) }
+    else {
+        build.mov(RDI, machine_qword(VM_TOP))
+        build.shl(RDI, TVALUE_SIZE_LOG2)
+        build.add(RDI, machine_qword(VM_STACK))
+        build.cmp(RSI, RDI)
+        build.jcc(.AboveEqual, mut ask)
+    }
+    build.cmp(dword(RSI, TVALUE_TT), LUA_TNUMBER.to_i32())
+    build.jcc(.NotEqual, mut ask)
+    if is_float { build.vmovsd(XMM0, qword(RSI, TVALUE_VALUE)) } else { build.vcvttsd2si(RAX, qword(RSI, TVALUE_VALUE)) }
+    let repeat = build.new_label()
+    build.add(RSI, SIZEOF_TVALUE)
+    build.cmp(RSI, RDI)
+    build.jcc(.Equal, mut done)
+    build.cmp(dword(RSI, TVALUE_TT), LUA_TNUMBER.to_i32())
+    build.jcc(.NotEqual, mut ask)
+    if is_float {
+        build.vmovsd(XMM1, qword(RSI, TVALUE_VALUE))
+        // the second operand is the result if neither is larger
+        if id == luau.bytecode.LBF_MATH_MAX { build.vmaxsd(XMM0, XMM1, XMM0) } else { build.vminsd(XMM0, XMM1, XMM0) }
+    } else {
+        build.vcvttsd2si(RCX, qword(RSI, TVALUE_VALUE))
+        if id == luau.bytecode.LBF_BIT32_BAND { build.and_(EAX, ECX) } else if id == luau.bytecode.LBF_BIT32_BOR { build.or_(EAX, ECX) } else { build.xor_(EAX, ECX) }
+    }
+    build.jmp(mut repeat)
+    build.set_label(mut done)
+    if !is_float {
+        build.mov(EAX, EAX)
+        build.vcvtsi2sd(XMM0, XMM0, RAX)
+    }
+}
+
+/// A request that answers with an object.
+priv fn IrLoweringX64.request_handle(mut l: IrLoweringX64, inst: IrInst, index: u32, request: u32) {
+    l.request(inst, index, request)
+    let result = l.define(index, l.alloc_reg(.Qword, index))
+    l.build.mov(result, machine_qword(MACHINE_RESULT))
+}
+
+/// The next element of a table. All registers are free.
+priv fn emit_bluau_forg_loop(mut l: IrLoweringX64, ra: i32, aux: i32, loop_repeat: u32, loop_exit: u32, next: u32) {
+    // ipairs-style traversal is handled in IR
+    assert aux >= 0
+    let table = RBX
+    let position = RAX
+    let length = EDX
+    let element = RCX
+    l.build.mov(table, luau_reg_value(ra + 1))
+    emit_object_address(mut l.build, table, table, .Table)
+    l.build.mov(position, luau_reg_value(ra + 2))
+
+    // Clear extra variables since we might have more than two
+    for i in 2..aux { l.build.mov(luau_reg_tag(ra + 3 + i), LUA_TNIL.to_i32()) }
+    let in_nodes = Label {}
+
+    // First we advance index through the array portion
+    l.build.mov(length, dword(table, TABLE_ARRAY + VEC_LEN))
+    l.build.mov(element, position)
+    l.build.shl(element, TVALUE_SIZE_LOG2)
+    l.build.add(element, qword(table, TABLE_ARRAY + VEC_DATA))
+    let array_loop = l.build.new_label()
+    let next_element = Label {}
+    l.build.cmp(dword_reg(position), length)
+    l.build.jcc(.AboveEqual, mut in_nodes)
+    l.build.inc(position)
+    l.build.cmp(dword(element, TVALUE_TT), LUA_TNIL.to_i32())
+    l.build.jcc(.Equal, mut next_element)
+    l.build.mov(luau_reg_value(ra + 2), position)
+    l.build.vcvtsi2sd(XMM0, XMM0, dword_reg(position))
+    l.build.vmovsd(luau_reg_value(ra + 3), XMM0)
+    l.build.mov(luau_reg_tag(ra + 3), LUA_TNUMBER.to_i32())
+    set_luau_reg(mut l.build, XMM2, ra + 4, xmmword(element))
+    l.build.jmp(mut l.function.blocks[loop_repeat].label)
+    l.build.set_label(mut next_element)
+    l.build.add(element, SIZEOF_TVALUE)
+    l.build.jmp(mut array_loop)
+
+    // Then we advance index through the hash portion; positions go on from the length of the array
+    l.build.set_label(mut in_nodes)
+    l.build.mov(dword_reg(element), dword_reg(position))
+    l.build.sub(dword_reg(element), length)
+    l.build.add(length, dword(table, TABLE_NODE + VEC_LEN))
+    l.build.shl(element, LUA_NODE_SIZE_LOG2)
+    l.build.add(element, qword(table, TABLE_NODE + VEC_DATA))
+    let node_loop = l.build.new_label()
+    let next_node = Label {}
+    l.build.cmp(dword_reg(position), length)
+    l.build.jcc(.AboveEqual, mut l.function.blocks[loop_exit].label)
+    l.build.inc(position)
+    l.build.cmp(dword(element, LUA_NODE_VAL + TVALUE_TT), LUA_TNIL.to_i32())
+    l.build.jcc(.Equal, mut next_node)
+    l.build.mov(luau_reg_value(ra + 2), position)
+    set_luau_reg(mut l.build, XMM2, ra + 4, xmmword(element, LUA_NODE_VAL))
+    l.build.mov(RSI, luau_node_key_value(element))
+    l.build.mov(luau_reg_value(ra + 3), RSI)
+    l.build.mov(ESI, dword(element, LUA_NODE_KEY + TVALUE_EXTRA))
+    l.build.mov(luau_reg_extra(ra + 3), ESI)
+    l.build.mov(ESI, luau_node_key_tag(element))
+    l.build.and_(ESI, TKEY_TAG_MASK)
+    l.build.mov(luau_reg_tag(ra + 3), ESI)
+    l.build.jmp(mut l.function.blocks[loop_repeat].label)
+    l.build.set_label(mut next_node)
+    l.build.add(element, SIZEOF_LUA_NODE)
+    l.build.jmp(mut node_loop)
+}
+
+/// The code at the end of a function for interrupts and for leaving it.
+fn IrLoweringX64.emit_bluau_handlers(mut l: IrLoweringX64) {
+    for i in 0..l.interrupt_handlers.len() {
+        let handler = l.interrupt_handlers[i]
+        l.build.set_label(mut handler.entry)
+        l.build.mov(machine_dword(MACHINE_A), handler.pcpos.to_i32() + 1)
+        l.build.lea_label(RAX, mut handler.resume)
+        l.build.mov(machine_qword(MACHINE_RESUME), RAX)
+        l.build.mov(EAX, luau.vm.MC_INTERRUPT.to_i32())
+        l.build.jmp(mut l.helpers.exit_no_continue_vm)
+    }
+    for i in 0..l.exit_handlers.len() {
+        let handler = l.exit_handlers[i]
+        l.build.set_label(mut handler.entry)
+        l.alloc_and_increment_counter_at(.VmExitTaken, if handler.pcpos == VM_EXIT_ENTRY_GUARD_PC { std.u32.MAX } else { handler.pcpos })
+        // a guard at the entry leaves the position at the start
+        l.build.mov(EDX, if handler.pcpos == VM_EXIT_ENTRY_GUARD_PC { 0 } else { handler.pcpos.to_i32() })
+        l.build.jmp(mut l.helpers.update_pc_and_continue_in_vm)
+    }
+}

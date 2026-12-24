@@ -1,0 +1,131 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.compiler
+
+priv fn should_share_closure(c: Compiler, a: luau.ast.Ast, id: luau.ast.FunctionId) -> bool {
+    let info = c.functions[id.raw]
+    if info.id == std.u32.MAX || c.classes.enclosing.contains(id) { return false }
+    for v in info.upvals {
+        if v == c.export_table || v == NO_LOCAL { return false }
+        if c.p.variables[v.raw].written { return false }
+        // Sharing a non-top-level capture usually deoptimizes at runtime and
+        // keeps otherwise temporary objects alive. Recurse for shared closures.
+        if a.local(v).function_depth != 0 || a.local(v).loop_depth != 0 {
+            let .Some(x) = c.p.variables[v.raw].init else { return false }
+            let .Function(inner) = a.expr_kind(x) else { return false }
+            if inner != id && !should_share_closure(c, a, inner) { return false }
+        }
+    }
+    true
+}
+
+priv fn compile_closure(mut c: Compiler, a: luau.ast.Ast, id: luau.ast.FunctionId, loc: luau.ast.Location, target: u32, class_reg: u32) fails { CompileAbort } {
+    let scope = c.top
+    let fid = c.functions[id.raw].id
+    // The debugger relies on the child relationship even for constant closures.
+    let pid = c.b.add_child_function(fid)
+    if pid < 0 { fail compile_error(mut c.error, loc, "Exceeded closure limit; simplify the code to compile") }
+    c.captures.clear()
+    if c.classes.enclosing.get_view(id) is .Some(enclosing) {
+        for i in 0..enclosing.len() {
+            if i + 1 == enclosing.len() && class_reg != INVALID { c.captures.push((luau.bytecode.LCT_VAL, class_reg)) }
+            else { c.captures.push((luau.bytecode.LCT_UPVAL, i.to_u32())) }
+        }
+    }
+    for i in c.captures.len()..c.functions[id.raw].upvals.len() {
+        let uv = c.functions[id.raw].upvals[i]
+        let reg = local_reg(c, uv)
+        if reg != INVALID {
+            let mutable = uv != c.export_table && c.p.variables[uv.raw].written
+            c.captures.push((if mutable { luau.bytecode.LCT_REF } else { luau.bytecode.LCT_VAL }, reg))
+        } else if uv != c.export_table && known(c.p.locals[uv.raw]) {
+            let temp = alloc(mut c, loc, 1)?
+            let k = c.p.locals[uv.raw]
+            compile_constant(mut c, loc, k, temp)?
+            c.captures.push((luau.bytecode.LCT_VAL, temp))
+        } else {
+            let up = get_upval(mut c, a, uv)?
+            c.captures.push((luau.bytecode.LCT_UPVAL, up))
+        }
+    }
+    if c.classes.enclosing.contains(id) && c.captures.len() >= 200 {
+        let name = a.names.text(a.function(id).debugname)
+        fail compile_error(mut c.error, loc, "Out of upvalue registers when trying to allocate $name: exceeded limit 200")
+    }
+    let shared: i32 = -1
+    if c.opt >= 1 && !c.setfenv && should_share_closure(c, a, id) {
+        let cid = c.b.add_constant_closure(fid)
+        if cid >= 0 && cid < 32768 { shared = cid }
+    }
+    if shared >= 0 { c.b.emit_ad(luau.bytecode.LOP_DUPCLOSURE, target, shared) }
+    else {
+        if c.b.needs_debug_remarks() { c.b.add_debug_remark("allocation: closure with ${c.captures.len()} upvalues") }
+        c.b.emit_ad(luau.bytecode.LOP_NEWCLOSURE, target, pid)
+    }
+    for capture in c.captures { c.b.emit_abc(luau.bytecode.LOP_CAPTURE, capture.0, capture.1, 0) }
+    c.top = scope
+}
+
+priv fn index_constant_table(c: Compiler, a: luau.ast.Ast, expr: luau.ast.ExprId, index: luau.ast.Name) -> Option<luau.ast.ExprId> {
+    let .Local { local, .. } = a.expr_kind(unwrap_expr(a, expr)) else { return .None }
+    if c.p.variables[local.raw].written || !c.p.variables[local.raw].constant_table { return .None }
+    let init = c.p.variables[local.raw].init?
+    let .Table(items) = a.expr_kind(unwrap_expr(a, init)) else { return .None }
+    let result: Option<luau.ast.ExprId> = .None
+    // A dynamic key can alias any previous key. With duplicates the last one wins.
+    for item in a.list(items) {
+        if item.key is .Some(key) {
+            let k = c.p.constants[key.raw]
+            if !known(k) { result = .None }
+            else if k is .String(s) && c.p.strings.bytes(s).eq(a.names.bytes(index)) { result = .Some(item.value) }
+        }
+    }
+    result
+}
+
+priv fn function_expr(c: Compiler, a: luau.ast.Ast, expr: luau.ast.ExprId) -> Option<luau.ast.FunctionId> {
+    let x = expr
+    loop {
+        match a.expr_kind(x) {
+            .Local { local, .. } => {
+                if c.p.variables[local.raw].written { return .None }
+                x = c.p.variables[local.raw].init?
+            }
+            .IndexName { expr: base, index, private_access: false, .. } => x = index_constant_table(c, a, base, index)?
+            .Group(e) | .TypeAssertion { expr: e, .. } | .Instantiate { expr: e, .. } => x = e
+            .Function(id) => return .Some(id)
+            _ => return .None
+        }
+    }
+}
+
+priv fn is_mult_ret(c: Compiler, a: luau.ast.Ast, x: luau.ast.ExprId) -> bool {
+    let .Call { func, .. } = a.expr_kind(x) else { return a.expr_kind(x) is .Varargs }
+    if c.opt <= 1 { return true }
+    if known(c.p.constants[x.raw]) { return false }
+    let id = c.p.builtins[x.raw].to_u32()
+    if id != luau.bytecode.LBF_NONE { return builtin_info(id).results != 1 }
+    if function_expr(c, a, func) is .Some(fid) && c.functions[fid.raw].returns_one { return false }
+    true
+}
+
+priv fn return_info(c: Compiler, a: luau.ast.Ast, f: luau.ast.Function, id: luau.ast.FunctionId) -> (bool, ReturnKind) {
+    let one = true
+    let kind: ReturnKind = .None
+    let range = c.returns[id.raw]
+    for i in range.0..range.1 {
+        let .Return(list) = a.stat_kind(c.returned[i]) else { continue }
+        let list = a.list(list)
+        if list.len() == 1 && !is_mult_ret(c, a, list[0]) {
+            let current: ReturnKind = .Expression
+            if a.expr_kind(unwrap_expr(a, list[0])) is .Local { local, upvalue: false } {
+                current = if a.list(f.args).any({ v => v == local }) { .Parameter(local) } else { .Local(local) }
+            }
+            if kind is .None { kind = current }
+            else if kind != current { kind = .Unknown }
+        } else {
+            one = false
+            kind = .Unknown
+        }
+    }
+    (one, kind)
+}

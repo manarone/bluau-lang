@@ -1,0 +1,258 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+// Constraints refer to the syntax tree of the module they come from. Upstream's also hold pointers to that module's
+// maps (`astTypes`, `astExpectedTypes`, `astOverloadResolvedTypes`, `astForInNextTypes`). Here the solver finds the
+// module by `Constraint.module_name`, and writes to its maps directly.
+
+/// if result_type is a freeType, assignment_type <: freeType <: result_type bounds
+@derive(Copy) pub struct EqualityConstraint { pub result_type: TypeId, pub assignment_type: TypeId }
+
+/// sub_type <: super_type
+@derive(Copy) pub struct SubtypeConstraint { pub sub_type: TypeId, pub super_type: TypeId }
+
+/// sub_pack <: super_pack
+@derive(Copy)
+pub struct PackSubtypeConstraint {
+    pub sub_pack: TypePackId
+    pub super_pack: TypePackId
+    /// HACK!! TODO clip.
+    /// We need to know which of `PackSubtypeConstraint` are emitted from `AstStatReturn` vs any others.
+    /// Then we force these specific `PackSubtypeConstraint` to only dispatch in the order of the `return`s.
+    pub returns: bool = false
+}
+
+/// generalized_type ~ gen source_type
+@derive(Copy)
+pub struct GeneralizationConstraint {
+    pub generalized_type: TypeId
+    pub source_type: TypeId
+    /// Used to attach deprecation info to the generalized function type.
+    pub maybe_deprecated_attr: Option<luau.ast.AttrId> = .None
+    /// If true, never introduce generics.  Always replace free types by their
+    /// bounds or unknown. Presently used only to generalize the whole module.
+    pub no_generics: bool = false
+}
+
+/// variables ~ iterate iterator
+/// Unpack the iterator, figure out what types it iterates over, and bind those types to variables.
+pub struct IterableConstraint {
+    pub iterator: TypePackId
+    pub variables: Vec<TypeId>
+    pub next_ast_fragment: Option<luau.ast.NodeId> = .None
+}
+
+/// name(named_type) = name
+pub struct NameConstraint {
+    pub named_type: TypeId
+    pub name: Name
+    pub synthetic: bool = false
+    pub type_parameters: Vec<TypeId> = []
+    pub type_pack_parameters: Vec<TypePackId> = []
+}
+
+/// target ~ inst target
+@derive(Copy)
+pub struct TypeAliasExpansionConstraint {
+    /// Must be a PendingExpansionType.
+    pub target: TypeId
+}
+
+pub struct FunctionCallConstraint {
+    pub fn_type: TypeId
+    pub args_pack: TypePackId
+    pub result: TypePackId
+    /// The call can be missing in the case that this constraint was
+    /// synthetically generated from some other constraint. eg
+    /// IterableConstraint.
+    pub call_site: Option<luau.ast.ExprId> = .None
+    pub discriminant_types: Vec<Option<TypeId>> = []
+    pub type_arguments: Vec<TypeId> = []
+    pub type_pack_arguments: Vec<TypePackId> = []
+}
+
+/// function_check fn args_pack
+///
+/// If fn is a function type and args_pack is a partially solved
+/// pack of arguments to be supplied to the function, propagate the argument
+/// types of fn into the types of args_pack. This is used to implement
+/// bidirectional inference of lambda arguments.
+@derive(Copy)
+pub struct FunctionCheckConstraint {
+    pub fn_type: TypeId
+    pub args_pack: TypePackId
+    pub call_site: Option<luau.ast.ExprId> = .None
+}
+
+/// result ~ hasProp type "prop_name"
+///
+/// If the subject is a table, bind the result to the named prop.  If the table
+/// has an indexer, bind it to the index result type. If the subject is a union,
+/// bind the result to the union of its constituents' properties.
+///
+/// It would be nice to get rid of this constraint and someday replace it with
+///
+/// T <: {p: X}
+///
+/// Where {} describes an inexact shape type.
+@derive(Copy)
+pub struct HasPropConstraint {
+    pub result_type: TypeId
+    pub subject_type: TypeId
+    pub prop: Name
+    /// We want to track if this `HasPropConstraint` comes from a conditional.
+    /// If it does, we're going to change the behavior of property look-up a bit.
+    /// In particular, we're going to return `unknownType` for property lookups
+    /// on `table` or inexact table types where the property is not present.
+    ///
+    /// This allows us to refine table types to have additional properties
+    /// without reporting errors in typechecking on the property tests.
+    pub in_conditional: bool = false
+    /// HACK: We presently need types like true|false or string|"hello" when
+    /// deciding whether a particular literal expression should have a singleton
+    /// type.  This boolean is set to true when extracting the property type of a
+    /// value that may be a union of tables.
+    ///
+    /// For example, in the following code fragment, we want the lookup of the
+    /// success property to yield true|false when extracting an expectedType in
+    /// this expression:
+    ///
+    /// type Result<T, E> = {success:true, result: T} | {success:false, error: E}
+    ///
+    /// local r: Result<number, string> = {success=true, result=9}
+    ///
+    /// If we naively simplify the expectedType to boolean, we will erroneously
+    /// compute the type boolean for the success property of the table literal.
+    /// This causes type checking to fail.
+    pub suppress_simplification: bool = false
+    /// Is this for an access to a private field of a user defined class?
+    /// If this is true, subject_type may be bound to the top object type if it is free
+    pub private_field: bool = false
+}
+
+/// result_type ~ hasIndexer subject_type index_type
+///
+/// If the subject type is a table or table-like thing that supports indexing,
+/// populate the type result with the result type of such an index operation.
+///
+/// If the subject is not indexable, result_type is bound to errorType.
+@derive(Copy)
+pub struct HasIndexerConstraint { pub result_type: TypeId, pub subject_type: TypeId, pub index_type: TypeId }
+
+/// assignProp lhs_type prop_name rhs_type
+///
+/// Assign a value of type rhs_type into the named property of lhs_type.
+@derive(Copy)
+pub struct AssignPropConstraint {
+    pub lhs_type: TypeId
+    pub prop_name: Name
+    pub rhs_type: TypeId
+    /// If a new property is to be inserted into a table type, it will be
+    /// ascribed this location.
+    pub prop_location: Option<luau.ast.Location> = .None
+    /// The canonical write type of the property.  It is _solely_ used to
+    /// populate astTypes during constraint resolution.  Nothing should ever
+    /// block on it.
+    pub prop_type: TypeId
+    /// When we generate constraints, we increment the remaining prop count on
+    /// the table if we are able. This flag informs the solver as to whether or
+    /// not it should in turn decrement the prop count when this constraint is
+    /// dispatched.
+    pub decrement_prop_count: bool = false
+    /// Is this for an access to a private field of a user defined class?
+    /// Used to propagate the type of the private field to lhs_type
+    /// lhs_type may be bound to the top object type if this is free
+    pub private_field: bool = false
+}
+
+@derive(Copy)
+pub struct AssignIndexConstraint {
+    pub lhs_type: TypeId
+    pub index_type: TypeId
+    pub rhs_type: TypeId
+    /// The canonical write type of the property.  It is _solely_ used to
+    /// populate astTypes during constraint resolution.  Nothing should ever
+    /// block on it.
+    pub prop_type: TypeId
+}
+
+/// result_pack ~ unpack source_pack
+///
+/// Similar to PackSubtypeConstraint, but with one important difference: If the
+/// source_pack is blocked, this constraint blocks.
+pub struct UnpackConstraint { pub result_pack: Vec<TypeId>, pub source_pack: TypePackId }
+
+/// ty ~ reduce ty
+///
+/// Try to reduce ty, if it is a TypeFunctionInstanceType. Otherwise, do nothing.
+@derive(Copy) pub struct ReduceConstraint { pub ty: TypeId }
+
+/// tp ~ reduce tp
+///
+/// Analogous to ReduceConstraint, but for type packs.
+@derive(Copy) pub struct ReducePackConstraint { pub tp: TypePackId }
+
+/// simplify ty
+@derive(Copy) pub struct SimplifyConstraint { pub ty: TypeId }
+
+/// push_function_type_constraint expected_function_type => function_type
+///
+/// Attempt to "push" the types of `expected_function_type` into `function_type`,
+/// assuming that `expr` is a lambda who's un-generalized type is `function_type`.
+/// Similar to `FunctionCheckConstraint`. For example:
+///
+///  local Foo = {} :: { bar : (number) -> () }
+///
+///  function Foo.bar(x) end
+///
+/// This will force `x` to be inferred as `number`.
+@derive(Copy)
+pub struct PushFunctionTypeConstraint {
+    pub expected_function_type: TypeId
+    pub function_type: TypeId
+    pub expr: luau.ast.ExprId
+    pub is_self: bool
+}
+
+/// Binds the function to a set of explicitly specified types,
+/// for f<<T>>.
+pub struct TypeInstantiationConstraint {
+    pub function_type: TypeId
+    pub placeholder_type: TypeId
+    pub type_arguments: Vec<TypeId> = []
+    pub type_pack_arguments: Vec<TypePackId> = []
+}
+
+@derive(Copy)
+pub struct PushTypeConstraint { pub expected_type: TypeId, pub target_type: TypeId, pub expr: luau.ast.ExprId }
+
+/// Upstream's `ConstraintV`.
+pub enum ConstraintKind {
+    Subtype(SubtypeConstraint)
+    PackSubtype(PackSubtypeConstraint)
+    Generalization(GeneralizationConstraint)
+    Iterable(IterableConstraint)
+    Name(NameConstraint)
+    TypeAliasExpansion(TypeAliasExpansionConstraint)
+    FunctionCall(FunctionCallConstraint)
+    FunctionCheck(FunctionCheckConstraint)
+    HasProp(HasPropConstraint)
+    HasIndexer(HasIndexerConstraint)
+    AssignProp(AssignPropConstraint)
+    AssignIndex(AssignIndexConstraint)
+    Unpack(UnpackConstraint)
+    Reduce(ReduceConstraint)
+    ReducePack(ReducePackConstraint)
+    Equality(EqualityConstraint)
+    Simplify(SimplifyConstraint)
+    PushFunctionType(PushFunctionTypeConstraint)
+    PushType(PushTypeConstraint)
+    TypeInstantiation(TypeInstantiationConstraint)
+}
+
+pub struct Constraint {
+    pub scope: ScopeId
+    pub location: luau.ast.Location
+    pub c: ConstraintKind
+    pub module_name: Name = EMPTY_NAME
+}

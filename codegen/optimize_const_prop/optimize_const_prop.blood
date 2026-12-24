@@ -1,0 +1,317 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+/// Shorter jump paths are not worth a linear copy.
+const MIN_LINEAR_BLOCK_PATH: i32 = 3
+
+priv fn setup_block_entry_state(mut build: IrBuilder, block_idx: u32, mut state: ConstPropState) {
+    // State starts with knowledge of entry registers, unless it's a block which establishes that knowledge
+    if (build.function.blocks[block_idx].flags & BLOCK_FLAG_ENTRY_ARG_CHECK) != 0 { return }
+    for argument in state.argument_tags {
+        state.note_register(argument.reg)
+        state.tags[argument.reg] = argument.tag
+    }
+    let known = propagate_tags_from_predecessors(build.function, block_idx, mut state.tags)
+    if known != 0 { state.max_reg = std.num.max(state.max_reg, known.to_i32() - 1) }
+}
+
+/// The tags of the registers that were seen in the current block chain
+@inline priv fn known_tags(state: ConstPropState) -> [u8] from { state } { state.tags[..state.max_reg.to_u64() + 1] }
+
+priv fn save_block_exit_state(mut f: IrFunction, block_idx: u32, state: ConstPropState) {
+    f.block_exit_tags.set(block_idx, known_tags(state))
+}
+
+/// Fallback blocks start with the tags that all jumps to them agree on. If the limits have been reached, nothing is known.
+priv fn update_fallback_entry_tags(mut f: IrFunction, inst_idx: u32, state: ConstPropState) {
+    for i in 0..f.instructions[inst_idx].op_count {
+        let op = f.instructions[inst_idx].ops[i]
+        if op.kind != .Block || f.blocks[op.index].kind != .Fallback { continue }
+        if state.reached_limits { f.fallback_entry_tags.forget(op.index) }
+        else if f.fallback_entry_tags.is_empty(op.index) { f.fallback_entry_tags.set(op.index, known_tags(state)) }
+        else { f.fallback_entry_tags.intersect(op.index, known_tags(state)) }
+    }
+}
+
+priv fn const_prop_in_block(mut build: IrBuilder, block_idx: u32, mut state: ConstPropState) {
+    state.cover(build.function.instructions.len())
+    // Block might establish a safe environment right at the start
+    if (build.function.blocks[block_idx].flags & BLOCK_FLAG_SAFE_ENV_CHECK) != 0 { state.in_safe_env = true }
+    let index = build.function.blocks[block_idx].start
+
+    // Replacing an instruction by a jump makes the block end there
+    while index <= build.function.blocks[block_idx].finish {
+        apply_substitutions(mut build.function, index)
+        if can_fold(build.function.instructions[index].cmd) { fold_constants(mut build, block_idx, index) }
+        if has_block_ops(build.function.instructions[index].cmd) { update_fallback_entry_tags(mut build.function, index, state) }
+
+        // If limits have been reached, substitutions and folds still apply
+        if !state.reached_limits { const_prop_in_inst(mut state, mut build, block_idx, index) }
+
+        // Optimizations might have killed the current block
+        if build.function.blocks[block_idx].kind == .Dead { break }
+        index += 1
+    }
+}
+
+priv fn const_prop_in_block_chain(mut build: IrBuilder, mut visited: Vec<u8>, start_idx: u32, mut state: ConstPropState) {
+    state.clear()
+    setup_block_entry_state(mut build, start_idx, mut state)
+    let start_sortkey = build.function.blocks[start_idx].sortkey
+    let chain_pos: u32 = 0
+    let block_idx = start_idx
+    loop {
+            assert visited[block_idx] == 0
+        visited[block_idx] = 1
+
+        // If we are still in safe env, block doesn't need to re-establish it
+        if state.in_safe_env && (build.function.blocks[block_idx].flags & BLOCK_FLAG_SAFE_ENV_CHECK) != 0 {
+            build.function.blocks[block_idx].flags &= ~BLOCK_FLAG_SAFE_ENV_CHECK
+        }
+        const_prop_in_block(mut build, block_idx, mut state)
+
+        // Optimizations might have killed the current block
+        if build.function.blocks[block_idx].kind == .Dead { break }
+        // Blocks in a chain are guaranteed to follow each other
+        // We force that by giving all blocks the same sorting key, but consecutive chain keys
+        build.function.blocks[block_idx].sortkey = start_sortkey
+        build.function.blocks[block_idx].chainkey = chain_pos
+        chain_pos += 1
+        if state.reached_limits { break }
+        let term_inst_idx = build.function.blocks[block_idx].finish
+        let term_inst = build.function.instructions[term_inst_idx]
+        let next_block: Option<u32> = .None
+
+        // Unconditional jump into a block with a single user (current block) allows us to continue optimization
+        // with the information we have gathered so far (unless we have already visited that block earlier)
+        if term_inst.cmd == .JUMP && term_inst.ops[0].kind == .Block {
+            let target_idx = term_inst.ops[0].index
+            if build.function.blocks[target_idx].use_count == 1 && visited[target_idx] == 0 && build.function.blocks[target_idx].kind != .Fallback {
+                if get_live_out_value_count(build.function, target_idx) != 0 { break }
+                // Make sure block ordering guarantee is checked at lowering time
+                build.function.blocks[block_idx].expected_next_block = target_idx
+                next_block = .Some(target_idx)
+            }
+        }
+        save_block_exit_state(mut build.function, block_idx, state)
+        let .Some(next) = next_block else { break }
+        block_idx = next
+    }
+}
+
+priv fn const_prop_in_fallback(mut build: IrBuilder, mut visited: Vec<u8>, block_idx: u32, mut state: ConstPropState) {
+    if block_idx >= build.function.cfg.predecessors_offsets.len() { return }
+    // All predecessors must be visited for fallbackEntryTags info to be correct
+    for pred_idx in predecessors(build.function.cfg, block_idx) { if visited[pred_idx] == 0 { return } }
+    assert visited[block_idx] == 0
+    visited[block_idx] = 1
+    state.clear()
+    let live_in = build.function.cfg.in_regs[block_idx]
+
+    // Setup entry state for the fallback block
+    let entry_tags = build.function.fallback_entry_tags.get(block_idx)
+    for i in 0..entry_tags.len() {
+        let tag = entry_tags[i]
+        if tag != UNKNOWN_TAG {
+            // Only live in registers can have entry tags recorded
+            if live_in.regs.test(i.to_u32()) || (live_in.vararg_seq && i >= live_in.vararg_start) {
+                state.note_register(i.to_u8())
+                state.tags[i] = tag
+            }
+        }
+    }
+    const_prop_in_block(mut build, block_idx, mut state)
+    save_block_exit_state(mut build.function, block_idx, state)
+}
+
+priv fn include_block_in_linear_path(f: IrFunction, block_idx: u32) -> bool {
+    for inst in f.instructions.view_of()[f.blocks[block_idx].start..=f.blocks[block_idx].finish] {
+        // Call cannot return to the linear block upon completion, so it cannot be included in a linear path clone
+        if inst.cmd == .CALL { return false }
+        // Same rule applies to fast pcall path as it acts as a call
+        if inst.cmd == .INVOKE_FASTPCALL { return false }
+        if inst.cmd == .INVOKE_NAMECALL { return false }
+    }
+    true
+}
+
+// Note that blocks in the collected path are marked as visited
+priv fn collect_direct_block_jump_path(f: IrFunction, mut visited: Vec<u8>, start_idx: u32) -> Vec<u32> {
+    // Path shouldn't be built starting with a block that has 'live out' values.
+    // One theoretical way to get it is if we had 'block' jumping unconditionally into a successor that uses values from 'block'
+    // * if the successor has only one use, the starting conditions of 'tryCreateLinearBlock' would prevent this
+    // * if the successor has multiple uses, it can't have such 'live in' values without phi nodes that we don't have yet
+    // Another possibility is to have two paths from 'block' into the target through two intermediate blocks
+    // Usually that would mean that we would have a conditional jump at the end of 'block'
+    // But using check guards and fallback blocks it becomes a possible setup
+    // We avoid this by making sure fallbacks rejoin the other immediate successor of 'block'
+    let path: Vec<u32> = []
+    let block_idx = start_idx
+    loop {
+        let term_inst = f.instructions[f.blocks[block_idx].finish]
+        let next_block: Option<u32> = .None
+
+        // A chain is made from internal blocks that were not a part of bytecode CFG
+        if term_inst.cmd == .JUMP && term_inst.ops[0].kind == .Block {
+            let target_idx = term_inst.ops[0].index
+            if visited[target_idx] == 0 && f.blocks[target_idx].kind == .Internal {
+                // Additional restriction is that to join a block chain, it cannot produce values that are used in other blocks
+                // And it also can't use values produced in other blocks
+                if is_self_contained(f, target_idx) {
+                    let chain: Vec<u32> = [target_idx]
+                    visited[target_idx] = 1
+                    let last = target_idx
+                    while try_get_next_block_in_chain(f, last) is .Some(next_in_chain) {
+                        visited[next_in_chain] = 1
+                        chain.push(next_in_chain)
+                        last = next_in_chain
+                    }
+                    next_block = .Some(last)
+
+                    // Check that the block chain is valid to include in the linear path
+                    if !chain.all({ i => include_block_in_linear_path(f, i) }) { break }
+                    path.append_copy(chain)
+                }
+            }
+        }
+
+        let .Some(next) = next_block else { break }
+        block_idx = next
+    }
+    path
+}
+
+priv fn try_create_linear_block(mut build: IrBuilder, mut visited: Vec<u8>, starting_block_idx: u32, mut state: ConstPropState) {
+    let block_idx = starting_block_idx
+    assert visited[block_idx] == 0
+    visited[block_idx] = 1
+    let term_inst_idx = build.function.blocks[starting_block_idx].finish
+    let term_inst = build.function.instructions[term_inst_idx]
+
+    // Block has to end with an unconditional jump
+    if term_inst.cmd != .JUMP { return }
+    // And it can't be jump to a VM exit or undef
+    if term_inst.ops[0].kind != .Block { return }
+    // And it has to jump to a block with more than one user
+    // If there's only one use, it should already be optimized by constPropInBlockChain
+    if build.function.blocks[term_inst.ops[0].index].use_count == 1 { return }
+    let target_block_idx = term_inst.ops[0].index
+
+    // Check if this path is worth it (and it will also mark path blocks as visited)
+    let path = collect_direct_block_jump_path(build.function, mut visited, starting_block_idx)
+
+    // If path is too small, we are not going to linearize it
+    if path.len().to_i32() < MIN_LINEAR_BLOCK_PATH { return }
+    // Initialize state with the knowledge of our current block
+    state.clear()
+    setup_block_entry_state(mut build, starting_block_idx, mut state)
+    const_prop_in_block(mut build, starting_block_idx, mut state)
+    if state.reached_limits { return }
+    // Verify that target hasn't changed
+    if build.function.blocks[starting_block_idx].finish != term_inst_idx || build.function.instructions[term_inst_idx].ops[0].index != target_block_idx {
+        // If the block changed, it means original constant propagation pass did not reach a fixed point
+        return
+    }
+
+    // Check that the start of the linear block path is still held by multiple predecessors
+    // We will be replacing blocks later and if use count is 1 it will kill the chain before linearization is complete
+    if build.function.blocks[target_block_idx].use_count == 1 { return }
+    // Note: using startingBlock after this line is unsafe as the reference may be reallocated by build.block() below
+    let starting_sort_key = build.function.blocks[starting_block_idx].sortkey
+    let starting_chain_key = build.function.blocks[starting_block_idx].chainkey
+
+    // Create new linearized block into which we are going to redirect starting block jump
+    let new_block = build.block(.Linearized)
+    visited.push(0)
+    build.begin_block(new_block)
+
+    // By default, blocks are ordered according to start instruction; we alter sort order to make sure linearized block is placed right after the
+    // starting block
+    build.function.blocks[new_block.index].sortkey = starting_sort_key
+    build.function.blocks[new_block.index].chainkey = starting_chain_key + 1
+
+    // Make sure block ordering guarantee is checked at lowering time
+    build.function.blocks[block_idx].expected_next_block = new_block.index
+    replace_op(mut build.function, term_inst_idx, 0, new_block)
+
+    // Clone the collected path into our fresh block
+    build.clone_blocks(path, true)
+
+    // If all live in/out data is defined aside from the new block, generate it
+    // Note that liveness information is not strictly correct after optimization passes and may need to be recomputed before next passes
+    // The information generated here is consistent with current state that could be outdated, but still useful in IR inspection
+    if build.function.cfg.in_regs.len() == new_block.index {
+        assert build.function.cfg.in_regs.len() == build.function.cfg.out_regs.len()
+        assert build.function.cfg.in_regs.len() == build.function.cfg.def_regs.len()
+
+        // Live in is the same as the input of the original first block
+        build.function.cfg.in_regs.push(build.function.cfg.in_regs[path[0]])
+
+        // Live out is the same as the result of the original last block
+        build.function.cfg.out_regs.push(build.function.cfg.out_regs[path[path.len() - 1]])
+
+        // Defs are tricky, registers are joined together, but variadic sequences can be consumed inside the block
+        build.function.cfg.def_regs.push(RegisterSet {})
+        for path_block_idx in path {
+            let path_def = build.function.cfg.def_regs[path_block_idx]
+            build.function.cfg.def_regs[build.function.cfg.def_regs.len() - 1].regs.union_with(path_def.regs)
+
+            // Taking only the last defined variadic sequence if it's not consumed before before the end
+            if path_def.vararg_seq && build.function.cfg.out_regs[build.function.cfg.out_regs.len() - 1].vararg_seq {
+                build.function.cfg.def_regs[build.function.cfg.def_regs.len() - 1].vararg_seq = true
+                build.function.cfg.def_regs[build.function.cfg.def_regs.len() - 1].vararg_start = path_def.vararg_start
+            }
+        }
+
+        // Update predecessors
+        build.function.cfg.predecessors_offsets.push(build.function.cfg.predecessors.len().to_u32())
+        build.function.cfg.predecessors.push(block_idx)
+
+        // Updating successors will require visiting the instructions again and we don't have a current use for linearized block successor list
+    }
+
+    // Optimize our linear block
+    let linear_block_idx = new_block.index
+    const_prop_in_block(mut build, linear_block_idx, mut state)
+}
+
+pub fn const_prop_in_block_chains(mut build: IrBuilder) {
+    let state = ConstPropState.new(build.function)
+    const_prop_in_block_chains_with(mut build, mut state)
+}
+
+/// What is known is forgotten between blocks, but the tables for it can be used again by `create_linear_blocks_with`.
+fn const_prop_in_block_chains_with(mut build: IrBuilder, mut state: ConstPropState) {
+    let visited: Vec<u8> = Vec.filled(build.function.blocks.len(), 0)
+    build.function.block_exit_tags.cover(build.function.blocks.len())
+    build.function.fallback_entry_tags.cover(build.function.blocks.len())
+    for block_idx in 0..build.function.blocks.len().to_u32() {
+        if build.function.blocks[block_idx].kind == .Dead { continue }
+        if visited[block_idx] != 0 { continue }
+        if build.function.blocks[block_idx].kind == .Fallback {
+            const_prop_in_fallback(mut build, mut visited, block_idx, mut state)
+        } else {
+            const_prop_in_block_chain(mut build, mut visited, block_idx, mut state)
+        }
+    }
+}
+
+pub fn create_linear_blocks(mut build: IrBuilder) {
+    let state = ConstPropState.new(build.function)
+    create_linear_blocks_with(mut build, mut state)
+}
+
+fn create_linear_blocks_with(mut build: IrBuilder, mut state: ConstPropState) {
+    // Go through internal block chains and outline them into a single new block.
+    // Outlining will be able to linearize the execution, even if there was a jump to a block with multiple users,
+    // new 'block' will only be reachable from a single one and all gathered information can be preserved.
+    let visited: Vec<u8> = Vec.filled(build.function.blocks.len(), 0)
+
+    // This loop can create new 'linear' blocks, so index-based loop has to be used (and it intentionally won't reach those new blocks)
+    let original_block_count = build.function.blocks.len().to_u32()
+    for i in 0..original_block_count {
+        if build.function.blocks[i].kind == .Fallback || build.function.blocks[i].kind == .Dead { continue }
+        if visited[i] != 0 { continue }
+        try_create_linear_block(mut build, mut visited, i, mut state)
+    }
+}

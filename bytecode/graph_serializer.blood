@@ -1,0 +1,280 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.bytecode
+
+// Parser phis can be cyclic and always have a recorded register. The inliner
+// also creates acyclic return merges, which inherit the first operand's register.
+pub fn BcFunction.get_register_raw(f: BcFunction, value: BcOp) -> u32 {
+    match value {
+        .VmReg(r) => r
+        .Proj(i) => f.get_register_raw(f.projections[i].op) + f.projections[i].index
+        .Phi(i) => f.regs.lookup(value) ?? f.get_register_raw(f.phis[i].ops[0])
+        .Inst(_) => f.regs.lookup(value) ?? INVALID_REG
+        _ => INVALID_REG
+    }
+}
+
+@derive(Copy)
+priv struct JumpInfo { op: u32, pc: u32, target: BcOp }
+
+priv fn emit_graph_instruction(mut b: BytecodeBuilder, f: BcFunction, node: BcOp,
+    constants: [u32], mut jumps: Vec<JumpInfo>) -> bool {
+    let ins: view BcInst = f.instructions[node.index()]
+    let op = ins.op
+    b.set_debug_line(ins.line)
+    let stack = f.meta.maxstacksize
+    let dst = f.regs.lookup(node) ?? 0
+    let x: [u32; 6] = [0; 6]
+    let n = ins.ops.len()
+    // Resolve the fixed prefix of each operand list. Variable-length ranges
+    // need only the first register (and for CONCAT, the last).
+    for i in 0..std.num.min(n, 6) {
+        let v = ins.ops[i]
+        match v {
+            .Block(_) => jumps.push(JumpInfo { op, pc: b.get_debug_pc(), target: v })
+            .VmConst(k) => {
+                if k >= constants.len() || constants[k] >= MAX_CONSTANT_COUNT { return false }
+                x[i] = constants[k]
+            }
+            .VmUpvalue(u) => {
+                if u >= f.meta.numupvalues || u >= MAX_UPVALUE_COUNT { return false }
+                x[i] = u
+            }
+            .VmProto(id) => {
+                if id >= MAX_CLOSURE_COUNT { return false }
+                x[i] = id
+            }
+            .Imm(_) => x[i] = f.imm_int(v).to_u32()
+            .None => x[i] = INVALID_REG
+            _ => {
+                x[i] = f.get_register_raw(v)
+                // RETURN and GETVARARGS permit a zero-width range at the end of the frame.
+                if op != LOP_RETURN && op != LOP_GETVARARGS && (x[i] >= INVALID_REG || x[i] >= stack) { return false }
+            }
+        }
+    }
+    let a = x[0]
+    let r = x[1]
+    let c = x[2]
+    let d = x[3]
+    if dst >= INVALID_REG || (dst >= stack && f.regs.contains(node) && op != LOP_GETVARARGS) { return false }
+    match op {
+        LOP_NOP | LOP_BREAK | LOP_NATIVECALL => b.emit_abc(op, 0, 0, 0)
+        LOP_LOADNIL => b.emit_abc(op, dst, 0, 0)
+        LOP_LOADB | LOP_MOVE | LOP_GETUPVAL | LOP_NOT | LOP_MINUS | LOP_LENGTH => b.emit_abc(op, dst, a, 0)
+        LOP_LOADN => {
+            if a.to_i16().to_u32() != a { return false }
+            b.emit_ad(op, dst, a.to_i32())
+        }
+        LOP_LOADK | LOP_DUPTABLE | LOP_DUPCLOSURE | LOP_NEWCLOSURE | LOP_GETIMPORT => {
+            if a > 32767 { return false }
+            b.emit_ad(op, dst, a.to_i32())
+            if op == LOP_GETIMPORT {
+                if r == 0 || r > 3 || n != r + 2 { return false }
+                let aux = r << 30
+                for i in 0..r {
+                    if x[2 + i] >= 1024 { return false }
+                    aux |= x[2 + i] << (20 - 10 * i)
+                }
+                b.emit_aux(aux)
+            }
+        }
+        LOP_GETGLOBAL => {
+            b.emit_abc(op, dst, 0, a)
+            b.emit_aux(r)
+        }
+        LOP_SETGLOBAL => {
+            b.emit_abc(op, a, 0, r)
+            b.emit_aux(c)
+        }
+        LOP_SETUPVAL => b.emit_abc(op, a, r, 0)
+        LOP_CLOSEUPVALS | LOP_PREPVARARGS => b.emit_abc(op, a, 0, 0)
+        LOP_GETTABLE | LOP_ADD | LOP_SUB | LOP_MUL | LOP_DIV | LOP_IDIV | LOP_MOD | LOP_POW |
+        LOP_AND | LOP_OR | LOP_ADDK | LOP_SUBK | LOP_MULK | LOP_DIVK | LOP_MODK | LOP_POWK |
+        LOP_ANDK | LOP_ORK | LOP_IDIVK | LOP_SUBRK | LOP_DIVRK => {
+            if a > 255 || r > 255 { return false }
+            b.emit_abc(op, dst, a, r)
+        }
+        LOP_SETTABLE | LOP_CAPTURE | LOP_FASTPCALL => b.emit_abc(op, a, r, c)
+        LOP_GETTABLEKS | LOP_GETUDATAKS | LOP_NAMECALL | LOP_NAMECALLUDATA | LOP_GETPRIVATEFIELD | LOP_NEWCLASS => {
+            b.emit_abc(op, dst, a, r)
+            if (op is LOP_GETUDATAKS | LOP_NAMECALLUDATA) && c > 65535 { return false }
+            b.emit_aux(c | (d << 16))
+        }
+        LOP_SETTABLEKS | LOP_SETUDATAKS | LOP_SETPRIVATEFIELD | LOP_NEWCLASSMEMBER => {
+            b.emit_abc(op, a, r, c)
+            if op == LOP_SETUDATAKS && d > 65535 { return false }
+            b.emit_aux(d | (x[4] << 16))
+        }
+        LOP_GETTABLEN => {
+            if r < 1 || r > 256 { return false }
+            b.emit_abc(op, dst, a, r - 1)
+        }
+        LOP_SETTABLEN => {
+            if c < 1 || c > 256 { return false }
+            b.emit_abc(op, a, r, c - 1)
+        }
+        LOP_CALL | LOP_CALLFB => {
+            let base = if op == LOP_CALL { c } else { d }
+            if base >= stack { return false }
+            b.emit_abc(op, base, a.wrapping_add(1), r.wrapping_add(1))
+            if op == LOP_CALLFB { b.emit_aux(c) }
+        }
+        LOP_RETURN | LOP_GETVARARGS => {
+            let base = if op == LOP_RETURN { r } else { a }
+            let count = if op == LOP_RETURN { a.to_i32() } else { r.to_i32() }
+            if count < -1 || count >= 255 || base >= INVALID_REG ||
+                base + std.num.max(count, 0).to_u32() > stack { return false }
+            b.emit_abc(op, base, (count + 1).to_u32(), 0)
+        }
+        LOP_JUMP | LOP_JUMPBACK => b.emit_ad(op, 0, 0)
+        LOP_JUMPIF | LOP_JUMPIFNOT | LOP_FORNPREP | LOP_FORNLOOP | LOP_FORGPREP |
+        LOP_FORGPREP_NEXT | LOP_FORGPREP_INEXT => b.emit_ad(op, a, 0)
+        LOP_JUMPIFEQ | LOP_JUMPIFLE | LOP_JUMPIFLT | LOP_JUMPIFNOTEQ | LOP_JUMPIFNOTLE |
+        LOP_JUMPIFNOTLT | LOP_CMPPROTO => {
+            b.emit_ad(op, a, 0)
+            b.emit_aux(r)
+        }
+        LOP_JUMPXEQKNIL | LOP_JUMPXEQKB | LOP_JUMPXEQKN | LOP_JUMPXEQKS => {
+            b.emit_ad(op, a, 0)
+            b.emit_aux((r << 31) | d)
+        }
+        LOP_CONCAT => {
+            let last = f.get_register_raw(ins.ops[n - 1])
+            if last >= INVALID_REG || last >= stack { return false }
+            b.emit_abc(op, dst, a, last)
+        }
+        LOP_NEWTABLE | LOP_CONSTRUCT => {
+            b.emit_abc(op, dst, a, 0)
+            b.emit_aux(r)
+        }
+        LOP_SETLIST => {
+            b.emit_abc(op, c, if r == 0 { c } else { d }, r.wrapping_add(1))
+            b.emit_aux(a)
+        }
+        LOP_FORGLOOP => {
+            b.emit_ad(op, a, 0)
+            b.emit_aux((d << 31) | x[4])
+        }
+        LOP_FASTCALL | LOP_FINCONSTRUCT => b.emit_abc(op, a, 0, r)
+        LOP_FASTCALL1 => b.emit_abc(op, a, r, c)
+        LOP_FASTCALL2 | LOP_FASTCALL2K => {
+            b.emit_abc(op, a, r, d)
+            b.emit_aux(c)
+        }
+        LOP_FASTCALL3 => {
+            b.emit_abc(op, a, r, x[4])
+            b.emit_aux(c | (d << 8))
+        }
+        LOP_LOADKX => {
+            b.emit_ad(op, dst, 0)
+            b.emit_aux(a)
+        }
+        LOP_JUMPX => b.emit_e(op, 0)
+        LOP_COVERAGE => b.emit_e(op, a.to_i32())
+        _ => return false
+    }
+    true
+}
+
+priv fn emit_bytecode(mut b: BytecodeBuilder, mut f: BcFunction, constants: [u32]) -> Option<Vec<u32>> {
+    let schedule = sorted_blocks(f)
+    let pcs = Vec.filled<u32>(f.instructions.len(), INVALID_INST_IDX)
+    let jumps: Vec<JumpInfo> = []
+    for i in 0..schedule.len() {
+        let block = schedule[i]
+        if block == f.exit_block { continue }
+        let idx = block.index()
+        let fall: BcOp = .None
+        for edge in f.blocks[idx].successors {
+            if edge.kind == .Fallthrough {
+                fall = edge.target
+                break
+            }
+        }
+        if fall != .None && fall != f.exit_block && !f.blocks[fall.index()].dead &&
+            (i + 1 >= schedule.len() || schedule[i + 1] != fall) {
+            let _ = f.add_inst(LOP_JUMP, block, [fall], INVALID_REG)
+            pcs.push(INVALID_INST_IDX)
+        }
+        f.blocks[idx].startpc = b.get_debug_pc()
+        for node in f.blocks[idx].ops {
+            pcs[node.index()] = b.get_debug_pc()
+            if !emit_graph_instruction(mut b, f, node, constants, mut jumps) { return .None }
+        }
+    }
+    for jump in jumps {
+        let target = f.blocks[jump.target.index()].startpc
+        if target == BLOCK_NO_START_PC { return .None }
+        if is_jump_d(jump.op) && !b.patch_jump_d(jump.pc, target) { return .None }
+        if is_skip_c(jump.op) && !b.patch_skip_c(jump.pc, target) { return .None }
+    }
+    .Some(move pcs)
+}
+
+pub fn to_function_bytecode(mut b: BytecodeBuilder, mut f: BcFunction) -> Vec<u8> {
+    let id = b.begin_function(f.meta.numparams, f.meta.isvararg)
+    if f.meta.debugname != 0 { b.set_debug_function_name(f.strings[f.meta.debugname - 1]) }
+    b.set_debug_function_line_defined(f.meta.debuglinedefined)
+    b.set_function_type_info(f.meta.typeinfo)
+    for ty in f.meta.typed_upvals { b.push_upval_type_info(ty) }
+    for name in f.meta.debug_upvals { b.push_debug_upval(f.strings[name - 1]) }
+    let constants: Vec<u32> = []
+    for k in f.meta.constants { constants.push(replay_constant(mut b, f.meta, f.strings, k).to_u32()) }
+    for child in f.meta.protos { let _ = b.add_child_function(child) }
+    let .Some(pcs) = emit_bytecode(mut b, mut f, constants) else { return [] }
+    for slot in f.meta.fb_slots {
+        let _ = match slot {
+            .CallTarget(index) => b.add_call_target_slot(if index == INVALID_INST_IDX { index } else { pcs[index] })
+            .Construct(index) => b.add_construct_slot(constants[index])
+        }
+    }
+    let end = b.get_debug_pc()
+    for l in f.meta.typed_locals {
+        let startpc = if l.startpc < pcs.len() { pcs[l.startpc] } else { end }
+        let endpc = if l.endpc < pcs.len() { pcs[l.endpc] } else { end }
+        b.push_local_type_info(l.ty, l.reg, startpc, endpc)
+    }
+    for l in f.meta.debug_locals {
+        let startpc = if l.startpc < pcs.len() { pcs[l.startpc] } else { end }
+        let endpc = if l.endpc < pcs.len() { pcs[l.endpc] } else { end }
+        b.push_debug_local(f.strings[l.name - 1], l.reg, startpc, endpc)
+    }
+    b.fold_jumps()
+    let err = false
+    let _ = b.expand_jumps(mut err)
+    if err { return [] }
+    b.end_function(f.meta.maxstacksize, f.meta.numupvalues, f.meta.flags, 0)
+    b.get_function_data(id).to_vec()
+}
+
+/// Serialize a standalone function. Use the overload with a shared builder for a family of prototypes.
+pub fn BcFunction.to_function_bytecode(mut f: BcFunction) -> Vec<u8> {
+    let b = BytecodeBuilder.new()
+    luau.bytecode.to_function_bytecode(mut b, mut f)
+}
+
+/// Emit into an existing VM constant pool. Only surviving CALLFB instructions have a
+/// feedback PC, and long jump expansion can move even those instructions.
+pub fn emit_runtime_code(mut f: BcFunction) -> Option<FunctionBody> {
+    let b = BytecodeBuilder.new()
+    let _ = b.begin_function(f.meta.numparams, f.meta.isvararg)
+    let constants = [i.to_u32() for i in 0..f.meta.constants.len()]
+    let pcs = emit_bytecode(mut b, mut f, constants)?
+    if pcs.is_empty() { return .None }
+    b.fold_jumps()
+    let err = false
+    let remap = b.expand_jumps(mut err)
+    if err { return .None }
+    for slot in f.meta.fb_slots {
+        b.body.fb_slots.push(if slot is .Construct(_) { slot } else { .CallTarget(INVALID_INST_IDX) })
+    }
+    for i in 0..pcs.len() {
+        if pcs[i] == INVALID_INST_IDX || f.instructions[i].op != LOP_CALLFB { continue }
+        let slot = f.fb_slot(.Inst(i.to_u32()))
+        if slot >= 0 {
+            let pc = if remap.is_empty() { pcs[i] } else { remap[pcs[i]] }
+            b.body.fb_slots[slot.to_u32()] = .CallTarget(pc)
+        }
+    }
+    .Some(move b.body)
+}

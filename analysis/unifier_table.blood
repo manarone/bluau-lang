@@ -1,0 +1,226 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn unify_property(mut u: Unifier, mut types: TypeStore, sub: TypeId, super: TypeId, name: Name, a: TypeId, b: TypeId, literal: bool) -> bool {
+    let variance = u.state.variance
+    if !literal { u.state.variance = .Invariant }
+    let save = unify_child(mut u, mut types)
+    unify_pair(mut u, mut types, a, b)
+    let child = unify_restore(mut u, move save)
+    if !child.errors.is_empty() {
+        unify_nested(mut u, child.errors, sub, super, "Property '${types.names.text(name)}' is not compatible.")
+    }
+    unify_join(mut u, mut types, child, child.errors.is_empty())
+    u.state.failure = u.state.failure || child.failure
+    u.state.variance = variance
+    child.errors.is_empty()
+}
+
+priv fn unify_indexers(mut u: Unifier, mut types: TypeStore, sub: TypeId, super: TypeId, l: TableId, r: TableId) {
+    let a = types.tables[l.raw].indexer
+    let b = types.tables[r.raw].indexer
+    if a is .Some(x) && b is .Some(y) {
+        let variance = u.state.variance
+        u.state.variance = .Invariant
+        let save = unify_child(mut u, mut types)
+        unify_pair(mut u, mut types, x.index_type, y.index_type)
+        let key_errors = u.state.errors.len()
+        unify_pair(mut u, mut types, x.index_result_type, y.index_result_type)
+        let child = unify_restore(mut u, move save)
+        if key_errors > 0 {
+            unify_nested(mut u, child.errors[0..key_errors], sub, super, "Property '[indexer key]' is not compatible.")
+        } else { unify_nested(mut u, child.errors, sub, super, "Property '[indexer value]' is not compatible.") }
+        unify_join(mut u, mut types, child, child.errors.is_empty())
+        u.state.failure = u.state.failure || child.failure
+        u.state.variance = variance
+    } else if b.is_some() && types.tables[l.raw].state is .Free | .Unsealed {
+        u.state.log.change_indexer(mut types, sub, b)
+    } else if a.is_some() && u.state.variance == .Invariant && types.tables[r.raw].state is .Free | .Unsealed {
+        u.state.log.change_indexer(mut types, super, a)
+    }
+}
+
+priv fn old_unify_tables(mut u: Unifier, mut types: TypeStore, sub: TypeId, super: TypeId, intersection: bool, literals: [Name]) {
+    let log = u.state.log
+    let .Table(original) = log.get(types, sub) else { return }
+    let .Table(r) = log.get(types, super) else { return }
+    let active = sub
+    if u.options.instantiate_in_subtyping && u.state.variance == .Covariant &&
+        types.tables[original.raw].state == .Generic && types.tables[r.raw].state != .Generic {
+        let level = types.tables[original.raw].level
+        active = unify_instantiate(mut u, mut types, sub, level)
+    }
+    let .Table(l) = log.get(types, active) else { return }
+    let missing: Vec<Name> = []
+    let extra: Vec<Name> = []
+    // Check the property sets before making any recursive unifications.
+    if types.tables[l.raw].indexer.is_none() && types.tables[l.raw].state == .Unsealed {
+        for p in types.tables[r.raw].props.entries {
+            if !types.tables[l.raw].props.contains(types.names, p.name) && !types.is_optional(old_prop_type(p.prop)) { missing.push(p.name) }
+        }
+        if !missing.is_empty() {
+            return unify_error(mut u, .MissingProperties { super_type: super, sub_type: sub, properties: move missing })
+        }
+    }
+    if u.state.variance == .Invariant && types.tables[r.raw].indexer.is_none() && types.tables[r.raw].state is .Sealed | .Generic {
+        for p in types.tables[l.raw].props.entries {
+            if !types.tables[r.raw].props.contains(types.names, p.name) { extra.push(p.name) }
+        }
+        if !extra.is_empty() {
+            return unify_error(mut u, .MissingProperties { super_type: super, sub_type: sub, properties: move extra, context: .Extra })
+        }
+    }
+    let left = l
+    let right = r
+    for reverse in [false, true] {
+        let src = if reverse { left } else { right }
+        for i in 0..types.tables[src.raw].props.len() {
+            let dst = if reverse { right } else { left }
+            let p = types.tables[src.raw].props.entries[i]
+            let ty = old_prop_type(p.prop)
+            let state = types.tables[dst.raw].state
+            let other = types.tables[dst.raw].props.get(types.names, p.name)
+            if reverse && other.is_some() { continue }
+            let indexer = types.tables[dst.raw].indexer
+            if other is .Some(prop) {
+                let _ = unify_property(mut u, mut types, sub, super, p.name, old_prop_type(prop), ty, literals.any({ n => n == p.name }))
+            } else if indexer is .Some(idx) && types.maybe_string(idx.index_type) {
+                let literal = literals.any({ n => n == p.name })
+                if reverse && u.options.fix_indexer_order {
+                    let _ = unify_property(mut u, mut types, sub, super, p.name, ty, idx.index_result_type, literal)
+                } else {
+                    let _ = unify_property(mut u, mut types, sub, super, p.name, idx.index_result_type, ty, literal)
+                }
+            } else if !reverse {
+                if state == .Free {
+                    if log.queue(mut types, active) is .Table(t) {
+                        types.tables[t.raw].props.insert(types.names, p.name, p.prop)
+                        left = t
+                    }
+                } else if state != .Unsealed || !types.is_optional(ty) { missing.push(p.name) }
+            } else if state == .Unsealed || (state == .Free && u.state.variance == .Invariant) {
+                let prop = p.prop
+                if state == .Unsealed {
+                    let seen: Map<TypeId, TypeId> = []
+                    prop.set_type(unify_optional(mut types, u.normalizer.arena, ty, mut seen))
+                }
+                if log.queue(mut types, super) is .Table(t) {
+                    types.tables[t.raw].props.insert(types.names, p.name, prop)
+                    right = t
+                }
+            } else if u.state.variance == .Invariant { extra.push(p.name) }
+
+            // Recursive unification of a field can bind the table itself.
+            // Restart if either pending payload was replaced.
+            if log.follow(types, active) != active || log.follow(types, super) != super {
+                if u.state.errors.is_empty() { unify_attempt(mut u, mut types, sub, super, false, intersection, []) }
+                return
+            }
+            if !(log.get(types, active) is .Table(x) && x == left) || !(log.get(types, super) is .Table(y) && y == right) {
+                if u.state.errors.is_empty() && unify_enter(mut u) {
+                    old_unify_tables(mut u, mut types, sub, super, intersection, [])
+                    u.normalizer.counters.recursion_count -= 1
+                }
+                return
+            }
+        }
+    }
+    unify_indexers(mut u, mut types, sub, super, left, right)
+    // A recursive indexer check may bind either owner to a scalar.
+    let owner = log.follow(types, active)
+    let target = log.follow(types, super)
+    let .Table(current_left) = log.get(types, owner) else { return }
+    let .Table(current_right) = log.get(types, target) else { return }
+    if !missing.is_empty() { return unify_error(mut u, .MissingProperties { super_type: super, sub_type: sub, properties: move missing }) }
+    if !extra.is_empty() { return unify_error(mut u, .MissingProperties { super_type: super, sub_type: sub, properties: move extra, context: .Extra }) }
+    if types.tables[current_right.raw].state == .Free { log.bind_table(mut types, super, .Some(sub)) }
+    else if types.tables[current_left.raw].state == .Free { log.bind_table(mut types, sub, .Some(super)) }
+}
+
+priv fn unify_optional(mut types: TypeStore, arena: ArenaId, id: TypeId, mut seen: Map<TypeId, TypeId>) -> TypeId {
+    let ty = types.follow(id)
+    if types.is_optional(ty) { return ty }
+    if types.get(ty) is .Table(t) {
+        if seen.lookup(ty) is .Some(prev) { return prev }
+        let copy = types.add_table(arena, types.tables[t.raw].clone())
+        seen.insert(ty, copy)
+        if types.get(copy) is .Table(c) {
+            for i in 0..types.tables[c.raw].props.len() {
+                let old = old_prop_type(types.tables[c.raw].props.entries[i].prop)
+                let next = unify_optional(mut types, arena, old, mut seen)
+                types.tables[c.raw].props.entries[i].prop.set_type(next)
+            }
+        }
+        let _ = seen.remove(ty)
+        return types.add_union(arena, [NIL_TYPE, copy])
+    }
+    types.add_union(arena, [NIL_TYPE, ty])
+}
+
+priv fn unify_scalar_shape(mut u: Unifier, mut types: TypeStore, sub: TypeId, super: TypeId, reverse: bool) {
+    if u.state.check_inhabited && (u.normalizer.is_inhabited(mut types, sub) ?? .HitLimits) is .False { return }
+    let scalar = if reverse { super } else { sub }
+    let shape = if reverse { sub } else { super }
+    let log = u.state.log
+    if !(log.get(types, shape) is .Table(t) && types.tables[t.raw].state == .Free) { return unify_mismatch(mut u, sub, super, "", .None) }
+    let .Some(meta) = types.get_metatable(scalar) else { return unify_mismatch(mut u, sub, super, "", .None) }
+    let msg = "The given type's metatable does not satisfy the requirements."
+    let .Table(t) = log.get(types, meta) else { return unify_mismatch(mut u, sub, super, msg, .None) }
+    let .Some(prop) = types.tables[t.raw].props.get(types.names, META_INDEX) else { return unify_mismatch(mut u, sub, super, msg, .None) }
+    let save = unify_child(mut u, mut types)
+    unify_pair(mut u, mut types, old_prop_type(prop), shape)
+    let child = unify_restore(mut u, move save)
+    let target = child.log.follow(types, shape)
+    if target != shape && u.can_unify(mut types, scalar, target).is_empty() {
+        types.drop_log(child.log)
+        log.replace(mut types, shape, .Bound(scalar))
+        return
+    }
+    unify_nested(mut u, child.errors, sub, super, msg)
+    unify_join(mut u, mut types, child, true)
+    if child.errors.is_empty() { log.replace(mut types, shape, .Bound(scalar)) }
+}
+
+priv fn unify_metatable(mut u: Unifier, mut types: TypeStore, sub: TypeId, super: TypeId, other: TypeId, m: MetatableType, meta: TypeId) {
+    let log = u.state.log
+    match log.get(types, other) {
+        .Metatable(a) => {
+            let save = unify_child(mut u, mut types)
+            unify_pair(mut u, mut types, a.table, m.table)
+            unify_pair(mut u, mut types, a.metatable, m.metatable)
+            let child = unify_restore(mut u, move save)
+            unify_nested(mut u, child.errors, sub, super, "")
+            unify_join(mut u, mut types, child, true)
+            u.state.failure = u.state.failure || child.failure
+        }
+        .Table(t) if types.tables[t.raw].state == .Free => {
+            unify_pair(mut u, mut types, other, m.table)
+            log.bind_table(mut types, other, .Some(meta))
+        }
+        .Any | .Error(_) => ()
+        _ => unify_mismatch(mut u, sub, super, "", .None)
+    }
+}
+
+priv fn unify_extern(mut u: Unifier, mut types: TypeStore, sub: TypeId, super: TypeId, other: TypeId, e: ExternId, extern_ty: TypeId) {
+    if types.get(other) is .Extern(a) && u.state.variance == .Covariant && types.is_subclass(a, e) { return }
+    if types.get(other) is .Table(t) && types.tables[t.raw].state == .Free {
+        let ok = true
+        for i in 0..types.tables[t.raw].props.len() {
+            let p = types.tables[t.raw].props.entries[i]
+            if types.lookup_extern_type_prop(e, p.name) is .Some(q) {
+                if !unify_property(mut u, mut types, sub, super, p.name, old_prop_type(q), old_prop_type(p.prop), true) { ok = false }
+            } else {
+                ok = false
+                unify_error(mut u, .UnknownProperty { table: extern_ty, key: p.name })
+            }
+        }
+        if types.tables[t.raw].indexer.is_some() {
+            let name = types.names.text(types.externs[e.raw].name)
+            return unify_error(mut u, .GenericError(std.bytes.of_str("Extern type $name does not have an indexer")))
+        }
+        if ok { u.state.log.bind_table(mut types, other, .Some(extern_ty)) }
+        return
+    }
+    unify_mismatch(mut u, sub, super, "", .None)
+}

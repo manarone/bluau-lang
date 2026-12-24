@@ -1,0 +1,409 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.bytecode
+
+pub const MAX_REGISTER_COUNT: u32 = 255
+pub const MAX_UPVALUE_COUNT: u32 = 200
+pub const MAX_LOCAL_COUNT: u32 = 200
+pub const MAX_INSTRUCTION_COUNT: u32 = 1_000_000_000
+pub const INVALID_REG: u32 = 255
+pub const MAX_CONSTANT_COUNT: u32 = 1 << 23
+pub const MAX_CLOSURE_COUNT: u32 = 1 << 15
+pub const MAX_JUMP_DISTANCE: i32 = 1 << 23
+pub const MAX_TABLE_LENGTH: u32 = 32
+
+pub const DUMP_CODE: u32 = 1
+pub const DUMP_LINES: u32 = 2
+pub const DUMP_SOURCE: u32 = 4
+pub const DUMP_LOCALS: u32 = 8
+pub const DUMP_REMARKS: u32 = 16
+pub const DUMP_TYPES: u32 = 32
+pub const DUMP_CONSTANTS: u32 = 64
+
+/// Empty constants means keys only. Otherwise -1 leaves a key uninitialized.
+@derive(Eq, Hash)
+pub struct TableShape {
+    pub keys: Vec<u32> = []
+    pub constants: Vec<i32> = []
+}
+
+pub struct ClassShape {
+    pub class_name: u32
+    pub num_private_instance_props: u8 = 0
+    pub num_private_static_props: u8 = 0
+    pub property_names: Vec<u32> = []
+    pub method_names: Vec<u32> = []
+}
+
+// Raw bits preserve signed zeros and NaN payloads both in the pool and as map keys.
+@derive(Copy, Eq, Hash)
+pub enum Constant {
+    Nil
+    Boolean(bool)
+    Number(u64)
+    Vectorf(u32, u32, u32, u32)
+    Vectord(u64, u64, u64, u64)
+    String(u32)
+    Import(u32)
+    Table(u32)
+    Closure(u32)
+    ClassShape(u32)
+}
+
+@derive(Copy)
+pub struct Local {
+    pub name: u32 = 0
+    pub ty: u32 = 0
+    pub reg: u32
+    pub startpc: u32
+    pub endpc: u32
+}
+
+@derive(Copy)
+pub enum FeedbackSlot { CallTarget(u32), Construct(u32) }
+
+priv struct UserdataType {
+    name: Vec<u8>
+    used: bool = false
+}
+
+@derive(Copy)
+priv struct Jump { source: u32, target: u32 }
+
+@derive(Eq, Ord)
+priv struct Remark { line: u32, text: Vec<u8> }
+
+/// Per-function state. String references are one-based indices into the module's string table.
+pub struct FunctionBody {
+    pub numparams: u32 = 0
+    pub isvararg: bool = false
+    pub maxstacksize: u32 = 0
+    pub numupvalues: u32 = 0
+    pub flags: u32 = 0
+    pub cost: u64 = 0
+    pub debugname: u32 = 0
+    pub debuglinedefined: u32 = 0
+    pub typeinfo: Vec<u8> = []
+    pub insns: Vec<u32> = []
+    pub lines: Vec<u32> = []
+    pub constants: Vec<Constant> = []
+    pub protos: Vec<u32> = []
+    pub table_shapes: Vec<TableShape> = []
+    pub class_shapes: Vec<ClassShape> = []
+    pub fb_slots: Vec<FeedbackSlot> = []
+    pub debug_locals: Vec<Local> = []
+    pub debug_upvals: Vec<u32> = []
+    pub typed_locals: Vec<Local> = []
+    pub typed_upvals: Vec<u32> = []
+}
+
+priv struct Function {
+    // The function's range in the builder's `data`.
+    start: u64 = 0
+    end: u64 = 0
+    numupvalues: u32 = 0
+    dump: Vec<u8> = []
+    dumpname: Vec<u8> = []
+    offsets: Vec<u32> = []
+    typeinfo: Vec<u8> = []
+}
+
+pub struct BytecodeBuilder {
+    priv functions: Vec<Function> = []
+    priv active: bool = false
+    priv main_function: u32 = std.u32.MAX
+    priv total_instruction_count: u64 = 0
+    priv body: FunctionBody
+    priv jumps: Vec<Jump> = []
+    priv has_long_jumps: bool = false
+    // The serialized functions, one after the other.
+    priv data: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv constant_index: Index = Index {}
+    priv table_index: Index = Index {}
+    priv proto_index: Index = Index {}
+    priv userdata_types: Vec<UserdataType> = []
+    priv strings: StringTable = StringTable {}
+    priv debug_line: u32 = 0
+    priv debug_remarks: Vec<(u32, u32)> = []
+    priv dumping: bool = false
+    priv dump_flags: u32 = 0
+    priv dump_source: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Where each line of the source starts and ends.
+    priv dump_lines: Vec<(u64, u64)> = []
+    priv dump_remarks: Vec<Remark> = []
+    priv bytecode: Vec<u8> = []
+}
+
+pub fn BytecodeBuilder.new() -> BytecodeBuilder { BytecodeBuilder { body: FunctionBody {} } }
+
+pub fn BytecodeBuilder.begin_function(mut b: BytecodeBuilder, numparams: u32, isvararg: bool) -> u32 {
+    assert !b.active
+    let id = b.get_function_count()
+    b.functions.push(Function {})
+    b.body.numparams = numparams
+    b.body.isvararg = isvararg
+    b.active = true
+    b.has_long_jumps = false
+    b.debug_line = 0
+    id
+}
+
+pub fn BytecodeBuilder.end_function(mut b: BytecodeBuilder, maxstacksize: u32, numupvalues: u32, flags: u32, cost: u64) {
+    b.end_function_encoded(maxstacksize, numupvalues, flags, cost) { _ => () }
+}
+
+/// A BytecodeEncoder can mutate words after the original instructions have been dumped.
+pub fn BytecodeBuilder.end_function_encoded(mut b: BytecodeBuilder, maxstacksize: u32, numupvalues: u32,
+    flags: u32, cost: u64, encode: (mut [u32]) -> ()) {
+    assert b.active
+    let id = b.functions.len() - 1
+    b.body.maxstacksize = maxstacksize
+    b.body.numupvalues = numupvalues
+    b.body.flags = flags
+    b.body.cost = cost
+    b.functions[id].numupvalues = numupvalues
+    if b.dump_flags & (DUMP_CODE | DUMP_CONSTANTS) != 0 {
+        let (dump, offsets) = dump_current_function(b)
+        b.functions[id].dump = move dump
+        b.functions[id].offsets = move offsets
+    }
+    let size = b.body.insns.len()
+    let words = b.body.insns.slice_mut(0, size)
+    encode(mut words)
+    b.functions[id].start = b.data.len()
+    write_function(mut b.data, b.body)
+    b.functions[id].end = b.data.len()
+    if !b.body.typeinfo.is_empty() { b.functions[id].typeinfo = std.mem.take(mut b.body.typeinfo) }
+    b.total_instruction_count += size
+    clear_body(mut b.body)
+    b.active = false
+    b.jumps.clear()
+    clear_index(mut b.constant_index)
+    clear_index(mut b.table_index)
+    clear_index(mut b.proto_index)
+    b.debug_remarks.clear()
+}
+
+// Keep the memory for the next function. The rest of the state is set for each one.
+priv fn clear_body(mut f: FunctionBody) {
+    f.debugname = 0
+    f.debuglinedefined = 0
+    f.insns.clear()
+    f.lines.clear()
+    f.constants.clear()
+    f.protos.clear()
+    f.table_shapes.clear()
+    f.class_shapes.clear()
+    f.fb_slots.clear()
+    f.debug_locals.clear()
+    f.debug_upvals.clear()
+    f.typed_locals.clear()
+    f.typed_upvals.clear()
+}
+
+pub fn BytecodeBuilder.set_main_function(mut b: BytecodeBuilder, fid: u32) {
+    assert fid < b.functions.len()
+    b.main_function = fid
+}
+
+@inline
+priv fn add_constant(mut b: BytecodeBuilder, hash: u32, value: Constant) -> i32 {
+    if find_item(b.constant_index, hash, { id => b.body.constants[id] == value }) is .Some(id) { return id.to_i32() }
+    let id = push_constant(mut b.body, value)
+    if id >= 0 { insert_item(mut b.constant_index, hash, id.to_u32()) }
+    id
+}
+
+@inline
+priv fn push_constant(mut f: FunctionBody, value: Constant) -> i32 {
+    let id = f.constants.len()
+    if id >= MAX_CONSTANT_COUNT { return -1 }
+    f.constants.push(value)
+    id.to_i32()
+}
+
+pub fn BytecodeBuilder.add_constant_nil(mut b: BytecodeBuilder) -> i32 { add_constant(mut b, 1, .Nil) }
+
+pub fn BytecodeBuilder.add_constant_boolean(mut b: BytecodeBuilder, v: bool) -> i32 {
+    add_constant(mut b, if v { 3 } else { 2 }, .Boolean(v))
+}
+
+pub fn BytecodeBuilder.add_constant_number(mut b: BytecodeBuilder, v: f64) -> i32 {
+    add_constant(mut b, hash_word(v.to_bits()), .Number(v.to_bits()))
+}
+
+pub fn BytecodeBuilder.add_constant_vectorf(mut b: BytecodeBuilder, x: f32, y: f32, z: f32, w: f32) -> i32 {
+    let xy = x.to_bits().to_u64() << 32 | y.to_bits().to_u64()
+    let zw = z.to_bits().to_u64() << 32 | w.to_bits().to_u64()
+    add_constant(mut b, hash_word(xy) ^ hash_word(~zw), .Vectorf(x.to_bits(), y.to_bits(), z.to_bits(), w.to_bits()))
+}
+
+pub fn BytecodeBuilder.add_constant_vectord(mut b: BytecodeBuilder, x: f64, y: f64, z: f64, w: f64) -> i32 {
+    let hash = hash_word(x.to_bits()) ^ hash_word(~y.to_bits()) ^ hash_word(z.to_bits() ^ w.to_bits() >> 1)
+    add_constant(mut b, hash, .Vectord(x.to_bits(), y.to_bits(), z.to_bits(), w.to_bits()))
+}
+
+pub fn BytecodeBuilder.add_constant_string(mut b: BytecodeBuilder, value: [u8]) -> i32 {
+    let id = intern(mut b.strings, value)
+    let i = id.to_u64() - 1
+    if b.strings.entries[i].generation == b.constant_index.generation { return b.strings.entries[i].constant }
+    let constant = push_constant(mut b.body, .String(id))
+    if constant >= 0 {
+        b.strings.entries[i].generation = b.constant_index.generation
+        b.strings.entries[i].constant = constant
+    }
+    constant
+}
+
+pub fn BytecodeBuilder.add_import(mut b: BytecodeBuilder, iid: u32) -> i32 {
+    add_constant(mut b, hash_word(iid.to_u64()), .Import(iid))
+}
+
+pub fn BytecodeBuilder.add_constant_closure(mut b: BytecodeBuilder, fid: u32) -> i32 {
+    add_constant(mut b, hash_word(~fid.to_u64()), .Closure(fid))
+}
+
+pub fn BytecodeBuilder.add_constant_table(mut b: BytecodeBuilder, shape: TableShape) -> i32 {
+    assert shape.keys.len() <= MAX_TABLE_LENGTH
+    assert shape.constants.is_empty() || shape.constants.len() == shape.keys.len()
+    let hash = hash_shape(shape)
+    let found = find_item(b.table_index, hash) { id => b.body.constants[id] is .Table(i) && b.body.table_shapes[i] == shape }
+    if found is .Some(id) { return id.to_i32() }
+    let id = push_constant(mut b.body, .Table(b.body.table_shapes.len().to_u32()))
+    if id < 0 { return -1 }
+    insert_item(mut b.table_index, hash, id.to_u32())
+    b.body.table_shapes.push(shape.clone())
+    id
+}
+
+pub fn BytecodeBuilder.add_class_shape(mut b: BytecodeBuilder, move shape: ClassShape) -> i32 {
+    let id = b.body.constants.len().to_u32()
+    if id >= MAX_CONSTANT_COUNT { return -1 }
+    b.body.constants.push(.ClassShape(b.body.class_shapes.len().to_u32()))
+    b.body.class_shapes.push(move shape)
+    id.to_i32()
+}
+
+pub fn BytecodeBuilder.add_call_target_slot(mut b: BytecodeBuilder, pc: u32) -> u32 {
+    let slot = b.body.fb_slots.len().to_u32()
+    b.body.fb_slots.push(.CallTarget(pc))
+    slot
+}
+
+pub fn BytecodeBuilder.add_construct_slot(mut b: BytecodeBuilder, shapecid: u32) -> u32 {
+    let slot = b.body.fb_slots.len().to_u32()
+    b.body.fb_slots.push(.Construct(shapecid))
+    slot
+}
+
+pub fn BytecodeBuilder.add_child_function(mut b: BytecodeBuilder, fid: u32) -> i32 {
+    let hash = hash_word(fid.to_u64())
+    if find_item(b.proto_index, hash, { id => b.body.protos[id] == fid }) is .Some(id) { return id.to_i32() }
+    let id = b.body.protos.len().to_u32()
+    if id >= MAX_CLOSURE_COUNT { return -1 }
+    insert_item(mut b.proto_index, hash, id)
+    b.body.protos.push(fid)
+    id.to_i32()
+}
+
+pub fn BytecodeBuilder.set_function_type_info(mut b: BytecodeBuilder, value: [u8]) {
+    b.body.typeinfo = value.to_vec()
+}
+
+pub fn BytecodeBuilder.push_local_type_info(mut b: BytecodeBuilder, ty: u32, reg: u32, startpc: u32, endpc: u32) {
+    b.body.typed_locals.push(Local { ty, reg, startpc, endpc })
+}
+
+pub fn BytecodeBuilder.push_upval_type_info(mut b: BytecodeBuilder, ty: u32) { b.body.typed_upvals.push(ty) }
+
+pub fn BytecodeBuilder.add_userdata_type(mut b: BytecodeBuilder, name: [u8]) -> u32 {
+    b.userdata_types.push(UserdataType { name: name.to_vec() })
+    b.userdata_types.len().to_u32() - 1
+}
+
+pub fn BytecodeBuilder.use_userdata_type(mut b: BytecodeBuilder, index: u32) { b.userdata_types[index].used = true }
+
+pub fn BytecodeBuilder.set_debug_function_name(mut b: BytecodeBuilder, name: [u8]) {
+    b.body.debugname = intern(mut b.strings, name)
+    if b.dumping { b.functions[b.functions.len() - 1].dumpname = name.to_vec() }
+}
+
+pub fn BytecodeBuilder.set_debug_function_line_defined(mut b: BytecodeBuilder, line: u32) { b.body.debuglinedefined = line }
+
+pub fn BytecodeBuilder.set_debug_line(mut b: BytecodeBuilder, line: u32) { b.debug_line = line }
+
+pub fn BytecodeBuilder.push_debug_local(mut b: BytecodeBuilder, value: [u8], reg: u32, startpc: u32, endpc: u32) {
+    let name = intern(mut b.strings, value)
+    b.body.debug_locals.push(Local { name, reg, startpc, endpc })
+}
+
+pub fn BytecodeBuilder.push_debug_upval(mut b: BytecodeBuilder, value: [u8]) {
+    let name = intern(mut b.strings, value)
+    b.body.debug_upvals.push(name)
+}
+
+pub fn BytecodeBuilder.get_instruction_count(b: BytecodeBuilder) -> u64 { b.body.insns.len() }
+pub fn BytecodeBuilder.get_total_instruction_count(b: BytecodeBuilder) -> u64 { b.total_instruction_count }
+pub fn BytecodeBuilder.get_debug_pc(b: BytecodeBuilder) -> u32 { b.body.insns.len().to_u32() }
+pub fn BytecodeBuilder.get_function_count(b: BytecodeBuilder) -> u32 { b.functions.len().to_u32() }
+pub fn BytecodeBuilder.get_function_data(b: BytecodeBuilder, id: u32) -> [u8] {
+    b.data.view_range(b.functions[id].start, b.functions[id].end)
+}
+/// A copy of the module's strings. The string of a constant is at its id minus one.
+pub fn BytecodeBuilder.get_string_table(b: BytecodeBuilder) -> Vec<Vec<u8>> {
+    Vec.from_fn(b.strings.entries.len()) { i => string_bytes(b.strings, i.to_u32() + 1).to_vec() }
+}
+pub fn BytecodeBuilder.clear_strings(mut b: BytecodeBuilder) { b.strings = StringTable {} }
+pub fn BytecodeBuilder.set_dump_flags(mut b: BytecodeBuilder, flags: u32) {
+    b.dumping = true
+    b.dump_flags = flags
+}
+pub fn BytecodeBuilder.needs_debug_remarks(b: BytecodeBuilder) -> bool { b.dump_flags & DUMP_REMARKS != 0 }
+
+/// Accept a preformatted remark, including any raw bytes from the source.
+pub fn BytecodeBuilder.add_debug_remark(mut b: BytecodeBuilder, text: [u8]) {
+    if !b.needs_debug_remarks() { return }
+    b.debug_remarks.push((b.get_debug_pc(), b.dump_remarks.len().to_u32()))
+    b.dump_remarks.push(Remark { line: b.debug_line, text: c_string(text).to_vec() })
+}
+
+pub fn BytecodeBuilder.get_bytecode(b: BytecodeBuilder) -> [u8] {
+    assert !b.bytecode.is_empty()
+    b.bytecode.view_of()
+}
+
+pub fn BytecodeBuilder.get_import_id(ids: [u32]) -> u32 {
+    assert ids.len() >= 1 && ids.len() <= 3
+    let value = ids.len().to_u32() << 30
+    for i in 0..ids.len() {
+        assert ids[i] < 1024
+        value |= ids[i] << (20 - 10 * i.to_u32())
+    }
+    value
+}
+
+pub fn BytecodeBuilder.decompose_import_id(value: u32) -> Vec<u32> {
+    let result: Vec<u32> = []
+    for i in 0..(value >> 30) { result.push((value >> (20 - 10 * i)) & 1023) }
+    result
+}
+
+// Matches luaS_hash on short strings. The compiler uses the same guess for long identifiers.
+@overflow(wrap)
+pub fn BytecodeBuilder.get_string_hash(key: [u8]) -> u32 {
+    let i = key.len()
+    let h = i.to_u32()
+    while i > 0 {
+        i -= 1
+        h ^= (h << 5) + (h >> 2) + key[i].to_u32()
+    }
+    h
+}
+
+pub fn BytecodeBuilder.get_error(message: [u8]) -> Vec<u8> {
+    let result: Vec<u8> = [0]
+    result.push_bytes(message)
+    result
+}
+
+pub fn BytecodeBuilder.get_version() -> u8 { LBC_VERSION_TARGET.to_u8() }
+pub fn BytecodeBuilder.get_type_encoding_version() -> u8 { LBC_TYPE_VERSION_TARGET.to_u8() }

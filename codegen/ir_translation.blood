@@ -1,0 +1,1607 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+/// Helper to consistently define a switch to instruction fallback code
+/// The caller ends the fallback code with a jump to `next` and begins that block.
+priv fn start_fallback(mut build: IrBuilder, fallback: IrOp, next: IrOp) {
+    assert fallback.kind == .Block
+    assert next.kind == .Block
+    build.emit(.JUMP, next)
+    build.begin_block(fallback)
+}
+
+priv fn get_initialized_fallback(mut build: IrBuilder, mut fallback: IrOp, pcpos: i32) -> IrOp {
+    if fallback.kind == .None { fallback = build.fallback_block(pcpos.to_u32()) }
+    fallback
+}
+
+priv fn record_tag_mismatch_counter(mut build: IrBuilder, counter_set: u32, op: IrOp, pcpos: u32, expected_tag: u8) {
+    build.function.counter_sets[counter_set].counters.push(IrEntryCounter { kind: .VmRegTagMismatch, operand: op, pcpos, expected_tag })
+}
+
+priv fn record_fallback_tag_mismatch(mut build: IrBuilder, fallback: IrOp, op: IrOp, pcpos: u32, expected_tag: u8) {
+    if build.function.record_feedback && fallback.kind != .None {
+        record_tag_mismatch_counter(mut build, build.get_block_counter_set(fallback), op, pcpos, expected_tag)
+    }
+}
+
+priv fn record_userdata_tag_counter(mut build: IrBuilder, counter_set: u32, op: IrOp, pcpos: u32) {
+    build.function.counter_sets[counter_set].counters.push(IrEntryCounter { kind: .VmRegUserdataTag, operand: op, pcpos })
+}
+
+priv fn record_fallback_userdata_tag(mut build: IrBuilder, fallback: IrOp, op: IrOp, pcpos: u32) {
+    if build.function.record_feedback && fallback.kind != .None {
+        record_userdata_tag_counter(mut build, build.get_block_counter_set(fallback), op, pcpos)
+    }
+}
+
+/// On the main execution path, this places a recording of both the register tag and userdata tag
+priv fn record_userdata_tag(mut build: IrBuilder, reg: i32, pcpos: i32) {
+    if !build.function.record_feedback { return }
+    record_tag_mismatch_counter(mut build, build.add_update_counters(), build.vm_reg(reg.to_u8().to_i32()), pcpos.to_u32(), LUA_TUSERDATA)
+    record_userdata_tag_counter(mut build, build.add_update_counters(), build.vm_reg(reg.to_u8().to_i32()), pcpos.to_u32())
+}
+
+priv fn get_recorded_vm_reg_type(build: IrBuilder, bc_type: u8, pcpos: i32, reg: i32) -> u8 {
+    if bc_type != LBC_TYPE_ANY || reg == -1 { return LBC_TYPE_ANY }
+    get_tag_feedback(build.function, pcpos, reg)
+}
+
+priv fn check_userdata_with_feedback(mut build: IrBuilder, feedback: BytecodeUserdataFeedback, fallback: IrOp, pcpos: i32) {
+    build.load_and_check_tag(build.vm_reg(feedback.reg.to_i32()), LUA_TUSERDATA, fallback)
+    record_fallback_tag_mismatch(mut build, fallback, build.vm_reg(feedback.reg.to_i32()), pcpos.to_u32(), LUA_TUSERDATA)
+    let udata = build.inst(.LOAD_POINTER, build.vm_reg(feedback.reg.to_i32()))
+    build.emit(.CHECK_USERDATA_TAG, udata, build.const_int(feedback.tag.to_i32()), fallback)
+    record_fallback_userdata_tag(mut build, fallback, build.vm_reg(feedback.reg.to_i32()), pcpos.to_u32())
+}
+
+priv fn is_generic_arith_feedback(recorded: u8) -> bool {
+    recorded != LBC_TYPE_ANY && recorded != LBC_TYPE_NUMBER && recorded != LBC_TYPE_VECTOR
+}
+
+priv fn check_arith_operand_tag(mut build: IrBuilder, mut fallback: IrOp, reg: i32, tag: u8, ty: u8, pcpos: i32) {
+    assert tag == LUA_TNUMBER || tag == LUA_TVECTOR
+    let tag_op = build.inst(.LOAD_TAG, build.vm_reg(reg))
+    if ty == (if tag == LUA_TNUMBER { LBC_TYPE_NUMBER } else { LBC_TYPE_VECTOR }) {
+        build.emit(.CHECK_TAG, tag_op, build.const_tag(tag), build.vm_exit(pcpos.to_u32()))
+    } else {
+        build.emit(.CHECK_TAG, tag_op, build.const_tag(tag), get_initialized_fallback(mut build, mut fallback, pcpos))
+        record_fallback_tag_mismatch(mut build, fallback, build.vm_reg(reg), pcpos.to_u32(), tag)
+    }
+}
+
+priv fn load_double_or_constant(mut build: IrBuilder, arg: IrOp) -> IrOp {
+    if arg.kind == .VmConst {
+        assert build.function.has_proto
+        let protok = build.function.proto.k[vm_const_op(arg).to_u32()]
+        assert protok.tag() == LUA_TNUMBER
+        return build.const_double(protok.number())
+    }
+    build.inst(.LOAD_DOUBLE, arg)
+}
+
+pub fn translate_inst_load_nil(mut build: IrBuilder, pc: i32) {
+    let ra = build.insn_a(pc).to_i32()
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNIL))
+}
+
+pub fn translate_inst_load_b(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    build.emit(.STORE_INT, build.vm_reg(ra), build.const_int(build.insn_b(pcpos).to_i32()))
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TBOOLEAN))
+    let target = build.insn_c(pcpos).to_i32()
+    if target != 0 { build.emit(.JUMP, build.block_at_inst((pcpos + 1 + target).to_u32())) }
+}
+
+pub fn translate_inst_load_n(mut build: IrBuilder, pc: i32) {
+    let ra = build.insn_a(pc).to_i32()
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), build.const_double(build.insn_d(pc).to_f64()))
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER))
+}
+
+priv fn translate_inst_load_constant(mut build: IrBuilder, ra: i32, k: i32) {
+    let protok = build.function.proto.k[k.to_u32()]
+    // Compiler only generates LOADK for source-level constants, so dynamic imports are not affected
+    if protok.tag() == LUA_TNIL { build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNIL)) }
+    else if protok.tag() == LUA_TBOOLEAN {
+        build.emit(.STORE_INT, build.vm_reg(ra), build.const_int(protok.boolean()))
+        build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TBOOLEAN))
+    } else if protok.tag() == LUA_TNUMBER {
+        build.emit(.STORE_DOUBLE, build.vm_reg(ra), build.const_double(protok.number()))
+        build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER))
+    } else {
+        // Tag could be LUA_TSTRING or LUA_TVECTOR; for TSTRING we could generate LOAD_POINTER/STORE_POINTER/STORE_TAG, but it's not profitable;
+        // however, it's still valuable to preserve the tag throughout the optimization pipeline to eliminate tag checks.
+        let load = build.inst(.LOAD_TVALUE, build.vm_const(k.to_u32()), build.const_int(0), build.const_tag(protok.tag()))
+        build.emit(.STORE_TVALUE, build.vm_reg(ra), load)
+    }
+}
+
+pub fn translate_inst_load_k(mut build: IrBuilder, pc: i32) {
+    translate_inst_load_constant(mut build, build.insn_a(pc).to_i32(), build.insn_d(pc))
+}
+
+pub fn translate_inst_load_kx(mut build: IrBuilder, pc: i32) {
+    translate_inst_load_constant(mut build, build.insn_a(pc).to_i32(), build.insn(pc + 1).to_i32())
+}
+
+pub fn translate_inst_move(mut build: IrBuilder, pc: i32) {
+    let ra = build.insn_a(pc).to_i32()
+    let rb = build.insn_b(pc).to_i32()
+    let load = build.inst(.LOAD_TVALUE, build.vm_reg(rb))
+    build.emit(.STORE_TVALUE, build.vm_reg(ra), load)
+}
+
+pub fn translate_inst_jump(mut build: IrBuilder, pcpos: i32) {
+    build.emit(.JUMP, build.block_at_inst((pcpos + 1 + build.insn_d(pcpos)).to_u32()))
+}
+
+pub fn translate_inst_jump_back(mut build: IrBuilder, pcpos: i32) {
+    build.emit(.INTERRUPT, build.const_uint(pcpos.to_u32()))
+    build.emit(.CHECK_GC)
+    build.emit(.JUMP, build.block_at_inst((pcpos + 1 + build.insn_d(pcpos)).to_u32()))
+}
+
+pub fn translate_inst_jump_if(mut build: IrBuilder, pcpos: i32, not_: bool) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let target = build.block_at_inst((pcpos + 1 + build.insn_d(pcpos)).to_u32())
+    let next = build.block_at_inst((pcpos + 1).to_u32())
+    // TODO: falsy/truthy conditions should be deconstructed into more primitive operations
+    if not_ { build.emit(.JUMP_IF_FALSY, build.vm_reg(ra), target, next) }
+    else { build.emit(.JUMP_IF_TRUTHY, build.vm_reg(ra), target, next) }
+    // Fallthrough in original bytecode is implicit, so we start next internal block here
+    if build.is_internal_block(next) { build.begin_block(next) }
+}
+
+pub fn translate_inst_jump_if_eq(mut build: IrBuilder, pcpos: i32, not_: bool) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let rb = build.insn(pcpos + 1).to_i32()
+    let target = build.block_at_inst((pcpos + 1 + build.insn_d(pcpos)).to_u32())
+    let next = build.block_at_inst((pcpos + 2).to_u32())
+    let bc_types = build.function.get_bytecode_types_at(pcpos)
+    // fast-path: number (when both operands are expected to be a number or are unknown)
+    if is_expected_or_unknown_bytecode_type(bc_types.a, LBC_TYPE_NUMBER) && is_expected_or_unknown_bytecode_type(bc_types.b, LBC_TYPE_NUMBER) {
+        let fallback = build.fallback_block(pcpos.to_u32())
+        let ta = build.inst(.LOAD_TAG, build.vm_reg(ra))
+        build.emit(.CHECK_TAG, ta, build.const_tag(LUA_TNUMBER), fallback)
+        let tb = build.inst(.LOAD_TAG, build.vm_reg(rb))
+        build.emit(.CHECK_TAG, tb, build.const_tag(LUA_TNUMBER), fallback)
+        let va = build.inst(.LOAD_DOUBLE, build.vm_reg(ra))
+        let vb = build.inst(.LOAD_DOUBLE, build.vm_reg(rb))
+        build.emit(.JUMP_CMP_NUM, va, vb, build.cond(.NotEqual), if not_ { target } else { next }, if not_ { next } else { target })
+        build.begin_block(fallback)
+    }
+    build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+    let result = build.inst(.CMP_ANY, build.vm_reg(ra), build.vm_reg(rb), build.cond(.Equal))
+    build.emit(.JUMP_CMP_INT, result, build.const_int(0), build.cond(.Equal), if not_ { target } else { next }, if not_ { next } else { target })
+    build.begin_block(next)
+}
+
+pub fn translate_inst_jump_if_eq_shortcut(mut build: IrBuilder, pcpos: i32, not_: bool) {
+    let rr = build.insn_a(pcpos + 2).to_i32()
+    let ra = build.insn_a(pcpos).to_i32()
+    let rb = build.insn(pcpos + 1).to_i32()
+    let next = build.block_at_inst((pcpos + 4).to_u32())
+    let fallback = IrOp {}
+    let bc_types = build.function.get_bytecode_types_at(pcpos)
+    // fast-path: number (when both operands are expected to be a number or are unknown)
+    if is_expected_or_unknown_bytecode_type(bc_types.a, LBC_TYPE_NUMBER) && is_expected_or_unknown_bytecode_type(bc_types.b, LBC_TYPE_NUMBER) {
+        let ta = build.inst(.LOAD_TAG, build.vm_reg(ra))
+        build.emit(.CHECK_TAG, ta, build.const_tag(LUA_TNUMBER), if bc_types.a == LBC_TYPE_NUMBER { build.vm_exit(pcpos.to_u32()) } else { get_initialized_fallback(mut build, mut fallback, pcpos) })
+        let tb = build.inst(.LOAD_TAG, build.vm_reg(rb))
+        build.emit(.CHECK_TAG, tb, build.const_tag(LUA_TNUMBER), if bc_types.b == LBC_TYPE_NUMBER { build.vm_exit(pcpos.to_u32()) } else { get_initialized_fallback(mut build, mut fallback, pcpos) })
+        let va = build.inst(.LOAD_DOUBLE, build.vm_reg(ra))
+        let vb = build.inst(.LOAD_DOUBLE, build.vm_reg(rb))
+        let result = build.inst(.CMP_SPLIT_TVALUE, build.const_tag(LUA_TNUMBER), build.const_tag(LUA_TNUMBER), va, vb, build.cond(if not_ { .NotEqual } else { .Equal }))
+        build.emit(.STORE_INT, build.vm_reg(rr), result)
+        build.emit(.STORE_TAG, build.vm_reg(rr), build.const_tag(LUA_TBOOLEAN))
+        build.emit(.JUMP, next)
+        // If we don't need a fallback, we are done
+        if fallback.kind == .None { return }
+        // Otherwise, start the fallback block
+        // Note that if the number fast-path is not taken at all code that would have been in the fallback is actually the main path
+        build.begin_block(fallback)
+    }
+    build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+    let result = build.inst(.CMP_ANY, build.vm_reg(ra), build.vm_reg(rb), build.cond(.Equal))
+    // CMP_ANY doesn't support NotEqual, but we can compute !result as 1-result
+    if not_ { result = build.inst(.SUB_INT, build.const_int(1), result) }
+    build.emit(.STORE_INT, build.vm_reg(rr), result)
+    build.emit(.STORE_TAG, build.vm_reg(rr), build.const_tag(LUA_TBOOLEAN))
+    build.emit(.JUMP, next)
+}
+
+pub fn translate_inst_jump_if_cond(mut build: IrBuilder, pcpos: i32, cond: IrCondition) {
+    let cur_cond = cond
+    assert cur_cond != .Equal && cur_cond != .NotEqual
+    let ra = build.insn_a(pcpos).to_i32()
+    let rb = build.insn(pcpos + 1).to_i32()
+    let target = build.block_at_inst((pcpos + 1 + build.insn_d(pcpos)).to_u32())
+    let next = build.block_at_inst((pcpos + 2).to_u32())
+    let bc_types = build.function.get_bytecode_types_at(pcpos)
+    // fast-path: number (when both operands are expected to be a number or are unknown)
+    if is_expected_or_unknown_bytecode_type(bc_types.a, LBC_TYPE_NUMBER) && is_expected_or_unknown_bytecode_type(bc_types.b, LBC_TYPE_NUMBER) {
+        let fallback = build.fallback_block(pcpos.to_u32())
+        let ta = build.inst(.LOAD_TAG, build.vm_reg(ra))
+        build.emit(.CHECK_TAG, ta, build.const_tag(LUA_TNUMBER), fallback)
+        let tb = build.inst(.LOAD_TAG, build.vm_reg(rb))
+        build.emit(.CHECK_TAG, tb, build.const_tag(LUA_TNUMBER), fallback)
+        let va = build.inst(.LOAD_DOUBLE, build.vm_reg(ra))
+        let vb = build.inst(.LOAD_DOUBLE, build.vm_reg(rb))
+        build.emit(.JUMP_CMP_NUM, va, vb, build.cond(cur_cond), target, next)
+        build.begin_block(fallback)
+    }
+    build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+    let reverse = false
+    if cur_cond == .NotLessEqual {
+        reverse = true
+        cur_cond = .LessEqual
+    } else if cur_cond == .NotLess {
+        reverse = true
+        cur_cond = .Less
+    } else if cur_cond == .NotEqual {
+        reverse = true
+        cur_cond = .Equal
+    }
+    let result = build.inst(.CMP_ANY, build.vm_reg(ra), build.vm_reg(rb), build.cond(cur_cond))
+    build.emit(.JUMP_CMP_INT, result, build.const_int(0), build.cond(.Equal), if reverse { target } else { next }, if reverse { next } else { target })
+    build.begin_block(next)
+}
+
+pub fn translate_inst_jump_x(mut build: IrBuilder, pcpos: i32) {
+    build.emit(.INTERRUPT, build.const_uint(pcpos.to_u32()))
+    build.emit(.CHECK_GC)
+    build.emit(.JUMP, build.block_at_inst((pcpos + 1 + luau.bytecode.insn_e(build.insn(pcpos))).to_u32()))
+}
+
+pub fn translate_inst_jumpx_eq_nil(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let not_ = (build.insn(pcpos + 1) & 0x80000000) != 0
+    let target = build.block_at_inst((pcpos + 1 + build.insn_d(pcpos)).to_u32())
+    let next = build.block_at_inst((pcpos + 2).to_u32())
+    let ta = build.inst(.LOAD_TAG, build.vm_reg(ra))
+    build.emit(.JUMP_EQ_TAG, ta, build.const_tag(LUA_TNIL), if not_ { next } else { target }, if not_ { target } else { next })
+    // Fallthrough in original bytecode is implicit, so we start next internal block here
+    if build.is_internal_block(next) { build.begin_block(next) }
+}
+
+pub fn translate_inst_jumpx_eq_nil_shortcut(mut build: IrBuilder, pcpos: i32) {
+    let rr = build.insn_a(pcpos + 2).to_i32()
+    let ra = build.insn_a(pcpos).to_i32()
+    let aux = build.insn(pcpos + 1)
+    let not_ = luau.bytecode.insn_aux_not(aux) != 0
+    let next = build.block_at_inst((pcpos + 4).to_u32())
+    let ta = build.inst(.LOAD_TAG, build.vm_reg(ra))
+    let result = build.inst(.CMP_TAG, ta, build.const_tag(LUA_TNIL), build.cond(if not_ { .NotEqual } else { .Equal }))
+    build.emit(.STORE_TAG, build.vm_reg(rr), build.const_tag(LUA_TBOOLEAN))
+    build.emit(.STORE_INT, build.vm_reg(rr), result)
+    build.emit(.JUMP, next)
+    // Fallthrough in original bytecode is implicit, so we start next internal block here
+    if build.is_internal_block(next) { build.begin_block(next) }
+}
+
+pub fn translate_inst_jumpx_eq_b(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let aux = build.insn(pcpos + 1)
+    let not_ = luau.bytecode.insn_aux_not(aux) != 0
+    let target = build.block_at_inst((pcpos + 1 + build.insn_d(pcpos)).to_u32())
+    let next = build.block_at_inst((pcpos + 2).to_u32())
+    let check_value = build.block(.Internal)
+    let ta = build.inst(.LOAD_TAG, build.vm_reg(ra))
+    build.emit(.JUMP_EQ_TAG, ta, build.const_tag(LUA_TBOOLEAN), check_value, if not_ { target } else { next })
+    build.begin_block(check_value)
+    let va = build.inst(.LOAD_INT, build.vm_reg(ra))
+    build.emit(.JUMP_CMP_INT, va, build.const_int(luau.bytecode.insn_aux_kb(aux).to_i32()), build.cond(.Equal), if not_ { next } else { target }, if not_ { target } else { next })
+    // Fallthrough in original bytecode is implicit, so we start next internal block here
+    if build.is_internal_block(next) { build.begin_block(next) }
+}
+
+pub fn translate_inst_jumpx_eq_b_shortcut(mut build: IrBuilder, pcpos: i32) {
+    let rr = build.insn_a(pcpos + 2).to_i32()
+    let ra = build.insn_a(pcpos).to_i32()
+    let aux = build.insn(pcpos + 1)
+    let not_ = luau.bytecode.insn_aux_not(aux) != 0
+    let next = build.block_at_inst((pcpos + 4).to_u32())
+    let ta = build.inst(.LOAD_TAG, build.vm_reg(ra))
+    let va = build.inst(.LOAD_INT, build.vm_reg(ra))
+    let vb = build.const_int(luau.bytecode.insn_aux_kb(aux).to_i32())
+    let result = build.inst(.CMP_SPLIT_TVALUE, ta, build.const_tag(LUA_TBOOLEAN), va, vb, build.cond(if not_ { .NotEqual } else { .Equal }))
+    build.emit(.STORE_TAG, build.vm_reg(rr), build.const_tag(LUA_TBOOLEAN))
+    build.emit(.STORE_INT, build.vm_reg(rr), result)
+    build.emit(.JUMP, next)
+    // Fallthrough in original bytecode is implicit, so we start next internal block here
+    if build.is_internal_block(next) { build.begin_block(next) }
+}
+
+pub fn translate_inst_jumpx_eq_n(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let aux = build.insn(pcpos + 1)
+    let not_ = luau.bytecode.insn_aux_not(aux) != 0
+    let target = build.block_at_inst((pcpos + 1 + build.insn_d(pcpos)).to_u32())
+    let next = build.block_at_inst((pcpos + 2).to_u32())
+    let check_value = build.block(.Internal)
+    let ta = build.inst(.LOAD_TAG, build.vm_reg(ra))
+    build.emit(.JUMP_EQ_TAG, ta, build.const_tag(LUA_TNUMBER), check_value, if not_ { target } else { next })
+    build.begin_block(check_value)
+    let va = build.inst(.LOAD_DOUBLE, build.vm_reg(ra))
+    assert build.function.has_proto
+    let protok = build.function.proto.k[luau.bytecode.insn_aux_kv(aux)]
+    assert protok.tag() == LUA_TNUMBER
+    let vb = build.const_double(protok.number())
+    build.emit(.JUMP_CMP_NUM, va, vb, build.cond(.NotEqual), if not_ { target } else { next }, if not_ { next } else { target })
+    // Fallthrough in original bytecode is implicit, so we start next internal block here
+    if build.is_internal_block(next) { build.begin_block(next) }
+}
+
+pub fn translate_inst_jumpx_eq_n_shortcut(mut build: IrBuilder, pcpos: i32) {
+    let rr = build.insn_a(pcpos + 2).to_i32()
+    let ra = build.insn_a(pcpos).to_i32()
+    let aux = build.insn(pcpos + 1)
+    let not_ = luau.bytecode.insn_aux_not(aux) != 0
+    let next = build.block_at_inst((pcpos + 4).to_u32())
+    let ta = build.inst(.LOAD_TAG, build.vm_reg(ra))
+    let va = build.inst(.LOAD_DOUBLE, build.vm_reg(ra))
+    assert build.function.has_proto
+    let protok = build.function.proto.k[luau.bytecode.insn_aux_kv(aux)]
+    assert protok.tag() == LUA_TNUMBER
+    let vb = build.const_double(protok.number())
+    let result = build.inst(.CMP_SPLIT_TVALUE, ta, build.const_tag(LUA_TNUMBER), va, vb, build.cond(if not_ { .NotEqual } else { .Equal }))
+    build.emit(.STORE_TAG, build.vm_reg(rr), build.const_tag(LUA_TBOOLEAN))
+    build.emit(.STORE_INT, build.vm_reg(rr), result)
+    build.emit(.JUMP, next)
+    // Fallthrough in original bytecode is implicit, so we start next internal block here
+    if build.is_internal_block(next) { build.begin_block(next) }
+}
+
+pub fn translate_inst_jumpx_eq_s(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let aux = build.insn(pcpos + 1)
+    let not_ = luau.bytecode.insn_aux_not(aux) != 0
+    let target = build.block_at_inst((pcpos + 1 + build.insn_d(pcpos)).to_u32())
+    let next = build.block_at_inst((pcpos + 2).to_u32())
+    let check_value = build.block(.Internal)
+    let ta = build.inst(.LOAD_TAG, build.vm_reg(ra))
+    build.emit(.JUMP_EQ_TAG, ta, build.const_tag(LUA_TSTRING), check_value, if not_ { target } else { next })
+    build.begin_block(check_value)
+    let va = build.inst(.LOAD_POINTER, build.vm_reg(ra))
+    let vb = build.inst(.LOAD_POINTER, build.vm_const(luau.bytecode.insn_aux_kv(aux)))
+    build.emit(.JUMP_EQ_POINTER, va, vb, if not_ { next } else { target }, if not_ { target } else { next })
+    // Fallthrough in original bytecode is implicit, so we start next internal block here
+    if build.is_internal_block(next) { build.begin_block(next) }
+}
+
+pub fn translate_inst_jumpx_eq_s_shortcut(mut build: IrBuilder, pcpos: i32) {
+    let rr = build.insn_a(pcpos + 2).to_i32()
+    let ra = build.insn_a(pcpos).to_i32()
+    let aux = build.insn(pcpos + 1)
+    let not_ = luau.bytecode.insn_aux_not(aux) != 0
+    let next = build.block_at_inst((pcpos + 4).to_u32())
+    let ta = build.inst(.LOAD_TAG, build.vm_reg(ra))
+    let va = build.inst(.LOAD_POINTER, build.vm_reg(ra))
+    let vb = build.inst(.LOAD_POINTER, build.vm_const(luau.bytecode.insn_aux_kv(aux)))
+    let result = build.inst(.CMP_SPLIT_TVALUE, ta, build.const_tag(LUA_TSTRING), va, vb, build.cond(if not_ { .NotEqual } else { .Equal }))
+    build.emit(.STORE_TAG, build.vm_reg(rr), build.const_tag(LUA_TBOOLEAN))
+    build.emit(.STORE_INT, build.vm_reg(rr), result)
+    build.emit(.JUMP, next)
+    // Fallthrough in original bytecode is implicit, so we start next internal block here
+    if build.is_internal_block(next) { build.begin_block(next) }
+}
+
+priv fn translate_binary_numeric_fallback_if_required(
+    mut build: IrBuilder,
+    fallback: IrOp,
+    ra: i32,
+    opb: IrOp,
+    opc: IrOp,
+    tm: i32,
+    pcpos: i32
+) {
+    if fallback.kind != .None {
+        let next = build.block_at_inst((pcpos + 1).to_u32())
+        start_fallback(mut build, fallback, next)
+        build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+        build.emit(.DO_ARITH, build.vm_reg(ra), opb, opc, build.const_int(tm))
+        build.emit(.JUMP, next)
+        build.begin_block(next)
+    }
+}
+
+priv fn translate_inst_binary_numeric(mut build: IrBuilder, ra: i32, rb: i32, rc: i32, opb: IrOp, opc: IrOp, pcpos: i32, tm: i32) needs { HostIrHooks } {
+    let fallback = IrOp {}
+    let bc_types = build.function.get_bytecode_types_at(pcpos)
+    let recorded_a = get_recorded_vm_reg_type(build, bc_types.a, pcpos, rb)
+    let recorded_b = get_recorded_vm_reg_type(build, bc_types.b, pcpos, rc)
+    let vector_a = bc_types.a == LBC_TYPE_VECTOR || recorded_a == LBC_TYPE_VECTOR
+    let vector_b = bc_types.b == LBC_TYPE_VECTOR || recorded_b == LBC_TYPE_VECTOR
+    // Special fast-paths for vectors, matching the cases we have in VM
+    if vector_a && vector_b && (tm == TM_ADD || tm == TM_SUB || tm == TM_MUL || tm == TM_DIV || tm == TM_IDIV) {
+        check_arith_operand_tag(mut build, mut fallback, rb, LUA_TVECTOR, bc_types.a, pcpos)
+        check_arith_operand_tag(mut build, mut fallback, rc, LUA_TVECTOR, bc_types.b, pcpos)
+        let vb = build.inst(.LOAD_TVALUE, opb)
+        let vc = build.inst(.LOAD_TVALUE, opc)
+        let result = IrOp {}
+        match tm {
+            TM_ADD => { result = build.inst(.ADD_VEC, vb, vc) }
+            TM_SUB => { result = build.inst(.SUB_VEC, vb, vc) }
+            TM_MUL => { result = build.inst(.MUL_VEC, vb, vc) }
+            TM_DIV => { result = build.inst(.DIV_VEC, vb, vc) }
+            TM_IDIV => { result = build.inst(.IDIV_VEC, vb, vc) }
+            _ => {
+                assert false // Unknown TM op
+            }
+        }
+        result = build.inst(.TAG_VECTOR, result)
+        build.emit(.STORE_TVALUE, build.vm_reg(ra), result)
+        translate_binary_numeric_fallback_if_required(mut build, fallback, ra, opb, opc, tm, pcpos)
+        return
+    } else if !is_userdata_bytecode_type(bc_types.a) && !is_generic_arith_feedback(recorded_a) && vector_b && (tm == TM_MUL || tm == TM_DIV || tm == TM_IDIV) {
+        if rb != -1 { check_arith_operand_tag(mut build, mut fallback, rb, LUA_TNUMBER, bc_types.a, pcpos) }
+        check_arith_operand_tag(mut build, mut fallback, rc, LUA_TVECTOR, bc_types.b, pcpos)
+        let vb = build.inst(.FLOAT_TO_VEC, build.inst(.NUM_TO_FLOAT, load_double_or_constant(mut build, opb)))
+        let vc = build.inst(.LOAD_TVALUE, opc)
+        let result = IrOp {}
+        match tm {
+            TM_MUL => { result = build.inst(.MUL_VEC, vb, vc) }
+            TM_DIV => { result = build.inst(.DIV_VEC, vb, vc) }
+            TM_IDIV => { result = build.inst(.IDIV_VEC, vb, vc) }
+            _ => {
+                assert false // Unknown TM op
+            }
+        }
+        result = build.inst(.TAG_VECTOR, result)
+        build.emit(.STORE_TVALUE, build.vm_reg(ra), result)
+        translate_binary_numeric_fallback_if_required(mut build, fallback, ra, opb, opc, tm, pcpos)
+        return
+    } else if vector_a && !is_userdata_bytecode_type(bc_types.b) && !is_generic_arith_feedback(recorded_b) && (tm == TM_MUL || tm == TM_DIV || tm == TM_IDIV) {
+        check_arith_operand_tag(mut build, mut fallback, rb, LUA_TVECTOR, bc_types.a, pcpos)
+        if rc != -1 { check_arith_operand_tag(mut build, mut fallback, rc, LUA_TNUMBER, bc_types.b, pcpos) }
+        let vb = build.inst(.LOAD_TVALUE, opb)
+        let vc = build.inst(.FLOAT_TO_VEC, build.inst(.NUM_TO_FLOAT, load_double_or_constant(mut build, opc)))
+        let result = IrOp {}
+        match tm {
+            TM_MUL => { result = build.inst(.MUL_VEC, vb, vc) }
+            TM_DIV => { result = build.inst(.DIV_VEC, vb, vc) }
+            TM_IDIV => { result = build.inst(.IDIV_VEC, vb, vc) }
+            _ => {
+                assert false // Unknown TM op
+            }
+        }
+        result = build.inst(.TAG_VECTOR, result)
+        build.emit(.STORE_TVALUE, build.vm_reg(ra), result)
+        translate_binary_numeric_fallback_if_required(mut build, fallback, ra, opb, opc, tm, pcpos)
+        return
+    }
+    // If we recorded a userdata at this position, we can do a fast path or record a detailed userdata type counter (or nothing)
+    if (recorded_a == LBC_TYPE_USERDATA || recorded_b == LBC_TYPE_USERDATA) && HostIrHooks.has_userdata_hooks() {
+        let feedback_a: Option<BytecodeUserdataFeedback> = if recorded_a == LBC_TYPE_USERDATA { get_userdata_feedback(build.function, pcpos, rb) } else { .None }
+        let feedback_b: Option<BytecodeUserdataFeedback> = if recorded_b == LBC_TYPE_USERDATA { get_userdata_feedback(build.function, pcpos, rc) } else { .None }
+        let specialized_a = recorded_a != LBC_TYPE_USERDATA || (feedback_a is .Some(feedback_a) && feedback_a.ty != LBC_TYPE_ANY)
+        let specialized_b = recorded_b != LBC_TYPE_USERDATA || (feedback_b is .Some(feedback_b) && feedback_b.ty != LBC_TYPE_ANY)
+        if specialized_a && specialized_b {
+            fallback = build.fallback_block(pcpos.to_u32())
+            if feedback_a is .Some(feedback_a) {
+                check_userdata_with_feedback(mut build, feedback_a, fallback, pcpos)
+            }
+            if feedback_b is .Some(feedback_b) && rc != rb {
+                check_userdata_with_feedback(mut build, feedback_b, fallback, pcpos)
+            }
+            let type_a = if feedback_a is .Some(feedback_a) { feedback_a.ty } else if vector_a { LBC_TYPE_VECTOR } else { bc_types.a }
+            let type_b = if feedback_b is .Some(feedback_b) { feedback_b.ty } else if vector_b { LBC_TYPE_VECTOR } else { bc_types.b }
+            if !HostIrHooks.userdata_metamethod(mut build, type_a, type_b, ra, opb, opc, tm_to_host_metamethod(tm), pcpos) {
+                build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+                build.emit(.DO_ARITH, build.vm_reg(ra), opb, opc, build.const_int(tm))
+            }
+            translate_binary_numeric_fallback_if_required(mut build, fallback, ra, opb, opc, tm, pcpos)
+            return
+        }
+        if recorded_a == LBC_TYPE_USERDATA && feedback_a.is_none() { record_userdata_tag(mut build, rb, pcpos) }
+        if recorded_b == LBC_TYPE_USERDATA && feedback_b.is_none() && rc != rb {
+            record_userdata_tag(mut build, rc, pcpos)
+        }
+    }
+    if is_userdata_bytecode_type(bc_types.a) || is_userdata_bytecode_type(bc_types.b) {
+        let type_a = if vector_a { LBC_TYPE_VECTOR } else { bc_types.a }
+        let type_b = if vector_b { LBC_TYPE_VECTOR } else { bc_types.b }
+        if HostIrHooks.userdata_metamethod(mut build, type_a, type_b, ra, opb, opc, tm_to_host_metamethod(tm), pcpos) {
+            return
+        }
+        build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+        build.emit(.DO_ARITH, build.vm_reg(ra), opb, opc, build.const_int(tm))
+        return
+    }
+    if is_generic_arith_feedback(recorded_a) || is_generic_arith_feedback(recorded_b) {
+        build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+        build.emit(.DO_ARITH, build.vm_reg(ra), opb, opc, build.const_int(tm))
+        return
+    }
+    // fast-path: number
+    if rb != -1 { check_arith_operand_tag(mut build, mut fallback, rb, LUA_TNUMBER, bc_types.a, pcpos) }
+    if rc != -1 && rc != rb {
+        check_arith_operand_tag(mut build, mut fallback, rc, LUA_TNUMBER, bc_types.b, pcpos)
+    }
+    let vb = load_double_or_constant(mut build, opb)
+    let vc = IrOp {}
+    let result = IrOp {}
+    if opc.kind == .VmConst {
+        assert build.function.has_proto
+        let protok = build.function.proto.k[vm_const_op(opc).to_u32()]
+        assert protok.tag() == LUA_TNUMBER
+        // VM has special cases for exponentiation with constants
+        if tm == TM_POW && protok.number() == 0.5 { result = build.inst(.SQRT_NUM, vb) }
+        else if tm == TM_POW && protok.number() == 2.0 { result = build.inst(.MUL_NUM, vb, vb) }
+        else if tm == TM_POW && protok.number() == 3.0 {
+            result = build.inst(.MUL_NUM, vb, build.inst(.MUL_NUM, vb, vb))
+        } else {
+            vc = build.const_double(protok.number())
+        }
+    } else {
+        vc = build.inst(.LOAD_DOUBLE, opc)
+    }
+    if result.kind == .None {
+        assert vc.kind != .None
+        match tm {
+            TM_ADD => { result = build.inst(.ADD_NUM, vb, vc) }
+            TM_SUB => { result = build.inst(.SUB_NUM, vb, vc) }
+            TM_MUL => { result = build.inst(.MUL_NUM, vb, vc) }
+            TM_DIV => { result = build.inst(.DIV_NUM, vb, vc) }
+            TM_IDIV => { result = build.inst(.IDIV_NUM, vb, vc) }
+            TM_MOD => { result = build.inst(.MOD_NUM, vb, vc) }
+            TM_POW => {
+                result = build.inst(.INVOKE_LIBM, build.const_uint(luau.bytecode.LBF_MATH_POW), vb, vc)
+            }
+            _ => {
+                assert false // Unsupported binary op
+            }
+        }
+    }
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), result)
+    if ra != rb && ra != rc {
+        // TODO: optimization should handle second check, but we'll test this later
+        build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER))
+    }
+    translate_binary_numeric_fallback_if_required(mut build, fallback, ra, opb, opc, tm, pcpos)
+}
+
+pub fn translate_inst_binary(mut build: IrBuilder, pcpos: i32, tm: i32) needs { HostIrHooks } {
+    translate_inst_binary_numeric(mut build, build.insn_a(pcpos).to_i32(), build.insn_b(pcpos).to_i32(), build.insn_c(pcpos).to_i32(), build.vm_reg(build.insn_b(pcpos).to_i32()), build.vm_reg(build.insn_c(pcpos).to_i32()), pcpos, tm)
+}
+
+pub fn translate_inst_binary_k(mut build: IrBuilder, pcpos: i32, tm: i32) needs { HostIrHooks } {
+    translate_inst_binary_numeric(mut build, build.insn_a(pcpos).to_i32(), build.insn_b(pcpos).to_i32(), -1, build.vm_reg(build.insn_b(pcpos).to_i32()), build.vm_const(build.insn_c(pcpos)), pcpos, tm)
+}
+
+pub fn translate_inst_binary_rk(mut build: IrBuilder, pcpos: i32, tm: i32) needs { HostIrHooks } {
+    translate_inst_binary_numeric(mut build, build.insn_a(pcpos).to_i32(), -1, build.insn_c(pcpos).to_i32(), build.vm_const(build.insn_b(pcpos)), build.vm_reg(build.insn_c(pcpos).to_i32()), pcpos, tm)
+}
+
+pub fn translate_inst_not(mut build: IrBuilder, pc: i32) {
+    let ra = build.insn_a(pc).to_i32()
+    let rb = build.insn_b(pc).to_i32()
+    let tb = build.inst(.LOAD_TAG, build.vm_reg(rb))
+    let vb = build.inst(.LOAD_INT, build.vm_reg(rb))
+    let va = build.inst(.NOT_ANY, tb, vb)
+    build.emit(.STORE_INT, build.vm_reg(ra), va)
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TBOOLEAN))
+}
+
+pub fn translate_inst_minus(mut build: IrBuilder, pcpos: i32) needs { HostIrHooks } {
+    let bc_types = build.function.get_bytecode_types_at(pcpos)
+    let ra = build.insn_a(pcpos).to_i32()
+    let rb = build.insn_b(pcpos).to_i32()
+    let fallback = IrOp {}
+    let recorded_a = get_recorded_vm_reg_type(build, bc_types.a, pcpos, rb)
+    if bc_types.a == LBC_TYPE_VECTOR || recorded_a == LBC_TYPE_VECTOR {
+        check_arith_operand_tag(mut build, mut fallback, rb, LUA_TVECTOR, bc_types.a, pcpos)
+        let vb = build.inst(.LOAD_TVALUE, build.vm_reg(rb))
+        let va = build.inst(.UNM_VEC, vb)
+        va = build.inst(.TAG_VECTOR, va)
+        build.emit(.STORE_TVALUE, build.vm_reg(ra), va)
+        translate_binary_numeric_fallback_if_required(mut build, fallback, ra, build.vm_reg(rb), build.vm_reg(rb), TM_UNM, pcpos)
+        return
+    }
+    if is_userdata_bytecode_type(bc_types.a) {
+        if HostIrHooks.userdata_metamethod(mut build, bc_types.a, bc_types.b, ra, build.vm_reg(rb), IrOp {}, tm_to_host_metamethod(TM_UNM), pcpos) {
+            return
+        }
+        build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+        build.emit(.DO_ARITH, build.vm_reg(ra), build.vm_reg(rb), build.vm_reg(rb), build.const_int(TM_UNM))
+        return
+    }
+    // If we recorded a userdata at this position, we can do a fast path or record a detailed userdata type counter (or nothing)
+    if recorded_a == LBC_TYPE_USERDATA && HostIrHooks.has_userdata_hooks() {
+        let feedback = get_userdata_feedback(build.function, pcpos, rb)
+        if feedback is .Some(feedback) && feedback.ty != LBC_TYPE_ANY {
+            fallback = build.fallback_block(pcpos.to_u32())
+            check_userdata_with_feedback(mut build, feedback, fallback, pcpos)
+            if !HostIrHooks.userdata_metamethod(mut build, feedback.ty, bc_types.b, ra, build.vm_reg(rb), IrOp {}, tm_to_host_metamethod(TM_UNM), pcpos) {
+                build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+                build.emit(.DO_ARITH, build.vm_reg(ra), build.vm_reg(rb), build.vm_reg(rb), build.const_int(TM_UNM))
+            }
+            translate_binary_numeric_fallback_if_required(mut build, fallback, ra, build.vm_reg(rb), build.vm_reg(rb), TM_UNM, pcpos)
+            return
+        }
+        if feedback.is_none() { record_userdata_tag(mut build, rb, pcpos) }
+    }
+    // If we recorded a type that doesn't have any fast paths, place the 'fallback' operation as the main one
+    if is_generic_arith_feedback(recorded_a) {
+        build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+        build.emit(.DO_ARITH, build.vm_reg(ra), build.vm_reg(rb), build.vm_reg(rb), build.const_int(TM_UNM))
+        return
+    }
+    check_arith_operand_tag(mut build, mut fallback, rb, LUA_TNUMBER, bc_types.a, pcpos)
+    // fast-path: number
+    let vb = build.inst(.LOAD_DOUBLE, build.vm_reg(rb))
+    let va = build.inst(.UNM_NUM, vb)
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), va)
+    if ra != rb { build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER)) }
+    translate_binary_numeric_fallback_if_required(mut build, fallback, ra, build.vm_reg(rb), build.vm_reg(rb), TM_UNM, pcpos)
+}
+
+pub fn translate_inst_length(mut build: IrBuilder, pcpos: i32) needs { HostIrHooks } {
+    let bc_types = build.function.get_bytecode_types_at(pcpos)
+    let ra = build.insn_a(pcpos).to_i32()
+    let rb = build.insn_b(pcpos).to_i32()
+    if is_userdata_bytecode_type(bc_types.a) {
+        if HostIrHooks.userdata_metamethod(mut build, bc_types.a, bc_types.b, ra, build.vm_reg(rb), IrOp {}, tm_to_host_metamethod(TM_LEN), pcpos) {
+            return
+        }
+        build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+        build.emit(.DO_LEN, build.vm_reg(ra), build.vm_reg(rb))
+        return
+    }
+    let fallback = build.fallback_block(pcpos.to_u32())
+    let tb = build.inst(.LOAD_TAG, build.vm_reg(rb))
+    build.emit(.CHECK_TAG, tb, build.const_tag(LUA_TTABLE), if bc_types.a == LBC_TYPE_TABLE { build.vm_exit(pcpos.to_u32()) } else { fallback })
+    // fast-path: table without __len
+    let vb = build.inst(.LOAD_POINTER, build.vm_reg(rb))
+    build.emit(.CHECK_NO_METATABLE, vb, fallback)
+    let va = build.inst(.TABLE_LEN, vb)
+    let vai = build.inst(.INT_TO_NUM, va)
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), vai)
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER))
+    let next = build.block_at_inst((pcpos + 1).to_u32())
+    start_fallback(mut build, fallback, next)
+    build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+    build.emit(.DO_LEN, build.vm_reg(ra), build.vm_reg(rb))
+    build.emit(.JUMP, next)
+    build.begin_block(next)
+}
+
+pub fn translate_inst_new_table(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let b = build.insn_b(pcpos)
+    let aux = build.insn(pcpos + 1)
+    build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+    let va = build.inst(.NEW_TABLE, build.const_uint(aux), build.const_uint(if b == 0 { 0 } else { 1 << (b - 1) }))
+    build.emit(.STORE_POINTER, build.vm_reg(ra), va)
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TTABLE))
+    build.emit(.CHECK_GC)
+}
+
+pub fn translate_inst_dup_table(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let k = build.insn_d(pcpos)
+    build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+    let table = build.inst(.LOAD_POINTER, build.vm_const(k.to_u32()))
+    let va = build.inst(.DUP_TABLE, table)
+    build.emit(.STORE_POINTER, build.vm_reg(ra), va)
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TTABLE))
+    build.emit(.CHECK_GC)
+}
+
+pub fn translate_inst_get_upval(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let up = build.insn_b(pcpos).to_i32()
+    let value = build.inst(.GET_UPVALUE, build.vm_upvalue(up))
+    build.emit(.STORE_TVALUE, build.vm_reg(ra), value)
+}
+
+pub fn translate_inst_set_upval(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let up = build.insn_b(pcpos).to_i32()
+    let value = build.inst(.LOAD_TVALUE, build.vm_reg(ra))
+    build.emit(.SET_UPVALUE, build.vm_upvalue(up), value, build.undef())
+}
+
+pub fn translate_inst_close_upvals(mut build: IrBuilder, pc: i32) {
+    let ra = build.insn_a(pc).to_i32()
+    build.emit(.CLOSE_UPVALS, build.vm_reg(ra))
+}
+
+pub fn translate_fast_call_n(
+    mut build: IrBuilder,
+    pcpos: i32,
+    custom_params: bool,
+    custom_param_count: i32,
+    custom_args: IrOp,
+    custom_arg3: IrOp
+) -> IrOp {
+    let opcode = build.insn_op(pcpos)
+    let bfid = build.insn_a(pcpos).to_i32()
+    let skip = build.insn_c(pcpos).to_i32()
+    let call = build.insn(pcpos + skip + 1)
+    assert luau.bytecode.insn_op(call) == luau.bytecode.LOP_CALL
+    let ra = luau.bytecode.insn_a(call).to_i32()
+    let nparams = if custom_params { custom_param_count } else { luau.bytecode.insn_b(call).to_i32() - 1 }
+    let nresults = luau.bytecode.insn_c(call).to_i32() - 1
+    let arg = if custom_params { build.insn_b(pcpos).to_i32() } else { ra + 1 }
+    let args: IrOp = if custom_params { custom_args } else { build.vm_reg(ra + 2) }
+    let builtin_args = args
+    if custom_args.kind == .VmConst {
+        assert build.function.has_proto
+        let protok = build.function.proto.k[vm_const_op(custom_args).to_u32()]
+        if protok.tag() == LUA_TNUMBER { builtin_args = build.const_double(protok.number()) }
+    }
+    let builtin_arg3: IrOp = if custom_params { custom_arg3 } else { build.vm_reg(ra + 3) }
+    let fallback = build.fallback_block(pcpos.to_u32())
+    if nparams > 0 {
+        // VM exits need arguments that the inline builtin may not read
+        build.emit(.MARK_USED, build.vm_reg(arg), build.const_int(if custom_params { 1 } else { nparams }))
+        if custom_params && nparams >= 2 && args.kind == .VmReg {
+            build.emit(.MARK_USED, args, build.const_int(1))
+        }
+        if custom_params && nparams >= 3 && custom_arg3.kind == .VmReg {
+            build.emit(.MARK_USED, custom_arg3, build.const_int(1))
+        }
+    }
+    // In unsafe environment, instead of retrying fastcall at 'pcpos' we side-exit directly to fallback sequence
+    build.check_safe_env(pcpos + get_op_length(opcode))
+    let br = translate_builtin(mut build, bfid.to_u32(), ra, arg, builtin_args, builtin_arg3, nparams, nresults, fallback, pcpos + get_op_length(opcode))
+    if br.ty != .None {
+        assert nparams != -1 // builtins are not allowed to handle variadic arguments
+        if nresults == -1 {
+            build.emit(.ADJUST_STACK_TO_REG, build.vm_reg(ra), build.const_int(br.actual_result_count))
+        } else {
+            build.emit(.MARK_DEAD, build.vm_reg(ra + br.actual_result_count), build.const_int(-1))
+        }
+        if br.ty != .UsesFallback {
+            // We ended up not using the fallback block, kill it
+            build.function.blocks[fallback.index].kind = .Dead
+            return build.undef()
+        }
+    } else {
+        let arg3: IrOp = if custom_params { custom_arg3 } else { build.undef() }
+        // TODO: we can skip saving pc for some well-behaved builtins which we didn't inline
+        build.emit(.SET_SAVEDPC, build.const_uint((pcpos + get_op_length(opcode)).to_u32()))
+        let res = build.inst(.INVOKE_FASTCALL, build.const_uint(bfid.to_u32()), build.vm_reg(ra), build.vm_reg(arg), args, arg3, build.const_int(nparams), build.const_int(nresults))
+        build.emit(.CHECK_FASTCALL_RES, res, fallback)
+        if nresults == -1 { build.emit(.ADJUST_STACK_TO_REG, build.vm_reg(ra), res) }
+        else if nparams == -1 { build.emit(.ADJUST_STACK_TO_TOP) }
+    }
+    fallback
+}
+
+pub fn translate_fast_pcall(mut build: IrBuilder, pcpos: i32) -> Option<IrOp> {
+    let opcode = build.insn_op(pcpos)
+    let explicit_args = build.insn_b(pcpos).to_i32()
+    let skip = build.insn_c(pcpos).to_i32()
+    let call = build.insn(pcpos + skip + 1)
+    assert luau.bytecode.insn_op(call) == luau.bytecode.LOP_CALL
+    let ra = luau.bytecode.insn_a(call).to_i32()
+    let nparams = luau.bytecode.insn_b(call).to_i32() - 1
+    let nresults = luau.bytecode.insn_c(call).to_i32() - 1
+    let pfid = build.insn_a(pcpos).to_i32()
+    let known_args: i32 = if nparams == -1 { explicit_args } else { nparams }
+    assert pfid == 0 || pfid == 1
+    if pfid == 0 {
+        // pcall pre-requisites
+        if known_args < 1 || !build.function.env_info.has_pcall { return .None }
+    } else if pfid == 1 {
+        // xpcall pre-requisites
+        if known_args < 2 || !build.function.env_info.has_xpcall { return .None }
+    }
+    let fallback = build.fallback_block(pcpos.to_u32())
+    build.emit(.INTERRUPT, build.const_uint(pcpos.to_u32()))
+    // In unsafe environment, instead of retrying fastcall at 'pcpos' we side-exit directly to fallback sequence
+    build.check_safe_env(pcpos + get_op_length(opcode))
+    build.emit(.CHECK_YIELDABLE, fallback)
+    if pfid == 0 { build.load_and_check_tag(build.vm_reg(ra + 1), LUA_TFUNCTION, fallback) }
+    else if pfid == 1 {
+        build.load_and_check_tag(build.vm_reg(ra + 1), LUA_TFUNCTION, fallback)
+        build.load_and_check_tag(build.vm_reg(ra + 2), LUA_TFUNCTION, fallback)
+        // swap 'f' and 'errf' so that we get 'errf, f, arguments' prepared for calling 'f'
+        let f = build.inst(.LOAD_TVALUE, build.vm_reg(ra + 1))
+        let errf = build.inst(.LOAD_TVALUE, build.vm_reg(ra + 2))
+        build.emit(.STORE_TVALUE, build.vm_reg(ra + 1), errf)
+        build.emit(.STORE_TVALUE, build.vm_reg(ra + 2), f)
+    }
+    // unlike other fastcalls, we are saving the location where the callee will return to, which is after the fallback
+    build.emit(.SET_SAVEDPC, build.const_uint((pcpos + skip + 2).to_u32()))
+    build.emit(.INVOKE_FASTPCALL, build.vm_reg(ra), build.const_uint(pfid.to_u32()), build.const_int(nparams), build.const_int(nresults))
+    .Some(fallback)
+}
+
+/// numeric for loop always ends with the computation of step that targets ra+1
+/// any conditionals would result in a split basic block, so we can recover the step constants by pattern matching the IR we generated for LOADN/K
+priv fn get_loop_step_k(build: IrBuilder, ra: i32) -> IrOp {
+    let active_idx = build.active_block_idx
+    if build.function.blocks[active_idx].start + 2 <= build.function.instructions.len().to_u32() {
+        let sv = build.function.instructions[build.function.instructions.len() - 2]
+        let st = build.function.instructions[build.function.instructions.len() - 1]
+        // We currently expect to match IR generated from LOADN/LOADK so we match a particular sequence of opcodes
+        // In the future this can be extended to cover opposite STORE order as well as STORE_SPLIT_TVALUE
+        if sv.cmd == .STORE_DOUBLE && sv.ops[0].kind == .VmReg && sv.ops[0].index.to_i32() == ra + 1 && sv.ops[1].kind == .Constant && st.cmd == .STORE_TAG && st.ops[0].kind == .VmReg && st.ops[0].index.to_i32() == ra + 1 && build.function.tag_op(st.ops[1]) == LUA_TNUMBER {
+            return sv.ops[1]
+        }
+    }
+    build.undef()
+}
+
+pub fn before_inst_for_n_prep(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let step_k = get_loop_step_k(build, ra)
+    build.numeric_loop_stack.push(LoopInfo { step: step_k, startpc: pcpos + 1 })
+}
+
+pub fn after_inst_for_n_loop(mut build: IrBuilder) {
+    assert !build.numeric_loop_stack.is_empty()
+    build.numeric_loop_stack.truncate(build.numeric_loop_stack.len() - 1)
+}
+
+pub fn translate_inst_for_n_prep(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let loop_start = build.block_at_inst((pcpos + get_op_length(build.insn_op(pcpos))).to_u32())
+    let loop_exit = build.block_at_inst(luau.bytecode.get_jump_target(build.insn(pcpos), pcpos.to_u32()).to_u32())
+    assert !build.numeric_loop_stack.is_empty()
+    let step_k = build.numeric_loop_stack[build.numeric_loop_stack.len() - 1].step
+    // When loop parameters are not numbers, VM tries to perform type coercion from string and raises an exception if that fails
+    // Performing that fallback in native code increases code size and complicates CFG, obscuring the values when they are constant
+    // To avoid that overhead for an extremely rare case (that doesn't even typecheck), we exit to VM to handle it
+    let tag_limit = build.inst(.LOAD_TAG, build.vm_reg(ra + 0))
+    build.emit(.CHECK_TAG, tag_limit, build.const_tag(LUA_TNUMBER), build.vm_exit(pcpos.to_u32()))
+    let tag_idx = build.inst(.LOAD_TAG, build.vm_reg(ra + 2))
+    build.emit(.CHECK_TAG, tag_idx, build.const_tag(LUA_TNUMBER), build.vm_exit(pcpos.to_u32()))
+    let limit = build.inst(.LOAD_DOUBLE, build.vm_reg(ra + 0))
+    let idx = build.inst(.LOAD_DOUBLE, build.vm_reg(ra + 2))
+    if step_k.kind == .Undef {
+        let tag_step = build.inst(.LOAD_TAG, build.vm_reg(ra + 1))
+        build.emit(.CHECK_TAG, tag_step, build.const_tag(LUA_TNUMBER), build.vm_exit(pcpos.to_u32()))
+        let step = build.inst(.LOAD_DOUBLE, build.vm_reg(ra + 1))
+        build.emit(.JUMP_FORN_LOOP_COND, idx, limit, step, loop_start, loop_exit)
+    } else {
+        let step_n = build.function.double_op(step_k)
+        // Condition to start the loop: step > 0 ? idx <= limit : limit <= idx
+        // We invert the condition so that loopStart is the fallthrough (false) label
+        if step_n > 0.0 {
+            build.emit(.JUMP_CMP_NUM, idx, limit, build.cond(.NotLessEqual), loop_exit, loop_start)
+        } else {
+            build.emit(.JUMP_CMP_NUM, limit, idx, build.cond(.NotLessEqual), loop_exit, loop_start)
+        }
+    }
+    // Fallthrough in original bytecode is implicit, so we start next internal block here
+    if build.is_internal_block(loop_start) { build.begin_block(loop_start) }
+    // VM places interrupt in FORNLOOP, but that creates a likely spill point for short loops that use loop index as INTERRUPT always spills
+    // We place the interrupt at the beginning of the loop body instead; VM uses FORNLOOP because it doesn't want to waste an extra instruction.
+    // Because loop block may not have been started yet (as it's started when lowering the first instruction!), we need to defer INTERRUPT placement.
+    build.interrupt_requested = true
+}
+
+pub fn translate_inst_for_n_loop(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let repeat_jump_target = luau.bytecode.get_jump_target(build.insn(pcpos), pcpos.to_u32())
+    let loop_repeat = build.block_at_inst(repeat_jump_target.to_u32())
+    let loop_exit = build.block_at_inst((pcpos + get_op_length(build.insn_op(pcpos))).to_u32())
+    assert !build.numeric_loop_stack.is_empty()
+    let loop_info = build.numeric_loop_stack[build.numeric_loop_stack.len() - 1]
+    // normally, the interrupt is placed at the beginning of the loop body by FORNPREP translation
+    // however, there are rare cases where FORNLOOP might not jump directly to the first loop instruction
+    // we detect this by checking the starting instruction of the loop body from loop information stack
+    if repeat_jump_target != loop_info.startpc { build.emit(.INTERRUPT, build.const_uint(pcpos.to_u32())) }
+    build.emit(.CHECK_GC)
+    let step_k = loop_info.step
+    let limit = build.inst(.LOAD_DOUBLE, build.vm_reg(ra + 0))
+    let step: IrOp = if step_k.kind == .Undef { build.inst(.LOAD_DOUBLE, build.vm_reg(ra + 1)) } else { step_k }
+    let idx = build.inst(.LOAD_DOUBLE, build.vm_reg(ra + 2))
+    idx = build.inst(.ADD_NUM, idx, step)
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra + 2), idx)
+    if step_k.kind == .Undef { build.emit(.JUMP_FORN_LOOP_COND, idx, limit, step, loop_repeat, loop_exit) }
+    else {
+        let step_n = build.function.double_op(step_k)
+        // Constant step optimization removes all the uses of the step register, but it has potential uses if a VM exit is taken
+        build.emit(.MARK_USED, build.vm_reg(ra + 1), build.const_int(1))
+        // Condition to continue the loop: step > 0 ? idx <= limit : limit <= idx
+        if step_n > 0.0 {
+            build.emit(.JUMP_CMP_NUM, idx, limit, build.cond(.LessEqual), loop_repeat, loop_exit)
+        } else {
+            build.emit(.JUMP_CMP_NUM, limit, idx, build.cond(.LessEqual), loop_repeat, loop_exit)
+        }
+    }
+    // Fallthrough in original bytecode is implicit, so we start next internal block here
+    if build.is_internal_block(loop_exit) { build.begin_block(loop_exit) }
+}
+
+pub fn translate_inst_for_g_prep_next(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let target = build.block_at_inst((pcpos + 1 + build.insn_d(pcpos)).to_u32())
+    let fallback = build.fallback_block(pcpos.to_u32())
+    // fast-path: pairs/next
+    build.check_safe_env(pcpos)
+    let tag_b = build.inst(.LOAD_TAG, build.vm_reg(ra + 1))
+    build.emit(.CHECK_TAG, tag_b, build.const_tag(LUA_TTABLE), fallback)
+    let tag_c = build.inst(.LOAD_TAG, build.vm_reg(ra + 2))
+    build.emit(.CHECK_TAG, tag_c, build.const_tag(LUA_TNIL), fallback)
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNIL))
+    // setpvalue(ra + 2, reinterpret_cast<void*>(uintptr_t(0)), LU_TAG_ITERATOR);
+    build.emit(.STORE_POINTER, build.vm_reg(ra + 2), build.const_int(0))
+    build.emit(.STORE_EXTRA, build.vm_reg(ra + 2), build.const_int(128))
+    build.emit(.STORE_TAG, build.vm_reg(ra + 2), build.const_tag(LUA_TLIGHTUSERDATA))
+    build.emit(.JUMP, target)
+    build.begin_block(fallback)
+    build.emit(.FORGPREP_XNEXT_FALLBACK, build.const_uint(pcpos.to_u32()), build.vm_reg(ra), target)
+}
+
+pub fn translate_inst_for_g_prep_inext(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let target = build.block_at_inst((pcpos + 1 + build.insn_d(pcpos)).to_u32())
+    let fallback = build.fallback_block(pcpos.to_u32())
+    // fast-path: ipairs/inext
+    build.check_safe_env(pcpos)
+    let tag_b = build.inst(.LOAD_TAG, build.vm_reg(ra + 1))
+    build.emit(.CHECK_TAG, tag_b, build.const_tag(LUA_TTABLE), fallback)
+    let tag_c = build.inst(.LOAD_TAG, build.vm_reg(ra + 2))
+    build.emit(.CHECK_TAG, tag_c, build.const_tag(LUA_TNUMBER), fallback)
+    let num_c = build.inst(.LOAD_DOUBLE, build.vm_reg(ra + 2))
+    build.emit(.CHECK_CMP_NUM, num_c, build.const_double(0.0), build.cond(.Equal), fallback)
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNIL))
+    // setpvalue(ra + 2, reinterpret_cast<void*>(uintptr_t(0)), LU_TAG_ITERATOR);
+    build.emit(.STORE_POINTER, build.vm_reg(ra + 2), build.const_int(0))
+    build.emit(.STORE_EXTRA, build.vm_reg(ra + 2), build.const_int(128))
+    build.emit(.STORE_TAG, build.vm_reg(ra + 2), build.const_tag(LUA_TLIGHTUSERDATA))
+    build.emit(.JUMP, target)
+    build.begin_block(fallback)
+    build.emit(.FORGPREP_XNEXT_FALLBACK, build.const_uint(pcpos.to_u32()), build.vm_reg(ra), target)
+}
+
+pub fn translate_inst_for_g_loop_ipairs(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    assert build.insn(pcpos + 1).to_i32() < 0
+    let loop_repeat = build.block_at_inst(luau.bytecode.get_jump_target(build.insn(pcpos), pcpos.to_u32()).to_u32())
+    let loop_exit = build.block_at_inst((pcpos + get_op_length(build.insn_op(pcpos))).to_u32())
+    let fallback = build.fallback_block(pcpos.to_u32())
+    let has_elem = build.block(.Internal)
+    build.emit(.INTERRUPT, build.const_uint(pcpos.to_u32()))
+    build.emit(.CHECK_GC)
+    // fast-path: builtin table iteration
+    let tag_a = build.inst(.LOAD_TAG, build.vm_reg(ra))
+    build.emit(.CHECK_TAG, tag_a, build.const_tag(LUA_TNIL), fallback)
+    let table = build.inst(.LOAD_POINTER, build.vm_reg(ra + 1))
+    let index = build.inst(.LOAD_INT, build.vm_reg(ra + 2))
+    let elem_ptr = build.inst(.GET_ARR_ADDR, table, index)
+    // Terminate if array has ended
+    build.emit(.CHECK_ARRAY_SIZE, table, index, loop_exit)
+    // Terminate if element is nil
+    let elem_tag = build.inst(.LOAD_TAG, elem_ptr)
+    build.emit(.JUMP_EQ_TAG, elem_tag, build.const_tag(LUA_TNIL), loop_exit, has_elem)
+    build.begin_block(has_elem)
+    let next_index = build.inst(.ADD_INT, index, build.const_int(1))
+    // We update only a dword part of the userdata pointer that's reused in loop iteration as an index
+    // Upper bits start and remain to be 0
+    build.emit(.STORE_INT, build.vm_reg(ra + 2), next_index)
+    // Tag should already be set to lightuserdata
+    // setnvalue(ra + 3, double(index + 1));
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra + 3), build.inst(.INT_TO_NUM, next_index))
+    build.emit(.STORE_TAG, build.vm_reg(ra + 3), build.const_tag(LUA_TNUMBER))
+    // setobj2s(L, ra + 4, e);
+    let elem_tv = build.inst(.LOAD_TVALUE, elem_ptr)
+    build.emit(.STORE_TVALUE, build.vm_reg(ra + 4), elem_tv)
+    build.emit(.JUMP, loop_repeat)
+    build.begin_block(fallback)
+    build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+    build.emit(.FORGLOOP_FALLBACK, build.vm_reg(ra), build.const_int(build.insn(pcpos + 1).to_i32()), loop_repeat, loop_exit)
+    // Fallthrough in original bytecode is implicit, so we start next internal block here
+    if build.is_internal_block(loop_exit) { build.begin_block(loop_exit) }
+}
+
+pub fn translate_inst_get_table_n(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let rb = build.insn_b(pcpos).to_i32()
+    let c = build.insn_c(pcpos).to_i32()
+    let bc_types = build.function.get_bytecode_types_at(pcpos)
+    if is_userdata_bytecode_type(bc_types.a) {
+        build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+        build.emit(.GET_TABLE, build.vm_reg(ra), build.vm_reg(rb), build.const_uint((c + 1).to_u32()))
+        return
+    }
+    let fallback = build.fallback_block(pcpos.to_u32())
+    let tb = build.inst(.LOAD_TAG, build.vm_reg(rb))
+    build.emit(.CHECK_TAG, tb, build.const_tag(LUA_TTABLE), if bc_types.a == LBC_TYPE_TABLE { build.vm_exit(pcpos.to_u32()) } else { fallback })
+    let vb = build.inst(.LOAD_POINTER, build.vm_reg(rb))
+    build.emit(.CHECK_ARRAY_SIZE, vb, build.const_int(c), fallback)
+    build.emit(.CHECK_NO_METATABLE, vb, fallback)
+    let arr_el = build.inst(.GET_ARR_ADDR, vb, build.const_int(0))
+    let arr_el_tval = build.inst(.LOAD_TVALUE, arr_el, build.const_int(c * SIZEOF_TVALUE))
+    build.emit(.STORE_TVALUE, build.vm_reg(ra), arr_el_tval)
+    let next = build.block_at_inst((pcpos + 1).to_u32())
+    start_fallback(mut build, fallback, next)
+    build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+    build.emit(.GET_TABLE, build.vm_reg(ra), build.vm_reg(rb), build.const_uint((c + 1).to_u32()))
+    build.emit(.JUMP, next)
+    build.begin_block(next)
+}
+
+pub fn translate_inst_set_table_n(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let rb = build.insn_b(pcpos).to_i32()
+    let c = build.insn_c(pcpos).to_i32()
+    let bc_types = build.function.get_bytecode_types_at(pcpos)
+    if is_userdata_bytecode_type(bc_types.a) {
+        build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+        build.emit(.SET_TABLE, build.vm_reg(ra), build.vm_reg(rb), build.const_uint((c + 1).to_u32()))
+        return
+    }
+    let fallback = build.fallback_block(pcpos.to_u32())
+    let tb = build.inst(.LOAD_TAG, build.vm_reg(rb))
+    build.emit(.CHECK_TAG, tb, build.const_tag(LUA_TTABLE), if bc_types.a == LBC_TYPE_TABLE { build.vm_exit(pcpos.to_u32()) } else { fallback })
+    let vb = build.inst(.LOAD_POINTER, build.vm_reg(rb))
+    build.emit(.CHECK_ARRAY_SIZE, vb, build.const_int(c), fallback)
+    build.emit(.CHECK_NO_METATABLE, vb, fallback)
+    build.emit(.CHECK_READONLY, vb, fallback)
+    let arr_el = build.inst(.GET_ARR_ADDR, vb, build.const_int(0))
+    let tva = build.inst(.LOAD_TVALUE, build.vm_reg(ra))
+    build.emit(.STORE_TVALUE, arr_el, tva, build.const_int(c * SIZEOF_TVALUE))
+    build.emit(.BARRIER_TABLE_FORWARD, vb, build.vm_reg(ra), build.undef())
+    let next = build.block_at_inst((pcpos + 1).to_u32())
+    start_fallback(mut build, fallback, next)
+    build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+    build.emit(.SET_TABLE, build.vm_reg(ra), build.vm_reg(rb), build.const_uint((c + 1).to_u32()))
+    build.emit(.JUMP, next)
+    build.begin_block(next)
+}
+
+pub fn translate_inst_get_table(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let rb = build.insn_b(pcpos).to_i32()
+    let rc = build.insn_c(pcpos).to_i32()
+    let bc_types = build.function.get_bytecode_types_at(pcpos)
+    if is_userdata_bytecode_type(bc_types.a) || bc_types.b == LBC_TYPE_STRING {
+        build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+        build.emit(.GET_TABLE, build.vm_reg(ra), build.vm_reg(rb), build.vm_reg(rc))
+        return
+    }
+    let fallback = build.fallback_block(pcpos.to_u32())
+    let tb = build.inst(.LOAD_TAG, build.vm_reg(rb))
+    build.emit(.CHECK_TAG, tb, build.const_tag(LUA_TTABLE), if bc_types.a == LBC_TYPE_TABLE { build.vm_exit(pcpos.to_u32()) } else { fallback })
+    let tc = build.inst(.LOAD_TAG, build.vm_reg(rc))
+    build.emit(.CHECK_TAG, tc, build.const_tag(LUA_TNUMBER), if bc_types.b == LBC_TYPE_NUMBER { build.vm_exit(pcpos.to_u32()) } else { fallback })
+    // fast-path: table with a number index
+    let vb = build.inst(.LOAD_POINTER, build.vm_reg(rb))
+    let vc = build.inst(.LOAD_DOUBLE, build.vm_reg(rc))
+    let index = build.inst(.TRY_NUM_TO_INDEX, vc, fallback)
+    index = build.inst(.SUB_INT, index, build.const_int(1))
+    build.emit(.CHECK_ARRAY_SIZE, vb, index, fallback)
+    build.emit(.CHECK_NO_METATABLE, vb, fallback)
+    let arr_el = build.inst(.GET_ARR_ADDR, vb, index)
+    let arr_el_tval = build.inst(.LOAD_TVALUE, arr_el)
+    build.emit(.STORE_TVALUE, build.vm_reg(ra), arr_el_tval)
+    let next = build.block_at_inst((pcpos + 1).to_u32())
+    start_fallback(mut build, fallback, next)
+    build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+    build.emit(.GET_TABLE, build.vm_reg(ra), build.vm_reg(rb), build.vm_reg(rc))
+    build.emit(.JUMP, next)
+    build.begin_block(next)
+}
+
+pub fn translate_inst_set_table(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let rb = build.insn_b(pcpos).to_i32()
+    let rc = build.insn_c(pcpos).to_i32()
+    let bc_types = build.function.get_bytecode_types_at(pcpos)
+    if is_userdata_bytecode_type(bc_types.a) || bc_types.b == LBC_TYPE_STRING {
+        build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+        build.emit(.SET_TABLE, build.vm_reg(ra), build.vm_reg(rb), build.vm_reg(rc))
+        return
+    }
+    let fallback = build.fallback_block(pcpos.to_u32())
+    let tb = build.inst(.LOAD_TAG, build.vm_reg(rb))
+    build.emit(.CHECK_TAG, tb, build.const_tag(LUA_TTABLE), if bc_types.a == LBC_TYPE_TABLE { build.vm_exit(pcpos.to_u32()) } else { fallback })
+    let tc = build.inst(.LOAD_TAG, build.vm_reg(rc))
+    build.emit(.CHECK_TAG, tc, build.const_tag(LUA_TNUMBER), if bc_types.b == LBC_TYPE_NUMBER { build.vm_exit(pcpos.to_u32()) } else { fallback })
+    // fast-path: table with a number index
+    let vb = build.inst(.LOAD_POINTER, build.vm_reg(rb))
+    let vc = build.inst(.LOAD_DOUBLE, build.vm_reg(rc))
+    let index = build.inst(.TRY_NUM_TO_INDEX, vc, fallback)
+    index = build.inst(.SUB_INT, index, build.const_int(1))
+    build.emit(.CHECK_ARRAY_SIZE, vb, index, fallback)
+    build.emit(.CHECK_NO_METATABLE, vb, fallback)
+    build.emit(.CHECK_READONLY, vb, fallback)
+    let arr_el = build.inst(.GET_ARR_ADDR, vb, index)
+    let tva = build.inst(.LOAD_TVALUE, build.vm_reg(ra))
+    build.emit(.STORE_TVALUE, arr_el, tva)
+    build.emit(.BARRIER_TABLE_FORWARD, vb, build.vm_reg(ra), build.undef())
+    let next = build.block_at_inst((pcpos + 1).to_u32())
+    start_fallback(mut build, fallback, next)
+    build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+    build.emit(.SET_TABLE, build.vm_reg(ra), build.vm_reg(rb), build.vm_reg(rc))
+    build.emit(.JUMP, next)
+    build.begin_block(next)
+}
+
+pub fn translate_inst_get_import(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let k = build.insn_d(pcpos)
+    let aux = build.insn(pcpos + 1)
+    build.check_safe_env(pcpos)
+    build.emit(.GET_CACHED_IMPORT, build.vm_reg(ra), build.vm_const(k.to_u32()), build.const_import(aux), build.const_uint((pcpos + 1).to_u32()))
+}
+
+priv fn get_direct_access_slot(build: IrBuilder, pc: i32) -> i32 {
+    if build.insn_op(pc) == luau.bytecode.LOP_GETUDATAKS { luau.bytecode.insn_aux_slot(build.insn(pc + 1)).to_i32() } else { -1 }
+}
+
+pub fn translate_inst_get_table_ks(mut build: IrBuilder, pcpos: i32) needs { HostIrHooks } {
+    let ra = build.insn_a(pcpos).to_i32()
+    let rb = build.insn_b(pcpos).to_i32()
+    // TODO: we keep the table access lowering for speculative userdata access instructions until a later date
+    let aux: u32 = if build.insn_op(pcpos) == luau.bytecode.LOP_GETUDATAKS { luau.bytecode.insn_aux_kv16(build.insn(pcpos + 1)) } else { build.insn(pcpos + 1) }
+    let bc_types = build.function.get_bytecode_types_at(pcpos)
+    let recorded_type = get_recorded_vm_reg_type(build, bc_types.a, pcpos, rb)
+    // If we recorded a userdata at this position, we can do a fast path or record a detailed userdata type counter (or nothing)
+    if recorded_type == LBC_TYPE_USERDATA && HostIrHooks.has_userdata_hooks() {
+        let feedback = get_userdata_feedback(build.function, pcpos, rb)
+        if feedback is .Some(feedback) && feedback.ty != LBC_TYPE_ANY {
+            let fallback = build.fallback_block(pcpos.to_u32())
+            check_userdata_with_feedback(mut build, feedback, fallback, pcpos)
+            let field = build.function.proto.string(aux).to_vec()
+            if !HostIrHooks.userdata_access(mut build, feedback.ty, field, ra, rb, pcpos, get_direct_access_slot(build, pcpos)) {
+                build.emit(.FALLBACK_GETTABLEKS, build.const_uint(pcpos.to_u32()), build.vm_reg(ra), build.vm_reg(rb), build.vm_const(aux))
+            }
+            let next = build.block_at_inst((pcpos + 2).to_u32())
+            start_fallback(mut build, fallback, next)
+            build.emit(.FALLBACK_GETTABLEKS, build.const_uint(pcpos.to_u32()), build.vm_reg(ra), build.vm_reg(rb), build.vm_const(aux))
+            build.emit(.JUMP, next)
+            build.begin_block(next)
+            return
+        }
+        if feedback.is_none() { record_userdata_tag(mut build, rb, pcpos) }
+    }
+    // If we recorded a type that doesn't have any fast paths, place the 'fallback' operation as the main one
+    if recorded_type != LBC_TYPE_ANY && recorded_type != LBC_TYPE_VECTOR && recorded_type != LBC_TYPE_TABLE {
+        build.emit(.FALLBACK_GETTABLEKS, build.const_uint(pcpos.to_u32()), build.vm_reg(ra), build.vm_reg(rb), build.vm_const(aux))
+        return
+    }
+    let tb = build.inst(.LOAD_TAG, build.vm_reg(rb))
+    if bc_types.a == LBC_TYPE_VECTOR || recorded_type == LBC_TYPE_VECTOR {
+        let fallback = IrOp {}
+        if bc_types.a == LBC_TYPE_VECTOR {
+            build.emit(.CHECK_TAG, tb, build.const_tag(LUA_TVECTOR), build.vm_exit(pcpos.to_u32()))
+        } else {
+            fallback = build.fallback_block(pcpos.to_u32())
+            build.emit(.CHECK_TAG, tb, build.const_tag(LUA_TVECTOR), fallback)
+            record_fallback_tag_mismatch(mut build, fallback, build.vm_reg(rb), pcpos.to_u32(), LUA_TVECTOR)
+        }
+        let field = build.function.proto.string(aux).to_vec()
+        let value = IrOp {}
+        if field.len() == 1 && (field[0] == 'X' || field[0] == 'x') {
+            value = build.inst(.LOAD_FLOAT, build.vm_reg(rb), build.const_int(0))
+            value = build.inst(.FLOAT_TO_NUM, value)
+            build.emit(.STORE_DOUBLE, build.vm_reg(ra), value)
+            build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER))
+        } else if field.len() == 1 && (field[0] == 'Y' || field[0] == 'y') {
+            value = build.inst(.LOAD_FLOAT, build.vm_reg(rb), build.const_int(4))
+            value = build.inst(.FLOAT_TO_NUM, value)
+            build.emit(.STORE_DOUBLE, build.vm_reg(ra), value)
+            build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER))
+        } else if field.len() == 1 && (field[0] == 'Z' || field[0] == 'z') {
+            value = build.inst(.LOAD_FLOAT, build.vm_reg(rb), build.const_int(8))
+            value = build.inst(.FLOAT_TO_NUM, value)
+            build.emit(.STORE_DOUBLE, build.vm_reg(ra), value)
+            build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER))
+        } else {
+            if !HostIrHooks.vector_access(mut build, field, ra, rb, pcpos) {
+                build.emit(.FALLBACK_GETTABLEKS, build.const_uint(pcpos.to_u32()), build.vm_reg(ra), build.vm_reg(rb), build.vm_const(aux))
+            }
+        }
+        if fallback.kind != .None {
+            let next = build.block_at_inst((pcpos + 2).to_u32())
+            start_fallback(mut build, fallback, next)
+            build.emit(.FALLBACK_GETTABLEKS, build.const_uint(pcpos.to_u32()), build.vm_reg(ra), build.vm_reg(rb), build.vm_const(aux))
+            build.emit(.JUMP, next)
+            build.begin_block(next)
+        }
+        return
+    }
+    if is_userdata_bytecode_type(bc_types.a) {
+        build.emit(.CHECK_TAG, tb, build.const_tag(LUA_TUSERDATA), build.vm_exit(pcpos.to_u32()))
+        let field = build.function.proto.string(aux).to_vec()
+        if HostIrHooks.userdata_access(mut build, bc_types.a, field, ra, rb, pcpos, get_direct_access_slot(build, pcpos)) {
+            return
+        }
+        build.emit(.FALLBACK_GETTABLEKS, build.const_uint(pcpos.to_u32()), build.vm_reg(ra), build.vm_reg(rb), build.vm_const(aux))
+        return
+    }
+    let fallback = build.fallback_block(pcpos.to_u32())
+    build.emit(.CHECK_TAG, tb, build.const_tag(LUA_TTABLE), if bc_types.a == LBC_TYPE_TABLE { build.vm_exit(pcpos.to_u32()) } else { fallback })
+    if bc_types.a != LBC_TYPE_TABLE {
+        record_fallback_tag_mismatch(mut build, fallback, build.vm_reg(rb), pcpos.to_u32(), LUA_TTABLE)
+    }
+    let vb = build.inst(.LOAD_POINTER, build.vm_reg(rb))
+    let addr_slot_el = build.inst(.GET_SLOT_NODE_ADDR, vb, build.const_uint(pcpos.to_u32()), build.vm_const(aux))
+    build.emit(.CHECK_SLOT_MATCH, addr_slot_el, build.vm_const(aux), fallback)
+    let tvn = build.inst(.LOAD_TVALUE, addr_slot_el, build.const_int(LUA_NODE_VAL))
+    build.emit(.STORE_TVALUE, build.vm_reg(ra), tvn)
+    let next = build.block_at_inst((pcpos + 2).to_u32())
+    start_fallback(mut build, fallback, next)
+    build.emit(.FALLBACK_GETTABLEKS, build.const_uint(pcpos.to_u32()), build.vm_reg(ra), build.vm_reg(rb), build.vm_const(aux))
+    build.emit(.JUMP, next)
+    build.begin_block(next)
+}
+
+pub fn translate_inst_set_table_ks(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let rb = build.insn_b(pcpos).to_i32()
+    // TODO: we keep the table access lowering for speculative userdata access instructions until a later date
+    let aux: u32 = if build.insn_op(pcpos) == luau.bytecode.LOP_SETUDATAKS { luau.bytecode.insn_aux_kv16(build.insn(pcpos + 1)) } else { build.insn(pcpos + 1) }
+    let bc_types = build.function.get_bytecode_types_at(pcpos)
+    let recorded_type = get_recorded_vm_reg_type(build, bc_types.a, pcpos, rb)
+    if recorded_type != LBC_TYPE_ANY && recorded_type != LBC_TYPE_TABLE {
+        build.emit(.FALLBACK_SETTABLEKS, build.const_uint(pcpos.to_u32()), build.vm_reg(ra), build.vm_reg(rb), build.vm_const(aux))
+        return
+    }
+    let tb = build.inst(.LOAD_TAG, build.vm_reg(rb))
+    if is_userdata_bytecode_type(bc_types.a) {
+        build.emit(.CHECK_TAG, tb, build.const_tag(LUA_TUSERDATA), build.vm_exit(pcpos.to_u32()))
+        build.emit(.FALLBACK_SETTABLEKS, build.const_uint(pcpos.to_u32()), build.vm_reg(ra), build.vm_reg(rb), build.vm_const(aux))
+        return
+    }
+    let fallback = build.fallback_block(pcpos.to_u32())
+    build.emit(.CHECK_TAG, tb, build.const_tag(LUA_TTABLE), if bc_types.a == LBC_TYPE_TABLE { build.vm_exit(pcpos.to_u32()) } else { fallback })
+    if bc_types.a != LBC_TYPE_TABLE {
+        record_fallback_tag_mismatch(mut build, fallback, build.vm_reg(rb), pcpos.to_u32(), LUA_TTABLE)
+    }
+    let vb = build.inst(.LOAD_POINTER, build.vm_reg(rb))
+    let addr_slot_el = build.inst(.GET_SLOT_NODE_ADDR, vb, build.const_uint(pcpos.to_u32()), build.vm_const(aux))
+    build.emit(.CHECK_SLOT_MATCH, addr_slot_el, build.vm_const(aux), fallback)
+    build.emit(.CHECK_READONLY, vb, fallback)
+    let tva = build.inst(.LOAD_TVALUE, build.vm_reg(ra))
+    build.emit(.STORE_TVALUE, addr_slot_el, tva, build.const_int(LUA_NODE_VAL))
+    build.emit(.BARRIER_TABLE_FORWARD, vb, build.vm_reg(ra), build.undef())
+    let next = build.block_at_inst((pcpos + 2).to_u32())
+    start_fallback(mut build, fallback, next)
+    build.emit(.FALLBACK_SETTABLEKS, build.const_uint(pcpos.to_u32()), build.vm_reg(ra), build.vm_reg(rb), build.vm_const(aux))
+    build.emit(.JUMP, next)
+    build.begin_block(next)
+}
+
+pub fn translate_inst_get_global(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let aux = build.insn(pcpos + 1)
+    let fallback = build.fallback_block(pcpos.to_u32())
+    let env = build.inst(.LOAD_ENV)
+    let addr_slot_el = build.inst(.GET_SLOT_NODE_ADDR, env, build.const_uint(pcpos.to_u32()), build.vm_const(aux))
+    build.emit(.CHECK_SLOT_MATCH, addr_slot_el, build.vm_const(aux), fallback)
+    let tvn = build.inst(.LOAD_TVALUE, addr_slot_el, build.const_int(LUA_NODE_VAL))
+    build.emit(.STORE_TVALUE, build.vm_reg(ra), tvn)
+    let next = build.block_at_inst((pcpos + 2).to_u32())
+    start_fallback(mut build, fallback, next)
+    build.emit(.FALLBACK_GETGLOBAL, build.const_uint(pcpos.to_u32()), build.vm_reg(ra), build.vm_const(aux))
+    build.emit(.JUMP, next)
+    build.begin_block(next)
+}
+
+pub fn translate_inst_set_global(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let aux = build.insn(pcpos + 1)
+    let fallback = build.fallback_block(pcpos.to_u32())
+    let env = build.inst(.LOAD_ENV)
+    let addr_slot_el = build.inst(.GET_SLOT_NODE_ADDR, env, build.const_uint(pcpos.to_u32()), build.vm_const(aux))
+    build.emit(.CHECK_SLOT_MATCH, addr_slot_el, build.vm_const(aux), fallback)
+    build.emit(.CHECK_READONLY, env, fallback)
+    let tva = build.inst(.LOAD_TVALUE, build.vm_reg(ra))
+    build.emit(.STORE_TVALUE, addr_slot_el, tva, build.const_int(LUA_NODE_VAL))
+    build.emit(.BARRIER_TABLE_FORWARD, env, build.vm_reg(ra), build.undef())
+    let next = build.block_at_inst((pcpos + 2).to_u32())
+    start_fallback(mut build, fallback, next)
+    build.emit(.FALLBACK_SETGLOBAL, build.const_uint(pcpos.to_u32()), build.vm_reg(ra), build.vm_const(aux))
+    build.emit(.JUMP, next)
+    build.begin_block(next)
+}
+
+pub fn translate_inst_concat(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let rb = build.insn_b(pcpos).to_i32()
+    let rc = build.insn_c(pcpos).to_i32()
+    build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+    build.emit(.CONCAT, build.vm_reg(rb), build.const_uint((rc - rb + 1).to_u32()))
+    let tvb = build.inst(.LOAD_TVALUE, build.vm_reg(rb))
+    build.emit(.STORE_TVALUE, build.vm_reg(ra), tvb)
+    build.emit(.CHECK_GC)
+}
+
+pub fn translate_inst_capture(mut build: IrBuilder, pcpos: i32) {
+    let ty = build.insn_a(pcpos)
+    let index = build.insn_b(pcpos).to_i32()
+    match ty {
+        luau.bytecode.LCT_VAL => build.emit(.CAPTURE, build.vm_reg(index), build.const_uint(0))
+        luau.bytecode.LCT_REF => build.emit(.CAPTURE, build.vm_reg(index), build.const_uint(1))
+        luau.bytecode.LCT_UPVAL => build.emit(.CAPTURE, build.vm_upvalue(index), build.const_uint(0))
+        _ => {
+            assert false // Unknown upvalue capture type
+        }
+    }
+}
+
+/// Returns true for the full sequence and false for a sequence that still needs a call
+priv fn emit_namecall_sequence(
+    mut build: IrBuilder,
+    is_udata: bool,
+    pcpos: i32,
+    ra: i32,
+    rb: i32,
+    aux: u32,
+    nparams: i32,
+    nresults: i32
+) -> bool {
+    if is_udata {
+        build.emit(.INTERRUPT, build.const_uint(pcpos.to_u32()))
+        build.emit(.INVOKE_NAMECALL, build.const_uint(pcpos.to_u32()), build.vm_reg(ra), build.vm_reg(rb), build.const_int(nparams), build.const_int(nresults))
+        true
+    } else {
+        build.emit(.FALLBACK_NAMECALL, build.const_uint(pcpos.to_u32()), build.vm_reg(ra), build.vm_reg(rb), build.vm_const(aux))
+        false
+    }
+}
+
+priv fn emit_namecall_fallback(
+    mut build: IrBuilder,
+    is_udata: bool,
+    callpc: i32,
+    nextpc: i32,
+    pcpos: i32,
+    ra: i32,
+    rb: i32,
+    aux: u32,
+    nparams: i32,
+    nresults: i32,
+    fallback: IrOp
+) {
+    let next = build.block_at_inst((if is_udata { nextpc } else { callpc }).to_u32())
+    start_fallback(mut build, fallback, next)
+    let _ = emit_namecall_sequence(mut build, is_udata, pcpos, ra, rb, aux, nparams, nresults)
+    build.emit(.JUMP, next)
+    build.begin_block(next)
+}
+
+priv fn emit_namecall_fallback_full(
+    mut build: IrBuilder,
+    is_udata: bool,
+    callpc: i32,
+    nextpc: i32,
+    pcpos: i32,
+    callra: i32,
+    ra: i32,
+    rb: i32,
+    aux: u32,
+    nparams: i32,
+    nresults: i32,
+    fallback: IrOp
+) {
+    let next = build.block_at_inst(nextpc.to_u32())
+    start_fallback(mut build, fallback, next)
+    if !emit_namecall_sequence(mut build, is_udata, pcpos, ra, rb, aux, nparams, nresults) {
+        build.emit(.INTERRUPT, build.const_uint(callpc.to_u32()))
+        build.emit(.SET_SAVEDPC, build.const_uint(nextpc.to_u32()))
+        build.emit(.CALL, build.vm_reg(callra), build.const_int(nparams), build.const_int(nresults))
+    }
+    build.emit(.JUMP, next)
+    build.begin_block(next)
+}
+
+pub fn translate_inst_namecall(mut build: IrBuilder, pcpos: i32) -> bool needs { HostIrHooks } {
+    let ra = build.insn_a(pcpos).to_i32()
+    let rb = build.insn_b(pcpos).to_i32()
+    let is_udata = build.insn_op(pcpos) == luau.bytecode.LOP_NAMECALLUDATA
+    let aux: u32 = if is_udata { luau.bytecode.insn_aux_kv16(build.insn(pcpos + 1)) } else { build.insn(pcpos + 1) }
+    let call = build.insn(pcpos + 2)
+    assert luau.bytecode.insn_op(call) == luau.bytecode.LOP_CALLFB || luau.bytecode.insn_op(call) == luau.bytecode.LOP_CALL
+    let callra = luau.bytecode.insn_a(call).to_i32()
+    let nparams = luau.bytecode.insn_b(call).to_i32() - 1
+    let nresults = luau.bytecode.insn_c(call).to_i32() - 1
+    let callpc = pcpos + get_op_length(luau.bytecode.LOP_NAMECALL)
+    let nextpc = callpc + get_op_length(luau.bytecode.insn_op(call))
+    let bc_types = build.function.get_bytecode_types_at(pcpos)
+    let recorded_type = get_recorded_vm_reg_type(build, bc_types.a, pcpos, rb)
+    // If we recorded a userdata at this position, we can do a fast path or record a detailed userdata type counter (or nothing)
+    if recorded_type == LBC_TYPE_USERDATA && HostIrHooks.has_userdata_hooks() {
+        let feedback = get_userdata_feedback(build.function, pcpos, rb)
+        if feedback is .Some(feedback) && feedback.ty != LBC_TYPE_ANY {
+            let fallback = build.fallback_block(pcpos.to_u32())
+            check_userdata_with_feedback(mut build, feedback, fallback, pcpos)
+            let field = build.function.proto.string(aux).to_vec()
+            if HostIrHooks.userdata_namecall(mut build, feedback.ty, field, callra, rb, nparams, nresults, pcpos) {
+                emit_namecall_fallback_full(mut build, is_udata, callpc, nextpc, pcpos, callra, ra, rb, aux, nparams, nresults, fallback)
+                return true
+            }
+            let full = emit_namecall_sequence(mut build, is_udata, pcpos, ra, rb, aux, nparams, nresults)
+            emit_namecall_fallback(mut build, is_udata, callpc, nextpc, pcpos, ra, rb, aux, nparams, nresults, fallback)
+            return full
+        }
+        if feedback.is_none() { record_userdata_tag(mut build, rb, pcpos) }
+    }
+    // If we recorded a type that doesn't have any fast paths, place the 'fallback' operation as the main one
+    if recorded_type != LBC_TYPE_ANY && recorded_type != LBC_TYPE_VECTOR && recorded_type != LBC_TYPE_TABLE {
+        return emit_namecall_sequence(mut build, is_udata, pcpos, ra, rb, aux, nparams, nresults)
+    }
+    if bc_types.a == LBC_TYPE_VECTOR || recorded_type == LBC_TYPE_VECTOR {
+        let fallback = IrOp {}
+        if bc_types.a == LBC_TYPE_VECTOR {
+            build.load_and_check_tag(build.vm_reg(rb), LUA_TVECTOR, build.vm_exit(pcpos.to_u32()))
+        } else {
+            fallback = build.fallback_block(pcpos.to_u32())
+            build.load_and_check_tag(build.vm_reg(rb), LUA_TVECTOR, fallback)
+            record_fallback_tag_mismatch(mut build, fallback, build.vm_reg(rb), pcpos.to_u32(), LUA_TVECTOR)
+        }
+        let field = build.function.proto.string(aux).to_vec()
+        if HostIrHooks.vector_namecall(mut build, field, callra, rb, nparams, nresults, pcpos) {
+            if fallback.kind != .None {
+                emit_namecall_fallback_full(mut build, is_udata, callpc, nextpc, pcpos, callra, ra, rb, aux, nparams, nresults, fallback)
+            }
+            return true
+        }
+        let full = emit_namecall_sequence(mut build, is_udata, pcpos, ra, rb, aux, nparams, nresults)
+        if fallback.kind != .None {
+            emit_namecall_fallback(mut build, is_udata, callpc, nextpc, pcpos, ra, rb, aux, nparams, nresults, fallback)
+        }
+        return full
+    }
+    if is_userdata_bytecode_type(bc_types.a) {
+        build.load_and_check_tag(build.vm_reg(rb), LUA_TUSERDATA, build.vm_exit(pcpos.to_u32()))
+        let field = build.function.proto.string(aux).to_vec()
+        if HostIrHooks.userdata_namecall(mut build, bc_types.a, field, callra, rb, nparams, nresults, pcpos) {
+            return true
+        }
+        return emit_namecall_sequence(mut build, is_udata, pcpos, ra, rb, aux, nparams, nresults)
+    }
+    let next = build.block_at_inst((pcpos + get_op_length(luau.bytecode.LOP_NAMECALL)).to_u32())
+    let fallback = build.fallback_block(pcpos.to_u32())
+    let non_table_fallback = fallback
+    let first_fast_path_success = build.block(.Internal)
+    let second_fast_path = build.block(.Internal)
+    if bc_types.a == LBC_TYPE_TABLE {
+        build.load_and_check_tag(build.vm_reg(rb), LUA_TTABLE, build.vm_exit(pcpos.to_u32()))
+    } else {
+        // If we are lowering LOP_NAMECALLUDATA, generate a separate fallback block on a tag miss
+        if is_udata { non_table_fallback = build.fallback_block(pcpos.to_u32()) }
+        build.load_and_check_tag(build.vm_reg(rb), LUA_TTABLE, non_table_fallback)
+        record_fallback_tag_mismatch(mut build, non_table_fallback, build.vm_reg(rb), pcpos.to_u32(), LUA_TTABLE)
+    }
+    let table = build.inst(.LOAD_POINTER, build.vm_reg(rb))
+    assert build.function.has_proto
+    let addr_node_el = build.inst(.GET_HASH_NODE_ADDR, table, build.const_uint(string_hash(build.function.proto.string(aux))))
+    // We use 'jump' version instead of 'check' guard because we are jumping away into a non-fallback block
+    // This is required by CFG live range analysis because both non-fallback blocks define the same registers
+    build.emit(.JUMP_SLOT_MATCH, addr_node_el, build.vm_const(aux), first_fast_path_success, second_fast_path)
+    build.begin_block(first_fast_path_success)
+    build.emit(.STORE_POINTER, build.vm_reg(ra + 1), table)
+    build.emit(.STORE_TAG, build.vm_reg(ra + 1), build.const_tag(LUA_TTABLE))
+    let node_el = build.inst(.LOAD_TVALUE, addr_node_el, build.const_int(LUA_NODE_VAL))
+    build.emit(.STORE_TVALUE, build.vm_reg(ra), node_el)
+    build.emit(.JUMP, next)
+    build.begin_block(second_fast_path)
+    build.emit(.CHECK_NODE_NO_NEXT, addr_node_el, fallback)
+    let index_ptr = build.inst(.TRY_CALL_FASTGETTM, table, build.const_int(TM_INDEX), fallback)
+    build.load_and_check_tag(index_ptr, LUA_TTABLE, fallback)
+    let index = build.inst(.LOAD_POINTER, index_ptr)
+    let addr_index_node_el = build.inst(.GET_SLOT_NODE_ADDR, index, build.const_uint(pcpos.to_u32()), build.vm_const(aux))
+    build.emit(.CHECK_SLOT_MATCH, addr_index_node_el, build.vm_const(aux), fallback)
+    // TODO: original 'table' was clobbered by a call inside 'FASTGETTM'
+    // Ideally, such calls should have to effect on SSA IR values, but simple register allocator doesn't support it
+    let table2 = build.inst(.LOAD_POINTER, build.vm_reg(rb))
+    build.emit(.STORE_POINTER, build.vm_reg(ra + 1), table2)
+    build.emit(.STORE_TAG, build.vm_reg(ra + 1), build.const_tag(LUA_TTABLE))
+    let index_node_el = build.inst(.LOAD_TVALUE, addr_index_node_el, build.const_int(LUA_NODE_VAL))
+    build.emit(.STORE_TVALUE, build.vm_reg(ra), index_node_el)
+    build.emit(.JUMP, next)
+    build.begin_block(fallback)
+    build.emit(.FALLBACK_NAMECALL, build.const_uint(pcpos.to_u32()), build.vm_reg(ra), build.vm_reg(rb), build.vm_const(aux))
+    build.emit(.JUMP, next)
+    build.begin_block(next)
+    build.emit(.INTERRUPT, build.const_uint(callpc.to_u32()))
+    build.emit(.SET_SAVEDPC, build.const_uint(nextpc.to_u32()))
+    build.emit(.CALL, build.vm_reg(callra), build.const_int(nparams), build.const_int(nresults))
+    // If we have a separate fallback for non-table path, generate a second fallback with a full namecall invoke
+    if fallback != non_table_fallback {
+        emit_namecall_fallback_full(mut build, is_udata, callpc, nextpc, pcpos, callra, ra, rb, aux, nparams, nresults, non_table_fallback)
+    }
+    true
+}
+
+pub fn translate_inst_and_x(mut build: IrBuilder, pcpos: i32, c: IrOp) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let rb = build.insn_b(pcpos).to_i32()
+    // "b and c" -> "truthy(b) ? c : b"
+    let lhs = build.inst(.LOAD_TVALUE, build.vm_reg(rb))
+    let rhs = build.inst(.LOAD_TVALUE, c)
+    let result = build.inst(.SELECT_IF_TRUTHY, lhs, rhs, lhs)
+    build.emit(.STORE_TVALUE, build.vm_reg(ra), result)
+}
+
+pub fn translate_inst_or_x(mut build: IrBuilder, pcpos: i32, c: IrOp) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let rb = build.insn_b(pcpos).to_i32()
+    // "b or c" -> truthy(b) ? b : c
+    let lhs = build.inst(.LOAD_TVALUE, build.vm_reg(rb))
+    let rhs = build.inst(.LOAD_TVALUE, c)
+    let result = build.inst(.SELECT_IF_TRUTHY, lhs, lhs, rhs)
+    build.emit(.STORE_TVALUE, build.vm_reg(ra), result)
+}
+
+pub fn translate_inst_new_closure(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let child = build.insn_d(pcpos).to_u32()
+    let nups = build.function.proto.child_nups[child]
+    build.emit(.SET_SAVEDPC, build.const_uint((pcpos + 1).to_u32()))
+    let env = build.inst(.LOAD_ENV)
+    let ncl = build.inst(.NEWCLOSURE, build.const_uint(nups), env, build.const_uint(child))
+    build.emit(.STORE_POINTER, build.vm_reg(ra), ncl)
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TFUNCTION))
+    for ui in 0..nups.to_i32() {
+        let uinsn = build.insn(pcpos + ui + 1)
+        assert luau.bytecode.insn_op(uinsn) == luau.bytecode.LOP_CAPTURE
+        match luau.bytecode.insn_a(uinsn) {
+            luau.bytecode.LCT_VAL => {
+                let src = build.inst(.LOAD_TVALUE, build.vm_reg(luau.bytecode.insn_b(uinsn).to_i32()))
+                let dst = build.inst(.GET_CLOSURE_UPVAL_ADDR, ncl, build.vm_upvalue(ui))
+                build.emit(.STORE_TVALUE, dst, src)
+            }
+            luau.bytecode.LCT_REF => {
+                let src = build.inst(.FINDUPVAL, build.vm_reg(luau.bytecode.insn_b(uinsn).to_i32()))
+                let dst = build.inst(.GET_CLOSURE_UPVAL_ADDR, ncl, build.vm_upvalue(ui))
+                build.emit(.STORE_POINTER, dst, src)
+                build.emit(.STORE_TAG, dst, build.const_tag(LUA_TUPVAL))
+            }
+            luau.bytecode.LCT_UPVAL => {
+                let src = build.inst(.GET_CLOSURE_UPVAL_ADDR, build.undef(), build.vm_upvalue(luau.bytecode.insn_b(uinsn).to_i32()))
+                let dst = build.inst(.GET_CLOSURE_UPVAL_ADDR, ncl, build.vm_upvalue(ui))
+                let load = build.inst(.LOAD_TVALUE, src)
+                build.emit(.STORE_TVALUE, dst, load)
+            }
+            _ => {
+                assert false // Unknown upvalue capture type
+            }
+        }
+    }
+    build.emit(.CHECK_GC)
+}
+
+pub fn translate_inst_cmp_proto(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let aux = build.insn(pcpos + 1)
+    let target = build.block_at_inst((pcpos + 1 + build.insn_d(pcpos)).to_u32())
+    let next = build.block_at_inst((pcpos + 2).to_u32())
+    let check_fun_id = build.block(.Internal)
+    let ta = build.inst(.LOAD_TAG, build.vm_reg(ra))
+    build.emit(.JUMP_EQ_TAG, ta, build.const_tag(LUA_TFUNCTION), check_fun_id, target)
+    build.begin_block(check_fun_id)
+    let ccl = build.inst(.LOAD_POINTER, build.vm_reg(ra))
+    let vb = build.const_uint(aux)
+    build.emit(.JUMP_CMP_PROTOID, ccl, vb, next, target)
+    // Fallthrough in original bytecode is implicit, so we start next internal block here
+    if build.is_internal_block(next) { build.begin_block(next) }
+}
+
+pub fn translate_inst_construct(mut build: IrBuilder, pcpos: i32) {
+    let ra = build.insn_a(pcpos).to_i32()
+    let rb = build.insn_b(pcpos).to_i32()
+    let aux = build.insn(pcpos + 1)
+    build.emit(.SET_SAVEDPC, build.const_uint((pcpos + get_op_length(luau.bytecode.LOP_CONSTRUCT)).to_u32()))
+    build.emit(.CONSTRUCT, build.vm_reg(ra), build.vm_reg(rb), build.const_uint(aux))
+}
+
+pub fn translate_fin_construct(mut build: IrBuilder, pcpos: i32) -> IrOp {
+    let source = build.insn_a(pcpos).to_i32()
+    let skip = build.insn_c(pcpos).to_i32()
+    let call = build.insn(pcpos + skip + 1)
+    assert luau.bytecode.insn_op(call) == luau.bytecode.LOP_CALL
+    let ra = luau.bytecode.insn_a(call).to_i32()
+    let nresults = luau.bytecode.insn_c(call).to_i32() - 1
+    let fallback = build.fallback_block(pcpos.to_u32())
+    // Mark as used so the register is live-in inside the fallback
+    build.emit(.MARK_USED, build.vm_reg(ra), build.const_int(1))
+    build.load_and_check_tag(build.vm_reg(source), LUA_TOBJECT, fallback)
+    let value = build.inst(.LOAD_TVALUE, build.vm_reg(source))
+    build.emit(.STORE_TVALUE, build.vm_reg(ra), value)
+    for i in 1..nresults { build.emit(.STORE_TAG, build.vm_reg(ra + i), build.const_tag(LUA_TNIL)) }
+    if nresults == -1 { build.emit(.ADJUST_STACK_TO_REG, build.vm_reg(ra), build.const_int(1)) }
+    else { build.emit(.MARK_DEAD, build.vm_reg(ra + nresults), build.const_int(-1)) }
+    fallback
+}

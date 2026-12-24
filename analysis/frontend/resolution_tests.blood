@@ -1,0 +1,221 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+test "parse_only" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "--!strict\nlocal a: number = 'error'\nreturn {a=a}")
+    files.insert("game/B", "\n        local Modules = game\n        local A = require(Modules.A)\n        local b: number = 2")
+    let f = frontend_fixture()?
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } {
+        f.parse("game/B")
+        assert f.node("game/A").is_some() && f.get_module("game/A", false).is_none()
+        let .Some(b) = f.node("game/B") else { fail InternalCompilerError { message: "Missing B" } }
+        assert b.require_set.contains("game/A") && b.trace.require_list.len() == 1
+        let loc = b.trace.require_list[0].1
+        assert loc.begin == (luau.ast.Position { line: 2, column: 18 }) && loc.end == (luau.ast.Position { line: 2, column: 36 })
+        let result = f.check("game/B", .None)?
+        assert !result.errors.is_empty() && f.types.names.text(result.errors[0].module_name) == "game/A"
+    }
+}
+
+test "checked_modules_have_the_correct_mode" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "--!nocheck\nexport type Foo = number\nreturn {hello = 'hi'}")
+    files.insert("game/B", "--!nonstrict\nexport type Foo = number\nreturn {hello = 'hi'}")
+    files.insert("game/C", "--!strict\nlocal A = require(game.A)\nlocal B = require(game.B)\nlocal five: A.Foo = 5")
+    let f = check_sources(files, "game/C")?
+    assert f.get_module("game/A", false) is .Some(a) && a.mode == .NoCheck
+    assert f.get_module("game/B", false) is .Some(b) && b.mode == .Nonstrict
+    assert f.get_module("game/C", false) is .Some(c) && c.mode == .Strict
+    for name in files.keys_view() {
+        if name != "game/C" {
+            assert f.types.followed(returned_table(f, name)?) is .Table(_)
+            assert exported_alias(f, name, "Foo") is .Some(ty) && f.types.is_number(f.types.follow(ty))
+        }
+    }
+}
+
+test "separate_caches_for_autocomplete" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "--!nonstrict\nlocal exports = {}\nfunction exports.hello() end\nreturn exports")
+    let f = Frontend.new(.Old, FrontendOptions {})
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } {
+        let _ = f.check("game/A", .Some(FrontendOptions { for_autocomplete: true }))?
+        assert f.get_module("game/A", false).is_none()
+        assert f.get_module("game/A", true) is .Some(a) && a.mode == .Strict
+        let _ = f.check("game/A", .None)?
+        assert f.get_module("game/A", false) is .Some(a) && a.mode == .Nonstrict
+    }
+}
+
+test "old_solver_correctly_populates_child_scopes" {
+    let files: Map<str, str> = Map.new()
+    files.insert("MainModule", "--!strict\nif true then end\nif false then end\nif true then else end\nlocal x = {}\nfor i,v in x do end")
+    let f = Frontend.new(.Old, FrontendOptions { retain_full_type_graphs: true })
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } { let _ = f.check("MainModule", .None)? }
+    assert f.get_module("MainModule", false) is .Some(m) && f.types.scopes[m.module_scope().raw].children.len() == 7
+}
+
+test "mark_non_immediate_reverse_deps_as_dirty" {
+    let files = frontend_chain()
+    let f = check_sources(files, "game/C")?
+    let marked = f.mark_dirty("game/A")
+    assert marked.len() == 3 && marked[0] == "game/A" && marked[1] == "game/B" && marked[2] == "game/C"
+    assert f.is_dirty("game/A", false) && f.is_dirty("game/B", false) && f.is_dirty("game/C", false)
+}
+
+test "clearModules_multiple_with_shared_dependents" {
+    let files = frontend_chain()
+    files.insert("game/C", "return { a = require(game.A), b = require(game.B) }")
+    files.insert("game/D", "return require(game.C)")
+    let f = check_sources(files, "game/D")?
+    let removed: Vec<str> = ["game/A", "game/B"]
+    f.clear_modules(removed)
+    assert f.node("game/A").is_none() && f.node("game/B").is_none()
+    assert f.is_dirty("game/C", false) && f.is_dirty("game/D", false)
+}
+
+test "deleted_source_is_evicted_on_recheck" {
+    let files = frontend_chain()
+    let f = check_sources(files, "game/B")?
+    let _ = files.remove("game/A")
+    let _ = f.mark_dirty("game/A")
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } { let _ = f.check("game/B", .None)? }
+    assert f.node("game/A").is_none() && f.get_module("game/A", false).is_none()
+    assert f.node("game/B").is_some() && f.get_module("game/B", false).is_some()
+}
+
+test "test_dependents_stored_on_node_as_graph_updates" {
+    let files = frontend_chain()
+    let f = check_sources(files, "game/C")?
+    assert f.node("game/B") is .Some(b) && b.dependents.contains("game/C")
+    files.insert("game/C", "return require(game.A)")
+    let _ = f.mark_dirty("game/C")
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } { let _ = f.check("game/C", .None)? }
+    assert f.node("game/B") is .Some(b) && b.dependents.is_empty()
+    assert f.node("game/A") is .Some(a) && a.dependents.len() == 2 && a.dependents.contains("game/C") && a.dependents.contains("game/B")
+}
+
+test "ast_node_at_position" {
+    let parsed = luau.ast.parse("\n        local t = {}\n\n        function t:aa() end\n\n        t:\n    ", luau.ast.ParseOptions {})
+    let .Some(root) = parsed.root else { fail InternalCompilerError { message: "Missing root" } }
+    let pos = parsed.ast.stat(root).loc.end
+    let node = find_node_at_position(parsed.ast, root, pos)
+    assert node is .Some(.Expr(_))
+    pos.column += 1
+    assert node == find_node_at_position(parsed.ast, root, pos)
+}
+
+test "typecheck_twice_for_ast_types" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "local a = 1")
+    let f = check_sources(files, "game/A")?
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } { let _ = f.check("game/A", .None)? }
+    let .Some(m) = f.get_module("game/A", false) else { fail luau.analysis.InternalCompilerError { message: "no module" } }
+    assert m.types.ast_types.len() == 1
+    m.types.ast_types.for_each { _, ty => assert f.types.is_number(f.types.follow(ty)) }
+    assert f.stats.files == 1
+}
+
+priv layer TestLintConfig(options: luau.config.LintOptions): ConfigResolver {
+    fn get_config(name: str, limits: TypeCheckLimits) -> luau.config.Config { luau.config.Config { enabled_lint: options } }
+}
+
+priv fn for_range_warnings(mut f: Frontend, files: Map<str, str>, mask: luau.config.LintOptions, override_mask: Option<luau.config.LintOptions>) -> u64 fails { InternalCompilerError } {
+    let _ = f.mark_dirty("game/A")
+    let opts = FrontendOptions { run_lint_checks: true, enabled_lint_warnings: override_mask }
+    provide { FrontendFiles(files), TestLintConfig(mask), FrontendCallbacks.Default } {
+        let result = f.check("game/A", .Some(opts))?
+        result.lint_result.warnings.len()
+    }
+}
+
+test "test_lint_uses_correct_config" {
+    let f = frontend_fixture()?
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "local t = {}\nfor i = #t, 1 do\nend")
+    let enabled = luau.config.LintOptions {}
+    enabled.enable_warning(.ForRange)
+    let empty = luau.config.LintOptions {}
+    assert for_range_warnings(mut f, files, enabled, .None)? == 1
+    assert for_range_warnings(mut f, files, empty, .None)? == 0
+    assert for_range_warnings(mut f, files, empty, .Some(enabled))? == 1
+    assert for_range_warnings(mut f, files, enabled, .Some(empty))? == 0
+}
+
+test "lint_results_are_only_for_checked_module" {
+    let f = frontend_fixture()?
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "local _ = 0b10000000000000000000000000000000000000000000000000000000000000000")
+    files.insert("game/B", "require(game.A)\nlocal _ = 0x10000000000000000")
+    f.options.run_lint_checks = true
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } {
+        f.parse("game/B")
+        assert f.stats.files == 2
+        for _ in 0..2 {
+            let result = f.check("game/B", .None)?
+            assert result.lint_result.warnings.len() == 1 && result.lint_result.warnings[0].location.begin.line == 1
+            assert f.stats.files == 2
+        }
+    }
+}
+
+test "accumulate_cached_errors_in_consistent_order" {
+    let f = frontend_fixture()?
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "--!strict\nlocal b = require(game.B)\nlocal a: string = 3\nlocal c: number = true")
+    files.insert("game/B", "--!strict\nlocal y: boolean = 1\nlocal x: number = 'x'\nreturn {}")
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } {
+        let first = f.check("game/A", .None)?
+        let second = f.check("game/A", .None)?
+        assert first.errors.len() == 4 && second.errors.len() == 4
+        for i in 0..4 {
+            let e = first.errors[i]
+            assert e.module_name == second.errors[i].module_name && e.location == second.errors[i].location
+            assert f.types.names.text(e.module_name) == (if i < 2 { "game/B" } else { "game/A" })
+        }
+    }
+}
+
+// automatically_check_dependent_scripts, dont_recheck_script_that_hasnt_been_marked_dirty,
+// and recheck_if_dependent_script_is_dirty share one dependency chain.
+test "a dependent keeps the old exported type until its dependency is marked dirty" {
+    let f = frontend_fixture()?
+    let files: Map<str, str> = Map.new()
+    let a = "game/Gui/Modules/A"
+    let b = "game/Gui/Modules/B"
+    files.insert(a.clone(), "return {hello=5, world=true}")
+    files.insert(b.clone(), "local Modules = game:GetService('Gui').Modules local A = require(Modules.A) return {b_value = A.hello}")
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } {
+        assert f.check(b, .None)?.errors.is_empty()
+        assert exported_text(f, b, "b_value")? == "number"
+    }
+    files.insert(a.clone(), "this is invalid syntax!")
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } {
+        assert f.check(b, .None)?.errors.is_empty()
+        assert f.stats.files == 2 && exported_text(f, b, "b_value")? == "number"
+    }
+    files.insert(a.clone(), "return {hello = 'hi!'}")
+    let _ = f.mark_dirty(a)
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } {
+        assert f.check(b, .None)?.errors.is_empty()
+        assert exported_text(f, b, "b_value")? == "string"
+    }
+}
+
+test "dont_reparse_clean_file_when_linting" {
+    let f = frontend_fixture()?
+    f.options.run_lint_checks = true
+    let files: Map<str, str> = Map.new()
+    files.insert("Modules/A", "local t = {} for i=#t,1 do end for i=#t,1,-1 do end")
+    let enabled = luau.config.LintOptions {}
+    enabled.enable_warning(.ForRange)
+    provide { FrontendFiles(files), TestLintConfig(enabled), FrontendCallbacks.Default } {
+        assert f.check("Modules/A", .None)?.lint_result.warnings.len() == 1
+    }
+    files.insert("Modules/A", "-- fixed without marking the file dirty")
+    provide { FrontendFiles(files), TestLintConfig(enabled), FrontendCallbacks.Default } {
+        assert f.check("Modules/A", .None)?.lint_result.warnings.len() == 1
+        assert f.stats.files == 1
+    }
+}

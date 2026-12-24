@@ -1,0 +1,177 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// `complete [--solver=old] [--mode=strict] [--fragment] [--positions=N] FILE...` prints what autocomplete suggests at N
+/// positions of each file. With `--fragment` it types something at each position and completes from the stale check.
+/// upstream.cpp prints the same with upstream's libraries.
+namespace luau.fuzz.complete
+
+priv const EDITS: [str; 10] = ["", ".", ":", " a", "(", "\"", "\n", "local z = ", " :: ", "end"]
+
+@derive(Copy) priv struct Options { solver: luau.analysis.SolverMode = .New, mode: luau.ast.Mode = .Nonstrict, fragment: bool = false, positions: u64 = 100 }
+
+priv layer Disk: luau.analysis.FileResolver needs { std.sys.Fs } {
+    fn read_source(name: str) -> Option<luau.analysis.SourceCode> {
+        .Some(luau.analysis.SourceCode { source: (try std.sys.Fs.read(name)).ok()?, kind: .Module })
+    }
+}
+
+priv layer ModeConfig(mode: luau.ast.Mode): luau.analysis.ConfigResolver {
+    fn get_config(name: str, limits: luau.analysis.TypeCheckLimits) -> luau.config.Config { luau.config.Config { mode } }
+}
+
+/// Notes what the completion of a string asks its host.
+priv layer Calls(calls: Mutex<Vec<str>>): luau.analysis.StringCompletionCallback {
+    fn complete(types: luau.analysis.TypeStore, tag: str, context: Option<luau.analysis.ExternId>, contents: Option<str>) -> Option<Map<str, luau.analysis.AutocompleteEntry>> {
+        let class = if context is .Some(e) { types.names.text(types.externs[e.raw].name) } else { "-" }
+        let text = if contents is .Some(c) { c.clone() } else { "-" }
+        calls.with { list => list.push("call $tag $class $text") }
+        .None
+    }
+}
+
+priv fn compare(a: [u8], b: [u8]) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i].cmp(b[i]) } }
+    a.len().cmp(b.len())
+}
+
+priv fn kind_number(kind: luau.analysis.AutocompleteEntryKind) -> u32 {
+    match kind {
+        .Property => 0, .Binding => 1, .Keyword => 2, .String => 3, .Type => 4, .Module => 5, .GeneratedFunction => 6, .RequirePath => 7, .HotComment => 8
+    }
+}
+
+priv fn context_number(context: luau.analysis.AutocompleteContext) -> u32 {
+    match context {
+        .Unknown => 0, .Expression => 1, .Statement => 2, .Property => 3, .Type => 4, .Keyword => 5, .String => 6, .HotComment => 7
+    }
+}
+
+/// Names with several bindings in one scope. Upstream's choice between them depends on addresses: see upstream.cpp.
+priv fn add_duplicates(t: luau.analysis.TypeStore, m: luau.analysis.Module, mut names: Set<str>) {
+    for (_, scope) in m.scopes {
+        let seen: Set<luau.analysis.Name> = Set.new()
+        for symbol in t.scopes[scope.raw].bindings.keys_view() {
+            if !seen.insert(symbol.name) { let _ = names.insert(t.names.text(symbol.name)) }
+        }
+    }
+}
+
+priv fn print_result(mut out: Vec<u8>, t: luau.analysis.TypeStore, result: luau.analysis.AutocompleteResult, calls: [str], duplicates: Set<str>) fails { luau.analysis.InternalCompilerError } {
+    out.push_str("context ${context_number(result.context)}\n")
+    let lines: Vec<Vec<u8>> = []
+    for c in calls { lines.push(std.bytes.of_str(c)) }
+    result.entry_map.for_each { name, e =>
+        if e.kind == .Binding && duplicates.contains(name) {
+            lines.push(std.bytes.of_str("$name several"))
+            return
+        }
+        let line = std.bytes.of_str(name)
+        let correct = if !duplicates.is_empty() { "?" } else { match e.type_correct { .None => "0", .Correct => "1", .CorrectFunctionResult => "2" } }
+        let parens: u32 = match e.parens { .None => 0, .CursorAfter => 1, .CursorInside => 2 }
+        line.push_str(" ${kind_number(e.kind)} $correct ")
+        line.push(if e.deprecated { 'D' } else { '-' })
+        line.push(if e.wrong_index_type { 'W' } else { '-' })
+        line.push(if e.indexed_with_self { 'S' } else { '-' })
+        line.push(if e.replace_dot_with_colon { 'R' } else { '-' })
+        line.push_str(" $parens ")
+        // a long type is cut short where the names of its cycles happen to end, so allow for more
+        let opts = luau.analysis.ToStringOptions { max_type_length: 100000 }
+        if e.ty is .Some(ty) { line.append_move(t.to_string_with(ty, mut opts)?) } else { line.push('-') }
+        line.push(' ')
+        line.push_str(if e.containing_extern_type is .Some(x) { t.names.text(t.externs[x.raw].name) } else { "-" })
+        line.push(' ')
+        line.push_str(if e.documentation_symbol is .Some(n) { t.names.text(n) } else { "-" })
+        line.push(' ')
+        line.push_str(e.insert_text ?? "-")
+        for tag in e.tags { line.push_str(" #$tag") }
+        for c in mut line { if c == '\n' { c = ' ' } }
+        lines.push(move line)
+    }
+    lines.sort_by { a, b => compare(a, b) }
+    for line in lines {
+        out.push_str("  ")
+        out.push_bytes(line)
+        out.push('\n')
+    }
+}
+
+priv fn complete_at(mut f: luau.analysis.Frontend, o: Options, options: luau.analysis.FrontendOptions, name: str, text: [u8], at: u64, step: u64, pos: luau.ast.Position, calls: Mutex<Vec<str>>) -> Vec<u8>
+    needs { luau.analysis.FileResolver, luau.analysis.FrontendCallbacks } fails { luau.analysis.InternalCompilerError }
+{
+    let out: Vec<u8> = []
+    let duplicates: Set<str> = Set.new()
+    if f.get_module(name, o.solver is .Old) is .Some(m) { add_duplicates(f.types, m, mut duplicates) }
+    provide { Calls(calls), luau.analysis.FragmentReporter.Default } {
+        if !o.fragment {
+            let result = luau.analysis.autocomplete(mut f, name, pos)?
+            let asked: Vec<str> = calls.with { list => std.mem.take(mut list) }
+            print_result(mut out, f.types, result, asked, duplicates)?
+            return out
+        }
+        let edit = EDITS[(at / step) % 10]
+        let fresh: Vec<u8> = []
+        fresh.push_bytes(text[..at])
+        fresh.push_str(edit)
+        fresh.push_bytes(text[at..])
+        let cursor = if edit == "\n" { luau.ast.Position { line: pos.line + 1, column: 0 } } else { luau.ast.Position { line: pos.line, column: pos.column + edit.len().to_u32() } }
+        let result = luau.analysis.try_fragment_autocomplete(mut f, name, cursor, .Some(options), fresh, .None)
+        let status: u32 = match result.status { .Success => 0, .FragmentTypeCheckFail => 1, .InternalIce => 2 }
+        out.push_str("status $status\n")
+        let asked: Vec<str> = calls.with { list => std.mem.take(mut list) }
+        if result.checked is .Some(c) { add_duplicates(f.types, c.module, mut duplicates) }
+        if result.completion is .Some(c) { print_result(mut out, f.types, c, asked, duplicates)? }
+    }
+    out
+}
+
+priv fn complete_file(mut f: luau.analysis.Frontend, o: Options, options: luau.analysis.FrontendOptions, name: str, calls: Mutex<Vec<str>>) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.sys.Fs.read(name)?
+    std.sys.Stdio.write_out("file $name\n")?
+    provide { Disk, ModeConfig(o.mode), luau.analysis.FrontendCallbacks.Default } {
+        let _ = f.check(name, .Some(options)) catch {
+            luau.analysis.InternalCompilerError { message, .. } => {
+                std.sys.Stdio.write_out("check: $message\n")?
+                return
+            }
+        }
+        let step = std.num.max(1, text.len() / o.positions)
+        let pos = luau.ast.Position {}
+        let last: Vec<u8> = []
+        for i in 0..=text.len() {
+            if i % step == 0 {
+                let out = complete_at(mut f, o, options, name, text, i, step, pos, calls) catch {
+                    luau.analysis.InternalCompilerError { message, .. } => std.bytes.of_str("error $message\n")
+                }
+                std.sys.Stdio.write_out("at ${pos.line},${pos.column}\n")?
+                if out == last { std.sys.Stdio.write_out("  same\n")? } else { std.sys.Stdio.write_out(out)? }
+                last = move out
+            }
+            if i < text.len() && text[i] == '\n' { pos = luau.ast.Position { line: pos.line + 1, column: 0 } }
+            else { pos.column += 1 }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let o = Options {}
+    let files: Vec<str> = []
+    for arg in std.os.args() {
+        if arg == "--solver=old" { o.solver = .Old }
+        else if arg == "--mode=strict" { o.mode = .Strict }
+        else if arg == "--fragment" { o.fragment = true }
+        else if arg.starts_with("--positions=") { o.positions = std.num.parse_u64(arg[12..]) ?? 100 }
+        else if !arg.starts_with("-") { files.push(arg.clone()) }
+    }
+    let options = luau.analysis.FrontendOptions { retain_full_type_graphs: true, for_autocomplete: o.solver is .Old }
+    let f = luau.analysis.Frontend.new(o.solver, options)
+    let calls = Mutex.new<Vec<str>>([])
+    defer { let _ = Mutex.into_inner(move calls) }
+    try {
+        luau.analysis.register_builtin_globals(mut f.types, f.globals, f.solver)?
+        if o.solver is .Old { luau.analysis.register_builtin_globals(mut f.types, f.globals_for_autocomplete, f.solver)? }
+        for name in files { complete_file(mut f, o, options, name, calls)? }
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+        luau.analysis.InternalCompilerError { .. } => 1
+    }
+}

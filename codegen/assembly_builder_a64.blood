@@ -1,0 +1,1468 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+pub const FEATURE_A64_JSCVT: u32 = 1 << 0
+pub const FEATURE_A64_ADV_SIMD: u32 = 1 << 1
+/// Sign/authenticate return addresses (pacibsp/retab)
+pub const FEATURE_A64_PTR_AUTH_RET: u32 = 1 << 2
+/// Sign/authenticate C function pointers (blraaz)
+pub const FEATURE_A64_PTR_AUTH_CALL: u32 = 1 << 3
+
+/// Maximum immediate argument to functions like add/sub/cmp
+pub const MAX_IMMEDIATE_A64: u32 = (1 << 12) - 1
+
+/// Where a jump keeps its distance.
+@derive(Copy, Eq)
+priv enum PatchKind { Imm26, Imm19, Imm14 }
+
+@derive(Copy)
+priv struct Patch { kind: PatchKind, label: u32, location: u32 }
+
+pub struct AssemblyBuilderA64 {
+    /// Resulting data and code that need to be copied over one after the other.
+    /// The *end* of `data` has to be aligned to 16 bytes, this will also align `code`.
+    pub data: DataSection = DataSection {}
+    pub code: Vec<u32> = []
+    pub features: u32 = 0
+    /// The text goes to `logger` whether or not this is set; it only says if instructions are logged.
+    pub log_text: bool = false
+    pub logger: LogBuilder = LogBuilder {}
+    priv next_label: u32 = 1
+    priv pending_labels: Vec<Patch> = []
+    priv label_locations: Vec<u32> = []
+    priv overflowed: bool = false
+}
+
+/// What a condition is called, by its number.
+const CONDITION_NAMES: [ShortText; 16] = condition_names(["eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", ""])
+
+priv fn condition_names(names: [str; 16]) -> [ShortText; 16] {
+    let texts = [NO_TEXT; 16]
+    for i in 0..texts.len() { texts[i] = short_text(names[i]) }
+    texts
+}
+
+@inline(always) priv fn condition_code(cond: ConditionA64) -> u8 { cond.index().to_u8() }
+
+/// The 8-bit immediate `fmov` needs for `value`, 256 for zero, which `movi` can encode, or -1.
+priv fn get_fmov_imm_fp64(value: f64) -> i32 {
+    let u = value.to_bits()
+    // positive 0 is encodable via movi
+    if u == 0 { return 256 }
+    // early out: fmov can only encode doubles with 48 least significant zeros
+    if (u & ((1 << 48) - 1)) != 0 { return -1 }
+    // f64 expansion is abcdfegh => aBbbbbbb bbcdefgh 00000000 00000000 00000000 00000000 00000000 00000000
+    let imm = ((u >> 56).to_i32() & 0x80) | ((u >> 48).to_i32() & 0x7f)
+    let exp: i32 = if (imm & 0x40) != 0 { 0b00111111_11000000 } else { 0b01000000_00000000 }
+    let dec = ((imm & 0x80) << 8) | exp | (imm & 0x3f)
+    if dec == (u >> 48).to_i32() { imm } else { -1 }
+}
+
+priv fn get_fmov_imm_fp32(value: f32) -> i32 {
+    let u = value.to_bits()
+    // positive 0 is encodable via movi
+    if u == 0 { return 256 }
+    // early out: fmov can only encode float with 19 least significant zeros
+    if (u & ((1 << 19) - 1)) != 0 { return -1 }
+    // f32 expansion is abcdfegh => aBbbbbbc defgh000 00000000 00000000
+    let imm = ((u >> 24).to_i32() & 0x80) | ((u >> 19).to_i32() & 0x7f)
+    let exp: i32 = if (imm & 0x40) != 0 { 0b00000111_11000000 } else { 0b00001000_00000000 }
+    let dec = ((imm & 0x80) << 5) | exp | (imm & 0x3f)
+    if dec == (u >> 19).to_i32() { imm } else { -1 }
+}
+
+/// Check if fmov can be used to synthesize a constant
+pub fn is_fmov_supported_fp64(value: f64) -> bool { get_fmov_imm_fp64(value) >= 0 }
+pub fn is_fmov_supported_fp32(value: f32) -> bool { get_fmov_imm_fp32(value) >= 0 }
+
+/// Check if immediate mode mask is supported for bitwise operations (and/or/xor)
+pub fn is_mask_supported(mask: u32) -> bool {
+    let lz = mask.leading_zeros()
+    let rz = mask.trailing_zeros()
+    // must have at least one 0 and at least one 1, and the sequence of 1s must be contiguous
+    lz + rz > 0 && lz + rz < 32 && mask >> rz == (1 << (32 - lz - rz)) - 1
+}
+
+/// A builder that writes text to `logger` when `log_text` is set.
+pub fn AssemblyBuilderA64.new(log_text: bool, features: u32) -> AssemblyBuilderA64 { AssemblyBuilderA64 { features, log_text } }
+
+pub fn AssemblyBuilderA64.mov(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64) {
+    if dst.kind() != .Q {
+        assert dst.kind() == .W || dst.kind() == .X || dst == SP
+        assert dst.kind() == src.kind() || (dst.kind() == .X && src == SP) || (dst == SP && src.kind() == .X)
+        if dst == SP || src == SP { a.place_r1("mov", dst, src, 0b00_100010_0_000000000000) }
+        else { a.place_sr2("mov", dst, src, 0b01_01010) }
+    } else {
+        assert dst.kind() == src.kind()
+        a.place_r1("mov", dst, src, 0b10_01110_10_1_00000_00011_1 | (src.index().to_u32() << 6))
+    }
+}
+
+pub fn AssemblyBuilderA64.mov_imm(mut a: AssemblyBuilderA64, dst: RegisterA64, src: i32) {
+    if src >= 0 {
+        a.movz(dst, (src & 0xffff).to_u16())
+        if src > 0xffff { a.movk(dst, (src >> 16).to_u16(), 16) }
+    } else {
+        a.movn(dst, (~src & 0xffff).to_u16())
+        if src < -0x10000 { a.movk(dst, ((src >> 16) & 0xffff).to_u16(), 16) }
+    }
+}
+
+pub fn AssemblyBuilderA64.movz(mut a: AssemblyBuilderA64, dst: RegisterA64, src: u16, shift: i32 = 0) {
+    a.place_i16("movz", dst, src.to_i32(), 0b10_100101, shift)
+}
+pub fn AssemblyBuilderA64.movn(mut a: AssemblyBuilderA64, dst: RegisterA64, src: u16, shift: i32 = 0) {
+    a.place_i16("movn", dst, src.to_i32(), 0b00_100101, shift)
+}
+pub fn AssemblyBuilderA64.movk(mut a: AssemblyBuilderA64, dst: RegisterA64, src: u16, shift: i32 = 0) {
+    a.place_i16("movk", dst, src.to_i32(), 0b11_100101, shift)
+}
+
+pub fn AssemblyBuilderA64.add(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64, shift: i32 = 0) {
+    if src1.kind() == .X && src2.kind() == .W { a.place_er("add", dst, src1, src2, 0b00_01011, shift) }
+    else { a.place_sr3("add", dst, src1, src2, 0b00_01011, shift) }
+}
+
+pub fn AssemblyBuilderA64.add_imm(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: u16) {
+    a.place_i12("add", dst, src1, src2.to_i32(), 0b00_10001)
+}
+
+pub fn AssemblyBuilderA64.sub(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64, shift: i32 = 0) {
+    if src1.kind() == .X && src2.kind() == .W { a.place_er("sub", dst, src1, src2, 0b10_01011, shift) }
+    else { a.place_sr3("sub", dst, src1, src2, 0b10_01011, shift) }
+}
+
+pub fn AssemblyBuilderA64.sub_imm(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: u16) {
+    a.place_i12("sub", dst, src1, src2.to_i32(), 0b10_10001)
+}
+
+// dst = UInt(src3) - (UInt(src1) * UInt(src2));
+pub fn AssemblyBuilderA64.msub(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64, src3: RegisterA64) {
+    if a.log_text {
+        a.logger.start_line("msub")
+        a.logger.put_registers([dst, src1, src2, src3])
+        a.logger.end_line()
+    }
+    assert dst.kind() == .W || dst.kind() == .X
+    assert dst.kind() == src1.kind() && dst.kind() == src2.kind() && dst.kind() == src3.kind()
+    let sf = sf64(dst.kind() == .X)
+    // MSUB: sf 00 11011 000 Rm 1 Ra Rn Rd
+    a.place(rd(dst) | rn(src1) | ra(src3) | (1 << 15) | rm(src2) | (0b0011011000 << 21) | sf)
+}
+
+pub fn AssemblyBuilderA64.mul(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64) {
+    if a.log_text { a.log_r3("mul", dst, src1, src2) }
+    assert dst.kind() == .W || dst.kind() == .X
+    assert dst.kind() == src1.kind() && dst.kind() == src2.kind()
+    let sf = sf64(dst.kind() == .X)
+    // MUL is an alias for MADD with Ra=XZR: sf 00 11011 000 Rm 0 11111 Rn Rd
+    a.place(rd(dst) | rn(src1) | (0b11111 << 10) | rm(src2) | (0b0011011000 << 21) | sf)
+}
+
+pub fn AssemblyBuilderA64.sdiv(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64) {
+    if a.log_text { a.log_r3("sdiv", dst, src1, src2) }
+    assert dst.kind() == .W || dst.kind() == .X
+    assert dst.kind() == src1.kind() && dst.kind() == src2.kind()
+    let sf = sf64(dst.kind() == .X)
+    // SDIV: sf 00 11010 110 Rm 000011 Rn Rd
+    a.place(rd(dst) | rn(src1) | (0b000011 << 10) | rm(src2) | (0b0011010110 << 21) | sf)
+}
+
+pub fn AssemblyBuilderA64.udiv(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64) {
+    if a.log_text { a.log_r3("udiv", dst, src1, src2) }
+    assert dst.kind() == .W || dst.kind() == .X
+    assert dst.kind() == src1.kind() && dst.kind() == src2.kind()
+    let sf = sf64(dst.kind() == .X)
+    // UDIV: sf 00 11010 110 Rm 000010 Rn Rd
+    a.place(rd(dst) | rn(src1) | (0b000010 << 10) | rm(src2) | (0b0011010110 << 21) | sf)
+}
+
+pub fn AssemblyBuilderA64.rem(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64) {
+    // dst must hold the quotient from a preceding sdiv/udiv.
+    // dst != src1 because mul clobbers dst before sub reads src1.
+    assert dst.index() != src1.index()
+    // dst = src1 - (dst * src2);
+    a.msub(dst, dst, src2, src1)
+}
+
+pub fn AssemblyBuilderA64.neg(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64) {
+    a.place_sr2("neg", dst, src, 0b10_01011)
+}
+
+pub fn AssemblyBuilderA64.cmp(mut a: AssemblyBuilderA64, src1: RegisterA64, src2: RegisterA64) {
+    let dst: RegisterA64 = if src1.kind() == .X { XZR } else { WZR }
+    a.place_sr3("cmp", dst, src1, src2, 0b11_01011)
+}
+
+pub fn AssemblyBuilderA64.cmp_imm(mut a: AssemblyBuilderA64, src1: RegisterA64, src2: u16) {
+    let dst: RegisterA64 = if src1.kind() == .X { XZR } else { WZR }
+    a.place_i12("cmp", dst, src1, src2.to_i32(), 0b11_10001)
+}
+
+// nzcv is the flag bit specifier, an immediate in the range 0 to 15, giving the alternative state for the 4-bit NZCV condition flags
+pub fn AssemblyBuilderA64.ccmp(mut a: AssemblyBuilderA64, src1: RegisterA64, src2: RegisterA64, cond: ConditionA64, nzcv: u8) {
+    if a.log_text {
+        a.logger.start_line("ccmp")
+        a.logger.put_registers([src1, src2])
+        a.logger.put_immediate(nzcv.to_i32())
+        a.logger.put_condition(cond)
+        a.logger.end_line()
+    }
+    assert src1.kind() == .W || src1.kind() == .X
+    assert src2.kind() == src1.kind()
+    let sf = sf64(src1.kind() == .X)
+    // ccmp: sf 11 11010010 Rm cond 00 Rn 0 nzcv
+    a.place((nzcv.to_u32() & 0x0f) | rn(src1) | (condition_code(cond).to_u32() << 12) | rm(src2) | (0b1111010010 << 21) | sf)
+}
+
+pub fn AssemblyBuilderA64.ccmn(mut a: AssemblyBuilderA64, src1: RegisterA64, src2: RegisterA64, cond: ConditionA64, nzcv: u8) {
+    if a.log_text {
+        a.logger.start_line("ccmn")
+        a.logger.put_registers([src1, src2])
+        a.logger.put_immediate(nzcv.to_i32())
+        a.logger.put_condition(cond)
+        a.logger.end_line()
+    }
+    assert src1.kind() == .W || src1.kind() == .X
+    assert src2.kind() == src1.kind()
+    let sf = sf64(src1.kind() == .X)
+    // ccmn: sf 01 11010010 Rm cond 00 Rn 0 nzcv
+    a.place((nzcv.to_u32() & 0x0f) | rn(src1) | (condition_code(cond).to_u32() << 12) | rm(src2) | (0b0111010010 << 21) | sf)
+}
+
+// ccmn imm
+pub fn AssemblyBuilderA64.ccmn_imm(mut a: AssemblyBuilderA64, src1: RegisterA64, src2: u8, cond: ConditionA64, nzcv: u8) {
+    if a.log_text {
+        a.logger.start_line("ccmn")
+        a.logger.put_register(src1)
+        a.logger.put_immediate(src2.to_i32())
+        a.logger.put_immediate(nzcv.to_i32())
+        a.logger.put_condition(cond)
+        a.logger.end_line()
+    }
+    assert src1.kind() == .W || src1.kind() == .X
+    assert src2 <= 31
+    let sf = sf64(src1.kind() == .X)
+    // ccmn: sf 01 11010010 imm5 cond 10 Rn 0 nzcv
+    a.place((nzcv.to_u32() & 0x0f) | rn(src1) | (1 << 11) | (condition_code(cond).to_u32() << 12) | (src2.to_u32() << 16) | (0b0111010010 << 21) | sf)
+}
+
+// cmn: adds a register value and an immediate value, updates condition flags, and discards the result
+pub fn AssemblyBuilderA64.cmn(mut a: AssemblyBuilderA64, src1: RegisterA64, src2: u16) {
+    let dst: RegisterA64 = if src1.kind() == .X { XZR } else { WZR }
+    a.place_i12("cmn", dst, src1, src2.to_i32(), 0b01_10001)
+}
+
+pub fn AssemblyBuilderA64.csel(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64, cond: ConditionA64) {
+    assert dst.kind() == .X || dst.kind() == .W
+    a.place_cs("csel", dst, src1, src2, cond, 0b11010_10_0, 0b00)
+}
+
+pub fn AssemblyBuilderA64.cset(mut a: AssemblyBuilderA64, dst: RegisterA64, cond: ConditionA64) {
+    assert dst.kind() == .X || dst.kind() == .W
+    let src: RegisterA64 = if dst.kind() == .X { XZR } else { WZR }
+    a.place_cs("cset", dst, src, src, cond, 0b11010_10_0, 0b01, 1)
+}
+
+pub fn AssemblyBuilderA64.and_(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64, shift: i32 = 0) {
+    a.place_sr3("and", dst, src1, src2, 0b00_01010, shift)
+}
+pub fn AssemblyBuilderA64.orr(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64, shift: i32 = 0) {
+    a.place_sr3("orr", dst, src1, src2, 0b01_01010, shift)
+}
+pub fn AssemblyBuilderA64.eor(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64, shift: i32 = 0) {
+    a.place_sr3("eor", dst, src1, src2, 0b10_01010, shift)
+}
+pub fn AssemblyBuilderA64.bic(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64, shift: i32 = 0) {
+    a.place_sr3("bic", dst, src1, src2, 0b00_01010, shift, 1)
+}
+
+pub fn AssemblyBuilderA64.tst(mut a: AssemblyBuilderA64, src1: RegisterA64, src2: RegisterA64, shift: i32 = 0) {
+    let dst: RegisterA64 = if src1.kind() == .X { XZR } else { WZR }
+    a.place_sr3("tst", dst, src1, src2, 0b11_01010, shift)
+}
+
+pub fn AssemblyBuilderA64.mvn_(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64) {
+    a.place_sr2("mvn", dst, src, 0b01_01010, 0b1)
+}
+pub fn AssemblyBuilderA64.and_imm(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: u32) {
+    a.place_bm("and", dst, src1, src2, 0b00_100100)
+}
+pub fn AssemblyBuilderA64.orr_imm(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: u32) {
+    a.place_bm("orr", dst, src1, src2, 0b01_100100)
+}
+pub fn AssemblyBuilderA64.eor_imm(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: u32) {
+    a.place_bm("eor", dst, src1, src2, 0b10_100100)
+}
+
+pub fn AssemblyBuilderA64.tst_imm(mut a: AssemblyBuilderA64, src1: RegisterA64, src2: u32) {
+    let dst: RegisterA64 = if src1.kind() == .X { XZR } else { WZR }
+    a.place_bm("tst", dst, src1, src2, 0b11_100100)
+}
+
+pub fn AssemblyBuilderA64.lsl(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64) {
+    a.place_r3("lsl", dst, src1, src2, 0b11010110, 0b0010_00)
+}
+pub fn AssemblyBuilderA64.lsr(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64) {
+    a.place_r3("lsr", dst, src1, src2, 0b11010110, 0b0010_01)
+}
+pub fn AssemblyBuilderA64.asr(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64) {
+    a.place_r3("asr", dst, src1, src2, 0b11010110, 0b0010_10)
+}
+pub fn AssemblyBuilderA64.ror(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64) {
+    a.place_r3("ror", dst, src1, src2, 0b11010110, 0b0010_11)
+}
+
+pub fn AssemblyBuilderA64.clz(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64) {
+    assert dst.kind() == .W || dst.kind() == .X
+    assert dst.kind() == src.kind()
+    a.place_r1("clz", dst, src, 0b10_11010110_00000_00010_0)
+}
+
+pub fn AssemblyBuilderA64.rbit(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64) {
+    assert dst.kind() == .W || dst.kind() == .X
+    assert dst.kind() == src.kind()
+    a.place_r1("rbit", dst, src, 0b10_11010110_00000_0000_00)
+}
+
+pub fn AssemblyBuilderA64.rev(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64) {
+    assert dst.kind() == .W || dst.kind() == .X
+    assert dst.kind() == src.kind()
+    a.place_r1("rev", dst, src, 0b10_11010110_00000_0000_10 | (if dst.kind() == .X { 1 } else { 0 }))
+}
+
+pub fn AssemblyBuilderA64.lsl_imm(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: u8) {
+    let size: i32 = if dst.kind() == .X { 64 } else { 32 }
+    assert src2.to_i32() < size
+    a.place_bfm("lsl", dst, src1, src2.to_i32(), 0b10_100110, -src2.to_i32() & (size - 1), size - 1 - src2.to_i32())
+}
+
+pub fn AssemblyBuilderA64.lsr_imm(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: u8) {
+    let size: i32 = if dst.kind() == .X { 64 } else { 32 }
+    assert src2.to_i32() < size
+    a.place_bfm("lsr", dst, src1, src2.to_i32(), 0b10_100110, src2.to_i32(), size - 1)
+}
+
+pub fn AssemblyBuilderA64.asr_imm(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: u8) {
+    let size: i32 = if dst.kind() == .X { 64 } else { 32 }
+    assert src2.to_i32() < size
+    a.place_bfm("asr", dst, src1, src2.to_i32(), 0b00_100110, src2.to_i32(), size - 1)
+}
+
+pub fn AssemblyBuilderA64.ror_imm(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: u8) {
+    let size: i32 = if dst.kind() == .X { 64 } else { 32 }
+    assert src2.to_i32() < size
+    // note: this is encoding src1 via immr which is a hack but the bit layout matches and a special archetype feels excessive
+    a.place_bfm("ror", dst, src1, src2.to_i32(), 0b00_100111, src1.index().to_i32(), src2.to_i32())
+}
+
+pub fn AssemblyBuilderA64.ubfiz(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64, f: u8, w: u8) {
+    let size: i32 = if dst.kind() == .X { 64 } else { 32 }
+    assert w > 0 && f.to_i32() + w.to_i32() <= size
+    // f * 100 + w is only used for disassembly printout; in the future we might replace it with two separate fields for readability
+    a.place_bfm("ubfiz", dst, src, f.to_i32() * 100 + w.to_i32(), 0b10_100110, -f.to_i32() & (size - 1), w.to_i32() - 1)
+}
+
+pub fn AssemblyBuilderA64.ubfx(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64, f: u8, w: u8) {
+    let size: i32 = if dst.kind() == .X { 64 } else { 32 }
+    assert w > 0 && f.to_i32() + w.to_i32() <= size
+    // f * 100 + w is only used for disassembly printout; in the future we might replace it with two separate fields for readability
+    a.place_bfm("ubfx", dst, src, f.to_i32() * 100 + w.to_i32(), 0b10_100110, f.to_i32(), f.to_i32() + w.to_i32() - 1)
+}
+
+pub fn AssemblyBuilderA64.sbfiz(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64, f: u8, w: u8) {
+    let size: i32 = if dst.kind() == .X { 64 } else { 32 }
+    assert w > 0 && f.to_i32() + w.to_i32() <= size
+    // f * 100 + w is only used for disassembly printout; in the future we might replace it with two separate fields for readability
+    a.place_bfm("sbfiz", dst, src, f.to_i32() * 100 + w.to_i32(), 0b00_100110, -f.to_i32() & (size - 1), w.to_i32() - 1)
+}
+
+pub fn AssemblyBuilderA64.sbfx(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64, f: u8, w: u8) {
+    let size: i32 = if dst.kind() == .X { 64 } else { 32 }
+    assert w > 0 && f.to_i32() + w.to_i32() <= size
+    // f * 100 + w is only used for disassembly printout; in the future we might replace it with two separate fields for readability
+    a.place_bfm("sbfx", dst, src, f.to_i32() * 100 + w.to_i32(), 0b00_100110, f.to_i32(), f.to_i32() + w.to_i32() - 1)
+}
+
+pub fn AssemblyBuilderA64.ldr(mut a: AssemblyBuilderA64, dst: RegisterA64, src: AddressA64) {
+    assert dst.kind() == .X || dst.kind() == .W || dst.kind() == .S || dst.kind() == .D || dst.kind() == .Q
+    match dst.kind() {
+        .W => a.place_a("ldr", dst, src, 0b10_11100001, 2)
+        .X => a.place_a("ldr", dst, src, 0b11_11100001, 3)
+        .S => a.place_a("ldr", dst, src, 0b10_11110001, 2)
+        .D => a.place_a("ldr", dst, src, 0b11_11110001, 3)
+        .Q => a.place_a("ldr", dst, src, 0b00_11110011, 4)
+        .None => {
+            assert false // Unexpected register kind
+        }
+    }
+}
+
+pub fn AssemblyBuilderA64.ldrb(mut a: AssemblyBuilderA64, dst: RegisterA64, src: AddressA64) {
+    assert dst.kind() == .W
+    a.place_a("ldrb", dst, src, 0b00_11100001, 0)
+}
+
+pub fn AssemblyBuilderA64.ldrh(mut a: AssemblyBuilderA64, dst: RegisterA64, src: AddressA64) {
+    assert dst.kind() == .W
+    a.place_a("ldrh", dst, src, 0b01_11100001, 1)
+}
+
+pub fn AssemblyBuilderA64.ldrsb(mut a: AssemblyBuilderA64, dst: RegisterA64, src: AddressA64) {
+    assert dst.kind() == .X || dst.kind() == .W
+    a.place_a("ldrsb", dst, src, 0b00_11100010 | (if dst.kind() == .W { 1 } else { 0 }), 0)
+}
+
+pub fn AssemblyBuilderA64.ldrsh(mut a: AssemblyBuilderA64, dst: RegisterA64, src: AddressA64) {
+    assert dst.kind() == .X || dst.kind() == .W
+    a.place_a("ldrsh", dst, src, 0b01_11100010 | (if dst.kind() == .W { 1 } else { 0 }), 1)
+}
+
+pub fn AssemblyBuilderA64.ldrsw(mut a: AssemblyBuilderA64, dst: RegisterA64, src: AddressA64) {
+    assert dst.kind() == .X
+    a.place_a("ldrsw", dst, src, 0b10_11100010, 2)
+}
+
+pub fn AssemblyBuilderA64.ldp(mut a: AssemblyBuilderA64, dst1: RegisterA64, dst2: RegisterA64, src: AddressA64) {
+    assert dst1.kind() == .X || dst1.kind() == .W
+    assert dst1.kind() == dst2.kind()
+    a.place_p("ldp", dst1, dst2, src, 0b101_0_010_1, if dst1.kind() == .X { 2 } else { 0 }, if dst1.kind() == .X { 3 } else { 2 })
+}
+
+pub fn AssemblyBuilderA64.str(mut a: AssemblyBuilderA64, src: RegisterA64, dst: AddressA64) {
+    assert src.kind() == .X || src.kind() == .W || src.kind() == .S || src.kind() == .D || src.kind() == .Q
+    match src.kind() {
+        .W => a.place_a("str", src, dst, 0b10_11100000, 2)
+        .X => a.place_a("str", src, dst, 0b11_11100000, 3)
+        .S => a.place_a("str", src, dst, 0b10_11110000, 2)
+        .D => a.place_a("str", src, dst, 0b11_11110000, 3)
+        .Q => a.place_a("str", src, dst, 0b00_11110010, 4)
+        .None => {
+            assert false // Unexpected register kind
+        }
+    }
+}
+
+pub fn AssemblyBuilderA64.strb(mut a: AssemblyBuilderA64, src: RegisterA64, dst: AddressA64) {
+    assert src.kind() == .W
+    a.place_a("strb", src, dst, 0b00_11100000, 0)
+}
+
+pub fn AssemblyBuilderA64.strh(mut a: AssemblyBuilderA64, src: RegisterA64, dst: AddressA64) {
+    assert src.kind() == .W
+    a.place_a("strh", src, dst, 0b01_11100000, 1)
+}
+
+pub fn AssemblyBuilderA64.stp(mut a: AssemblyBuilderA64, src1: RegisterA64, src2: RegisterA64, dst: AddressA64) {
+    assert src1.kind() == .X || src1.kind() == .W
+    assert src1.kind() == src2.kind()
+    a.place_p("stp", src1, src2, dst, 0b101_0_010_0, if src1.kind() == .X { 2 } else { 0 }, if src1.kind() == .X { 3 } else { 2 })
+}
+
+pub fn AssemblyBuilderA64.b(mut a: AssemblyBuilderA64, mut label: Label) { a.place_b("b", mut label, 0b0_00101) }
+pub fn AssemblyBuilderA64.bl(mut a: AssemblyBuilderA64, mut label: Label) { a.place_b("bl", mut label, 0b1_00101) }
+pub fn AssemblyBuilderA64.br(mut a: AssemblyBuilderA64, src: RegisterA64) {
+    a.place_br("br", src, 0b1101011_0_0_00_11111_0000_0_0)
+}
+
+pub fn AssemblyBuilderA64.blr(mut a: AssemblyBuilderA64, src: RegisterA64) {
+    if a.features & FEATURE_A64_PTR_AUTH_CALL != 0 {
+        // op4 = 0b11111 selects the Z (zero modifier) form
+        a.place_br("blraaz", src, 0b1101011_0_0_01_11111_0000_1_0, 0b11111)
+    } else {
+        a.place_br("blr", src, 0b1101011_0_0_01_11111_0000_0_0)
+    }
+}
+
+pub fn AssemblyBuilderA64.ret(mut a: AssemblyBuilderA64) {
+    a.place0("ret", 0b1101011_0_0_10_11111_0000_0_0_11110_00000)
+}
+
+pub fn AssemblyBuilderA64.pacibsp(mut a: AssemblyBuilderA64) {
+    assert a.features & FEATURE_A64_PTR_AUTH_RET != 0
+    a.place0("pacibsp", 0b11010101000000110010_0011_01111111)
+}
+
+pub fn AssemblyBuilderA64.retab(mut a: AssemblyBuilderA64) {
+    assert a.features & FEATURE_A64_PTR_AUTH_RET != 0
+    a.place0("retab", 0b1101011_0_0_10_11111_0000_1_1_11111_11111)
+}
+
+pub fn AssemblyBuilderA64.b_cond(mut a: AssemblyBuilderA64, cond: ConditionA64, mut label: Label) {
+    a.place_bc(cond, mut label)
+}
+pub fn AssemblyBuilderA64.cbz(mut a: AssemblyBuilderA64, src: RegisterA64, mut label: Label) {
+    a.place_bcr("cbz", "cbnz", mut label, 0b011010_0, src)
+}
+pub fn AssemblyBuilderA64.cbnz(mut a: AssemblyBuilderA64, src: RegisterA64, mut label: Label) {
+    a.place_bcr("cbnz", "cbz", mut label, 0b011010_1, src)
+}
+pub fn AssemblyBuilderA64.tbz(mut a: AssemblyBuilderA64, src: RegisterA64, bit: u8, mut label: Label) {
+    a.place_btr("tbz", "tbnz", mut label, 0b011011_0, src, bit)
+}
+pub fn AssemblyBuilderA64.tbnz(mut a: AssemblyBuilderA64, src: RegisterA64, bit: u8, mut label: Label) {
+    a.place_btr("tbnz", "tbz", mut label, 0b011011_1, src, bit)
+}
+
+/// Address of embedded data
+pub fn AssemblyBuilderA64.adr_bytes(mut a: AssemblyBuilderA64, dst: RegisterA64, bytes: [u8], align: u64) {
+    let pos = a.data.append(bytes, align)
+    a.patch_data_ref(dst, a.get_code_size(), pos)
+}
+
+pub fn AssemblyBuilderA64.adr_u64(mut a: AssemblyBuilderA64, dst: RegisterA64, value: u64) {
+    let pos = a.data.allocate(8, 8)
+    a.data.bytes.put_u64_le(pos, value)
+    a.patch_data_ref(dst, a.get_code_size(), pos)
+}
+
+pub fn AssemblyBuilderA64.adr_f32(mut a: AssemblyBuilderA64, dst: RegisterA64, value: f32) {
+    let pos = a.data.allocate(4, 4)
+    a.data.bytes.put_u32_le(pos, value.to_bits())
+    a.patch_data_ref(dst, a.get_code_size(), pos)
+}
+
+pub fn AssemblyBuilderA64.adr_f64(mut a: AssemblyBuilderA64, dst: RegisterA64, value: f64) { a.adr_u64(dst, value.to_bits()) }
+
+/// Address of code (label)
+pub fn AssemblyBuilderA64.adr(mut a: AssemblyBuilderA64, dst: RegisterA64, mut label: Label) {
+    a.place_adr_label("adr", dst, 0b10000, mut label)
+}
+
+pub fn AssemblyBuilderA64.fmov(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64) {
+    if dst.kind() == .D && src.kind() == .D { a.place_r1("fmov", dst, src, 0b00_11110_01_1_0000_00_10000) }
+    else if dst.kind() == .D && src.kind() == .X { a.place_r1("fmov", dst, src, 0b00_11110_01_1_00_111_000000) }
+    else if dst.kind() == .X && src.kind() == .D { a.place_r1("fmov", dst, src, 0b00_11110_01_1_00_110_000000) }
+    else if dst.kind() == .S && src.kind() == .S { a.place_r1("fmov", dst, src, 0b00_11110_00_1_0000_00_10000) }
+    else if dst.kind() == .S && src.kind() == .W { a.place_r1("fmov", dst, src, 0b00_11110_00_1_00_111_000000) }
+    else {
+        assert false // Unsupported fmov kind
+    }
+}
+
+pub fn AssemblyBuilderA64.fmov_f64(mut a: AssemblyBuilderA64, dst: RegisterA64, src: f64) {
+    assert dst.kind() == .D || dst.kind() == .Q
+    let imm = get_fmov_imm_fp64(src)
+    assert imm >= 0 && imm <= 256
+    // fmov can't encode 0, but movi can; movi is otherwise not useful for fp immediates because it encodes repeating patterns
+    if dst.kind() == .D {
+        if imm == 256 { a.place_fmov("movi", dst, src, 0b001_0111100000_000_1110_01_00000) }
+        else { a.place_fmov("fmov", dst, src, 0b000_11110_01_1_00000000_100_00000 | (imm.to_u32() << 8)) }
+    } else {
+        if imm == 256 { a.place_fmov("movi.4s", dst, src, 0b010_0111100000_000_0000_01_00000) }
+        else {
+            a.place_fmov("fmov.4s", dst, src, 0b010_0111100000_000_1111_0_1_00000 | ((imm.to_u32() >> 5) << 11) | (imm.to_u32() & 31))
+        }
+    }
+}
+
+pub fn AssemblyBuilderA64.fmov_f32(mut a: AssemblyBuilderA64, dst: RegisterA64, src: f32) {
+    assert dst.kind() == .S || dst.kind() == .Q
+    let imm = get_fmov_imm_fp32(src)
+    assert imm >= 0 && imm <= 256
+    // fmov can't encode 0, but movi can; movi is otherwise not useful for fp immediates because it encodes repeating patterns
+    if dst.kind() == .S {
+        if imm == 256 { a.place_fmov("movi", dst, src.to_f64(), 0b001_0111100000_000_1110_01_00000) }
+        else {
+            a.place_fmov("fmov", dst, src.to_f64(), 0b000_11110_00_1_00000000_100_00000 | (imm.to_u32() << 8))
+        }
+    } else {
+        if imm == 256 { a.place_fmov("movi.4s", dst, src.to_f64(), 0b010_0111100000_000_0000_01_00000) }
+        else {
+            a.place_fmov("fmov.4s", dst, src.to_f64(), 0b010_0111100000_000_1111_0_1_00000 | ((imm.to_u32() >> 5) << 11) | (imm.to_u32() & 31))
+        }
+    }
+}
+
+pub fn AssemblyBuilderA64.fabs(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64) {
+    assert dst.kind() == src.kind()
+    assert dst.kind() == .D || dst.kind() == .S || dst.kind() == .Q
+    if dst.kind() == .Q { a.place_r1("fabs", dst, src, 0b010_01110_10_1_0000_01111_10) }
+    else if dst.kind() == .D { a.place_r1("fabs", dst, src, 0b000_11110_01_1_0000_01_10000) }
+    else { a.place_r1("fabs", dst, src, 0b000_11110_00_1_0000_01_10000) }
+}
+
+pub fn AssemblyBuilderA64.faddp_scalar(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64) {
+    assert dst.kind() == .D || dst.kind() == .S
+    assert dst.kind() == src.kind()
+    a.place_r1("faddp", dst, src, 0b011_11110_0_0_11000_01101_10 | ((if dst.kind() == .D { 1 } else { 0 }) << 12))
+}
+
+pub fn AssemblyBuilderA64.faddp(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64) {
+    assert dst.kind() == .Q && src1.kind() == .Q && src2.kind() == .Q
+    a.place_vr("faddp", dst, src1, src2, 0b1_01110_0_0_1, 0b11010_1)
+}
+
+pub fn AssemblyBuilderA64.fmla(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64) {
+    // There is no scalar version of FMLA instruction
+    // Vector instruction is used for both cases with proper sz bit.
+    //                Q U        Sz  Rm    Opcode Rn    Rd
+    let op: u32 = 0b0_0_0_011100_0_1_00000_110011_00000_00000
+    let q_bit: u32 = 1 << 30
+    let sz_bit: u32 = 1 << 22
+    if dst.kind() == .D {
+        assert src1.kind() == .D && src2.kind() == .D
+        if a.log_text {
+            a.logger.push_formatted("fmla", "d${dst.index()},d${src1.index()},d${src2.index()}")
+        }
+        a.place(rd(dst) | rn(src1) | rm(src2) | op | q_bit | sz_bit)
+    } else if dst.kind() == .S {
+        assert src1.kind() == .S && src2.kind() == .S
+        if a.log_text {
+            a.logger.push_formatted("fmla", "s${dst.index()},s${src1.index()},s${src2.index()}")
+        }
+        a.place(rd(dst) | rn(src1) | rm(src2) | op)
+    } else {
+        assert dst.kind() == .Q && src1.kind() == .Q && src2.kind() == .Q
+        if a.log_text {
+            a.logger.push_formatted("fmla", "v${dst.index()}.4s,v${src1.index()}.4s,v${src2.index()}.4s")
+        }
+        a.place(rd(dst) | rn(src1) | rm(src2) | op | q_bit)
+    }
+}
+
+pub fn AssemblyBuilderA64.fadd(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64) {
+    if dst.kind() == .D {
+        assert src1.kind() == .D && src2.kind() == .D
+        a.place_r3("fadd", dst, src1, src2, 0b11110_01_1, 0b0010_10)
+    } else if dst.kind() == .S {
+        assert src1.kind() == .S && src2.kind() == .S
+        a.place_r3("fadd", dst, src1, src2, 0b11110_00_1, 0b0010_10)
+    } else {
+        assert dst.kind() == .Q && src1.kind() == .Q && src2.kind() == .Q
+        a.place_vr("fadd", dst, src1, src2, 0b0_01110_0_0_1, 0b11010_1)
+    }
+}
+
+pub fn AssemblyBuilderA64.fdiv(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64) {
+    if dst.kind() == .D {
+        assert src1.kind() == .D && src2.kind() == .D
+        a.place_r3("fdiv", dst, src1, src2, 0b11110_01_1, 0b0001_10)
+    } else if dst.kind() == .S {
+        assert src1.kind() == .S && src2.kind() == .S
+        a.place_r3("fdiv", dst, src1, src2, 0b11110_00_1, 0b0001_10)
+    } else {
+        assert dst.kind() == .Q && src1.kind() == .Q && src2.kind() == .Q
+        a.place_vr("fdiv", dst, src1, src2, 0b1_01110_00_1, 0b11111_1)
+    }
+}
+
+pub fn AssemblyBuilderA64.fmul(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64) {
+    if dst.kind() == .D {
+        assert src1.kind() == .D && src2.kind() == .D
+        a.place_r3("fmul", dst, src1, src2, 0b11110_01_1, 0b0000_10)
+    } else if dst.kind() == .S {
+        assert src1.kind() == .S && src2.kind() == .S
+        a.place_r3("fmul", dst, src1, src2, 0b11110_00_1, 0b0000_10)
+    } else {
+        assert dst.kind() == .Q && src1.kind() == .Q && src2.kind() == .Q
+        a.place_vr("fmul", dst, src1, src2, 0b1_01110_00_1, 0b11011_1)
+    }
+}
+
+pub fn AssemblyBuilderA64.fneg(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64) {
+    if dst.kind() == .D {
+        assert src.kind() == .D
+        a.place_r1("fneg", dst, src, 0b000_11110_01_1_0000_10_10000)
+    } else if dst.kind() == .S {
+        assert src.kind() == .S
+        a.place_r1("fneg", dst, src, 0b000_11110_00_1_0000_10_10000)
+    } else {
+        assert dst.kind() == .Q && src.kind() == .Q
+        a.place_r1("fneg", dst, src, 0b011_01110_1_0_10000_01111_10)
+    }
+}
+
+pub fn AssemblyBuilderA64.fsqrt(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64) {
+    assert dst.kind() == src.kind()
+    assert dst.kind() == .D || dst.kind() == .S
+    if dst.kind() == .D { a.place_r1("fsqrt", dst, src, 0b000_11110_01_1_0000_11_10000) }
+    else { a.place_r1("fsqrt", dst, src, 0b000_11110_00_1_0000_11_10000) }
+}
+
+pub fn AssemblyBuilderA64.fsub(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64) {
+    if dst.kind() == .D {
+        assert src1.kind() == .D && src2.kind() == .D
+        a.place_r3("fsub", dst, src1, src2, 0b11110_01_1, 0b0011_10)
+    } else if dst.kind() == .S {
+        assert src1.kind() == .S && src2.kind() == .S
+        a.place_r3("fsub", dst, src1, src2, 0b11110_00_1, 0b0011_10)
+    } else {
+        assert dst.kind() == .Q && src1.kind() == .Q && src2.kind() == .Q
+        a.place_vr("fsub", dst, src1, src2, 0b0_01110_10_1, 0b11010_1)
+    }
+}
+
+pub fn AssemblyBuilderA64.ins_4s(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64, index: u8) {
+    assert dst.kind() == .Q && src.kind() == .W
+    assert index < 4
+    if a.log_text {
+        a.logger.push_formatted("ins", "v${dst.index()}.s[${index}],w${src.index()}")
+    }
+    let op: u32 = 0b0_1_0_01110000_00100_0_0011_1
+    a.place(rd(dst) | rn(src) | (op << 10) | (index.to_u32() << 19))
+}
+
+pub fn AssemblyBuilderA64.ins_4s_element(mut a: AssemblyBuilderA64, dst: RegisterA64, dst_index: u8, src: RegisterA64, src_index: u8) {
+    assert dst.kind() == .Q && src.kind() == .Q
+    assert dst_index < 4
+    assert src_index < 4
+    if a.log_text {
+        a.logger.push_formatted("ins", "v${dst.index()}.s[${dst_index}],v${src.index()}.s[${src_index}]")
+    }
+    let op: u32 = 0b0_1_1_01110000_00100_0_0000_1
+    a.place(rd(dst) | rn(src) | (op << 10) | (dst_index.to_u32() << 19) | (src_index.to_u32() << 13))
+}
+
+pub fn AssemblyBuilderA64.dup_4s(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64, index: u8) {
+    if dst.kind() == .S {
+        assert src.kind() == .Q
+        assert index < 4
+        if a.log_text {
+            a.logger.push_formatted("dup", "s${dst.index()},v${src.index()}.s[${index}]")
+        }
+        let op: u32 = 0b01_0_11110000_00100_0_0000_1
+        a.place(rd(dst) | rn(src) | (op << 10) | (index.to_u32() << 19))
+    } else {
+        assert src.kind() == .Q
+        assert index < 4
+        if a.log_text {
+            a.logger.push_formatted("dup", "v${dst.index()}.4s,v${src.index()}.s[${index}]")
+        }
+        let op: u32 = 0b010_01110000_00100_0_0000_1
+        a.place(rd(dst) | rn(src) | (op << 10) | (index.to_u32() << 19))
+    }
+}
+
+pub fn AssemblyBuilderA64.umov_4s(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64, index: u8) {
+    assert dst.kind() == .W
+    assert src.kind() == .Q
+    assert index < 4
+    if a.log_text {
+        a.logger.push_formatted("umov", "w${dst.index()},v${src.index()}.s[${index}]")
+    }
+    //                Q     A-SIMD SzIdx Opcode Rn    Rd
+    let op: u32 = 0b0_0_0_01110000_00100_001111_00000_00000
+    a.place(rd(dst) | rn(src) | op | (index.to_u32() << 19))
+}
+
+pub fn AssemblyBuilderA64.fcmeq_4s(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64) {
+    if a.log_text {
+        a.logger.push_formatted("fcmeq", "v${dst.index()}.4s,v${src1.index()}.4s,v${src2.index()}.4s")
+    }
+    //                Q U      ESz Rm    Opcode Rn    Rd
+    let op: u32 = 0b0_1_0_01110001_00000_111001_00000_00000
+    a.place(rd(dst) | rn(src1) | rm(src2) | op)
+}
+
+pub fn AssemblyBuilderA64.fcmgt_4s(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64) {
+    if a.log_text {
+        a.logger.push_formatted("fcmgt", "v${dst.index()}.4s,v${src1.index()}.4s,v${src2.index()}.4s")
+    }
+    //                Q U      ESz Rm    Opcode Rn    Rd
+    let op: u32 = 0b0_1_1_01110101_00000_111001_00000_00000
+    a.place(rd(dst) | rn(src1) | rm(src2) | op)
+}
+
+pub fn AssemblyBuilderA64.bit(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64, mask: RegisterA64) {
+    if a.log_text {
+        a.logger.push_formatted("bit", "v${dst.index()}.16b,v${src.index()}.16b,v${mask.index()}.16b")
+    }
+    //                Q U          Rm    Opcode Rn    Rd
+    let op: u32 = 0b0_1_1_01110101_00000_000111_00000_00000
+    a.place(rd(dst) | rn(src) | rm(mask) | op)
+}
+
+pub fn AssemblyBuilderA64.bif(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64, mask: RegisterA64) {
+    if a.log_text {
+        a.logger.push_formatted("bif", "v${dst.index()}.16b,v${src.index()}.16b,v${mask.index()}.16b")
+    }
+    //                Q U          Rm    Opcode Rn    Rd
+    let op: u32 = 0b0_1_1_01110111_00000_000111_00000_00000
+    a.place(rd(dst) | rn(src) | rm(mask) | op)
+}
+
+pub fn AssemblyBuilderA64.frinta(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64) {
+    assert dst.kind() == src.kind()
+    assert dst.kind() == .D || dst.kind() == .S || dst.kind() == .Q
+    if dst.kind() == .Q { a.place_r1("frinta", dst, src, 0b011_01110_00_1_0000_11000_10) }
+    else if dst.kind() == .D { a.place_r1("frinta", dst, src, 0b000_11110_01_1_001_100_10000) }
+    else { a.place_r1("frinta", dst, src, 0b000_11110_00_1_001_100_10000) }
+}
+
+pub fn AssemblyBuilderA64.frintm(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64) {
+    assert dst.kind() == src.kind()
+    assert dst.kind() == .D || dst.kind() == .S || dst.kind() == .Q
+    if dst.kind() == .Q { a.place_r1("frintm", dst, src, 0b010_01110_00_1_0000_11001_10) }
+    else if dst.kind() == .D { a.place_r1("frintm", dst, src, 0b000_11110_01_1_001_010_10000) }
+    else { a.place_r1("frintm", dst, src, 0b000_11110_00_1_001_010_10000) }
+}
+
+pub fn AssemblyBuilderA64.frintp(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64) {
+    assert dst.kind() == src.kind()
+    assert dst.kind() == .D || dst.kind() == .S || dst.kind() == .Q
+    if dst.kind() == .Q { a.place_r1("frintp", dst, src, 0b010_01110_10_1_0000_11000_10) }
+    else if dst.kind() == .D { a.place_r1("frintp", dst, src, 0b000_11110_01_1_001_001_10000) }
+    else { a.place_r1("frintp", dst, src, 0b000_11110_00_1_001_001_10000) }
+}
+
+pub fn AssemblyBuilderA64.fcvt(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64) {
+    if dst.kind() == .S && src.kind() == .D { a.place_r1("fcvt", dst, src, 0b11110_01_1_0001_00_10000) }
+    else if dst.kind() == .D && src.kind() == .S { a.place_r1("fcvt", dst, src, 0b11110_00_1_0001_01_10000) }
+    else {
+        assert false // Unexpected register kind
+    }
+}
+
+pub fn AssemblyBuilderA64.fcvtzs(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64) {
+    assert dst.kind() == .W || dst.kind() == .X
+    assert src.kind() == .D
+    a.place_r1("fcvtzs", dst, src, 0b000_11110_01_1_11_000_000000)
+}
+
+pub fn AssemblyBuilderA64.fcvtzu(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64) {
+    assert dst.kind() == .W || dst.kind() == .X
+    assert src.kind() == .D
+    a.place_r1("fcvtzu", dst, src, 0b000_11110_01_1_11_001_000000)
+}
+
+pub fn AssemblyBuilderA64.scvtf(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64) {
+    assert dst.kind() == .D
+    assert src.kind() == .W || src.kind() == .X
+    a.place_r1("scvtf", dst, src, 0b000_11110_01_1_00_010_000000)
+}
+
+pub fn AssemblyBuilderA64.ucvtf(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64) {
+    assert dst.kind() == .D || dst.kind() == .S
+    assert src.kind() == .W || src.kind() == .X
+    if dst.kind() == .D { a.place_r1("ucvtf", dst, src, 0b000_11110_01_1_00_011_000000) }
+    else { a.place_r1("ucvtf", dst, src, 0b000_11110_00_1_00_011_000000) }
+}
+
+pub fn AssemblyBuilderA64.fjcvtzs(mut a: AssemblyBuilderA64, dst: RegisterA64, src: RegisterA64) {
+    assert dst.kind() == .W
+    assert src.kind() == .D
+    assert a.features & FEATURE_A64_JSCVT != 0
+    a.place_r1("fjcvtzs", dst, src, 0b000_11110_01_1_11_110_000000)
+}
+
+pub fn AssemblyBuilderA64.fcmp(mut a: AssemblyBuilderA64, src1: RegisterA64, src2: RegisterA64) {
+    assert src1.kind() == src2.kind()
+    assert src1.kind() == .D || src1.kind() == .S
+    if src1.kind() == .D { a.place_fcmp("fcmp", src1, src2, 0b11110_01_1, 0b00) }
+    else { a.place_fcmp("fcmp", src1, src2, 0b11110_00_1, 0b00) }
+}
+
+pub fn AssemblyBuilderA64.fcmpz(mut a: AssemblyBuilderA64, src: RegisterA64) {
+    assert src.kind() == .D || src.kind() == .S
+    if src.kind() == .D {
+        a.place_fcmp("fcmp", src, RegisterA64.of(src.kind(), 0), 0b11110_01_1, 0b01)
+    } else {
+        a.place_fcmp("fcmp", src, RegisterA64.of(src.kind(), 0), 0b11110_00_1, 0b01)
+    }
+}
+
+pub fn AssemblyBuilderA64.fcsel(mut a: AssemblyBuilderA64, dst: RegisterA64, src1: RegisterA64, src2: RegisterA64, cond: ConditionA64) {
+    assert dst.kind() == src1.kind() && src1.kind() == src2.kind()
+    assert dst.kind() == .D || dst.kind() == .S
+    if src1.kind() == .D { a.place_cs("fcsel", dst, src1, src2, cond, 0b11110_01_1, 0b11) }
+    else { a.place_cs("fcsel", dst, src1, src2, cond, 0b11110_00_1, 0b11) }
+}
+
+pub fn AssemblyBuilderA64.udf(mut a: AssemblyBuilderA64) { a.place0("udf", 0) }
+pub fn AssemblyBuilderA64.nop(mut a: AssemblyBuilderA64, bytes: u32 = 4) {
+    let count = bytes / 4
+    for i in 0..count { a.place0("nop", 0b11010101000000110010000000011111) }
+}
+
+/// Run final checks and resolve jump targets. False if a jump or a constant was out of reach.
+pub fn AssemblyBuilderA64.finalize(mut a: AssemblyBuilderA64) -> bool {
+    let pending = std.mem.replace(mut a.pending_labels, [])
+    for fixup in pending {
+        // If this assertion fires, a label was used in jmp without calling setLabel
+        let target = a.label_locations[fixup.label - 1]
+        assert target != std.u32.MAX
+        a.patch_offset(fixup.location, target.to_i32() - fixup.location.to_i32(), fixup.kind)
+    }
+    a.data.finalize()
+    !a.overflowed
+}
+
+priv fn AssemblyBuilderA64.name_label(mut a: AssemblyBuilderA64) -> u32 {
+    a.label_locations.push(std.u32.MAX)
+    a.next_label += 1
+    a.next_label - 1
+}
+
+/// Places a label at current location and returns it
+pub fn AssemblyBuilderA64.new_label(mut a: AssemblyBuilderA64) -> Label {
+    let label = Label { id: a.name_label(), location: a.get_code_size() }
+    if a.log_text { a.logger.push_label(label) }
+    label
+}
+
+/// Assigns label position to the current location
+pub fn AssemblyBuilderA64.set_label(mut a: AssemblyBuilderA64, mut label: Label) {
+    if label.id == 0 { label.id = a.name_label() }
+    label.location = a.get_code_size()
+    a.label_locations[label.id - 1] = label.location
+    if a.log_text { a.logger.push_label(label) }
+}
+
+/// Extracts code offset (in bytes) from label
+pub fn AssemblyBuilderA64.get_label_offset(_: AssemblyBuilderA64, label: Label) -> u32 {
+    assert label.location != std.u32.MAX
+    label.location * 4
+}
+
+/// Code size is measured in `code` array units - `u8` on x64 and `u32` on arm64
+@inline(always) pub fn AssemblyBuilderA64.get_code_size(a: AssemblyBuilderA64) -> u32 { a.code.len().to_u32() }
+@inline(always) pub fn AssemblyBuilderA64.get_instruction_count(a: AssemblyBuilderA64) -> u32 { a.get_code_size() }
+
+// Instruction archetypes
+
+@inline(always) priv fn rd(reg: RegisterA64) -> u32 { reg.index().to_u32() }
+@inline(always) priv fn rn(reg: RegisterA64) -> u32 { reg.index().to_u32() << 5 }
+@inline(always) priv fn ra(reg: RegisterA64) -> u32 { reg.index().to_u32() << 10 }
+@inline(always) priv fn rm(reg: RegisterA64) -> u32 { reg.index().to_u32() << 16 }
+/// The bit that selects the 64-bit form of an instruction.
+@inline(always) priv fn sf64(wide: bool) -> u32 { if wide { 0x80000000 } else { 0 } }
+
+priv fn AssemblyBuilderA64.place0(mut a: AssemblyBuilderA64, name: view str, op: u32) {
+    if a.log_text { a.logger.push_plain(name) }
+    a.place(op)
+}
+
+priv fn AssemblyBuilderA64.place_sr3(
+    mut a: AssemblyBuilderA64,
+    name: view str,
+    dst: RegisterA64,
+    src1: RegisterA64,
+    src2: RegisterA64,
+    op: u8,
+    shift: i32 = 0,
+    n: u32 = 0
+) {
+    if a.log_text { a.log_r3(name, dst, src1, src2, shift) }
+    assert dst.kind() == .W || dst.kind() == .X
+    assert dst.kind() == src1.kind() && dst.kind() == src2.kind()
+    assert shift >= -63 && shift <= 63
+    let sf = sf64(dst.kind() == .X)
+    a.place(rd(dst) | rn(src1) | (shift.abs().to_u32() << 10) | rm(src2) | (n << 21) | ((if shift < 0 { 1u32 } else { 0 }) << 22) | (op.to_u32() << 24) | sf)
+}
+
+priv fn AssemblyBuilderA64.place_sr2(mut a: AssemblyBuilderA64, name: view str, dst: RegisterA64, src: RegisterA64, op: u8, op2: u8 = 0) {
+    if a.log_text { a.log_r2(name, dst, src) }
+    assert dst.kind() == .W || dst.kind() == .X
+    assert dst.kind() == src.kind()
+    let sf = sf64(dst.kind() == .X)
+    a.place(rd(dst) | (0x1f << 5) | rm(src) | (op2.to_u32() << 21) | (op.to_u32() << 24) | sf)
+}
+
+priv fn AssemblyBuilderA64.place_r3(
+    mut a: AssemblyBuilderA64,
+    name: view str,
+    dst: RegisterA64,
+    src1: RegisterA64,
+    src2: RegisterA64,
+    op: u8,
+    op2: u8
+) {
+    if a.log_text { a.log_r3(name, dst, src1, src2) }
+    assert dst.kind() == .W || dst.kind() == .X || dst.kind() == .D || dst.kind() == .S
+    assert dst.kind() == src1.kind() && dst.kind() == src2.kind()
+    let sf = sf64(dst.kind() == .X)
+    a.place(rd(dst) | rn(src1) | (op2.to_u32() << 10) | rm(src2) | (op.to_u32() << 21) | sf)
+}
+
+priv fn AssemblyBuilderA64.place_r1(mut a: AssemblyBuilderA64, name: view str, dst: RegisterA64, src: RegisterA64, op: u32) {
+    if a.log_text { a.log_r2(name, dst, src) }
+    let sf = sf64(dst.kind() == .X || src.kind() == .X)
+    a.place(rd(dst) | rn(src) | (op << 10) | sf)
+}
+
+priv fn AssemblyBuilderA64.place_i12(mut a: AssemblyBuilderA64, name: view str, dst: RegisterA64, src1: RegisterA64, src2: i32, op: u8) {
+    if a.log_text { a.log_r2_imm(name, dst, src1, src2) }
+    assert dst.kind() == .W || dst.kind() == .X || dst == SP
+    assert dst.kind() == src1.kind() || (dst.kind() == .X && src1 == SP) || (dst == SP && src1.kind() == .X)
+    assert src2 >= 0 && src2 < (1 << 12)
+    let sf = sf64(dst.kind() != .W)
+    a.place(rd(dst) | rn(src1) | (src2.to_u32() << 10) | (op.to_u32() << 24) | sf)
+}
+
+priv fn AssemblyBuilderA64.place_i16(mut a: AssemblyBuilderA64, name: view str, dst: RegisterA64, src: i32, op: u8, shift: i32 = 0) {
+    if a.log_text { a.log_imm(name, dst, src, shift) }
+    assert dst.kind() == .W || dst.kind() == .X
+    assert src >= 0 && src <= 0xffff
+    assert shift == 0 || shift == 16 || shift == 32 || shift == 48
+    let sf = sf64(dst.kind() == .X)
+    a.place(rd(dst) | (src.to_u32() << 5) | ((shift >> 4).to_u32() << 21) | (op.to_u32() << 23) | sf)
+}
+
+priv fn AssemblyBuilderA64.place_a(mut a: AssemblyBuilderA64, name: view str, dst: RegisterA64, src: AddressA64, opsize: u16, sizelog: i32) {
+    if a.log_text { a.log_mem(name, dst, src) }
+    match src.kind() {
+        .Reg => {
+            a.place(rd(dst) | rn(src.base()) | (0b011_0_10 << 10) | rm(src.offset()) | (1 << 21) | (opsize.to_u32() << 22))
+        }
+        .Imm => {
+            if (src.data() >> sizelog).to_u32() < 1024 && (src.data() & ((1 << sizelog) - 1)) == 0 {
+                a.place(rd(dst) | rn(src.base()) | ((src.data() >> sizelog).to_u32() << 10) | (opsize.to_u32() << 22) | (1 << 24))
+            } else if src.data() >= -256 && src.data() <= 255 {
+                a.place(rd(dst) | rn(src.base()) | ((src.data().to_u32() & ((1 << 9) - 1)) << 12) | (opsize.to_u32() << 22))
+            } else {
+                // Upstream only asserts here; the builder reports it from finalize
+                a.overflowed = true
+            }
+        }
+        .Pre => {
+            assert src.data() >= -256 && src.data() <= 255
+            a.place(rd(dst) | rn(src.base()) | (0b11 << 10) | ((src.data().to_u32() & ((1 << 9) - 1)) << 12) | (opsize.to_u32() << 22))
+        }
+        .Post => {
+            assert src.data() >= -256 && src.data() <= 255
+            a.place(rd(dst) | rn(src.base()) | (0b01 << 10) | ((src.data().to_u32() & ((1 << 9) - 1)) << 12) | (opsize.to_u32() << 22))
+        }
+    }
+}
+
+priv fn AssemblyBuilderA64.place_b(mut a: AssemblyBuilderA64, name: view str, mut label: Label, op: u8) {
+    a.place(op.to_u32() << 26)
+    a.patch_label(mut label, .Imm26)
+    if a.log_text { a.log_jump(name, label) }
+}
+
+priv fn AssemblyBuilderA64.place_bc(mut a: AssemblyBuilderA64, cond: ConditionA64, mut label: Label) {
+    a.place(condition_code(cond).to_u32() | (0b0101010_0 << 24))
+    let skip_label = a.patch_label_far(mut label, .Imm19, 0)
+    if a.log_text {
+        if skip_label.id != 0 {
+            a.log_jump("b.", skip_label, CONDITION_NAMES[cond.index() ^ 1])
+            a.log_jump("b", label)
+            a.logger.push_label(skip_label)
+        } else {
+            a.log_jump("b.", label, CONDITION_NAMES[cond.index()])
+        }
+    }
+}
+
+priv fn AssemblyBuilderA64.place_bcr(mut a: AssemblyBuilderA64, name: view str, name_inv: view str, mut label: Label, op: u8, cond: RegisterA64) {
+    assert cond.kind() == .W || cond.kind() == .X
+    let sf = sf64(cond.kind() == .X)
+    a.place(rd(cond) | (op.to_u32() << 24) | sf)
+    let skip_label = a.patch_label_far(mut label, .Imm19, 24)
+    if a.log_text {
+        if skip_label.id != 0 {
+            a.log_reg_label(name_inv, cond, skip_label)
+            a.log_jump("b", label)
+            a.logger.push_label(skip_label)
+        } else {
+            a.log_reg_label(name, cond, label)
+        }
+    }
+}
+
+priv fn AssemblyBuilderA64.place_br(mut a: AssemblyBuilderA64, name: view str, src: RegisterA64, op: u32, op4: u32 = 0) {
+    if a.log_text { a.log_r1(name, src) }
+    assert src.kind() == .X
+    a.place(op4 | rn(src) | (op << 10))
+}
+
+priv fn AssemblyBuilderA64.place_btr(
+    mut a: AssemblyBuilderA64,
+    name: view str,
+    name_inv: view str,
+    mut label: Label,
+    op: u8,
+    cond: RegisterA64,
+    bit: u8
+) {
+    assert cond.kind() == .X || cond.kind() == .W
+    assert bit.to_i32() < (if cond.kind() == .X { 64 } else { 32 })
+    a.place(rd(cond) | ((bit.to_u32() & 0x1f) << 19) | (op.to_u32() << 24) | ((bit.to_i32() >> 5).to_u32() << 31))
+    let skip_label = a.patch_label_far(mut label, .Imm14, 24)
+    if a.log_text {
+        if skip_label.id != 0 {
+            a.log_reg_label(name_inv, cond, skip_label, bit.to_i32())
+            a.log_jump("b", label)
+            a.logger.push_label(skip_label)
+        } else {
+            a.log_reg_label(name, cond, label, bit.to_i32())
+        }
+    }
+}
+
+priv fn AssemblyBuilderA64.place_adr(mut a: AssemblyBuilderA64, name: view str, dst: RegisterA64, op: u8) {
+    if a.log_text { a.log_r1(name, dst) }
+    assert dst.kind() == .X
+    a.place(rd(dst) | (op.to_u32() << 24))
+}
+
+priv fn AssemblyBuilderA64.place_adr_label(mut a: AssemblyBuilderA64, name: view str, dst: RegisterA64, op: u8, mut label: Label) {
+    assert dst.kind() == .X
+    a.place(rd(dst) | (op.to_u32() << 24))
+    a.patch_label(mut label, .Imm19)
+    if a.log_text { a.log_reg_label(name, dst, label) }
+}
+
+priv fn AssemblyBuilderA64.place_adrp(mut a: AssemblyBuilderA64, name: view str, dst: RegisterA64, page_offset: i32) {
+    if a.log_text { a.log_imm(name, dst, page_offset) }
+    assert dst.kind() == .X
+    if page_offset < -(1 << 20) || page_offset >= (1 << 20) {
+        a.overflowed = true
+        return
+    }
+    // adrp encodes the 21 bit immediate across two instruction fields, immLo in bits 30:29 and immHi in bits 23:5
+    let imm_lo = page_offset.to_u32() & 0x3
+    let imm_hi = (page_offset.to_u32() >> 2) & ((1 << 19) - 1)
+    a.place(rd(dst) | (imm_hi << 5) | (0b10000 << 24) | (imm_lo << 29) | (1 << 31))
+}
+
+priv fn AssemblyBuilderA64.place_p(
+    mut a: AssemblyBuilderA64,
+    name: view str,
+    src1: RegisterA64,
+    src2: RegisterA64,
+    dst: AddressA64,
+    op: u8,
+    opc: u8,
+    sizelog: i32
+) {
+    if a.log_text { a.log_pair(name, src1, src2, dst) }
+    assert dst.kind() == .Imm
+    assert dst.data() >= -128 * (1 << sizelog) && dst.data() <= 127 * (1 << sizelog)
+    assert dst.data() % (1 << sizelog) == 0
+    a.place(rd(src1) | rn(dst.base()) | ra(src2) | (((dst.data() >> sizelog).to_u32() & 127) << 15) | (op.to_u32() << 22) | (opc.to_u32() << 30))
+}
+
+priv fn AssemblyBuilderA64.place_cs(
+    mut a: AssemblyBuilderA64,
+    name: view str,
+    dst: RegisterA64,
+    src1: RegisterA64,
+    src2: RegisterA64,
+    cond: ConditionA64,
+    op: u8,
+    opc: u8,
+    invert: u32 = 0
+) {
+    if a.log_text { a.log_cond(name, dst, src1, src2, cond) }
+    assert dst.kind() == src1.kind() && dst.kind() == src2.kind()
+    let sf = sf64(dst.kind() == .X)
+    a.place(rd(dst) | rn(src1) | (opc.to_u32() << 10) | ((condition_code(cond).to_u32() ^ invert) << 12) | rm(src2) | (op.to_u32() << 21) | sf)
+}
+
+priv fn AssemblyBuilderA64.place_fcmp(mut a: AssemblyBuilderA64, name: view str, src1: RegisterA64, src2: RegisterA64, op: u8, opc: u8) {
+    if a.log_text {
+        if opc != 0 { a.log_imm(name, src1, 0) }
+        else { a.log_r2(name, src1, src2) }
+    }
+    assert src1.kind() == src2.kind()
+    a.place((opc.to_u32() << 3) | rn(src1) | (0b1000 << 10) | rm(src2) | (op.to_u32() << 21))
+}
+
+priv fn AssemblyBuilderA64.place_fmov(mut a: AssemblyBuilderA64, name: view str, dst: RegisterA64, src: f64, op: u32) {
+    if a.log_text { a.log_f64(name, dst, src) }
+    a.place(rd(dst) | (op << 5))
+}
+
+priv fn AssemblyBuilderA64.place_bm(mut a: AssemblyBuilderA64, name: view str, dst: RegisterA64, src1: RegisterA64, src2: u32, op: u8) {
+    if a.log_text { a.log_r2_imm(name, dst, src1, src2.to_i32()) }
+    assert dst.kind() == .W || dst.kind() == .X
+    assert dst.kind() == src1.kind()
+    assert is_mask_supported(src2)
+    let sf = sf64(dst.kind() == .X)
+    let lz = src2.leading_zeros()
+    let rz = src2.trailing_zeros()
+    let imms = 31 - lz - rz // count of 1s minus 1
+    let immr = (32 - rz) & 31 // right rotate amount
+    a.place(rd(dst) | rn(src1) | (imms << 10) | (immr << 16) | (op.to_u32() << 23) | sf)
+}
+
+priv fn AssemblyBuilderA64.place_bfm(
+    mut a: AssemblyBuilderA64,
+    name: view str,
+    dst: RegisterA64,
+    src1: RegisterA64,
+    src2: i32,
+    op: u8,
+    immr: i32,
+    imms: i32
+) {
+    if a.log_text { a.log_r2_imm(name, dst, src1, src2) }
+    assert dst.kind() == .W || dst.kind() == .X
+    assert dst.kind() == src1.kind()
+    let sf = sf64(dst.kind() == .X)
+    let n: u32 = if dst.kind() == .X { 1 << 22 } else { 0 }
+    a.place(rd(dst) | rn(src1) | (imms.to_u32() << 10) | (immr.to_u32() << 16) | n | (op.to_u32() << 23) | sf)
+}
+
+priv fn AssemblyBuilderA64.place_er(
+    mut a: AssemblyBuilderA64,
+    name: view str,
+    dst: RegisterA64,
+    src1: RegisterA64,
+    src2: RegisterA64,
+    op: u8,
+    shift: i32 = 0
+) {
+    if a.log_text { a.log_r3(name, dst, src1, src2, shift) }
+    assert dst.kind() == .X && src1.kind() == .X
+    assert src2.kind() == .W
+    assert shift >= 0 && shift <= 4
+    let sf = sf64(dst.kind() == .X) // could be useful in the future for byte->word extends
+    let option: i32 = 0b010 // UXTW
+    a.place(rd(dst) | rn(src1) | (shift.to_u32() << 10) | (option.to_u32() << 13) | rm(src2) | (1 << 21) | (op.to_u32() << 24) | sf)
+}
+
+priv fn AssemblyBuilderA64.place_vr(
+    mut a: AssemblyBuilderA64,
+    name: view str,
+    dst: RegisterA64,
+    src1: RegisterA64,
+    src2: RegisterA64,
+    op: u16,
+    op2: u8
+) {
+    if a.log_text {
+        a.logger.push_formatted(name, "v${dst.index()}.4s,v${src1.index()}.4s,v${src2.index()}.4s")
+    }
+    assert dst.kind() == .Q && dst.kind() == src1.kind() && dst.kind() == src2.kind()
+    a.place(rd(dst) | rn(src1) | (op2.to_u32() << 10) | rm(src2) | (op.to_u32() << 21) | (1 << 30))
+}
+
+@inline(always) priv fn AssemblyBuilderA64.place(mut a: AssemblyBuilderA64, word: u32) { a.code.push(word) }
+
+priv fn AssemblyBuilderA64.patch_data_ref(mut a: AssemblyBuilderA64, dst: RegisterA64, location: u32, pos: u64) {
+    let offset = a.data.offset_of(pos) / 4 - location.to_i32()
+    if offset > -(1 << 18) && offset < (1 << 18) {
+        a.place_adr("adr", dst, 0b10000)
+        a.patch_offset(location, offset, .Imm19)
+    } else {
+        let page_offset = location * 4 & 0xfff
+        let target_from_page = page_offset.to_i64() + offset.to_i64() * 4
+        a.place_adrp("adrp", dst, (target_from_page >> 12).to_i32())
+        a.add_imm(dst, dst, (target_from_page & 0xfff).to_u16())
+    }
+}
+
+priv fn AssemblyBuilderA64.patch_label(mut a: AssemblyBuilderA64, mut label: Label, kind: PatchKind) {
+    let location = a.get_code_size() - 1
+    if label.location == std.u32.MAX {
+        if label.id == 0 { label.id = a.name_label() }
+        a.pending_labels.push(Patch { kind: kind, label: label.id, location: location })
+    } else {
+        let value = label.location.to_i32() - location.to_i32()
+        a.patch_offset(location, value, kind)
+    }
+}
+
+priv fn AssemblyBuilderA64.patch_label_far(mut a: AssemblyBuilderA64, mut label: Label, kind: PatchKind, invert_bit: u32) -> Label {
+    // Labels that have not been placed yet are generated as near jumps
+    if label.location == std.u32.MAX {
+        a.patch_label(mut label, kind)
+        return Label {}
+    }
+    let location = a.get_code_size() - 1
+    // Check if backwards jump label is in range
+    let value = label.location.to_i32() - location.to_i32()
+    let range: i32 = if kind == .Imm19 { 1 << 19 } else { 1 << 14 }
+    if value > -(range >> 1) && value < (range >> 1) {
+        a.patch_label(mut label, kind)
+        return Label {}
+    }
+    // Invert condition to just over the trampoline
+    a.code[location] ^= 1 << invert_bit
+    a.patch_offset(location, 2, kind)
+    // Place an unconditional jump with a larger range (same as placeB but with no log)
+    a.place(0b0_00101 << 26)
+    a.patch_label(mut label, .Imm26)
+    let skip_label = Label { id: a.name_label(), location: a.get_code_size() }
+    a.label_locations[skip_label.id - 1] = skip_label.location
+    skip_label
+}
+
+priv fn AssemblyBuilderA64.patch_offset(mut a: AssemblyBuilderA64, location: u32, value: i32, kind: PatchKind) {
+    let offset: i32 = if kind == .Imm26 { 0 } else { 5 }
+    let range: i32 = match kind {
+        .Imm26 => 1 << 26
+        .Imm19 => 1 << 19
+        .Imm14 => 1 << 14
+    }
+    assert (a.code[location] & ((range - 1) << offset).to_u32()) == 0
+    if value > -(range >> 1) && value < (range >> 1) {
+        a.code[location] |= ((value & (range - 1)) << offset).to_u32()
+    } else {
+        a.overflowed = true
+    }
+}
+
+// Logging of assembly in text form
+
+priv fn AssemblyBuilderA64.log_r3(
+    mut a: AssemblyBuilderA64,
+    opcode: view str,
+    dst: RegisterA64,
+    src1: RegisterA64,
+    src2: RegisterA64,
+    shift: i32 = 0
+) {
+    a.logger.start_line(opcode)
+    if dst != XZR && dst != WZR {
+        a.logger.put_register(dst)
+        a.logger.put_byte(',')
+    }
+    a.logger.put_registers([src1, src2])
+    if src1.kind() == .X && src2.kind() == .W { a.logger.put_shift(UXTW_TEXT, shift) }
+    else if shift > 0 { a.logger.put_shift(LSL_TEXT, shift) }
+    else if shift < 0 { a.logger.put_shift(LSR_TEXT, -shift) }
+    a.logger.end_line()
+}
+
+priv fn AssemblyBuilderA64.log_r2_imm(mut a: AssemblyBuilderA64, opcode: view str, dst: RegisterA64, src1: RegisterA64, src2: i32) {
+    a.logger.start_line(opcode)
+    if dst != XZR && dst != WZR {
+        a.logger.put_register(dst)
+        a.logger.put_byte(',')
+    }
+    a.logger.put_register(src1)
+    a.logger.put_immediate(src2)
+    a.logger.end_line()
+}
+
+priv fn AssemblyBuilderA64.log_mem(mut a: AssemblyBuilderA64, opcode: view str, dst: RegisterA64, src: AddressA64) {
+    a.logger.start_line(opcode)
+    a.logger.put_register(dst)
+    a.logger.put_byte(',')
+    a.logger.put_address(src)
+    a.logger.end_line()
+}
+
+priv fn AssemblyBuilderA64.log_pair(mut a: AssemblyBuilderA64, opcode: view str, dst1: RegisterA64, dst2: RegisterA64, src: AddressA64) {
+    a.logger.start_line(opcode)
+    a.logger.put_registers([dst1, dst2])
+    a.logger.put_byte(',')
+    a.logger.put_address(src)
+    a.logger.end_line()
+}
+
+priv fn AssemblyBuilderA64.log_r2(mut a: AssemblyBuilderA64, opcode: view str, dst: RegisterA64, src: RegisterA64) {
+    a.logger.start_line(opcode)
+    a.logger.put_registers([dst, src])
+    a.logger.end_line()
+}
+
+priv fn AssemblyBuilderA64.log_imm(mut a: AssemblyBuilderA64, opcode: view str, dst: RegisterA64, src: i32, shift: i32 = 0) {
+    a.logger.start_line(opcode)
+    a.logger.put_register(dst)
+    a.logger.put_immediate(src)
+    if shift > 0 { a.logger.put_shift(LSL_TEXT, shift) }
+    a.logger.end_line()
+}
+
+priv fn AssemblyBuilderA64.log_f64(mut a: AssemblyBuilderA64, opcode: view str, dst: RegisterA64, src: f64) {
+    a.logger.start_line(opcode)
+    a.logger.put_register(dst)
+    a.logger.put_word(0x232c, 2) // ,#
+    push_g(mut a.logger.text, src, 17)
+    a.logger.end_line()
+}
+
+priv fn AssemblyBuilderA64.log_reg_label(mut a: AssemblyBuilderA64, opcode: view str, src: RegisterA64, label: Label, imm: i32 = -1) {
+    a.logger.start_line(opcode)
+    a.logger.put_register(src)
+    if imm >= 0 { a.logger.put_immediate(imm) }
+    a.logger.put_byte(',')
+    a.logger.put_label(label)
+    a.logger.end_line()
+}
+
+priv fn AssemblyBuilderA64.log_r1(mut a: AssemblyBuilderA64, opcode: view str, src: RegisterA64) {
+    a.logger.start_line(opcode)
+    a.logger.put_register(src)
+    a.logger.end_line()
+}
+
+priv fn AssemblyBuilderA64.log_jump(mut a: AssemblyBuilderA64, opcode: view str, label: Label, suffix: ShortText = NO_TEXT) {
+    a.logger.start_line(opcode, suffix)
+    a.logger.put_label(label)
+    a.logger.end_line()
+}
+
+priv fn AssemblyBuilderA64.log_cond(
+    mut a: AssemblyBuilderA64,
+    opcode: view str,
+    dst: RegisterA64,
+    src1: RegisterA64,
+    src2: RegisterA64,
+    cond: ConditionA64
+) {
+    a.logger.start_line(opcode)
+    a.logger.put_register(dst)
+    if (src1 != WZR && src1 != XZR) || (src2 != WZR && src2 != XZR) {
+        a.logger.put_byte(',')
+        a.logger.put_registers([src1, src2])
+    }
+    a.logger.put_condition(cond)
+    a.logger.end_line()
+}
+
+const UXTW_TEXT: ShortText = short_text(" UXTW")
+const LSL_TEXT: ShortText = short_text(" LSL")
+const LSR_TEXT: ShortText = short_text(" LSR")
+
+priv fn LogBuilder.put_shift(mut log: LogBuilder, name: ShortText, shift: i32) {
+    log.put(name)
+    log.put_word(0x2320, 2) // a space and #
+    log.put_signed(shift)
+}
+
+/// An immediate that follows another operand.
+priv fn LogBuilder.put_immediate(mut log: LogBuilder, imm: i32) {
+    log.put_word(0x232c, 2) // ,#
+    log.put_signed(imm)
+}
+
+/// A condition that follows another operand.
+priv fn LogBuilder.put_condition(mut log: LogBuilder, cond: ConditionA64) {
+    log.put_byte(',')
+    log.put(CONDITION_NAMES[cond.index()])
+}
+
+@inline(always) priv fn LogBuilder.put_register(mut log: LogBuilder, reg: RegisterA64) { log.put(REGISTER_TEXTS_A64[reg.raw]) }
+
+priv fn LogBuilder.put_registers(mut log: LogBuilder, regs: [RegisterA64]) {
+    for i in 0..regs.len() {
+        if i != 0 { log.put_byte(',') }
+        log.put_register(regs[i])
+    }
+}
+
+priv fn LogBuilder.put_address(mut log: LogBuilder, addr: AddressA64) {
+    let kind = addr.kind()
+    log.put_byte('[')
+    log.put_register(addr.base())
+    if kind == .Post { log.put_word(0x215d, 2) } // ]!
+    if kind == .Reg {
+        log.put_byte(',')
+        log.put_register(addr.offset())
+    } else if addr.data() != 0 {
+        log.put_immediate(addr.data())
+    }
+    if kind != .Post { log.put_byte(']') }
+    if kind == .Pre { log.put_byte('!') }
+}
+
+const REGISTER_TEXTS_A64: [ShortText; 256] = register_texts_a64()
+
+priv fn register_texts_a64() -> [ShortText; 256] {
+    let texts = [NO_TEXT; 256]
+    let prefixes = ["", "w", "x", "s", "d", "q"]
+    for kind in 1..prefixes.len() {
+        for index in 0u64..32 { texts[kind << 5 | index] = short_text("${prefixes[kind]}${index}") }
+    }
+    texts[WZR.raw] = short_text("wzr")
+    texts[XZR.raw] = short_text("xzr")
+    texts[SP.raw] = short_text("sp")
+    texts
+}

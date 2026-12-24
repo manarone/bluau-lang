@@ -1,0 +1,171 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn ti_list(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, loc: luau.ast.Location, ids: [luau.ast.ExprId], expected: [Option<TypeId>], substitute: bool, instantiate: [bool]) -> WithPredicate<TypePackId> needs { TypeCheckInterrupt } {
+    let pack = types.add_type_pack(c.arena, [], .None)
+    let .Pack(p) = types.get_pack(pack) else { return WithPredicate { ty: pack } }
+    let predicates: Vec<Predicate> = []
+    let inverses: Vec<LogId> = []
+    let never = false
+    let save = ti_begin(mut c, mut types, s, loc)
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let want: Option<TypeId> = if i < expected.len() { expected[i] } else { .None }
+        if i + 1 == ids.len() && (tree.expr_kind(id) is .Call { .. } | .Varargs) {
+            let result = ti_expr_pack(mut c, mut types, tree, s, id)
+            for pred in move result.predicates { predicates.push(move pred) }
+            if types.contains_never(result.ty) {
+                never = true
+                continue
+            }
+            if types.first_of_pack(result.ty, true) is .Some(first) && !c.module.types.ast_types.contains(id) {
+                c.module.types.ast_types.insert(id, types.follow(first))
+            }
+            if want is .Some(ty) { c.module.types.ast_expected_types.insert(id, ty) }
+            types.packs[p.raw].tail = .Some(result.ty)
+        } else {
+            let result = ti_expected(mut c, mut types, tree, s, id, want, false)
+            for pred in move result.predicates { predicates.push(move pred) }
+            if types.get(result.ty) is .Never {
+                never = true
+                continue
+            }
+            let actual = if substitute && tree.expr_kind(id) is .ConstantNil { ti_fresh(c, mut types, s) } else { result.ty }
+            if !c.options.instantiate_in_subtyping && i < instantiate.len() && instantiate[i] {
+                actual = ti_instantiate(mut c, mut types, s, actual, tree.expr(id).loc, NO_LOG)
+            }
+            if !c.unifier.recursion_exceeded && want is .Some(ty) {
+                // Later arguments see earlier constraints during inference.
+                // Undo them before the caller chooses an overload.
+                c.unifier.try_unify(mut types, actual, ty)
+                if c.unifier.recursion_exceeded { break }
+                let log = c.unifier.state.log
+                inverses.push(log.inverse(mut types))
+                log.commit(mut types)
+            }
+            types.packs[p.raw].head.push(actual)
+        }
+    }
+    // Undo in argument order, then free the transaction stack from the top.
+    for log in inverses { log.commit(mut types) }
+    while (try inverses.pop()).ok() is .Some(log) { types.drop_log(log) }
+    let state = ti_end(mut c, move save)
+    types.drop_log(state.log)
+    if never { return WithPredicate { ty: UNINHABITABLE_TYPE_PACK } }
+    WithPredicate { ty: pack, predicates }
+}
+
+priv fn ti_match_require(tree: luau.ast.Ast, id: luau.ast.ExprId) -> Option<luau.ast.ExprId> {
+    if tree.expr_kind(id) is .Call { func, args, .. } && args.len() == 1 &&
+        tree.expr_kind(func) is .Global(name) && tree.names.bytes(name).eq("require") { return .Some(tree.list(args)[0]) }
+    .None
+}
+
+priv fn ti_local(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, loc: luau.ast.Location, vars: [luau.ast.LocalId], values: [luau.ast.ExprId]) needs { TypeCheckInterrupt } {
+    let variable_types: Vec<TypeId> = []
+    let expected: Vec<Option<TypeId>> = []
+    let instantiate: Vec<bool> = []
+    for i in 0..vars.len() {
+        let annotation = tree.local(vars[i]).annotation
+        let rhs_table = i < values.len() && tree.expr_kind(values[i]) is .Table(_)
+        let ty = if annotation is .Some(a) { ti_type(mut c, mut types, tree, s, a) } else { ERROR_TYPE }
+        if types.followed(ty) is .Error(_) { ty = if c.nonstrict && !rhs_table { ANY_TYPE } else { ti_fresh(c, mut types, s) } }
+        variable_types.push(ty)
+        expected.push(.Some(ty))
+        instantiate.push(annotation.is_some() && !types.maybe_generic(ty))
+    }
+    if !values.is_empty() {
+        let rest = ti_fresh_pack(c, mut types, s)
+        let pack = types.add_type_pack(c.arena, variable_types.clone(), .Some(rest))
+        let actual = ti_list(mut c, mut types, tree, s, loc, values, expected, true, instantiate).ty
+        let context = CountMismatchContext.ExprListResult
+        if values.len() == 1 {
+            let e = values[0]
+            while tree.expr_kind(e) is .Group(inner) { e = inner }
+            if tree.expr_kind(e) is .Call { .. } { context = .FunctionResult }
+        }
+        ti_unify_pack(mut c, mut types, s, actual, pack, loc, context)
+        if vars.len() == 1 && values.len() == 1 && types.first_of_pack(actual, true) is .Some(first) {
+            let name = types.name_of(tree, tree.local(vars[0]).name)
+            let ty = types.follow(first)
+            if tree.expr_kind(values[0]) is .Table(_) && s == c.root_scope && types.get(ty) is .Table(t) &&
+                types.tables[t.raw].name.is_none() { types.tables[t.raw].synthetic_name = .Some(name) }
+            else if tree.expr_kind(values[0]) is .Call { func, .. } && tree.expr_kind(func) is .Global(n) &&
+                tree.names.bytes(n).eq("setmetatable") && types.get(ty) is .Metatable(m) {
+                types.set(ty, .Metatable(MetatableType { synthetic_name: .Some(name), ..m }))
+            }
+        }
+        for i in 0..values.len() {
+            if i >= vars.len() { break }
+            let .Some(arg) = ti_match_require(tree, values[i]) else { continue }
+            let .Some(import) = c.imports.get_cloned(arg) else { continue }
+            let name = types.name_of(tree, tree.local(vars[i]).name)
+            if import.return_type.is_some() {
+                types.scopes[s.raw].imported_modules.insert(name, import.name)
+                if import.cyclic {
+                    let exported = import.exported_types.values_view_mut()
+                    for tf in mut exported { tf = TypeFun { ty: ANY_TYPE } }
+                }
+                types.scopes[s.raw].imported_type_bindings.insert(name, import.exported_types)
+            }
+            if c.nonstrict {
+                let (head, _) = types.flatten(actual)
+                if i < head.len() { variable_types[i] = head[i] }
+            }
+        }
+    }
+    // Local initializers cannot refer to the new bindings.
+    for i in 0..vars.len() {
+        let sym = types.symbol_of_local(tree, vars[i])
+        types.scopes[s.raw].bindings.insert(sym, Binding { type_id: variable_types[i], location: tree.local(vars[i]).loc })
+    }
+}
+
+priv fn ti_assign(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, loc: luau.ast.Location, vars: [luau.ast.ExprId], values: [luau.ast.ExprId]) needs { TypeCheckInterrupt } {
+    let expected: Vec<Option<TypeId>> = []
+    for id in vars {
+        let target: Option<TypeId> = match tree.expr_kind(id) {
+            .Local { local, .. } => s.lookup(types, types.symbol_of_local(tree, local))
+            .Global(n) => {
+                let sym = types.symbol_of_global(tree, n)
+                if types.scopes[c.root_scope.raw].bindings.get_cloned(sym) is .Some(b) { .Some(b.type_id) } else { .None }
+            }
+            _ => .Some(ti_lvalue(mut c, mut types, tree, s, id))
+        }
+        expected.push(target)
+    }
+    let pack = ti_list(mut c, mut types, tree, s, loc, values, expected, false, []).ty
+    let (head, tail) = types.flatten(pack)
+    let growing: Option<PackId> = .None
+    for i in 0..vars.len() {
+        let dest = vars[i]
+        let left = if tree.expr_kind(dest) is .Local { .. } | .Global(_) { ti_lvalue(mut c, mut types, tree, s, dest) } else { expected[i] ?? ERROR_TYPE }
+        let at = if values.is_empty() { loc } else if i < values.len() { tree.expr(values[i]).loc } else { tree.expr(values[values.len() - 1]).loc }
+        let right = if i < head.len() { types.follow(head[i]) }
+        else if growing is .Some(p) {
+            types.packs[p.raw].head.push(left)
+            continue
+        } else if tail is .Some(t) {
+            let tp = types.follow_pack(t)
+            match types.get_pack(tp) {
+                .Error(_) => ERROR_TYPE
+                .Variadic(v) => v.ty
+                .Free(_) => {
+                    types.set_pack(tp, types.make_pack([left], .None))
+                    if types.get_pack(tp) is .Pack(p) { growing = .Some(p) }
+                    continue
+                }
+                _ => continue
+            }
+        } else { continue }
+        if !c.options.instantiate_in_subtyping && !types.maybe_generic(left) && types.is_generic(right) {
+            right = ti_instantiate(mut c, mut types, s, right, at, NO_LOG)
+        }
+        if types.is_nil(right) && tree.expr_kind(dest) is .IndexExpr { expr, .. } {
+            let table = ti_expr(mut c, mut types, tree, s, expr).ty
+            if types.get_table_type(table) is .Some(t) && types.tables[t.raw].indexer.is_some() { continue }
+        }
+        if c.nonstrict && types.followed(left) is .Free(_) && !(types.followed(right) is .Function(_)) { ti_unify(mut c, mut types, s, ANY_TYPE, left, at) }
+        else { ti_unify(mut c, mut types, s, right, left, at) }
+    }
+}

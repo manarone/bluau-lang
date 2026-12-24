@@ -1,0 +1,504 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// The slow paths of the interpreter's operations, with metamethods (upstream `lvmutils.cpp`).
+namespace luau.vm
+
+/// Limit for table tag-method chains (to avoid loops).
+pub const MAXTAGLOOP: u32 = 100
+
+/// Calls a Luau function as a metamethod from Luau code. The function is at `func`, its arguments up to the top.
+fn Vm.call_tm_luau(mut vm: Vm, func: u64, cl: ClosureId, nresults: i32) needs { Host } fails { LuaError } {
+    vm.enter_ccall()?
+    let p = vm.heap.promote_proto(cl.raw)
+    let stacksize = vm.heap.closures[cl.raw].stacksize.to_u64()
+    vm.push_ci(CallInfo {
+        base: (func + 1).to_u32(), func: func.to_u32(), top: (vm.cur.top + stacksize).to_u32(), p, savedpc: 0, nresults, flags: LUA_CALLINFO_RETURN,
+    })?
+    vm.cur.base = func + 1
+    vm.reserve_stack_for_call(stacksize)?
+    vm.fill_arguments(p)
+    vm.execute()?
+    // resume_continue is not handled here as metamethods are not yieldable
+    vm.cur.top = func + nresults.to_u64()
+    vm.cur.nccalls -= 1
+}
+
+/// Fills unused parameters of a Luau function that is about to run with nil and sets its top.
+@inline(always)
+fn Vm.fill_arguments(mut vm: Vm, p: ProtoId) {
+    let argi = vm.cur.top
+    let argend = vm.cur.base + vm.heap.protos[p.raw].numparams.to_u64()
+    while argi < argend {
+        vm.cur.stack[argi] = NIL // complete missing arguments
+        argi += 1
+    }
+    vm.cur.top = if vm.heap.protos[p.raw].is_vararg { argi } else { vm.cur.base_ci[vm.cur.ci].top.to_u64() }
+}
+
+/// Whether a value is a Luau function that can be called without going through `call_at`.
+@inline(always)
+fn Vm.is_direct_tm(vm: Vm, f: Value) -> bool {
+    vm.cur.isactive && vm.cur.base_ci[vm.cur.ci].is_lua() && f.is_function() && !vm.heap.closures[f.bits].is_c
+}
+
+/// Not a register: the result of a metamethod is wanted right away.
+const NO_DEST: u32 = 256
+
+/// Sets up the frame of a Luau metamethod whose arguments are on the stack above the function at `func`, for the interpreter loop to
+/// go on with. Its result is for the register `dest`. Gives false if the call has to be done in another way.
+@inline(always)
+fn Vm.enter_tm(mut vm: Vm, func: u64, f: Value, nparams: u64, nresults: i32, dest: u32) -> bool {
+    let ci = vm.cur.ci
+    let stacksize = vm.heap.closures[f.bits].stacksize.to_u64()
+    if vm.cur.singlestep || vm.cur.nccalls + 1 >= LUAI_MAXCCALLS || ci + 1 >= vm.cur.base_ci.len() { return false }
+    let top = func + 1 + nparams
+    if top + stacksize + EXTRA_STACK >= vm.cur.stacksize { return false }
+    let p = vm.heap.promote_proto(f.bits.to_u32())
+    vm.cur.nccalls += 1 // it can't yield, like a native call
+    vm.cur.base_ci[ci + 1] = CallInfo {
+        base: (func + 1).to_u32(), func: func.to_u32(), top: (top + stacksize).to_u32(), p, savedpc: 0, nresults, flags: LUA_CALLINFO_META, dest,
+    }
+    vm.cur.ci = ci + 1
+    vm.cur.base = func + 1
+    vm.cur.top = top
+    vm.fill_arguments(p)
+    true
+}
+
+/// Whether a value is a Luau function.
+@inline(always) fn Vm.is_luau_function(vm: Vm, f: Value) -> bool { f.tag == LUA_TFUNCTION && !vm.heap.closures[f.bits].is_c }
+
+// The usual cases of the instructions below end here: the metamethod is a Luau function, and the loop goes on in its call frame.
+// They give false if it isn't, or if something else is unusual, which `val_get_to`, `val_set_to` and `val_arith_to` handle.
+
+/// `owner[key]` for a table that doesn't have the key.
+fn Vm.enter_index_tm(mut vm: Vm, owner: u64, key: Value, dest: u32) -> bool {
+    if !vm.cur.isactive || owner == NONE.to_u64() { return false }
+    let mt = vm.heap.tables[owner].metatable.raw
+    if mt == NONE || vm.heap.tables[mt].tmcache & 1 != 0 { return false }
+    let name = vm.tmname[TM_INDEX]
+    let f = vm.heap.tables[mt].get_str(name, vm.heap.strings[name.raw].hash)
+    if !vm.is_luau_function(f) { return false }
+    let top = vm.cur.top
+    vm.cur.stack[top] = f
+    vm.cur.stack[top + 1] = Value.table(TableId { raw: owner.to_u32() })
+    vm.cur.stack[top + 2] = key
+    vm.enter_tm(top, f, 2, 1, dest)
+}
+
+/// `owner[key] = v` for a table that doesn't have the key.
+fn Vm.enter_newindex_tm(mut vm: Vm, owner: u64, key: Value, v: Value) -> bool {
+    if !vm.cur.isactive || owner == NONE.to_u64() { return false }
+    let mt = vm.heap.tables[owner].metatable.raw
+    if mt == NONE || vm.heap.tables[mt].tmcache & 2 != 0 { return false }
+    let name = vm.tmname[TM_NEWINDEX]
+    let f = vm.heap.tables[mt].get_str(name, vm.heap.strings[name.raw].hash)
+    if !vm.is_luau_function(f) || !vm.heap.tables[owner].get(vm.heap.strings, key).is_nil() { return false }
+    let top = vm.cur.top
+    vm.cur.stack[top] = f
+    vm.cur.stack[top + 1] = Value.table(TableId { raw: owner.to_u32() })
+    vm.cur.stack[top + 2] = key
+    vm.cur.stack[top + 3] = v
+    vm.enter_tm(top, f, 3, 0, 0)
+}
+
+/// Arithmetic with a table or userdata.
+fn Vm.enter_bin_tm(mut vm: Vm, event: u32, a: Value, b: Value, dest: u32) -> bool {
+    if !vm.cur.isactive || !(a.tag == LUA_TTABLE || a.tag == LUA_TUSERDATA || b.tag == LUA_TTABLE || b.tag == LUA_TUSERDATA) { return false }
+    let f = vm.tm_of(a, event) // try first operand
+    if f.is_nil() { f = vm.tm_of(b, event) } // try second operand
+    if !vm.is_luau_function(f) { return false }
+    let top = vm.cur.top
+    vm.cur.stack[top] = f
+    vm.cur.stack[top + 1] = a
+    vm.cur.stack[top + 2] = b
+    vm.enter_tm(top, f, 2, 1, dest)
+}
+
+/// Calls a metamethod with two arguments and returns its result: `callTMres`.
+@inline
+pub fn Vm.call_tm_res(mut vm: Vm, f: Value, a: Value, b: Value) -> Value needs { Host } fails { LuaError } { vm.call_tm_to(f, a, b, NO_DEST)? }
+
+/// The same for an instruction that wants the result in the register `dest`. If the function was entered as a new call frame
+/// instead, the loop has to go on there, and the value that this gives means nothing.
+///
+/// Using stack room beyond top is safe here: the stack guarantees `EXTRA_STACK` slots beyond its end.
+fn Vm.call_tm_to(mut vm: Vm, f: Value, a: Value, b: Value, dest: u32) -> Value needs { Host } fails { LuaError } {
+    let top = vm.cur.top
+    vm.cur.stack[top] = f // push function
+    vm.cur.stack[top + 1] = a // 1st argument
+    vm.cur.stack[top + 2] = b // 2nd argument
+    // fast-path for Luau to Luau calls
+    if vm.is_direct_tm(f) {
+        if dest != NO_DEST && vm.enter_tm(top, f, 2, 1, dest) { return NIL }
+        vm.cur.top += 3
+        vm.call_tm_luau(top, f.as_closure(), 1)?
+    } else {
+        vm.reserve_stack(3)?
+        vm.cur.top += 3
+        vm.call_at(top, 1)?
+    }
+    vm.cur.top -= 1
+    vm.cur.stack[vm.cur.top]
+}
+
+/// Calls a metamethod with three arguments: `callTM`. `dest` is `NO_DEST` unless the loop can go on in a new call frame.
+fn Vm.call_tm(mut vm: Vm, f: Value, a: Value, b: Value, c: Value, dest: u32) needs { Host } fails { LuaError } {
+    let top = vm.cur.top
+    vm.cur.stack[top] = f // push function
+    vm.cur.stack[top + 1] = a // 1st argument
+    vm.cur.stack[top + 2] = b // 2nd argument
+    vm.cur.stack[top + 3] = c // 3rd argument
+    // fast-path for Luau to Luau calls
+    if vm.is_direct_tm(f) {
+        if dest != NO_DEST && vm.enter_tm(top, f, 3, 0, dest) { return }
+        vm.cur.top += 4
+        vm.call_tm_luau(top, f.as_closure(), 0)?
+    } else {
+        vm.reserve_stack(4)?
+        vm.cur.top += 4
+        vm.call_at(top, 0)?
+    }
+}
+
+/// `v[key]`: `luaV_gettable`.
+@inline
+pub fn Vm.val_get(mut vm: Vm, v: Value, key: Value) -> Value needs { Host } fails { LuaError } { vm.val_get_to(v, key, NO_DEST)? }
+
+/// The same for an instruction that wants the result in the register `dest`, see `call_tm_to`.
+fn Vm.val_get_to(mut vm: Vm, v: Value, key: Value, dest: u32) -> Value needs { Host } fails { LuaError } {
+    let t = v
+    for _ in 0..MAXTAGLOOP {
+        let tm = NIL
+        if t.is_table() {
+            // do a primitive get
+            let slot = vm.heap.tables[t.bits].find(vm.heap.strings, key)
+            if slot != NO_SLOT {
+                vm.cur.cachedslot = node_of_slot(slot) // remember slot to accelerate future lookups
+                let res = vm.heap.tables[t.bits].slot_value(slot)
+                if !res.is_nil() { return res }
+            }
+            tm = vm.fast_tm(vm.heap.tables[t.bits].metatable, TM_INDEX)
+            if tm.is_nil() { return NIL }
+            // the table doesn't have the key, so see if it has an INDEX meta-method to look it up with
+        } else if t.tag == LUA_TOBJECT {
+            // Class instances throw if you try to access a member that is not present.
+            let class = vm.heap.objects[t.bits].class
+            let offset = vm.member_offset(class, key)
+            if offset.is_nil() { fail vm.missing_member_error(t, key) }
+            return vm.member_at(t.as_object(), offset.as_num().to_u32())
+        } else if t.tag == LUA_TCLASS {
+            // Class objects throw if you try to access a member that is not present.
+            let class = t.as_class()
+            let offset = vm.member_offset(class, key)
+            if offset.is_nil() { fail vm.missing_member_error(t, key) }
+            let i = offset.as_num().to_u32()
+            // This is the case where we try to access an instance member on a class object, for example:
+            //
+            //  class Box
+            //      public item
+            //      function print(self) print(self.item) end
+            //  end
+            //
+            //  local _ = Box.item
+            //
+            let first = vm.heap.classes[class.raw].numberofinstancemembers
+            if i < first { fail vm.missing_member_error(t, key) }
+            return vm.heap.classes[class.raw].staticmembers[i - first]
+        } else {
+            tm = vm.tm_of(t, TM_INDEX)
+            if tm.is_nil() { fail vm.index_error(t, key) }
+        }
+        if tm.is_function() { return vm.call_tm_to(tm, t, key, dest)? }
+        t = tm // else repeat with `tm'
+    }
+    fail vm.run_error("'__index' chain too long; possible loop")
+}
+
+/// `v[key] = val`: `luaV_settable`.
+@inline
+pub fn Vm.val_set(mut vm: Vm, v: Value, key: Value, val: Value) needs { Host } fails { LuaError } { vm.val_set_to(v, key, val, NO_DEST)? }
+
+/// The same for an instruction if `dest` isn't `NO_DEST`: a metamethod may have been entered as a new call frame.
+fn Vm.val_set_to(mut vm: Vm, v: Value, key: Value, val: Value, dest: u32) needs { Host } fails { LuaError } {
+    let t = v
+    for _ in 0..MAXTAGLOOP {
+        let tm = NIL
+        if t.is_table() {
+            let id = t.as_table()
+            let slot = vm.heap.tables[id.raw].find(vm.heap.strings, key)
+            // should we assign the key? (if key is valid or __newindex is not set)
+            if vm.heap.tables[id.raw].slot_value(slot).is_nil() { tm = vm.fast_tm(vm.heap.tables[id.raw].metatable, TM_NEWINDEX) }
+            if tm.is_nil() {
+                if vm.heap.tables[id.raw].is_readonly() { fail vm.readonly_error() }
+                vm.heap.tables[id.raw].tmcache = 0
+                if slot == NO_SLOT { slot = vm.table_new_key(id, key)? }
+                vm.cur.cachedslot = node_of_slot(slot) // remember slot to accelerate future lookups
+                vm.heap.tables[id.raw].set_slot_value(slot, val)
+                vm.barrier_table(id, val)
+                return
+            }
+            // fallthrough to metamethod
+        } else if t.tag == LUA_TOBJECT {
+            let class = vm.heap.objects[t.bits].class
+            let offset = vm.member_offset(class, key)
+            if offset.is_nil() { fail vm.missing_member_error(t, key) }
+            let i = offset.as_num().to_u32()
+            if i >= vm.heap.classes[class.raw].numberofinstancemembers { fail vm.index_error(t, key) }
+            vm.heap.objects[t.bits].members[i] = val
+            vm.barrier(LUA_TOBJECT, t.bits.to_u32(), val)
+            return
+        } else {
+            tm = vm.tm_of(t, TM_NEWINDEX)
+            if tm.is_nil() { fail vm.index_error(t, key) }
+        }
+        if tm.is_function() {
+            vm.call_tm(tm, t, key, val, dest)?
+            return
+        }
+        t = tm // else repeat with `tm'
+    }
+    fail vm.run_error("'__newindex' chain too long; possible loop")
+}
+
+/// Calls the metamethod of either operand, `.None` if there is none: `call_binTM`.
+fn Vm.call_bin_tm(mut vm: Vm, a: Value, b: Value, event: u32, dest: u32) -> Option<Value> needs { Host } fails { LuaError } {
+    let tm = vm.tm_of(a, event) // try first operand
+    if tm.is_nil() { tm = vm.tm_of(b, event) } // try second operand
+    if tm.is_nil() { return .None }
+    .Some(vm.call_tm_to(tm, a, b, dest)?)
+}
+
+/// The metamethod that two metatables share, nil if they don't: `get_compTM`.
+fn Vm.comp_tm(mut vm: Vm, mt1: TableId, mt2: TableId, event: u32) -> Value {
+    let tm1 = vm.fast_tm(mt1, event)
+    if tm1.is_nil() { return NIL } // no metamethod
+    if mt1.raw == mt2.raw { return tm1 } // same metatables => same metamethods
+    let tm2 = vm.fast_tm(mt2, event)
+    if tm2.is_nil() { return NIL } // no metamethod
+    if tm1.raw_equal(tm2) { tm1 } else { NIL } // same metamethods?
+}
+
+/// The result of a comparison metamethod, `.None` if the operands don't share one: `call_orderTM`.
+fn Vm.call_order_tm(mut vm: Vm, a: Value, b: Value, event: u32) -> Option<bool> needs { Host } fails { LuaError } {
+    let tm1 = vm.tm_of(a, event)
+    if tm1.is_nil() { return .None } // no metamethod?
+    let tm2 = vm.tm_of(b, event)
+    if !tm1.raw_equal(tm2) { return .None } // different metamethods?
+    .Some(!vm.call_tm_res(tm1, a, b)?.is_false())
+}
+
+/// Orders strings by their bytes: `luaV_strcmp`.
+pub fn Vm.str_compare(vm: Vm, a: Value, b: Value) -> i32 {
+    if a.bits == b.bits { return 0 }
+    match std.bytes.cmp(vm.heap.strings[a.bits].bytes(), vm.heap.strings[b.bits].bytes()) {
+        .Less => -1
+        .Equal => 0
+        .Greater => 1
+    }
+}
+
+/// `a < b`: `luaV_lessthan`.
+pub fn Vm.val_less_than(mut vm: Vm, a: Value, b: Value) -> bool needs { Host } fails { LuaError } {
+    if a.tag != b.tag { fail vm.order_error(a, b, TM_LT) }
+    if a.is_num() { return a.as_num() < b.as_num() }
+    if a.is_str() { return vm.str_compare(a, b) < 0 }
+    let .Some(res) = vm.call_order_tm(a, b, TM_LT)? else { fail vm.order_error(a, b, TM_LT) }
+    res
+}
+
+/// `a <= b`: `luaV_lessequal`.
+pub fn Vm.val_less_equal(mut vm: Vm, a: Value, b: Value) -> bool needs { Host } fails { LuaError } {
+    if a.tag != b.tag { fail vm.order_error(a, b, TM_LE) }
+    if a.is_num() { return a.as_num() <= b.as_num() }
+    if a.is_str() { return vm.str_compare(a, b) <= 0 }
+    // first try `le'
+    if vm.call_order_tm(a, b, TM_LE)? is .Some(res) { return res }
+    // error if not `lt'
+    let .Some(res) = vm.call_order_tm(b, a, TM_LT)? else { fail vm.order_error(a, b, TM_LE) }
+    !res
+}
+
+/// `a == b` for values of the same type: `luaV_equalval`.
+pub fn Vm.equal_val(mut vm: Vm, a: Value, b: Value) -> bool needs { Host } fails { LuaError } {
+    let tm = NIL
+    match a.tag {
+        LUA_TUSERDATA | LUA_TTABLE => { tm = vm.comp_tm(vm.metatable_of(a), vm.metatable_of(b), TM_EQ) },
+        // We follow the same rules as metatables.
+        LUA_TOBJECT => { tm = vm.comp_tm(vm.metatable_of(a), vm.metatable_of(b), TM_EQ) },
+        _ => return a.raw_equal(b),
+    }
+    if tm.is_nil() { return a.bits == b.bits }
+    !vm.call_tm_res(tm, a, b)?.is_false()
+}
+
+/// Concatenates the `total` values in the registers up to `last`, leaving the result in the first of them:
+/// `luaV_concat`.
+pub fn Vm.concat_values(mut vm: Vm, count: u64, lastreg: u64) needs { Host } fails { LuaError } {
+    let total = count
+    let last = lastreg
+    loop {
+        let top = vm.cur.base + last + 1
+        let n: u64 = 2 // number of elements handled in this pass (at least 2)
+        let a = vm.cur.stack[top - 2]
+        let b = vm.cur.stack[top - 1]
+        if !(a.is_str() || a.is_num()) || !(b.is_str() || b.is_num()) {
+            let .Some(res) = vm.call_bin_tm(a, b, TM_CONCAT, NO_DEST)? else { fail vm.concat_error(a, b) }
+            vm.cur.stack[vm.cur.base + last - 1] = res
+        } else if total == 2 && a.is_str() && b.is_str() && vm.heap.strings[b.bits].len == 0 {
+            // second op is empty? result is first op
+        } else {
+            // at least two string values; get as many as possible
+            // collect total length
+            let tl = vm.concat_length(b)
+            n = 1
+            while n < total {
+                let v = vm.cur.stack[top - n - 1]
+                if !(v.is_str() || v.is_num()) { break }
+                tl += vm.concat_length(v)
+                if tl > MAXSSIZE { fail vm.run_error("string length overflow") }
+                n += 1
+            }
+            let out: Vec<u8> = Vec.with_capacity_u8(tl)
+            let i = n
+            while i > 0 {
+                // concat all strings
+                let v = vm.cur.stack[top - i]
+                if v.is_str() { out.push_bytes(vm.heap.strings[v.bits].bytes()) } else { push_num(mut out, v.as_num()) }
+                i -= 1
+            }
+            let s = vm.intern_from(move out)
+            vm.cur.stack[top - n] = Value.str(s)
+        }
+        total -= n - 1 // got `n' strings to create 1 new
+        last -= n - 1
+        if total <= 1 { return } // repeat until only 1 result left
+    }
+}
+
+/// The length of a value's text; an upper bound for numbers.
+@inline(always)
+fn Vm.concat_length(vm: Vm, v: Value) -> u64 { if v.is_str() { vm.heap.strings[v.bits].len.to_u64() } else { 24 } }
+
+fn vec_arith(event: u32, x1: f32, y1: f32, z1: f32, x2: f32, y2: f32, z2: f32) -> Value {
+    match event {
+        TM_ADD => Value.vector(x1 + x2, y1 + y2, z1 + z2),
+        TM_SUB => Value.vector(x1 - x2, y1 - y2, z1 - z2),
+        TM_MUL => Value.vector(x1 * x2, y1 * y2, z1 * z2),
+        TM_DIV => Value.vector(x1 / x2, y1 / y2, z1 / z2),
+        TM_IDIV => Value.vector(vec_idiv(x1, x2), vec_idiv(y1, y2), vec_idiv(z1, z2)),
+        TM_UNM => Value.vector(-x1, -y1, -z1),
+        _ => NIL,
+    }
+}
+
+fn vec_idiv(a: f32, b: f32) -> f32 { num_idiv(a.to_f64(), b.to_f64()).to_f32() }
+
+pub fn num_arith(event: u32, a: f64, b: f64) -> f64 {
+    match event {
+        TM_ADD => a + b,
+        TM_SUB => a - b,
+        TM_MUL => a * b,
+        TM_DIV => a / b,
+        TM_IDIV => num_idiv(a, b),
+        TM_MOD => num_mod(a, b),
+        TM_POW => num_pow(a, b),
+        _ => -a,
+    }
+}
+
+/// An arithmetic operation on any values: `luaV_doarithimpl`.
+@inline
+pub fn Vm.val_arith(mut vm: Vm, event: u32, a: Value, b: Value) -> Value needs { Host } fails { LuaError } { vm.val_arith_to(event, a, b, NO_DEST)? }
+
+/// The same for an instruction that wants the result in the register `dest`, see `call_tm_to`.
+fn Vm.val_arith_to(mut vm: Vm, event: u32, a: Value, b: Value, dest: u32) -> Value needs { Host } fails { LuaError } {
+    // vector operations that we support:
+    // v+v  v-v  -v    (add/sub/neg)
+    // v*v  s*v  v*s   (mul)
+    // v/v  s/v  v/s   (div)
+    // v//v s//v v//s  (floor div)
+    if a.tag == LUA_TVECTOR && b.tag == LUA_TVECTOR {
+        let r = vec_arith(event, a.vec_x(), a.vec_y(), a.vec_z(), b.vec_x(), b.vec_y(), b.vec_z())
+        if !r.is_nil() { return r }
+    } else if event == TM_MUL || event == TM_DIV || event == TM_IDIV {
+        if a.tag == LUA_TVECTOR {
+            if vm.val_to_number(b) is .Some(n) {
+                let c = n.to_f32()
+                return vec_arith(event, a.vec_x(), a.vec_y(), a.vec_z(), c, c, c)
+            }
+        } else if b.tag == LUA_TVECTOR {
+            if vm.val_to_number(a) is .Some(n) {
+                let c = n.to_f32()
+                return vec_arith(event, c, c, c, b.vec_x(), b.vec_y(), b.vec_z())
+            }
+        }
+    }
+    if vm.val_to_number(a) is .Some(x) { if vm.val_to_number(b) is .Some(y) { return Value.num(num_arith(event, x, y)) } }
+    let .Some(res) = vm.call_bin_tm(a, b, event, dest)? else { fail vm.arith_error(a, b, event) }
+    res
+}
+
+/// `#v`: `luaV_dolen`.
+pub fn Vm.val_len(mut vm: Vm, v: Value) -> Value needs { Host } fails { LuaError } {
+    let tm = NIL
+    if v.is_table() {
+        tm = vm.fast_tm(vm.heap.tables[v.bits].metatable, TM_LEN)
+        if tm.is_nil() { return Value.num(vm.heap.tables[v.bits].length().to_f64()) }
+    } else if v.is_str() {
+        return Value.num(vm.heap.strings[v.bits].len.to_f64())
+    } else {
+        tm = vm.tm_of(v, TM_LEN)
+    }
+    if tm.is_nil() { fail vm.op_type_error(v, "get length of") }
+    let res = vm.call_tm_res(tm, v, NIL)?
+    if !res.is_num() { fail vm.run_error("'__len' must return a number") }
+    res
+}
+
+/// Converts the limit, step and initial value of a loop in three stack slots to numbers: `luaV_prepareFORN`.
+@cold
+fn Vm.prepare_forn(mut vm: Vm, limit: u64) fails { LuaError } {
+    let .Some(init) = vm.val_to_number(vm.cur.stack[limit + 2]) else { fail vm.for_error(vm.cur.stack[limit + 2], "initial value") }
+    vm.cur.stack[limit + 2] = Value.num(init)
+    let .Some(lim) = vm.val_to_number(vm.cur.stack[limit]) else { fail vm.for_error(vm.cur.stack[limit], "limit") }
+    vm.cur.stack[limit] = Value.num(lim)
+    let .Some(step) = vm.val_to_number(vm.cur.stack[limit + 1]) else { fail vm.for_error(vm.cur.stack[limit + 1], "step") }
+    vm.cur.stack[limit + 1] = Value.num(step)
+}
+
+/// Calls a native metamethod that can't yield: `luaV_callTM`. The function and `nparams` arguments are already
+/// pushed. Returns its first result, or nil.
+pub fn Vm.call_native_tm(mut vm: Vm, nparams: u64) -> Value needs { Host } fails { LuaError } {
+    vm.enter_ccall()?
+    vm.reserve_stack(LUA_MINSTACK)?
+    let top = vm.cur.top
+    let fun = top - nparams - 1
+    vm.push_ci(CallInfo {
+        base: (fun + 1).to_u32(), func: fun.to_u32(), top: (top + LUA_MINSTACK).to_u32(), p: NO_PROTO, savedpc: 0, nresults: 1, flags: 0,
+    })?
+    vm.cur.base = fun + 1
+    let n = vm.run_native(vm.heap.closures[vm.cur.stack[fun].bits].f)?
+    let res = if n > 0 { vm.cur.stack[vm.cur.top - n.to_u64()] } else { NIL }
+    vm.cur.ci -= 1
+    vm.cur.base = vm.cur.base_ci[vm.cur.ci].base.to_u64()
+    vm.cur.top = vm.cur.base_ci[vm.cur.ci].top.to_u64()
+    vm.cur.nccalls -= 1
+    res
+}
+
+/// Replaces a value that is about to be called by its `__call` metamethod, with the value as the first argument:
+/// `luaV_tryfuncTM`.
+@cold
+fn Vm.try_func_tm(mut vm: Vm, func: u64) fails { LuaError } {
+    let f = vm.cur.stack[func]
+    let tm = vm.tm_of(f, TM_CALL)
+    if !tm.is_function() { fail vm.op_type_error(f, "call") }
+    let p = vm.cur.top
+    while p > func {
+        // open space for metamethod
+        vm.cur.stack[p] = vm.cur.stack[p - 1]
+        p -= 1
+    }
+    vm.cur.top += 1 // stack space pre-allocated by the caller
+    vm.cur.stack[func] = tm // tag method is the new function to be called
+}

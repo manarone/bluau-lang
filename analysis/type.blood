@@ -1,0 +1,522 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// What a type is: upstream's `TypeVariant`. The model is explained at `TypeStore`.
+///
+/// A `Type` is a handle. The small variants hold their payload, so replace the whole variant to change one. The rest
+/// hold the id of a payload in one of the store's pools, which you read and write in place: `types.tables[t.raw]`.
+/// There is no `==` here on purpose: `TypeStore.are_equal` compares structure, and `TypeId`s compare identity.
+///
+/// There are three kinds of type variables:
+/// - `Free` variables are metavariables, which stand for unconstrained types.
+/// - `Bound` variables are metavariables that have an equality constraint.
+/// - `Generic` variables are type variables that are bound by generic functions.
+///
+/// For example, consider the program:
+/// ```
+/// function(x, y) x.f = y end
+/// ```
+/// To typecheck this, we first introduce free metavariables for the types of `x` and `y`:
+/// ```
+/// function(x: X, y: Y) x.f = y end
+/// ```
+/// Type inference for the function body then produces the constraint:
+/// ```
+/// X = { f: Y }
+/// ```
+/// so `X` is now a bound metavariable. We can then quantify the metavariables,
+/// which replaces any bound metavariables by their binding, and free metavariables
+/// by bound generic variables:
+/// ```
+/// function<a>(x: { f: a }, y: a) x.f = y end
+/// ```
+///
+/// Upstream's `LazyType` is missing: only embedders ever made one.
+@derive(Copy)
+pub enum Type {
+    /// When an equality constraint is found, it is then "bound" to that type,
+    /// indicating that the two types are actually the same type.
+    Bound(TypeId)
+    Error(ErrorType)
+    Free(FreeId)
+    Generic(GenericId)
+    Primitive(PrimitiveType)
+    Singleton(SingletonType)
+    Blocked(BlockedType)
+    PendingExpansion(PendingExpansionId)
+    Function(FunctionId)
+    Table(TableId)
+    Metatable(MetatableType)
+    Extern(ExternId)
+    /// Anything!  All static checking is off.
+    Any
+    /// `T | U`
+    Union(UnionId)
+    /// `T & U`
+    Intersection(IntersectionId)
+    Unknown
+    Never
+    /// `~T`
+    Negation(TypeId)
+    /// A special, trivial type for the refinement system that is always eliminated from intersections.
+    NoRefine
+    TypeFunctionInstance(InstanceId)
+}
+
+@derive(Copy)
+pub struct TypeNode {
+    /// Write it with `TypeStore.set` or `TypeStore.bind`, which keep `bound_to` right.
+    pub ty: Type
+    /// The type that `follow` continues with, or NO_TYPE. It is the target of a `.Bound`, and for a `.Table` it is
+    /// upstream's `TableType::boundTo`, which only the old solver sets.
+    pub bound_to: TypeId = NO_TYPE
+    pub arena: ArenaId
+    /// Kludge: A persistent Type is one that belongs to the global scope.
+    /// Global type bindings are immutable but are reused many times.
+    /// Persistent Types do not get cloned.
+    pub persistent: bool = false
+    pub documentation_symbol: Option<Name> = .None
+}
+
+/// Used to create an error that can be rendered out using `synthetic`
+/// as appropriate metadata for communicating it to the user.
+@derive(Copy) pub struct ErrorType { pub index: u32, pub synthetic: Option<TypeId> = .None }
+
+/// A free type is one whose exact shape has yet to be fully determined.
+@derive(Copy)
+pub struct FreeType {
+    pub index: u32
+    pub level: TypeLevel = TypeLevel {}
+    pub scope: Option<ScopeId> = .None
+    /// True if this free type variable is part of a mutually
+    /// recursive type alias whose definitions haven't been
+    /// resolved yet.
+    pub forwarded_type_alias: bool = false
+    pub lower_bound: TypeId
+    pub upper_bound: TypeId
+    pub polarity: Polarity = Polarity.UNKNOWN
+    /// If set, this free type was created for a primitive literal (string or boolean).
+    /// When generalized, it will be resolved to its lower-bound singleton if the upper
+    /// bound was narrowed, or to this primitive type otherwise.
+    pub primitive_type: Option<TypeId> = .None
+}
+
+@derive(Copy)
+pub struct GenericType {
+    pub index: u32
+    pub level: TypeLevel = TypeLevel {}
+    pub scope: Option<ScopeId> = .None
+    pub name: Name = EMPTY_NAME
+    pub explicit_name: bool = false
+    pub polarity: Polarity = Polarity.UNKNOWN
+}
+
+/// A Type that cannot be computed.
+///
+/// BlockedTypes essentially serve as a way to encode partial ordering on the
+/// constraint graph. Until a BlockedType is unblocked by its owning
+/// constraint, nothing at all can be said about it. Constraints that need to
+/// process a BlockedType cannot be dispatched.
+///
+/// Whenever a BlockedType is added to the graph, we also record a constraint
+/// that will eventually unblock it.
+@derive(Copy)
+pub struct BlockedType {
+    pub index: u32
+    /// The constraint that is intended to unblock this type. Other constraints
+    /// should block on this constraint if present.
+    pub owner: Option<ConstraintId> = .None
+}
+
+/// `PrimitiveType::Type`.
+@derive(Copy, Eq) pub enum Primitive { Nil, Boolean, Number, String, Thread, Function, Table, Buffer }
+
+/// Only `string` has a metatable.
+@derive(Copy) pub struct PrimitiveType { pub kind: Primitive, pub metatable: Option<TypeId> = .None }
+
+/// Singleton types https://github.com/luau-lang/rfcs/blob/master/docs/syntax-singleton-types.md
+///
+/// No type for float singletons, partly because === isn't any equivalence on floats
+/// (NaN != NaN).
+@derive(Copy, Eq) pub enum SingletonType { Bool(bool), String(Name) }
+
+@derive(Copy, Eq) pub struct FunctionArgument { pub name: Name, pub location: luau.ast.Location = luau.ast.Location {} }
+
+@derive(Copy)
+pub struct FunctionDefinition {
+    pub definition_module_name: Option<Name> = .None
+    pub definition_location: luau.ast.Location = luau.ast.Location {}
+    pub vararg_location: Option<luau.ast.Location> = .None
+    pub original_name_location: luau.ast.Location = luau.ast.Location {}
+}
+
+/// The built-in functions whose calls the solvers treat specially. Upstream has a class with virtual methods for each
+/// (`MagicFunction`); here whoever calls one matches on this.
+@derive(Copy, Eq)
+pub enum MagicFunction {
+    Select, SetMetatable, Assert, Pack, Clone, Freeze, Format, Match, Gmatch, Find, Pcall, Require, IsA
+}
+
+/// `AstAttr::DeprecatedInfo`, with its text interned.
+@derive(Copy, Eq)
+pub struct DeprecatedInfo { pub deprecated: bool = false, pub use: Option<Name> = .None, pub reason: Option<Name> = .None }
+
+pub struct FunctionType {
+    pub definition: Option<FunctionDefinition> = .None
+    /// These should all be generic
+    pub generics: Vec<TypeId> = []
+    pub generic_packs: Vec<TypePackId> = []
+    pub arg_names: Vec<Option<FunctionArgument>> = []
+    pub tags: Tags = NO_TAGS
+    pub level: TypeLevel = TypeLevel {}
+    pub arg_types: TypePackId
+    pub ret_types: TypePackId
+    pub magic: Option<MagicFunction> = .None
+    pub has_self: bool = false
+    /// `has_no_free_or_generic_types` should be true if and only if the type does not have any free or generic types
+    /// present inside it. this flag is used as an optimization to exit early from procedures that manipulate free or
+    /// generic types.
+    pub has_no_free_or_generic_types: bool = false
+    pub is_checked_function: bool = false
+    pub is_deprecated_function: bool = false
+    pub deprecated_info: Option<DeprecatedInfo> = .None
+}
+
+@derive(Copy, Eq)
+pub enum TableState {
+    /// A sealed table type describes an inexact subset of a table.  It
+    /// participates in width subtyping.
+    Sealed
+    /// An unsealed table type represents a table whose construction has been
+    /// directly witnessed by the analysis engine.  Adding extra properties to an
+    /// unsealed table is permitted.
+    Unsealed
+    /// Tables which are not yet fully understood.  We are still in the process
+    /// of learning its shape. Only used in the old solver.
+    Free
+    /// A table which is a generic parameter to a function.  We know that certain
+    /// properties are required, but we don't care about the full shape.  Only
+    /// used in the old solver.
+    Generic
+}
+
+@derive(Copy) pub struct TableIndexer { pub index_type: TypeId, pub index_result_type: TypeId, pub is_read_only: bool = false }
+
+/// Invariant: at least one of the two types is present!
+/// If the read type is, but the write type is not, then the property is readonly.
+/// If the read type is not, but the write type is, then the property is writeonly.
+/// If both are, then the property is read and write.
+@derive(Copy)
+pub struct Property {
+    pub deprecated: bool = false
+    pub deprecated_suggestion: Name = EMPTY_NAME
+    /// If this property was inferred from an expression, this field will be
+    /// populated with the source location of the corresponding table property.
+    pub location: Option<luau.ast.Location> = .None
+    /// If this property was built from an explicit type annotation, this field
+    /// will be populated with the source location of that table property.
+    pub type_location: Option<luau.ast.Location> = .None
+    pub tags: Tags = NO_TAGS
+    pub documentation_symbol: Option<Name> = .None
+    pub read_ty: Option<TypeId> = .None
+    pub write_ty: Option<TypeId> = .None
+}
+
+pub struct TableType {
+    pub props: Props = Props {}
+    pub indexer: Option<TableIndexer> = .None
+    pub state: TableState = .Unsealed
+    pub level: TypeLevel = TypeLevel {}
+    pub scope: Option<ScopeId> = .None
+    pub name: Option<Name> = .None
+    /// Sometimes we throw a type on a name to make for nicer error messages, but without creating any entry in the type
+    /// namespace. We need to know which is which when we stringify types.
+    pub synthetic_name: Option<Name> = .None
+    pub instantiated_type_params: Vec<TypeId> = []
+    pub instantiated_type_pack_params: Vec<TypePackId> = []
+    pub definition_module_name: Name = EMPTY_NAME
+    pub definition_location: luau.ast.Location = luau.ast.Location {}
+    pub tags: Tags = NO_TAGS
+    /// We track the number of as-yet-unadded properties to unsealed tables.
+    /// Some constraints will use this information to decide whether or not they
+    /// are able to dispatch.
+    pub remaining_props: u64 = 0
+}
+
+/// Represents a metatable attached to a table type. Somewhat analogous to a bound type.
+@derive(Copy)
+pub struct MetatableType {
+    /// Should always be a TableType.
+    pub table: TypeId
+    /// Should almost always either be a TableType or another MetatableType,
+    /// though it is possible for other types (like AnyType and ErrorType) to
+    /// find their way here sometimes.
+    pub metatable: TypeId
+    pub synthetic_name: Option<Name> = .None
+}
+
+/// Whether the type on the other side is the instance (`Obj`) or the class (`Klass`).
+@derive(Copy) pub enum NominalRelation { Obj(TypeId), Klass(TypeId) }
+
+/// The type of an external userdata exposed to Luau.
+///
+/// Extern types behave like tables in many ways, but there are some important differences:
+///
+/// The properties of a class are always exactly known.
+/// Extern types optionally have a parent type.
+/// Two different extern types that share the same properties are nevertheless distinct and mutually incompatible.
+pub struct ExternType {
+    pub name: Name
+    pub props: Props = Props {}
+    pub parent: Option<TypeId> = .None
+    pub metatable: Option<TypeId> = .None
+    pub tags: Tags = NO_TAGS
+    pub definition_module_name: Name = EMPTY_NAME
+    pub definition_location: Option<luau.ast.Location> = .None
+    pub is_open: bool = false
+    pub indexer: Option<TableIndexer> = .None
+    /// This field represents a bidirectional relationship between classes and object types
+    /// Given a Class, this relation should be a Obj in the variant, representing an instantiation of the class
+    /// Given a Object, this relation should be a Klass in the variant, representing the class prototype
+    /// Other sources of Extern Types will not have this relation set - this is for the classes fixture so that
+    /// we can go between class and object easily, given just the extern type
+    pub relation: Option<NominalRelation> = .None
+    /// Always present, but possibly empty for user defined classes
+    pub private_props: Map<Name, TypeId> = Map.new()
+    pub private_prop_locations: Map<Name, luau.ast.Location> = Map.new()
+}
+
+/// `T | U`. Walk it with `TypeStore.union_options`, which also walks unions within unions.
+pub struct UnionType { pub options: Vec<TypeId> = [] }
+
+/// `T & U`. Walk it with `TypeStore.intersection_parts`, which also walks intersections within intersections.
+pub struct IntersectionType { pub parts: Vec<TypeId> = [] }
+
+/// The type functions upstream keeps in `BuiltinTypeFunctions`. A `TypeFunction*` there is one of these here, and its
+/// reducer is an arm of a `match` in the port of `BuiltinTypeFunctions.cpp`.
+@derive(Copy, Eq, Hash)
+pub enum TypeFunction {
+    /// Every user-defined type function; `TypeFunctionInstanceType.user_func_name` has its name.
+    User
+    Not, Len, Unm
+    Add, Sub, Mul, Div, Idiv, Pow, Mod
+    Concat
+    And, Or
+    Lt, Le, Eq
+    Refine, Singleton, Union, Intersect
+    Keyof, Rawkeyof, Index, Rawget
+    Setmetatable, Getmetatable
+    Objectof
+    Weakoptional
+    /// Native reducer from TypeFunctionFixture. Only bound in that fixture.
+    Swap
+}
+
+/// The human-readable name of the type function. Used to stringify instance types.
+pub fn TypeFunction.name(f: TypeFunction) -> str {
+    match f {
+        .Swap => "Swap"
+        .User => "user"
+        .Not => "not"
+        .Len => "len"
+        .Unm => "unm"
+        .Add => "add"
+        .Sub => "sub"
+        .Mul => "mul"
+        .Div => "div"
+        .Idiv => "idiv"
+        .Pow => "pow"
+        .Mod => "mod"
+        .Concat => "concat"
+        .And => "and"
+        .Or => "or"
+        .Lt => "lt"
+        .Le => "le"
+        .Eq => "eq"
+        .Refine => "refine"
+        .Singleton => "singleton"
+        .Union => "union"
+        .Intersect => "intersect"
+        .Keyof => "keyof"
+        .Rawkeyof => "rawkeyof"
+        .Index => "index"
+        .Rawget => "rawget"
+        .Setmetatable => "setmetatable"
+        .Getmetatable => "getmetatable"
+        .Objectof => "objectof"
+        .Weakoptional => "weakoptional"
+    }
+}
+
+/// If true, this type function can reduce even if it is parameterized on a generic.
+pub fn TypeFunction.can_reduce_generics(f: TypeFunction) -> bool { f is .And | .Or | .Refine | .Weakoptional }
+
+@derive(Copy, Eq)
+pub enum TypeFunctionInstanceState {
+    /// Indicates that further reduction might be possible.
+    Unsolved
+    /// Further reduction is not possible because one of the parameters is generic.
+    Solved
+    /// Further reduction is not possible because the application is undefined.
+    /// This always indicates an error in the code.
+    ///
+    /// eg add<nil, nil>
+    Stuck
+}
+
+/// An instance of a type function that has not yet been reduced to a more concrete
+/// type. The constraint solver receives a constraint to reduce each
+/// TypeFunctionInstanceType to a concrete type. A design detail is important to
+/// note here: the parameters for this instantiation of the type function are
+/// contained within this type, so that they can be substituted.
+pub struct TypeFunctionInstanceType {
+    pub function: TypeFunction
+    pub type_arguments: Vec<TypeId> = []
+    pub pack_arguments: Vec<TypePackId> = []
+    /// Name of the user-defined type function; only available for UDTFs
+    pub user_func_name: Option<Name> = .None
+    /// Upstream copies the data along with the type. Nothing changes it after constraint generation, so copies share it.
+    pub user_func_data: Option<UserFuncId> = .None
+    pub state: TypeFunctionInstanceState = .Unsolved
+}
+
+/// Data required to initialize a user-defined function and its environment
+pub struct UserDefinedFunctionData {
+    pub owner: ModuleId
+    /// The `.TypeFunction` statement in the owner's syntax tree.
+    pub definition: luau.ast.StatId
+    pub environment_function: Map<Name, (luau.ast.StatId, u64)> = Map.new()
+    pub environment_alias: Map<Name, (TypeFunId, u64)> = Map.new()
+}
+
+/// Represents a pending type alias instantiation.
+///
+/// In order to afford (co)recursive type aliases, we need to reason about a
+/// partially-complete instantiation. This requires encoding more information in
+/// a type variable than a BlockedType affords, hence this. Each
+/// PendingExpansionType has a corresponding TypeAliasExpansionConstraint
+/// enqueued in the solver to convert it to an actual instantiated type
+pub struct PendingExpansionType {
+    pub prefix: Option<Name> = .None
+    pub name: Name
+    pub type_arguments: Vec<TypeId> = []
+    pub pack_arguments: Vec<TypePackId> = []
+    pub index: u32 = 0
+}
+
+@derive(Copy, Eq) pub struct GenericTypeDefinition { pub ty: TypeId, pub default_value: Option<TypeId> = .None }
+
+@derive(Copy, Eq) pub struct GenericTypePackDefinition { pub tp: TypePackId, pub default_value: Option<TypePackId> = .None }
+
+pub struct TypeFun {
+    // These should all be generic
+    pub type_params: Vec<GenericTypeDefinition> = []
+    pub type_pack_params: Vec<GenericTypePackDefinition> = []
+    /// The underlying type.
+    ///
+    /// WARNING!  This is not safe to use as a type if type_params is not empty!!
+    /// You must first use TypeChecker::instantiateTypeFun to turn it into a real type.
+    pub ty: TypeId
+    /// The location of where this TypeFun was defined, if available
+    pub definition_location: Option<luau.ast.Location> = .None
+}
+
+/// The location doesn't count.
+impl Eq for TypeFun {
+    fn eq(a: TypeFun, b: TypeFun) -> bool {
+        a.ty == b.ty && a.type_params == b.type_params && a.type_pack_params == b.type_pack_params
+    }
+}
+
+pub fn Property.readonly(ty: TypeId) -> Property { Property { read_ty: .Some(ty) } }
+pub fn Property.writeonly(ty: TypeId) -> Property { Property { write_ty: .Some(ty) } }
+
+/// Shared read-write type.
+pub fn Property.rw(ty: TypeId) -> Property { Property { read_ty: .Some(ty), write_ty: .Some(ty) } }
+
+/// Separate read-write type.
+pub fn Property.rw_split(read: TypeId, write: TypeId) -> Property { Property { read_ty: .Some(read), write_ty: .Some(write) } }
+
+pub fn Property.create(read_ty: Option<TypeId>, write_ty: Option<TypeId>) -> Property { Property { read_ty, write_ty } }
+
+pub fn Property.set_type(mut p: Property, ty: TypeId) {
+    p.read_ty = .Some(ty)
+    p.write_ty = .Some(ty)
+}
+
+/// If this property has a present `write_ty`, set it equal to the `read_ty`.
+/// This is to ensure that if we normalize a property that has divergent
+/// read and write types, we make them converge (for now).
+pub fn Property.make_shared(mut p: Property) {
+    if p.write_ty.is_some() { p.write_ty = p.read_ty }
+}
+
+pub fn Property.is_shared(p: Property) -> bool { p.read_ty.is_some() && p.read_ty == p.write_ty }
+pub fn Property.is_read_only(p: Property) -> bool { p.read_ty.is_some() && p.write_ty.is_none() }
+pub fn Property.is_write_only(p: Property) -> bool { p.read_ty.is_none() && p.write_ty.is_some() }
+pub fn Property.is_read_write(p: Property) -> bool { p.read_ty.is_some() && p.write_ty.is_some() }
+
+@derive(Copy) pub struct Prop { pub name: Name, pub prop: Property }
+
+/// `TableType::Props`, a `std::map<Name, Property>`: sorted by the bytes of the names, because the order shows in output.
+///
+/// Walk and edit `entries` in place, but add and remove through the functions, which keep them sorted. A `Property` is
+/// `Copy`, so take one out before calling something that writes to the store.
+pub struct Props { pub entries: Vec<Prop> = [] }
+
+pub fn Props.len(p: Props) -> u64 { p.entries.len() }
+pub fn Props.is_empty(p: Props) -> bool { p.entries.is_empty() }
+
+/// Where `name` is, or else where it belongs.
+priv fn Props.search(p: Props, names: NameTable, name: Name) -> Result<u64, u64> {
+    let low: u64 = 0
+    let high = p.entries.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        match names.cmp(p.entries[mid].name, name) {
+            .Equal => return .Ok(mid)
+            .Less => low = mid + 1
+            .Greater => high = mid
+        }
+    }
+    .Err(low)
+}
+
+/// The index of the property in `entries`.
+pub fn Props.find(p: Props, names: NameTable, name: Name) -> Option<u64> {
+    if p.entries.len() <= 8 {
+        for i in 0..p.entries.len() { if p.entries[i].name == name { return .Some(i) } }
+        return .None
+    }
+    match p.search(names, name) {
+        .Ok(i) => .Some(i)
+        .Err(_) => .None
+    }
+}
+
+pub fn Props.get(p: Props, names: NameTable, name: Name) -> Option<Property> {
+    let i = p.find(names, name)?
+    .Some(p.entries[i].prop)
+}
+
+pub fn Props.contains(p: Props, names: NameTable, name: Name) -> bool { p.find(names, name).is_some() }
+
+/// `props[name] = prop`: replaces the property if there is one.
+pub fn Props.insert(mut p: Props, names: NameTable, name: Name, prop: Property) {
+    let n = p.entries.len()
+    if n == 0 || names.less(p.entries[n - 1].name, name) {
+        p.entries.push(Prop { name, prop })
+        return
+    }
+    match p.search(names, name) {
+        .Ok(i) => p.entries[i].prop = prop
+        .Err(i) => p.entries.insert_copy(i, Prop { name, prop }) ?? ()
+    }
+}
+
+pub fn Props.remove(mut p: Props, names: NameTable, name: Name) -> Option<Property> {
+    let i = p.find(names, name)?
+    let gone = p.entries[i].prop
+    p.entries.retain { e => e.name != name }
+    .Some(gone)
+}

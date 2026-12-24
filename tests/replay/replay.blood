@@ -1,0 +1,385 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.tests.replay
+
+pub struct Filter {
+    pub file: str = ""
+    pub name: str = ""
+    pub solver: str = ""
+}
+
+@derive(Copy) pub struct Stats {
+    pub passed: u64 = 0
+    pub failed: u64 = 0
+    /// Every recorded answer matched, but the original test asserts something the recording can't express.
+    pub partial: u64 = 0
+    pub unsupported: u64 = 0
+}
+
+pub fn Stats.total(s: Stats) -> u64 { s.passed + s.failed + s.partial + s.unsupported }
+
+priv enum Verdict {
+    Passed
+    Failed(str)
+    Partial
+    Unsupported(str)
+    FixedSetting(str)
+}
+
+priv struct Tape {
+    requests: Vec<Request> = []
+    answers: Vec<std.json.Value> = []
+    class_fixture: bool = false
+    unsupported: Option<str> = .None
+}
+
+@derive(Copy) pub struct Invalid {}
+
+priv fn parse_tape(row: std.json.Value, solver: str, definitions: Vec<str>, heap: bool = false) -> Tape fails { Invalid } {
+    let .Some(stream) = row.get_view(solver) else { fail Invalid {} }
+    let .Some(base) = row.get_view("new") else { fail Invalid {} }
+    if !stream.is_array() || !base.is_array() { fail Invalid {} }
+    let tape = Tape {}
+    if row.get_view("fixtureFlags") is .Some(flags) {
+        if !flags.is_array() { fail Invalid {} }
+        for i in 0..flags.len() {
+            let flag = flags.at(i) ?? fail Invalid {}
+            if flag.as_str() == .Some("DebugLuauUserDefinedClasses") { tape.class_fixture = true }
+        }
+    }
+    if row.get_view("unsupported") is .Some(reasons) {
+        if reasons.get_view(solver) is .Some(reason) {
+            let .Some(text) = reason.as_str() else { fail Invalid {} }
+            tape.unsupported = .Some(text)
+        }
+    }
+    for i in 0..stream.len() {
+        let step = stream.at(i) ?? fail Invalid {}
+        if step.as_u64() is .Some(j) {
+            if solver != "old" { fail Invalid {} }
+            step = base.at(j) ?? fail Invalid {}
+        }
+        if !step.is_array() || step.len() != 3 { fail Invalid {} }
+        let kind = step.at(0) ?? fail Invalid {}
+        let .Some(op) = kind.as_str() else { fail Invalid {} }
+        let args = step.at(1) ?? fail Invalid {}
+        if !args.is_array() { fail Invalid {} }
+        if op == "definition" {
+            let .List(values) = args else { fail Invalid {} }
+            if values.len() == 0 { fail Invalid {} }
+            let .Some(id) = values[0].as_u64() else { fail Invalid {} }
+            if id >= definitions.len() { fail Invalid {} }
+            let expanded = values.clone()
+            expanded[0] = .Str(definitions[id].clone())
+            args = .List(move expanded)
+        }
+        tape.requests.push(Request { index: i, op, args })
+        tape.answers.push(step.at(2) ?? fail Invalid {})
+    }
+    // The command-line allocator can give different names to recursive
+    // types. Select the complete C++ answer before running the checker.
+    if heap && row.get_view("heapCheck") is .Some(probes) && probes.get_view(solver) is .Some(probe) {
+        let index = probe.at(0) ?? fail Invalid {}
+        let i = index.as_u64() ?? fail Invalid {}
+        if i >= tape.requests.len() || tape.requests[i].op != "check" { fail Invalid {} }
+        let initial = tape.requests[0]
+        let key = initial.args.at(0) ?? fail Invalid {}
+        if initial.op != "flag" || key.as_str() != .Some("DebugLuauFreezeArena") { fail Invalid {} }
+        let args: Vec<std.json.Value> = [move key, std.json.Value.from_u64(0)]
+        tape.requests[0] = Request { index: 0, op: "flag", args: .List(move args.items) }
+        tape.answers[i] = probe.at(1) ?? fail Invalid {}
+    }
+    tape
+}
+
+priv fn clipped(text: str, offset: u64) -> str {
+    let first = if offset > 55 { text.floor_char_boundary(offset - 55) } else { 0 }
+    let last = text.floor_char_boundary(std.num.min(text.len(), offset + 120))
+    let prefix = if first > 0 { "…" } else { "" }
+    let suffix = if last < text.len() { "…" } else { "" }
+    "$prefix${text[first..last]}$suffix"
+}
+
+priv fn difference(r: Request, expected: std.json.Value, actual: std.json.Value) -> str {
+    let a = expected.encode()
+    let b = actual.encode()
+    let i: u64 = 0
+    while i < a.len() && i < b.len() && a.byte(i) == b.byte(i) { i += 1 }
+    "operation ${r.index + 1} ${r.op} ${clipped(r.args.encode(), 0)} at JSON byte $i\n  expected ${clipped(a, i)}\n  received ${clipped(b, i)}"
+}
+
+// "blocked" nodes have no recorded index. The printed index is allocated
+// process-wide in C++ and per TypeStore here. Preserve aliasing within a
+// single detached graph by numbering distinct labels in order of appearance.
+priv fn blocked_labels(s: str) -> str {
+    let labels: Map<str, u64> = Map.new()
+    let out = ""
+    let pos: u64 = 0
+    while pos < s.len() {
+        let offset = s[pos..].find("*blocked-") ?? break
+        let begin = pos + offset + 9
+        let end = begin
+        while end < s.len() && s.byte(end) >= 48 && s.byte(end) <= 57 { end += 1 }
+        out.push(s[pos..begin])
+        pos = begin
+        if end == begin || end == s.len() || s.byte(end) != 42 { continue }
+        let key = s[begin..end]
+        let id = labels.lookup(key) ?? labels.len()
+        labels.insert(key.clone(), id)
+        out.push("$id*")
+        pos = end + 1
+    }
+    out.push(s[pos..])
+    out
+}
+
+priv fn same_simplification(expected: std.json.Value, actual: std.json.Value) -> bool {
+    if !expected.is_array() || !actual.is_array() || expected.len() != 2 || actual.len() != 2 ||
+        expected.at_view(0) != actual.at_view(0) { return false }
+    let .Some(left) = expected.at_view(1) else { return false }
+    let .Some(right) = actual.at_view(1) else { return false }
+    let .Some(a) = left.as_str() else { return false }
+    let .Some(b) = right.as_str() else { return false }
+    blocked_labels(a) == blocked_labels(b)
+}
+
+priv fn compare(tape: Tape, solver: str) -> Verdict needs { Checker } {
+    Checker.reset(solver)
+    let blocked: Map<u64, (std.json.Value, std.json.Value)> = Map.new()
+    for r in tape.requests {
+        if r.op == "frontend" || r.op == "reset" { blocked.clear() }
+        if r.op == "reset" {
+            Checker.reset(solver)
+            continue
+        }
+        let .Some(answer) = dispatch(r) else {
+            return .Unsupported("[$solver] operation ${r.index + 1} ${r.op} ${clipped(r.args.encode(), 0)}")
+        }
+        if answer != tape.answers[r.index] {
+            let expected = tape.answers[r.index]
+            if r.op == "simplify" && same_simplification(expected, answer) {
+                if answer.at_view(0) is .Some(id) && id.as_u64() is .Some(handle) {
+                    blocked.insert(handle, (expected.at(1) ?? .Null, answer.at(1) ?? .Null))
+                    continue
+                }
+            }
+            // A subsequent print of the returned handle must agree with
+            // the original generated label on each side.
+            if r.op == "toString" && r.args.at_view(0) is .Some(id) && id.as_u64() is .Some(handle) &&
+                blocked.get_view(handle) is .Some(pair) && pair.0 == expected && pair.1 == answer { continue }
+            return .Failed(difference(r, tape.answers[r.index], answer))
+        }
+    }
+    .Passed
+}
+
+@derive(Copy) priv enum Backend { Live, Mirror, Lie }
+
+priv fn play(tape: Tape, solver: str, backend: Backend) -> Verdict needs { Checker } {
+    match backend {
+        .Live => compare(tape, solver),
+        .Mirror => provide { Checker.Recording(tape.answers.clone()) } { compare(tape, solver) },
+        .Lie => provide { Checker.Recording(tape.answers.clone()), Checker.Lying } { compare(tape, solver) },
+    }
+}
+
+priv fn field(row: std.json.Value, key: str) -> str fails { Invalid } {
+    let .Some(v) = row.get_view(key) else { fail Invalid {} }
+    let .Some(s) = v.as_str() else { fail Invalid {} }
+    s
+}
+
+/// Whether all that is missing is one solver's run, because upstream runs the test under the other solver only.
+priv fn only_solver_guard(row: std.json.Value) -> bool {
+    let .Some(why) = row.get_view("why") else { return false }
+    if !why.is_array() || why.len() != 1 { return false }
+    if why.at_view(0) is .Some(reason) { reason.as_str() == .Some("solver guard") } else { false }
+}
+
+// Limits accepted by the fixture (for example LuauSolverConstraintLimit)
+// are configured by the live checker. These still use their compiled values.
+priv fn fixed_limit(key: str, old: bool) -> Option<u64> {
+    if !old {
+        match key {
+            "LuauTypeInferIterationLimit" => return .Some(20000)
+            "LuauTypeInferTypePackLoopLimit" => return .Some(5000)
+            "LuauTarjanChildLimit" => return .Some(10000)
+            "LuauCheckRecursionLimit" => return .Some(300)
+            _ => ()
+        }
+    }
+    match key {
+        "LuauConstraintGeneratorRecursionLimit" | "LuauNonStrictTypeCheckerRecursionLimit" => .Some(300)
+        "LuauCodeGenMinLinearBlockPath" => .Some(3)
+        "LuauPrimitiveInferenceInTableLimit" => .Some(500)
+        "LuauRecursionLimit" => .Some(1000)
+        "LuauSimplificationComplexityLimit" => .Some(8)
+        "LuauSubtypingIterationLimit" => .Some(20000)
+        "LuauSubtypingRecursionLimit" | "LuauTypePathMaximumTraverseSteps" => .Some(100)
+        "LuauTypeFamilyApplicationCartesianProductLimit" => .Some(5000)
+        "LuauTypeFunctionSerdeIterationLimit" => .Some(100000)
+        _ => .None
+    }
+}
+
+priv fn fixed_flag(key: str, old: bool) -> Option<u64> {
+    match key {
+        // The fixture toggles two diagnostic guards. Solver choice is
+        // recorded explicitly, independently of DebugLuauForceOldSolver.
+        "DebugLuauForceOldSolver" | "DebugLuauFreezeArena" | "DebugLuauAlwaysShowConstraintSolvingIncomplete" => .None
+        "LuauInstantiateInSubtyping" | "LuauFixIndexerSubtypingOrdering" => if old { .None } else { .Some(0) }
+        "UseNewLuauTypeSolverDefaultEnabled" | "LuauRefactorStringSemanticSubtyping" => .Some(0)
+        _ if key.starts_with("Debug") => .Some(0)
+        _ if key.starts_with("Luau") => .Some(1)
+        _ => .None
+    }
+}
+
+// ScopedFastFlag and ScopedFastInt also record the restoration at the end
+// of each subcase. Only settings active at an operation affect its result.
+priv fn required_setting(tape: Tape, solver: str) -> Option<str> {
+    if tape.unsupported is .Some(reason) { return .Some(reason.clone()) }
+    let old = solver == "old"
+    for r in tape.requests {
+        if r.op == "reset" { old = solver == "old" }
+        if r.op == "frontend" || r.op == "solver" {
+            if r.args.at_view(0) is .Some(value) { old = value.as_str() == .Some("old") }
+        }
+        if r.op != "flag" && r.op != "int" { continue }
+        let .Some(key) = r.args.at_view(0) else { continue }
+        let .Some(name) = key.as_str() else { continue }
+        if tape.class_fixture && name == "DebugLuauUserDefinedClasses" { continue }
+        let .Some(arg) = r.args.at_view(1) else { continue }
+        let .Some(value) = arg.as_u64() else { continue }
+        // Limits can be set before the frontend exists. A case may select
+        // a different solver than the process at construction or at check.
+        let active_old = old
+        for i in (r.index + 1)..tape.requests.len() {
+            let next = tape.requests[i]
+            if next.op == "reset" { break }
+            if next.op == "flag" || next.op == "int" {
+                if next.args.at_view(0) is .Some(k) && k.as_str() == .Some(name.clone()) { break }
+                continue
+            }
+            if next.op == "frontend" || next.op == "solver" {
+                if next.args.at_view(0) is .Some(kind) { active_old = kind.as_str() == .Some("old") }
+            }
+            if next.op == "check" || next.op == "lint" {
+                if next.args.at_view(1) is .Some(kind) { active_old = kind.as_str() == .Some("old") }
+            }
+            let setting = if r.op == "flag" { fixed_flag(name, active_old) } else { fixed_limit(name, active_old) }
+            let .Some(fixed) = setting else { continue }
+            if fixed == value { continue }
+            if name.starts_with("Debug") { return .Some(name) }
+            return .Some("$name=$value, fixed at $fixed")
+        }
+    }
+    .None
+}
+
+priv fn replay_case(row: std.json.Value, definitions: Vec<str>, filter: Filter, backend: Backend) -> Verdict needs { Checker } fails { Invalid } {
+    let coverage = field(row, "coverage")?
+    if coverage != "manual" && coverage != "partial" && coverage != "full" { fail Invalid {} }
+    let ran = false
+    let gap: Option<str> = .None
+    let solvers: Vec<str> = ["new", "old"]
+    for solver in solvers {
+        if !filter.solver.is_empty() && solver != filter.solver { continue }
+        let tape = parse_tape(row, solver, definitions, backend is .Live)?
+        if tape.requests.is_empty() { continue }
+        if backend is .Live {
+            if required_setting(tape, solver) is .Some(feature) { return .FixedSetting(feature) }
+        }
+        ran = true
+        match play(tape, solver, backend) {
+            .Passed | .Partial => (),
+            .FixedSetting(feature) => return .FixedSetting(feature),
+            .Failed(diff) => return .Failed("[$solver] $diff"),
+            .Unsupported(reason) => {
+                if backend is .Live {
+                    if gap.is_none() { gap = .Some(reason.clone()) }
+                } else {
+                    return .Failed("missing operation in replay dispatch $reason")
+                }
+            },
+        }
+    }
+    if !ran { return .Unsupported("no recorded operations for the selected solver") }
+    if gap is .Some(reason) { return .Unsupported(reason.clone()) }
+    if coverage == "full" || only_solver_guard(row) { .Passed } else { .Partial }
+}
+
+priv fn run_line(line: str, file: str, definitions: Vec<str>, filter: Filter, backend: Backend, mut stats: Stats)
+    needs { Checker, std.sys.Stdio } fails { Invalid, std.json.Bad } {
+    let row = std.json.Value.parse(line)?
+    let name = field(row, "name")?
+    if !name.contains(filter.name) { return }
+    let suite = field(row, "suite")?
+    match replay_case(row, definitions, filter, backend)? {
+        .Passed => stats.passed += 1,
+        .Partial => stats.partial += 1,
+        .Unsupported(reason) => {
+            stats.unsupported += 1
+            if !filter.name.is_empty() || !filter.file.is_empty() {
+                std.sys.Stdio.eprintln("$file $suite/$name unsupported ($reason)")
+            }
+        },
+        .FixedSetting(feature) => {
+            stats.unsupported += 1
+            std.sys.Stdio.eprintln("$file $suite/$name unsupported (requires $feature)")
+        },
+        .Failed(diff) => {
+            stats.failed += 1
+            std.sys.Stdio.eprintln("$file $suite/$name $diff")
+        },
+    }
+}
+
+priv fn run_files(dir: str, filter: Filter, backend: Backend) -> Stats
+    needs { Checker, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, Invalid } {
+    let files: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.ends_with(".test.jsonl") && entry.name.contains(filter.file) {
+            files.push(entry.name.clone())
+        }
+    }
+    files.sort()
+    let definitions: Vec<str> = []
+    for line in std.sys.Fs.read_text("$dir/definitions.jsonl")?.lines() {
+        if !line.is_empty() { definitions.push(std.json.decode<str>(line)?) }
+    }
+    let total = Stats {}
+    for file in files {
+        let stats = Stats {}
+        let number: u64 = 0
+        for line in std.sys.Fs.read_text("$dir/$file")?.lines() {
+            number += 1
+            if line.is_empty() { continue }
+            run_line(line, file, definitions, filter, backend, mut stats) catch {
+                std.json.Bad { at, .. } => {
+                    std.sys.Stdio.eprintln("$file line $number has invalid JSON at byte $at")
+                    fail Invalid {}
+                },
+                Invalid {} => {
+                    std.sys.Stdio.eprintln("$file line $number has an invalid case or reference")
+                    fail Invalid {}
+                },
+            }
+        }
+        if stats.total() > 0 {
+            std.sys.Stdio.write_out("$file  ${stats.passed} pass  ${stats.failed} fail  ${stats.partial} partial  ${stats.unsupported} unsupported\n")?
+        }
+        total.passed += stats.passed
+        total.failed += stats.failed
+        total.partial += stats.partial
+        total.unsupported += stats.unsupported
+    }
+    total
+}
+
+/// Run from the repository root with a real Checker layer provided by the caller.
+pub fn run(dir: str, filter: Filter) -> Stats
+    needs { Checker, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, Invalid } {
+    run_files(dir, filter, .Live)?
+}

@@ -1,0 +1,223 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv struct OldOverload {
+    pub ty: TypeId
+    pub func: FunctionId
+    pub log: LogId
+    pub errors: Vec<TypeError>
+    pub matches_count: bool
+}
+
+priv struct OldCall {
+    pub id: Option<luau.ast.ExprId>
+    pub func: luau.ast.ExprId
+    pub method: bool
+    pub loc: luau.ast.Location
+    pub arg_loc: luau.ast.Location
+    pub arguments: WithPredicate<TypePackId>
+    pub returns: TypePackId
+    pub locations: Vec<luau.ast.Location>
+    pub failures: Vec<OldOverload> = []
+}
+
+priv fn ti_call(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.ExprId) -> WithPredicate<TypePackId> needs { TypeCheckInterrupt } {
+    let .Call { func, args, r#self, type_arguments, .. } = tree.expr_kind(id) else { return WithPredicate { ty: ERROR_TYPE_PACK } }
+    ti_call_expr(mut c, mut types, tree, s, .Some(id), func, tree.list(args), r#self, tree.call_types(type_arguments), tree.expr(id).loc, tree.arg_location(id))
+}
+
+priv fn ti_call_expr(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: Option<luau.ast.ExprId>, func: luau.ast.ExprId, args: [luau.ast.ExprId], method: bool, generics: [luau.ast.TypeOrPack], loc: luau.ast.Location, arg_loc: luau.ast.Location) -> WithPredicate<TypePackId> needs { TypeCheckInterrupt } {
+    let at = tree.expr(func).loc
+    let receiver = NO_TYPE
+    let locations: Vec<luau.ast.Location> = []
+    let missing = false
+    let original = if method && tree.expr_kind(func) is .IndexName { expr, index, .. } {
+        let base = ti_expr(mut c, mut types, tree, s, expr).ty
+        receiver = ti_strip(mut c, mut types, base, at)
+        let key = types.name_of(tree, index)
+        locations.push(tree.expr(expr).loc)
+        let field = ti_index(mut c, mut types, s, receiver, key, loc, true)
+        missing = field.is_none()
+        field ?? ERROR_TYPE
+    } else { ti_expr(mut c, mut types, tree, s, func).ty }
+    // there is nothing to instantiate if the method doesn't exist, which was reported
+    let target = if generics.is_empty() || missing { original } else { ti_explicit(mut c, mut types, tree, s, original, generics, func, loc) }
+    let actual = if missing { original } else { ti_instantiate(mut c, mut types, s, target, at, NO_LOG) }
+    let returns = if types.get(actual) is .Free(f) {
+        let level = types.frees[f.raw].level
+        let ret_types = ti_free_pack(mut types, c.arena, level)
+        let arg_types = ti_free_pack(mut types, c.arena, level)
+        types.set(actual, types.make_function(FunctionType { level, arg_types, ret_types }))
+        ret_types
+    } else { ti_fresh_pack(c, mut types, s) }
+    c.module.types.ast_original_call_types.insert(func, types.follow(original))
+    c.module.types.ast_types.insert(func, actual)
+    let overloads = types.flatten_intersection(actual)
+    let expected = ti_call_expected(mut types, c.arena, overloads, args.len(), method)
+    let arguments = ti_list(mut c, mut types, tree, s, loc, args, expected, false, [])
+    if types.get_pack(arguments.ty) is .Error(_) { return WithPredicate { ty: ERROR_TYPE_PACK } }
+    if method { arguments.ty = types.add_type_pack(c.arena, [receiver], .Some(arguments.ty)) }
+    for arg in args { locations.push(tree.expr(arg).loc) }
+    let call = OldCall { id, func, method, loc, arg_loc, arguments, returns, locations }
+    defer { ti_drop_attempts(mut types, call) }
+    for overload in overloads {
+        if ti_overload(mut c, mut types, tree, s, mut call, overload, args) is .Some(result) { return result }
+    }
+    if c.unifier.recursion_exceeded { return WithPredicate { ty: ERROR_TYPE_PACK } }
+    if ti_wrong_self(mut c, mut types, tree, s, call) { return WithPredicate { ty: returns } }
+    ti_overload_error(mut c, mut types, tree, s, mut call, overloads)
+    for failure in call.failures {
+        if failure.matches_count { return WithPredicate { ty: types.functions[failure.func.raw].ret_types } }
+    }
+    if !call.failures.is_empty() { return WithPredicate { ty: types.functions[call.failures[0].func.raw].ret_types } }
+    WithPredicate { ty: returns }
+}
+
+priv fn ti_call_expected(mut types: TypeStore, arena: ArenaId, overloads: [TypeId], count: u64, method: bool) -> Vec<Option<TypeId>> {
+    let expected: Vec<Option<TypeId>> = []
+    let start: u64 = if method { 1 } else { 0 }
+    for ty in overloads {
+        let .Function(f) = types.get(ty) else { continue }
+        let (head, tail) = types.flatten(types.functions[f.raw].arg_types)
+        let index: u64 = 0
+        loop {
+            let arg = if index + start < head.len() { head[index + start] }
+            else if index < count && tail is .Some(t) && types.followed_pack(t) is .Variadic(v) { v.ty }
+            else { break }
+            if index == expected.len() { expected.push(.Some(arg)) }
+            else if expected[index] is .Some(prev) { expected[index] = .Some(ti_reduce(mut types, arena, [prev, arg])) }
+            index += 1
+        }
+    }
+    ti_demote(mut types, arena, mut expected)
+    expected
+}
+
+priv fn ti_overload(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, mut call: OldCall, overload: TypeId, args: [luau.ast.ExprId]) -> Option<WithPredicate<TypePackId>> {
+    let at = tree.expr(call.func).loc
+    let ty = ti_strip(mut c, mut types, overload, at)
+    let pack = call.arguments.ty
+    match types.get(ty) {
+        .Any => {
+            ti_unify_pack(mut c, mut types, s, ANY_TYPE_PACK, pack, call.loc, .Arg)
+            return .Some(WithPredicate { ty: ANY_TYPE_PACK })
+        }
+        .Error(_) => return .Some(WithPredicate { ty: ERROR_TYPE_PACK })
+        .Never => return .Some(WithPredicate { ty: UNINHABITABLE_TYPE_PACK })
+        .Free(_) => {
+            let expected = types.add_function(c.arena, FunctionType { level: types.scopes[s.raw].level, arg_types: pack, ret_types: call.returns })
+            let errors = ti_attempt(mut c, mut types, s, expected, ty, call.loc, .Always, true)
+            ti_report(mut c, move errors)
+            return .Some(WithPredicate { ty: call.returns })
+        }
+        _ => ()
+    }
+    let locations = call.locations.clone()
+    if (types.get(ty) is .Metatable(_) | .Extern(_)) && types.get_metatable(ty) is .Some(meta) &&
+        ti_index(mut c, mut types, s, meta, META_CALL, at, false) is .Some(value) {
+        pack = types.add_type_pack(c.arena, [ty], .Some(pack))
+        locations.insert_copy(0, at) ?? ()
+        ty = ti_instantiate(mut c, mut types, s, value, at, NO_LOG)
+    }
+    let .Function(f) = types.get(ty) else {
+        ti_error(mut c, at, .CannotCallNonFunction(ty))
+        ti_unify_pack(mut c, mut types, s, ERROR_TYPE_PACK, call.returns, at, .Arg)
+        return .Some(WithPredicate { ty: call.returns })
+    }
+    // As in upstream CLI-40458, magic sees the arguments before __call.
+    if types.functions[f.raw].magic is .Some(magic) && ti_magic(mut c, mut types, tree, s, magic, call, args) is .Some(result) { return .Some(result) }
+    let save = ti_begin(mut c, mut types, s, call.loc)
+    let ret = types.functions[f.raw].ret_types
+    let params = types.functions[f.raw].arg_types
+    ti_arguments(mut c, mut types, tree, s, call.func, call.returns, ret, [])
+    if !c.unifier.state.errors.is_empty() {
+        let attempt = ti_end(mut c, move save)
+        types.drop_log(attempt.log)
+        return .None
+    }
+    ti_arguments(mut c, mut types, tree, s, call.func, pack, params, locations)
+    let attempt = ti_end(mut c, move save)
+    if attempt.errors.is_empty() {
+        attempt.log.commit(mut types)
+        types.drop_log(attempt.log)
+        if call.id is .Some(id) { c.module.types.ast_overload_resolved_types.insert(id, ty) }
+        return .Some(WithPredicate { ty: call.returns })
+    }
+    let matches_count = !attempt.errors.any({ e => e.data is .CountMismatch { context, .. } && context == .Arg })
+    call.failures.push(OldOverload { ty, func: f, log: attempt.log, errors: attempt.errors, matches_count })
+    .None
+}
+
+priv fn ti_wrong_self(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, call: OldCall) -> bool needs { TypeCheckInterrupt } {
+    let .Pack(p) = types.get_pack(call.arguments.ty) else { return false }
+    for failure in call.failures {
+        let locations = call.locations.clone()
+        let args = types.packs[p.raw].head.clone()
+        if call.method {
+            if args.is_empty() || locations.is_empty() { continue }
+            args = args[1..].to_vec()
+            locations = locations[1..].to_vec()
+        } else if types.functions[failure.func.raw].has_self && tree.expr_kind(call.func) is .IndexName { expr, .. } {
+            locations.insert_copy(0, tree.expr(expr).loc) ?? ()
+            args.insert_copy(0, ti_expr(mut c, mut types, tree, s, expr).ty) ?? ()
+        } else { continue }
+        let edited = types.add_type_pack(c.arena, move args, .None)
+        let save = ti_begin(mut c, mut types, s, call.loc)
+        let params = types.functions[failure.func.raw].arg_types
+        ti_arguments(mut c, mut types, tree, s, call.func, edited, params, locations)
+        let ok = c.unifier.state.errors.is_empty()
+        let _ = c.unifier.finish(mut types, ok)
+        let _ = ti_end(mut c, move save)
+        if ok {
+            ti_error(mut c, call.loc, if call.method { .FunctionDoesNotTakeSelf } else { .FunctionRequiresSelf })
+            return true
+        }
+    }
+    false
+}
+
+priv fn ti_overload_error(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, mut call: OldCall, overloads: [TypeId]) {
+    let others: Vec<TypeId> = []
+    let selected = NO_TYPE
+    for i in 0..call.failures.len() {
+        if !call.failures[i].matches_count && overloads.len() > 1 { continue }
+        if selected == NO_TYPE {
+            selected = call.failures[i].ty
+            call.failures[i].log.commit(mut types)
+            let errors = std.mem.replace(mut call.failures[i].errors, [])
+            ti_report(mut c, move errors)
+        } else if selected != call.failures[i].ty { others.push(call.failures[i].ty) }
+    }
+    if selected == NO_TYPE {
+        ti_message(mut c, call.loc, "No overload for function accepts ${types.pack_size(call.arguments.ty)} arguments.")
+        others = overloads.to_vec()
+    } else if others.is_empty() { return }
+    let message: Vec<u8> = if selected == NO_TYPE { b"Available overloads: " } else { b"Other overloads are also not viable: " }
+    for i in 0..others.len() {
+        let ty = types.follow(others[i])
+        if types.get(ty) is .Function(f) {
+            let save = ti_begin(mut c, mut types, s, call.loc)
+            let ret = types.functions[f.raw].ret_types
+            let params = types.functions[f.raw].arg_types
+            ti_arguments(mut c, mut types, tree, s, call.func, call.returns, ret, [])
+            ti_arguments(mut c, mut types, tree, s, call.func, call.arguments.ty, params, call.locations)
+            let ok = c.unifier.state.errors.is_empty()
+            let _ = c.unifier.finish(mut types, ok)
+            let _ = ti_end(mut c, move save)
+        }
+        if i > 0 {
+            message.push_str("; ")
+            if i + 1 == others.len() { message.push_str("and ") }
+        }
+        message.push_bytes(types.to_string(ty) ?? [])
+    }
+    ti_error(mut c, tree.expr(call.func).loc, .ExtraInformation(move message))
+}
+
+priv fn ti_drop_attempts(mut types: TypeStore, call: OldCall) {
+    let i = call.failures.len()
+    while i > 0 {
+        i -= 1
+        types.drop_log(call.failures[i].log)
+    }
+}

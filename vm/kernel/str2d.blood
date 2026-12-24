@@ -1,0 +1,170 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+// This code is based on Lua 5.x implementation licensed under MIT License; see LICENSE-lua.txt for details
+/// String to number: `luaO_str2d` (upstream `lobject.cpp`), which is `strtod`, and `tonumber(s, base)`, which is
+/// `strtoull`.
+namespace luau.vm.kernel
+
+/// The number `s` spells, or `.None` when it is not a number (upstream `luaO_str2d`). Takes what glibc's
+/// `strtod` takes: decimal and hexadecimal floats, `inf`, `infinity` and `nan` in any case, a sign, and white
+/// space on both sides. A NUL byte ends the string.
+pub fn str_to_num(s: [u8]) -> Option<f64> {
+    // most common case: nothing but a decimal number
+    if s.len() > 0 && s[s.len() - 1] <= '9' && s[0] <= '9' {
+        let n: Option<f64> = try { .Some(std.num.parse_f64_bytes(s)?) } catch { std.Malformed { .. } => .None }
+        if n is .Some(_) { return n }
+    }
+    str_to_num_general(s)
+}
+
+@cold
+priv fn str_to_num_general(s: [u8]) -> Option<f64> {
+    let to: u64 = c_strlen(s)
+    let from: u64 = 0
+    while from < to && is_space(s[from]) { from += 1 }
+    while from < to && is_space(s[to - 1]) { to -= 1 }
+
+    let negative: bool = from < to && s[from] == '-'
+    let at: u64 = if negative || (from < to && s[from] == '+') { from + 1 } else { from }
+    if at >= to { return .None }
+    let c: u8 = s[at] | 0x20
+    if c == 'n' {
+        let nan: f64 = str_to_nan(s[at..to])?
+        return .Some(if negative { std.f64.from_bits(nan.to_bits() | 0x8000_0000_0000_0000) } else { nan })
+    }
+    if s[at] == '0' && to - at > 2 && s[at + 1] | 0x20 == 'x' {
+        let n: f64 = hex_to_num(s[at + 2..to])?
+        return .Some(if negative { -n } else { n })
+    }
+    try { .Some(std.num.parse_f64_bytes(s[from..to])?) } catch { std.Malformed { .. } => .None }
+}
+
+/// `nan`, or `nan(CHARS)`, where letters, digits and underscores are allowed. When they spell a C integer literal
+/// it becomes the payload.
+priv fn str_to_nan(s: [u8]) -> Option<f64> {
+    if s.len() < 3 || s[1] | 0x20 != 'a' || s[2] | 0x20 != 'n' { return .None }
+    if s.len() == 3 { return .Some(std.f64.NAN) }
+    if s[3] != '(' || s[s.len() - 1] != ')' || s.len() < 5 { return .None }
+    let chars: [u8] = s[4..s.len() - 1]
+    for c in chars {
+        if digit_value(c) > 35 && c != '_' { return .None }
+    }
+    let base: u32 = if byte_or_nul(chars, 0) != '0' { 10 } else if byte_or_nul(chars, 1) | 0x20 == 'x' { 16 } else { 8 }
+    let parsed = parse_ulong(chars, if base == 16 { 2 } else { 0 }, base)
+    let payload: u64 = if parsed.end == chars.len() && chars.len() > 0 { parsed.value } else { 0 }
+    .Some(std.f64.from_bits(0x7ff8_0000_0000_0000 | (payload & 0x7_ffff_ffff_ffff)))
+}
+
+/// The value of a hexadecimal float after its `0x`, rounded to nearest, ties to even.
+@overflow(wrap)
+priv fn hex_to_num(s: [u8]) -> Option<f64> {
+    let mantissa: u64 = 0
+    let sticky: bool = false
+    let exponent: i64 = 0
+    let digits: u64 = 0
+    let point: bool = false
+    let at: u64 = 0
+    while at < s.len() {
+        let c: u8 = s[at]
+        if c == '.' {
+            if point { return .None }
+            point = true
+            at += 1
+            continue
+        }
+        let d: u64 = digit_value(c).to_u64()
+        if d > 15 { break }
+        digits += 1
+        if mantissa >> 60 == 0 {
+            mantissa = mantissa << 4 | d
+            if point { exponent -= 4 }
+        } else {
+            sticky = sticky || d != 0
+            if !point { exponent += 4 }
+        }
+        at += 1
+    }
+    if digits == 0 { return .None }
+    if at < s.len() {
+        if s[at] | 0x20 != 'p' { return .None }
+        at += 1
+        let negative: bool = byte_or_nul(s, at) == '-'
+        if negative || byte_or_nul(s, at) == '+' { at += 1 }
+        if at >= s.len() { return .None }
+        let e: i64 = 0
+        while at < s.len() {
+            if s[at] - '0' > 9 { return .None }
+            // no string is long enough to bring an exponent this far back into range
+            if e < 1_000_000_000_000 { e = e * 10 + (s[at] - '0').to_i64() }
+            at += 1
+        }
+        exponent += if negative { 0 - e } else { e }
+    }
+    if mantissa == 0 { return .Some(0.0) }
+
+    // Normalize so that the top bit is set: the value is mantissa * 2^exponent.
+    let shift: u64 = mantissa.leading_zeros()
+    mantissa = mantissa << shift
+    exponent -= shift.to_i64()
+    let biased: i64 = exponent + 63 + 1023
+    if biased >= 2047 { return .Some(std.f64.INFINITY) }
+    // 11 bits do not fit in a normal double, more in a subnormal one
+    let drop: u64 = if biased > 0 { 11 } else { (12 - biased).to_u64() }
+    if biased < -52 { return .Some(0.0) }
+    let kept: u64 = if drop >= 64 { 0 } else { mantissa >> drop }
+    let half: u64 = 1 << (drop - 1)
+    let rest: u64 = if drop >= 64 { mantissa } else { mantissa & ((1 << drop) - 1) }
+    if rest > half || (rest == half && (sticky || kept & 1 == 1)) { kept += 1 }
+    // a carry out of the mantissa moves into the exponent by itself
+    let bits: u64 = if biased > 0 { (biased - 1).to_u64() << 52 } else { 0 }
+    .Some(std.f64.from_bits(bits + kept))
+}
+
+/// The value of a digit or letter, up to 35; anything else is 255.
+@inline
+@overflow(wrap)
+priv fn digit_value(c: u8) -> u32 {
+    if c - '0' < 10 { return (c - '0').to_u32() }
+    let letter: u8 = (c | 0x20) - 'a'
+    if letter < 26 { letter.to_u32() + 10 } else { 255 }
+}
+
+@derive(Copy) priv struct Ulong { value: u64, end: u64, overflow: bool }
+
+/// The digits of `base` at `from`, saturating at `u64.MAX`. `end == from` means there were none.
+@overflow(wrap)
+priv fn parse_ulong(s: [u8], from: u64, base: u32) -> Ulong {
+    let value: u64 = 0
+    let overflow: bool = false
+    let at: u64 = from
+    while at < s.len() {
+        let d: u32 = digit_value(s[at])
+        if d >= base { break }
+        let hi: u64 = std.u64.mul_hi(value, base.to_u64())
+        let lo: u64 = value * base.to_u64()
+        value = lo + d.to_u64()
+        overflow = overflow || hi != 0 || value < lo
+        at += 1
+    }
+    Ulong { value: if overflow { std.u64.MAX } else { value }, end: at, overflow }
+}
+
+/// `tonumber(s, base)` for every base but 10, which is `str_to_num`. `2 <= base <= 36`; the binding raises
+/// `invalid argument #2 to 'tonumber' (base out of range)` for others. Takes what glibc's `strtoull` takes: an
+/// optional sign, `0x` in base 16 and `0b` in base 2; a value past 64 bits saturates, and a negative one wraps.
+pub fn str_to_num_base(s: [u8], base: u32) -> Option<f64> {
+    let to: u64 = c_strlen(s)
+    let at: u64 = 0
+    while at < to && is_space(s[at]) { at += 1 }
+    let negative: bool = at < to && s[at] == '-'
+    if at < to && (s[at] == '-' || s[at] == '+') { at += 1 }
+    if to - at > 2 && s[at] == '0' {
+        let prefix: u8 = s[at + 1] | 0x20
+        if ((base == 16 && prefix == 'x') || (base == 2 && prefix == 'b')) && digit_value(s[at + 2]) < base { at += 2 }
+    }
+    let n = parse_ulong(s[..to], at, base)
+    if n.end == at { return .None }
+    at = n.end
+    while at < to && is_space(s[at]) { at += 1 }
+    if at != to { return .None }
+    .Some((if negative && !n.overflow { 0u64.wrapping_sub(n.value) } else { n.value }).to_f64())
+}

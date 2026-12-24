@@ -1,0 +1,258 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.compiler
+
+// What the passes need to know about the tree, collected in one walk in upstream's order. Function bodies are
+// recorded in postorder, so children have bytecode ids when a parent emits their closures.
+priv struct TreeIndex {
+    order: Vec<(luau.ast.FunctionId, luau.ast.ExprId)> = []
+    shape_stats: Vec<luau.ast.StatId> = []
+    calls: Vec<luau.ast.ExprId> = []
+    // The Return statements of a function, not of functions inside it, are a range of `returned`.
+    returns: Vec<(u32, u32)>
+    returned: Vec<luau.ast.StatId> = []
+    open_returns: Vec<luau.ast.StatId> = []
+    block: luau.ast.StatId
+    getfenv_name: luau.ast.Name
+    setfenv_name: luau.ast.Name
+    // Whether functions here are compiled, and whether statements count for table shape prediction.
+    runtime: bool = true
+    shape: bool = true
+    native: bool = false
+    classes: bool = false
+    getfenv: bool = false
+    setfenv: bool = false
+}
+
+priv fn new_tree_index(a: luau.ast.Ast, root: luau.ast.StatId) -> TreeIndex {
+    TreeIndex {
+        returns: filled<(u32, u32)>(a.functions.len(), (0, 0))
+        block: root
+        getfenv_name: a.names.get("getfenv")
+        setfenv_name: a.names.get("setfenv")
+    }
+}
+
+// All at once, because each write to an element of a Vec costs a test.
+@inline
+priv fn use_variable(mut v: Variable, x: luau.ast.ExprId, upvalue: bool, escapes: bool) {
+    v.last_used = .Some(x)
+    v.non_lexical_use = v.non_lexical_use || upvalue
+    v.escapes = v.escapes || escapes
+}
+
+@inline
+priv fn declare_variable(mut v: Variable, block: luau.ast.StatId, init: Option<luau.ast.ExprId>, exported: bool) {
+    v.owner = .Some(block)
+    v.init = init
+    v.exported = exported
+}
+
+// `escapes` says that the value is used where a constant table must not be: other code could change it there.
+// Only the operands that a value passes through unchanged inherit it.
+priv fn walk_expr(mut p: Analysis, mut t: TreeIndex, a: luau.ast.Ast, x: luau.ast.ExprId, escapes: bool) {
+    match a.expr_kind(x) {
+        .ConstantNil | .ConstantBool(_) | .ConstantNumber { .. } | .ConstantString { .. } | .Varargs => ()
+        .Local { local, upvalue } => {
+            use_variable(mut p.variables[local.raw], x, upvalue, escapes)
+        }
+        .Global(name) => {
+            if name == t.getfenv_name { t.getfenv = true }
+            if name == t.setfenv_name { t.setfenv = true }
+        }
+        .Group(expr) | .TypeAssertion { expr, .. } | .Instantiate { expr, .. } => walk_expr(mut p, mut t, a, expr, escapes)
+        .IndexName { expr, .. } | .Unary { expr, .. } => walk_expr(mut p, mut t, a, expr, false)
+        .Call { func, args, r#self, .. } => {
+            if r#self { walk_target(mut p, mut t, a, func) }
+            else {
+                t.calls.push(x)
+                walk_expr(mut p, mut t, a, func, false)
+            }
+            for arg in a.list(args) { walk_expr(mut p, mut t, a, arg, true) }
+        }
+        .IndexExpr { expr, index } => {
+            walk_expr(mut p, mut t, a, expr, false)
+            walk_expr(mut p, mut t, a, index, true)
+        }
+        .Function(id) => walk_function(mut p, mut t, a, x, id)
+        .Table(items) => {
+            for item in a.list(items) {
+                if item.key is .Some(key) { walk_expr(mut p, mut t, a, key, true) }
+                walk_expr(mut p, mut t, a, item.value, true)
+            }
+        }
+        .Binary { op, left, right } => {
+            // Comparisons require matching metamethods, and/or have none.
+            let inner = if op is .And | .Or { escapes } else { !comparison(op) }
+            walk_expr(mut p, mut t, a, left, inner)
+            walk_expr(mut p, mut t, a, right, inner)
+        }
+        .IfElse { condition, condition_local, true_expr, false_expr, .. } => {
+            if condition_local is .Some(v) { p.variables[v.raw].init = .Some(condition) }
+            walk_expr(mut p, mut t, a, condition, condition_local.is_some())
+            walk_expr(mut p, mut t, a, true_expr, escapes)
+            walk_expr(mut p, mut t, a, false_expr, escapes)
+        }
+        .InterpString { expressions, .. } | .Error { expressions, .. } => {
+            for e in a.list(expressions) { walk_expr(mut p, mut t, a, e, false) }
+        }
+    }
+}
+
+// Something that is assigned to or called as a method: the table escapes, the field doesn't.
+priv fn walk_target(mut p: Analysis, mut t: TreeIndex, a: luau.ast.Ast, x: luau.ast.ExprId) {
+    match a.expr_kind(x) {
+        .IndexName { expr, .. } => walk_expr(mut p, mut t, a, expr, true)
+        .IndexExpr { expr, index } => {
+            walk_expr(mut p, mut t, a, expr, true)
+            walk_expr(mut p, mut t, a, index, true)
+        }
+        _ => walk_expr(mut p, mut t, a, x, false)
+    }
+}
+
+@inline(never)
+priv fn walk_function(mut p: Analysis, mut t: TreeIndex, a: luau.ast.Ast, x: luau.ast.ExprId, id: luau.ast.FunctionId) {
+    let f = a.function(id)
+    let outer = t.open_returns.len()
+    walk_stat(mut p, mut t, a, f.body)
+    let first = t.returned.len().to_u32()
+    for i in outer..t.open_returns.len() { t.returned.push(t.open_returns[i]) }
+    t.open_returns.truncate(outer)
+    t.returns[id.raw] = (first, t.returned.len().to_u32())
+    if t.runtime {
+        t.order.push((id, x))
+        if a.get_attribute(a.list(f.attributes), .Native).is_some() { t.native = true }
+    }
+}
+
+priv fn assigned(mut p: Analysis, a: luau.ast.Ast, x: luau.ast.ExprId) {
+    match a.expr_kind(x) {
+        .Global(name) => p.globals[name.raw] = .Written
+        .Local { local, .. } => p.variables[local.raw].written = true
+        _ => ()
+    }
+}
+
+// Table shape prediction skips the subtrees of assignment targets, even when an index itself contains a function.
+priv fn walk_assigned(mut p: Analysis, mut t: TreeIndex, a: luau.ast.Ast, x: luau.ast.ExprId) {
+    assigned(mut p, a, x)
+    let shape = t.shape
+    t.shape = false
+    walk_target(mut p, mut t, a, x)
+    t.shape = shape
+}
+
+priv fn walk_stat(mut p: Analysis, mut t: TreeIndex, a: luau.ast.Ast, s: luau.ast.StatId) {
+    match a.stat_kind(s) {
+        .Block { body, .. } => {
+            for child in a.list(body) {
+                t.block = s
+                walk_stat(mut p, mut t, a, child)
+            }
+        }
+        .If { condition, condition_local, thenbody, elsebody, .. } => {
+            if condition_local is .Some(v) { p.variables[v.raw].init = .Some(condition) }
+            walk_expr(mut p, mut t, a, condition, condition_local.is_some())
+            walk_stat(mut p, mut t, a, thenbody)
+            if elsebody is .Some(e) { walk_stat(mut p, mut t, a, e) }
+        }
+        .Assign { vars, values } => {
+            if t.shape { t.shape_stats.push(s) }
+            for x in a.list(vars) { walk_assigned(mut p, mut t, a, x) }
+            for x in a.list(values) { walk_expr(mut p, mut t, a, x, true) }
+        }
+        .Local { vars, values, .. } => {
+            let values = a.list(values)
+            let vars = a.list(vars)
+            if t.shape { t.shape_stats.push(s) }
+            for i in 0..vars.len() {
+                let v = vars[i]
+                let exported = a.local(v).is_exported
+                declare_variable(mut p.variables[v.raw], t.block, if i < values.len() { .Some(values[i]) } else { .None }, exported)
+                if exported { p.exports.push(v) }
+            }
+            for i in 0..values.len() { walk_expr(mut p, mut t, a, values[i], i < vars.len()) }
+        }
+        .Expr(x) => walk_expr(mut p, mut t, a, x, false)
+        .Return(list) => {
+            t.open_returns.push(s)
+            for x in a.list(list) { walk_expr(mut p, mut t, a, x, true) }
+        }
+        .Break | .Continue => ()
+        _ => walk_rare_stat(mut p, mut t, a, s)
+    }
+}
+
+// Apart, so that a nested block needs less stack.
+@inline(never)
+priv fn walk_rare_stat(mut p: Analysis, mut t: TreeIndex, a: luau.ast.Ast, s: luau.ast.StatId) {
+    match a.stat_kind(s) {
+        .While { condition, condition_local, body, .. } => {
+            walk_expr(mut p, mut t, a, condition, condition_local.is_some())
+            walk_stat(mut p, mut t, a, body)
+        }
+        .Repeat { condition, body, .. } => {
+            walk_stat(mut p, mut t, a, body)
+            walk_expr(mut p, mut t, a, condition, false)
+        }
+        .For { r#from, to, step, body, .. } => {
+            if t.shape { t.shape_stats.push(s) }
+            walk_expr(mut p, mut t, a, r#from, false)
+            walk_expr(mut p, mut t, a, to, false)
+            if step is .Some(x) { walk_expr(mut p, mut t, a, x, false) }
+            walk_stat(mut p, mut t, a, body)
+        }
+        .ForIn { values, body, .. } => {
+            for x in a.list(values) { walk_expr(mut p, mut t, a, x, true) }
+            walk_stat(mut p, mut t, a, body)
+        }
+        .CompoundAssign { var, value, .. } => {
+            // The operators have metamethods, so both operands escape.
+            assigned(mut p, a, var)
+            if a.expr_kind(var) is .Local { .. } { walk_expr(mut p, mut t, a, var, true) }
+            else { walk_target(mut p, mut t, a, var) }
+            walk_expr(mut p, mut t, a, value, true)
+        }
+        .Function { name, func } => {
+            if t.shape { t.shape_stats.push(s) }
+            walk_assigned(mut p, mut t, a, name)
+            walk_expr(mut p, mut t, a, func, false)
+        }
+        .LocalFunction { name, func, .. } => {
+            let exported = a.local(name).is_exported
+            declare_variable(mut p.variables[name.raw], t.block, .Some(func), exported)
+            if exported {
+                p.variables[name.raw].non_lexical_use = true
+                p.variables[name.raw].exported_function = true
+                p.exports.push(name)
+            }
+            walk_expr(mut p, mut t, a, func, false)
+        }
+        .TypeFunction { body, .. } => {
+            let runtime = t.runtime
+            t.runtime = false
+            walk_expr(mut p, mut t, a, body, false)
+            t.runtime = runtime
+        }
+        .Class { expr_name, super, members, decl_modifier, .. } => {
+            if t.runtime { t.classes = true }
+            if expr_name is .Some(x) {
+                if decl_modifier is .None { assigned(mut p, a, x) }
+                walk_expr(mut p, mut t, a, x, false)
+            }
+            if super is .Some(x) { walk_expr(mut p, mut t, a, x, false) }
+            for m in a.list(members) {
+                if m is .Method { function, .. } { walk_expr(mut p, mut t, a, function, false) }
+            }
+        }
+        .TryCatch { try_body, catch_body, .. } => {
+            walk_stat(mut p, mut t, a, try_body)
+            walk_stat(mut p, mut t, a, catch_body)
+        }
+        .Error { expressions, statements, .. } => {
+            for x in a.list(expressions) { walk_expr(mut p, mut t, a, x, false) }
+            for c in a.list(statements) { walk_stat(mut p, mut t, a, c) }
+        }
+        _ => ()
+    }
+}

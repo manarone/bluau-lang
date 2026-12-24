@@ -1,0 +1,480 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+@derive(Copy, Eq) pub enum ValueContext { LValue, RValue }
+
+/// the current context of the type checker. To enter another one for a while (`InConditionalContext`), keep the old one
+/// in a local and put it back.
+@derive(Copy, Eq)
+pub enum TypeContext {
+    /// the default context
+    Default
+    /// inside of a condition
+    Condition
+}
+
+/// `kLuauPrint`: causes its argument to be printed out, as in:
+///
+///      local x: _luau_print<number>
+pub const LUAU_PRINT: str = "_luau_print"
+/// `kLuauForceConstraintSolvingIncomplete`: will cause us to _always_ emit
+/// a constraint solving incomplete error to test semantics around that specific
+/// error.
+pub const LUAU_FORCE_CONSTRAINT_SOLVING_INCOMPLETE: str = "_luau_force_constraint_solving_incomplete"
+/// `kLuauBlockedType`: will cause us to always mint a blocked type that does
+/// not get emplaced by constraint solving.
+pub const LUAU_BLOCKED_TYPE: str = "_luau_blocked_type"
+
+// Looking up properties
+
+pub fn TypeStore.find_metatable_entry(types: TypeStore, mut errors: Vec<TypeError>, ty: TypeId, entry: Name, location: luau.ast.Location) -> Option<TypeId> {
+    let unwrapped = types.follow(types.get_metatable(ty)?)
+    if types.get(unwrapped) is .Any { return .Some(ANY_TYPE) }
+    let .Some(t) = types.get_table_type(unwrapped) else {
+        errors.push(TypeError { location, data: .GenericError(b"Metatable was not a table") })
+        return .None
+    }
+    let prop = types.tables[t.raw].props.get(types.names, entry)?
+    if prop.read_ty.is_some() { prop.read_ty } else { prop.write_ty }
+}
+
+/// Upstream defaults to `ValueContext.RValue`.
+pub fn TypeStore.find_table_property_respecting_meta(types: TypeStore, mut errors: Vec<TypeError>, ty: TypeId, name: Name, context: ValueContext, location: luau.ast.Location, use_new_solver: bool) -> Option<TypeId> fails { InternalCompilerError } {
+    if types.get(ty) is .Any { return .Some(ty) }
+    if types.get_table_type(ty) is .Some(t) && types.tables[t.raw].props.get(types.names, name) is .Some(prop) {
+        return if context == .RValue { prop.read_ty } else { prop.write_ty }
+    }
+
+    let mt_index = types.find_metatable_entry(mut errors, ty, META_INDEX, location)
+    for count in 0..100 {
+        let index = types.follow(mt_index?)
+        if types.get_table_type(index) is .Some(t) {
+            if types.tables[t.raw].props.get(types.names, name) is .Some(prop) {
+                return if use_new_solver && context == .LValue { prop.write_ty } else { prop.read_ty }
+            }
+        } else {
+            match types.get(index) {
+                .Function(f) => {
+                    let result = types.first_of_pack(types.functions[f.raw].ret_types, true)
+                    return if result.is_some() { result } else { .Some(NIL_TYPE) }
+                }
+                .Any => return .Some(ANY_TYPE)
+                _ => {
+                    let message: Vec<u8> = b"__index should either be a function or table. Got "
+                    message.push_bytes(types.to_string(index)?)
+                    errors.push(TypeError { location, data: .GenericError(move message) })
+                }
+            }
+        }
+        mt_index = types.find_metatable_entry(mut errors, index, META_INDEX, location)
+    }
+    .None
+}
+
+pub fn TypeStore.prop_in_inheritance_chain(types: TypeStore, cls: ExternId, prop: Name) -> Option<Name> {
+    let current = cls
+    loop {
+        if types.externs[current.raw].props.contains(types.names, prop) { return .Some(types.externs[current.raw].name) }
+        let .Extern(next) = types.followed(types.externs[current.raw].parent?) else { return .None }
+        current = next
+    }
+}
+
+// Occurs checks
+
+/// Whether the blocked type or pending expansion `needle` is `haystack`, or one of its options or parts.
+pub fn TypeStore.occurs_in_type(types: TypeStore, needle: TypeId, haystack: TypeId) -> bool {
+    let search = OccursCheck { needle }
+    let walk = TypeWalk.once("OccursCheck", true)
+    types.run_visitor(mut walk, mut search, .Type(haystack))
+    search.found
+}
+
+@derive(Copy) priv struct OccursCheck { needle: TypeId, found: bool = false }
+
+impl TypeVisitor for OccursCheck {
+    fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit {
+        if types.get(ty) is .Union(_) | .Intersection(_) { return .Children }
+        if ty == v.needle { v.found = true }
+        .Skip
+    }
+
+    fn visit_pack(mut v: Self, types: TypeStore, tp: TypePackId, walk: TypeWalk) -> Visit { .Skip }
+    fn is_done(v: Self) -> bool { v.found }
+}
+
+/// Whether the free or blocked pack `needle` is `haystack` or in its tail: `occursCheck(..) == OccursCheckResult::Fail`.
+pub fn TypeStore.occurs_in_pack(types: TypeStore, needle: TypePackId, haystack: TypePackId) -> bool {
+    let sought = types.follow_pack(needle)
+    if types.get_pack(sought) is .Error(_) { return false }
+    let tp = types.follow_pack(haystack)
+    loop {
+        if types.get_pack(tp) is .Error(_) { return false }
+        if tp == sought { return true }
+        let .Pack(p) = types.get_pack(tp) else { return false }
+        let .Some(tail) = types.packs[p.raw].tail else { return false }
+        tp = types.follow_pack(tail)
+    }
+}
+
+// Type packs
+
+/// Returns the minimum and maximum number of types the argument list can accept.
+pub fn TypeStore.get_parameter_extents(types: TypeStore, log: LogId, tp: TypePackId, include_hidden_variadics: bool) -> (u64, Option<u64>) {
+    let min_count: u64 = 0
+    let optional_count: u64 = 0
+    let (head, tail) = types.flatten_in(log, tp)
+    for ty in head {
+        if types.is_optional(ty) {
+            optional_count += 1
+        } else {
+            min_count += optional_count + 1
+            optional_count = 0
+        }
+    }
+    if tail is .Some(t) && types.is_variadic_tail(log, t, include_hidden_variadics) { (min_count, .None) } else { (min_count, .Some(min_count + optional_count)) }
+}
+
+/// Extend the provided pack to at least `length` types.
+/// Returns a temporary TypePack that contains those types plus a tail.
+pub fn TypeStore.extend_type_pack(mut types: TypeStore, arena: ArenaId, start: TypePackId, length: u64) -> TypePack {
+    let result = TypePack {}
+    let pack = start
+    loop {
+        pack = types.follow_pack(pack)
+        match types.get_pack(pack) {
+            .Pack(p) => {
+                let i: u64 = 0
+                while i < types.packs[p.raw].head.len() && result.head.len() < length {
+                    result.head.push(types.packs[p.raw].head[i])
+                    i += 1
+                }
+                let tail = types.packs[p.raw].tail
+                if result.head.len() == length {
+                    if i == types.packs[p.raw].head.len() {
+                        result.tail = tail
+                    } else {
+                        let rest = types.packs[p.raw].head.slice(i, types.packs[p.raw].head.len())
+                        result.tail = .Some(types.add_type_pack(arena, move rest, tail))
+                    }
+                    return result
+                }
+                // There just aren't enough types in this pack to satisfy the request.
+                let .Some(next) = tail else { return result }
+                pack = next
+            }
+            .Variadic(v) => {
+                for i in result.head.len()..length { result.head.push(v.ty) }
+                result.tail = .Some(pack)
+                return result
+            }
+            .Free(f) => {
+                // If we need to get concrete types out of a free pack, we choose to
+                // interpret this as proof that the pack must have at least 'length'
+                // elements.  We mint fresh types for each element we're extracting
+                // and rebind the free pack to be a TypePack containing them. We
+                // also have to create a new tail.
+                let free = types.free_packs[f.raw]
+                let new_tail = types.fresh_type_pack(arena, free.scope, free.polarity)
+                types.track_interior_free_type_pack(free.scope, new_tail)
+                result.tail = .Some(new_tail)
+                let new_head: Vec<TypeId> = []
+                for i in result.head.len()..length {
+                    let t = types.fresh_type(arena, free.scope, free.polarity)
+                    types.track_interior_free_type(free.scope, t)
+                    new_head.push(t)
+                    result.head.push(t)
+                }
+                let new_pack = types.add_type_pack(arena, move new_head, .Some(new_tail))
+                types.bind_pack(pack, new_pack)
+                return result
+            }
+            .Error(_) => {
+                for i in result.head.len()..length { result.head.push(ERROR_TYPE) }
+                result.tail = .Some(pack)
+                return result
+            }
+            // If the pack is blocked or generic, we can't extract.
+            // Return whatever we've got with this pack as the tail.
+            _ => {
+                result.tail = .Some(pack)
+                return result
+            }
+        }
+    }
+}
+
+// Free types and scopes
+
+/// Given a scope and a free type, find the closest parent that has a present
+/// `interior_free_types` and append the given type to said list. This list will
+/// be generalized when the requisite `GeneralizationConstraint` is resolved.
+///
+/// There should at least be *one* generalization constraint per module
+/// where `interior_free_types` is present, which would be the one made
+/// by ConstraintGenerator::visitModuleRoot.
+pub fn TypeStore.track_interior_free_type(mut types: TypeStore, start: Option<ScopeId>, ty: TypeId) {
+    let current = start
+    while current is .Some(scope) {
+        if types.scopes[scope.raw].interior_free_types.is_some() {
+            let list = std.mem.replace(mut types.scopes[scope.raw].interior_free_types, .None) ?? []
+            list.push(ty)
+            types.scopes[scope.raw].interior_free_types = .Some(move list)
+            return
+        }
+        current = scope.parent(types)
+    }
+}
+
+pub fn TypeStore.track_interior_free_type_pack(mut types: TypeStore, start: Option<ScopeId>, tp: TypePackId) {
+    let current = start
+    while current is .Some(scope) {
+        if types.scopes[scope.raw].interior_free_type_packs.is_some() {
+            let list = std.mem.replace(mut types.scopes[scope.raw].interior_free_type_packs, .None) ?? []
+            list.push(tp)
+            types.scopes[scope.raw].interior_free_type_packs = .Some(move list)
+            return
+        }
+        current = scope.parent(types)
+    }
+}
+
+// Unions and intersections
+
+/// Reduces a union by decomposing to the any/error type if it appears in the
+/// type list, and by merging child unions. Also strips out duplicate (by pointer
+/// identity) types.
+pub fn TypeStore.reduce_union(types: TypeStore, options: [TypeId]) -> Vec<TypeId> {
+    let result: Vec<TypeId> = []
+    for option in options {
+        let t = types.follow(option)
+        let flat: Vec<TypeId> = if types.get(t) is .Union(u) { types.union_options(u) } else { [t] }
+        for ty in flat {
+            match types.get(ty) {
+                .Never => ()
+                .Error(_) | .Any => return [ty]
+                _ => { if !result.contains(ty) { result.push(ty) } }
+            }
+        }
+    }
+    result
+}
+
+/// Tries to remove nil from a union type, if there's another option. T | nil
+/// reduces to T, but nil itself does not reduce.
+/// Returns a type with nil removed, or nil itself if that were the only option.
+pub fn TypeStore.strip_nil(mut types: TypeStore, arena: ArenaId, start: TypeId) -> TypeId {
+    let ty = types.follow(start)
+    let .Union(u) = types.get(ty) else { return ty }
+    let options = types.union_options(u)
+    let count = options.len()
+    options.retain { option => !types.is_nil(option) }
+    if options.len() == count { return ty }
+    if options.is_empty() { return NIL_TYPE }
+    if options.len() == 1 { return options[0] }
+    types.add_union(arena, move options)
+}
+
+/// Collects options, and builds the simplest type that has them all: `unknown`, `never`, the only option, or a union.
+pub struct UnionBuilder { priv options: TypeIds = TypeIds {}, priv is_top: bool = false }
+
+pub fn UnionBuilder.add(mut b: UnionBuilder, types: TypeStore, ty: TypeId) {
+    if b.is_top { return }
+    match types.followed(ty) {
+        .Never => ()
+        .Unknown => b.is_top = true
+        .Union(u) => {
+            if types.is_flat_union(u) {
+                b.options.insert_all(types, types.unions[u.raw].options)
+            } else {
+                b.options.insert_all(types, types.union_options(u))
+            }
+        }
+        _ => b.options.insert(types, ty)
+    }
+}
+
+/// Leaves the builder empty.
+pub fn UnionBuilder.build(mut b: UnionBuilder, mut types: TypeStore, arena: ArenaId) -> TypeId {
+    if b.is_top { return UNKNOWN_TYPE }
+    if b.options.is_empty() { return NEVER_TYPE }
+    if b.options.len() == 1 { return b.options.front() }
+    types.add_union(arena, b.options.take())
+}
+
+pub fn UnionBuilder.len(b: UnionBuilder) -> u64 { b.options.len() }
+
+/// Collects parts, and builds the simplest type that is all of them: `never`, `unknown`, the only part, or an
+/// intersection.
+pub struct IntersectionBuilder { priv parts: TypeIds = TypeIds {}, priv is_bottom: bool = false }
+
+pub fn IntersectionBuilder.add(mut b: IntersectionBuilder, types: TypeStore, ty: TypeId) {
+    match types.followed(ty) {
+        .Never => b.is_bottom = true
+        .Unknown => ()
+        .Intersection(i) => { for part in types.intersection_parts(i) { b.parts.insert(types, part) } }
+        _ => b.parts.insert(types, ty)
+    }
+}
+
+/// Leaves the builder empty.
+pub fn IntersectionBuilder.build(mut b: IntersectionBuilder, mut types: TypeStore, arena: ArenaId) -> TypeId {
+    if b.is_bottom { return NEVER_TYPE }
+    if b.parts.is_empty() { return UNKNOWN_TYPE }
+    if b.parts.len() == 1 { return b.parts.front() }
+    types.add_intersection(arena, b.parts.take())
+}
+
+pub fn IntersectionBuilder.len(b: IntersectionBuilder) -> u64 { b.parts.len() }
+
+/// `addUnion`: a union as `UnionBuilder` builds it.
+pub fn TypeStore.union_of(mut types: TypeStore, arena: ArenaId, options: [TypeId]) -> TypeId {
+    let b = UnionBuilder {}
+    for option in options { b.add(types, option) }
+    b.build(mut types, arena)
+}
+
+/// `addIntersection`: an intersection as `IntersectionBuilder` builds it.
+pub fn TypeStore.intersection_of(mut types: TypeStore, arena: ArenaId, parts: [TypeId]) -> TypeId {
+    let b = IntersectionBuilder {}
+    for part in parts { b.add(types, part) }
+    b.build(mut types, arena)
+}
+
+// Predicates
+
+/// Returns true if ty is optional, ie if it is a supertype of nil
+pub fn TypeStore.is_optional_type(types: TypeStore, ty: TypeId) -> bool {
+    let id = types.follow(ty)
+    match types.get(id) {
+        .Union(u) => types.union_options(u).any({ option => is_supertype_of_nil(types, option) })
+        _ => is_supertype_of_nil(types, id)
+    }
+}
+
+priv fn is_supertype_of_nil(types: TypeStore, ty: TypeId) -> bool {
+    ty == ANY_TYPE || ty == UNKNOWN_TYPE || types.get(ty) is .Primitive(PrimitiveType { kind: .Nil, .. })
+}
+
+/// Do a quick check for whether the type `ty` is exactly `false | nil`. This
+/// will *not* do any sort of semantic analysis, for example the type:
+///
+///      (boolean?) & (false | nil)
+///
+/// ... will not be considered falsy, despite it being semantically equivalent
+/// to `false | nil`.
+pub fn TypeStore.is_approximately_falsy_type(types: TypeStore, ty: TypeId) -> bool {
+    let .Union(u) = types.followed(ty) else { return false }
+    // Simplification asks this very often, and nearly always of a union without unions in it.
+    if types.is_flat_union(u) { only_nil_and_false(types, types.unions[u.raw].options) } else { only_nil_and_false(types, types.union_options(u)) }
+}
+
+priv fn only_nil_and_false(types: TypeStore, options: [TypeId]) -> bool {
+    let seen_nil = false
+    let seen_false = false
+    for option in options {
+        match types.followed(option) {
+            .Primitive(PrimitiveType { kind: .Nil, .. }) => seen_nil = true
+            .Singleton(.Bool(false)) => seen_false = true
+            _ => return false
+        }
+    }
+    seen_nil && seen_false
+}
+
+/// Do a quick check for whether the type `ty` is exactly `~(false | nil)`.
+/// This will *not* do any sort of semantic analysis, for example the type:
+///
+///      unknown & ~(false | nil)
+///
+/// ... will not be considered falsy, despite it being semantically equivalent
+/// to `~(false | nil)`.
+pub fn TypeStore.is_approximately_truthy_type(types: TypeStore, ty: TypeId) -> bool {
+    types.followed(ty) is .Negation(inner) && types.is_approximately_falsy_type(inner)
+}
+
+/// Whether `ty` is a type that cannot be unified with another type,
+/// such as a blocked type, pending expansion type, or an unsolved
+/// type function.
+pub fn TypeStore.is_blocked(types: TypeStore, ty: TypeId) -> bool {
+    match types.followed(ty) {
+        .TypeFunctionInstance(t) => types.instances[t.raw].state == .Unsolved
+        .Blocked(_) | .PendingExpansion(_) => true
+        _ => false
+    }
+}
+
+/// Whether `root` contains a generic in the set `generics`.
+pub fn TypeStore.contains_generic(types: TypeStore, root: TypeOrPack, generics: Set<TypeOrPack>) -> bool {
+    let search = ContainsGenerics { generics }
+    let walk = TypeWalk.once("ContainsGenerics", true)
+    types.run_visitor(mut walk, mut search, root)
+    search.found
+}
+
+@derive(Copy) priv struct ContainsGenerics { generics: view Set<TypeOrPack>, found: bool = false }
+
+impl TypeVisitor for ContainsGenerics {
+    fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit {
+        if types.get(ty) is .Generic(_) && v.generics.contains(.Type(ty)) { v.found = true }
+        if v.found { .Skip } else { .Children }
+    }
+
+    fn visit_pack(mut v: Self, types: TypeStore, tp: TypePackId, walk: TypeWalk) -> Visit {
+        if types.get_pack(tp) is .Generic(_) && v.generics.contains(.Pack(tp)) { v.found = true }
+        if v.found { .Skip } else { .Children }
+    }
+
+    fn is_done(v: Self) -> bool { v.found }
+}
+
+/// **YOU SHOULD PROBABLY NOT USE THIS FUNCTION.**
+///
+/// This function is a stop-gap while we rework function call inference and
+/// eager generalization.
+///
+/// Returns an approximate return type of `ty`, assuming `ty` is a function or union of functions.
+pub fn TypeStore.get_approximate_return_type_for_function_call(types: TypeStore, start: TypeId) -> Option<TypePackId> {
+    let ty = types.follow(start)
+    if types.get(ty) is .Union(u) {
+        // Its first option can't be a union, since those are flattened.
+        let options = types.union_options(u)
+        if options.is_empty() { return .None }
+        ty = options[0]
+    }
+    if types.get(ty) is .Function(f) { .Some(types.functions[f.raw].ret_types) } else { .None }
+}
+
+// Syntax
+
+/// Returns whether or not expr is a literal expression, for example:
+/// - Scalar literals (numbers, booleans, strings, nil)
+/// - Table literals
+/// - Lambdas (a "function literal")
+pub fn is_literal(tree: luau.ast.Ast, expr: luau.ast.ExprId) -> bool {
+    tree.expr_kind(expr) is .Table(_) | .Function(_) || tree.expr_kind(expr).is_constant_literal()
+}
+
+/// Whether the item is a key-value pair with a statically defined string key.
+///
+/// ```
+/// {
+///      ["foo"] = ..., -- is a record
+///      bar = ..., -- is a record
+///      ..., -- not a record: non-string key (number)
+///      [true] = ..., -- not a record: non-string key (boolean)
+///      [ foobar() ] = ..., -- not a record: unknown key value.
+///      ["foo" .. "bar"] = ..., -- not a record (don't make us handle it).
+/// }
+/// ```
+pub fn is_record(tree: luau.ast.Ast, item: luau.ast.TableItem) -> bool {
+    if item.kind == .Record { return true }
+    item.kind == .General && item.key is .Some(key) && tree.expr_kind(key) is .ConstantString { .. }
+}
+
+/// Unwraps any grouping expressions iteratively.
+pub fn unwrap_group(tree: luau.ast.Ast, expr: luau.ast.ExprId) -> luau.ast.ExprId {
+    let current = expr
+    while tree.expr_kind(current) is .Group(inner) { current = inner }
+    current
+}

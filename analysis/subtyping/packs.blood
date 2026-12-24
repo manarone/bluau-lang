@@ -1,0 +1,356 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// Subtyping of packs is fairly involved. There are three parts to the test.
+///
+/// 1. If both packs have types at their heads, we do a pairwise test for each
+///    pair of types.
+/// 2. If the finite parts of the packs are of inequal length and the pack on the
+///    opposite side has a tail, we test that. (eg
+///    testing concrete types against variadics or a generic pack)
+/// 3. Lastly, do a subtype test on non-finite tails. (eg between two generic
+///    packs or variadics)
+priv fn is_pack_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, start_sub: TypePackId, start_super: TypePackId) -> SubtypingResult fails { InternalCompilerError } {
+    if n.counters.recursion_count >= SUBTYPING_RECURSION_LIMIT { return subtyping_too_complex() }
+    let sub = types.follow_pack(start_sub)
+    let super = types.follow_pack(start_super)
+    if sub == super { return subtyping_answer(true) }
+    if s.seen_packs.contains((sub, super)) { return subtyping_answer_for_now(true) }
+
+    n.counters.recursion_count += 1
+    s.seen_packs.push((sub, super))
+    let result = is_pack_covariant_unseen(mut s, mut types, mut n, mut r, sub, super)?
+    s.seen_packs.truncate(s.seen_packs.len() - 1)
+    n.counters.recursion_count -= 1
+    result
+}
+
+/// `isContravariantWith` for packs
+priv fn is_pack_contravariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypePackId, super: TypePackId) -> SubtypingResult fails { InternalCompilerError } {
+    let result = is_pack_covariant(mut s, mut types, mut n, mut r, super, sub)?
+    result.turn_around(types.names)
+    result
+}
+
+/// `UnexpectedTypePackInSubtyping` at the scope's location
+priv fn unexpected_pack(s: Subtyping, types: TypeStore, tp: TypePackId) -> TypeError {
+    TypeError { location: types.scopes[s.envs[current_env(s)].scope.raw].location, data: .UnexpectedTypePackInSubtyping(tp) }
+}
+
+priv fn is_pack_covariant_unseen<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypePackId, super: TypePackId) -> SubtypingResult fails { InternalCompilerError } {
+    let (sub_head, sub_tail) = types.flatten(sub)
+    let (super_head, super_tail) = types.flatten(super)
+    let head_size = std.num.min(sub_head.len(), super_head.len())
+    let result = subtyping_answer(true)
+
+    // Match head types pairwise
+
+    for i in 0..head_size {
+        let next = is_covariant(mut s, mut types, mut n, mut r, sub_head[i], super_head[i])?
+        next.within_both(types.names, PathComponent.index(i))
+        result.and_also(move next)
+    }
+
+    // Handle mismatched head sizes
+
+    if sub_head.len() < super_head.len() {
+        let .Some(tail) = sub_tail else {
+            result.and_also(subtyping_answer(false))
+            return result
+        }
+        if is_sub_tail_covariant(mut s, mut types, mut n, mut r, mut result, tail, super, head_size, super_head, super_tail)? { return result }
+    } else if sub_head.len() > super_head.len() {
+        let .Some(tail) = super_tail else { return subtyping_answer(false) }
+        if is_covariant_with_super_tail(mut s, mut types, mut n, mut r, mut result, sub, head_size, sub_head, sub_tail, tail)? { return result }
+    }
+
+    // Handle tails
+
+    if sub_tail is .Some(a) && super_tail is .Some(b) {
+        match (types.get_pack(a), types.get_pack(b)) {
+            (.Variadic(v), .Variadic(w)) => {
+                // A variadic type pack is a subtype of another variadic type pack if their
+                // respective element types have the same subtyping relationship.
+                let next = is_covariant(mut s, mut types, mut n, mut r, v.ty, w.ty)?
+                next.within_both(types.names, .Type(.Variadic))
+                next.within_both(types.names, .Pack(.Tail))
+                result.and_also(move next)
+            }
+            (.Generic(_), .Generic(_)) => result.and_also(is_generic_tail_covariant_with_generic(mut s, mut types, mut n, mut r, a, b)?)
+            (.Variadic(_), .Generic(_)) => result.and_also(is_tail_covariant_with_generic(mut s, mut types, mut n, mut r, a, b)?)
+            // Extra magic rule:
+            // T... <: ...any
+            // T... <: ...unknown
+            //
+            // See https://github.com/luau-lang/luau/issues/767
+            (.Generic(_), .Variadic(w)) => { if !(types.followed(w.ty) is .Any | .Unknown) { result.and_also(is_generic_tail_covariant(mut s, mut types, mut n, mut r, a, b)?) } }
+            (.Free(_), _) => result.assuming_constraints = true
+            (_, .Free(_)) => result.assuming_constraints = true
+            // error type is fine on either side
+            (.Error(_), _) => ()
+            (_, .Error(_)) => ()
+            _ => {
+                let unexpected = subtyping_answer(false)
+                unexpected.within_both(types.names, .Pack(.Tail))
+                unexpected.errors.push(unexpected_pack(s, types, a))
+                unexpected.errors.push(unexpected_pack(s, types, b))
+                return unexpected
+            }
+        }
+    } else if sub_tail is .Some(a) {
+        match types.get_pack(a) {
+            .Variadic(_) => {
+                let endless = subtyping_answer(false)
+                endless.within_sub(types.names, .Pack(.Tail))
+                return endless
+            }
+            .Generic(_) => return is_generic_tail_covariant_with_nothing(mut s, mut types, mut n, mut r, a)?
+            // This is the case where:
+            // 1. Both the `super` and `sub` have the same number of types in the head
+            // 2. `super` does not have a tail (as if it did we'd hit a different branch)
+            // 3. `sub` has a free tail
+            // We can treat the lack of a tail as the empty type pack.
+            .Free(_) => return assuming_constraints()
+            _ => {
+                let unexpected = subtyping_answer(false)
+                unexpected.within_sub(types.names, .Pack(.Tail))
+                unexpected.errors.push(unexpected_pack(s, types, a))
+                return unexpected
+            }
+        }
+    } else if super_tail is .Some(b) {
+        match types.get_pack(b) {
+            // A variadic type pack ...T can be thought of as an infinite union of finite type packs.
+            //     () | (T) | (T, T) | (T, T, T) | ...
+            //
+            // And, per TAPL:
+            //     T <: A | B iff T <: A or T <: B
+            //
+            // All variadic type packs are therefore supertypes of the empty type pack.
+            .Variadic(_) => ()
+            .Generic(_) => result.and_also(is_nothing_covariant_with_generic(mut s, mut types, mut n, mut r, b)?)
+            // This is the case where:
+            // 1. Both the `super` and `sub` have the same number of types in the head
+            // 2. `sub` does not have a tail
+            // 3. `super` has a free tail
+            .Free(_) => result.assuming_constraints = true
+            _ => {
+                let unexpected = subtyping_answer(false)
+                unexpected.within_super(types.names, .Pack(.Tail))
+                unexpected.errors.push(unexpected_pack(s, types, b))
+                return unexpected
+            }
+        }
+    }
+    result
+}
+
+/// Without the hidden variadic tail, if the pack has one, for better arity mismatch reporting.
+priv fn clip_hidden_tail(mut types: TypeStore, arena: ArenaId, tp: TypePackId) -> TypePackId {
+    let .Pack(p) = types.get_pack(tp) else { return tp }
+    let .Some(tail) = types.packs[p.raw].tail else { return tp }
+    if types.followed_pack(tail) is .Variadic(v) && v.hidden { types.add_type_pack(arena, types.packs[p.raw].head.clone(), .None) } else { tp }
+}
+
+/// Check the tail of the subtype pack against a slice of the finite part of the
+/// pack in supertype position. For example, in the following type, the head of
+/// the pack in supertype position is longer than that of the subtype head:
+///
+///     (number, string, any...) <: (number, string, boolean, thread, any...),
+///
+/// This function handles the mismatched heads: any... <: (boolean, thread)
+///
+/// Notably, this function does _not_ handle the test between the actual tail
+/// packs.
+///
+/// If this answers true, `result` is the result for the entire pack
+/// subtyping relation.  It is not necessary to further check the tails.
+priv fn is_sub_tail_covariant<R: TypeFunctionSolver>(
+    mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, mut result: SubtypingResult, sub_tail: TypePackId,
+    super: TypePackId, start: u64, super_head: Vec<TypeId>, super_tail: Option<TypePackId>
+) -> bool fails { InternalCompilerError } {
+    match types.get_pack(sub_tail) {
+        .Variadic(v) => {
+            for i in start..super_head.len() {
+                let next = is_covariant(mut s, mut types, mut n, mut r, v.ty, super_head[i])?
+                next.within_sub_path(types.names, .Pack(.Tail), .Type(.Variadic))
+                next.within_super(types.names, PathComponent.index(i))
+                result.and_also(move next)
+            }
+            false
+        }
+        .Generic(_) => {
+            let found = lookup_pack(s.envs, current_env(s), types, sub_tail)
+            let next = subtyping_answer_for_now(false)
+            if found is .Mapped(to) {
+                // Subtype against the mapped generic pack.
+                let rest = types.slice_type_pack(s.arena, start, super, super_head, super_tail)
+                let mapped = clip_hidden_tail(mut types, s.arena, to)
+                next = is_pack_covariant(mut s, mut types, mut n, mut r, mapped, rest)?
+                next.within_sub_path(types.names, .Pack(.Tail), .GenericPackMapping(to))
+            } else {
+                if found is .Unmapped {
+                    let rest = types.slice_type_pack(s.arena, start, super, super_head, super_tail)
+                    next.is_subtype = bind_pack(mut s.envs, types, sub_tail, rest)
+                }
+                next.within_sub(types.names, .Pack(.Tail))
+            }
+            next.within_super(types.names, .PackSlice(start))
+            result.and_also(move next)
+            true
+        }
+        .Error(_) => {
+            result = subtyping_answer(true)
+            true
+        }
+        .Free(_) => {
+            // Upstream slices the rest of the supertype here for a constraint that nothing reads.
+            result.assuming_constraints = true
+            true
+        }
+        _ => {
+            result = subtyping_answer(false)
+            result.within_sub(types.names, .Pack(.Tail))
+            result.errors.push(unexpected_pack(s, types, sub_tail))
+            true
+        }
+    }
+}
+
+/// The same the other way around: checks a slice of the subtype pack against the tail of the supertype pack.
+priv fn is_covariant_with_super_tail<R: TypeFunctionSolver>(
+    mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, mut result: SubtypingResult, sub: TypePackId, start: u64,
+    sub_head: Vec<TypeId>, sub_tail: Option<TypePackId>, super_tail: TypePackId
+) -> bool fails { InternalCompilerError } {
+    match types.get_pack(super_tail) {
+        .Variadic(v) => {
+            for i in start..sub_head.len() {
+                let next = is_covariant(mut s, mut types, mut n, mut r, sub_head[i], v.ty)?
+                next.within_sub(types.names, PathComponent.index(i))
+                next.within_super_path(types.names, .Pack(.Tail), .Type(.Variadic))
+                result.and_also(move next)
+            }
+            false
+        }
+        .Generic(_) => {
+            let found = lookup_pack(s.envs, current_env(s), types, super_tail)
+            let next = subtyping_answer_for_now(false)
+            if found is .Mapped(to) {
+                // Subtype against the mapped generic pack.
+                let rest = types.slice_type_pack(s.arena, start, sub, sub_head, sub_tail)
+                let mapped = clip_hidden_tail(mut types, s.arena, to)
+                next = is_pack_covariant(mut s, mut types, mut n, mut r, rest, mapped)?
+                next.within_sub(types.names, .PackSlice(start))
+                next.within_super_path(types.names, .Pack(.Tail), .GenericPackMapping(to))
+            } else {
+                if found is .Unmapped {
+                    let rest = types.slice_type_pack(s.arena, start, sub, sub_head, sub_tail)
+                    next.is_subtype = bind_pack(mut s.envs, types, super_tail, rest)
+                }
+                next.within_sub(types.names, .PackSlice(start))
+                next.within_super(types.names, .Pack(.Tail))
+            }
+            result.and_also(move next)
+            true
+        }
+        .Error(_) => {
+            result = subtyping_answer(true)
+            true
+        }
+        .Free(_) => {
+            result.assuming_constraints = true
+            true
+        }
+        _ => {
+            result = subtyping_answer(false)
+            result.within_super(types.names, .Pack(.Tail))
+            result.errors.push(unexpected_pack(s, types, super_tail))
+            true
+        }
+    }
+}
+
+// Tails against tails. `isTailCovariantWithTail` in upstream, with overloads for the kinds.
+
+/// Both are generic packs.
+priv fn is_generic_tail_covariant_with_generic<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypePackId, super: TypePackId) -> SubtypingResult fails { InternalCompilerError } {
+    let e = current_env(s)
+    // match (sub_lookup, super_lookup) {
+    //     (Mapped, _) => do covariant test
+    //     (Unmapped, not Mapped) => bind the generic
+    //     (_, Mapped) => do covariant test
+    //     (_, Unmapped) => bind the generic
+    //     (_, _) => subtyping succeeds if the two generics are pointer-identical
+    // }
+    match (lookup_pack(s.envs, e, types, sub), lookup_pack(s.envs, e, types, super)) {
+        (.Mapped(_), _) => is_generic_tail_covariant(mut s, mut types, mut n, mut r, sub, super)?
+        (_, .Mapped(_)) => is_tail_covariant_with_generic(mut s, mut types, mut n, mut r, sub, super)?
+        (.Unmapped, _) => is_generic_tail_covariant(mut s, mut types, mut n, mut r, sub, super)?
+        (_, .Unmapped) => is_tail_covariant_with_generic(mut s, mut types, mut n, mut r, sub, super)?
+        // Sometimes, we compare generic packs inside the functions which are quantifying them. They're not bindable, but should still
+        // subtype against themselves.
+        _ => {
+            let result = subtyping_answer_for_now(sub == super)
+            result.within_both(types.names, .Pack(.Tail))
+            result
+        }
+    }
+}
+
+/// `sub` is a generic pack.
+priv fn is_generic_tail_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypePackId, super: TypePackId) -> SubtypingResult fails { InternalCompilerError } {
+    let found = lookup_pack(s.envs, current_env(s), types, sub)
+    if found is .Mapped(to) {
+        let result = is_pack_covariant(mut s, mut types, mut n, mut r, to, super)?
+        result.within_sub_path(types.names, .Pack(.Tail), .GenericPackMapping(to))
+        result.within_super(types.names, .Pack(.Tail))
+        return result
+    }
+    let ok = found is .Unmapped && bind_pack(mut s.envs, types, sub, super)
+    let result = subtyping_answer_for_now(ok)
+    result.within_both(types.names, .Pack(.Tail))
+    result
+}
+
+/// `super` is a generic pack.
+priv fn is_tail_covariant_with_generic<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypePackId, super: TypePackId) -> SubtypingResult fails { InternalCompilerError } {
+    let found = lookup_pack(s.envs, current_env(s), types, super)
+    if found is .Mapped(to) {
+        let result = is_pack_covariant(mut s, mut types, mut n, mut r, sub, to)?
+        result.within_sub(types.names, .Pack(.Tail))
+        result.within_super_path(types.names, .Pack(.Tail), .GenericPackMapping(to))
+        return result
+    }
+    let ok = found is .Unmapped && bind_pack(mut s.envs, types, super, sub)
+    let result = subtyping_answer_for_now(ok)
+    result.within_both(types.names, .Pack(.Tail))
+    result
+}
+
+/// `sub` is a generic pack, and the supertype has no tail.
+priv fn is_generic_tail_covariant_with_nothing<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypePackId) -> SubtypingResult fails { InternalCompilerError } {
+    let found = lookup_pack(s.envs, current_env(s), types, sub)
+    if found is .Mapped(to) {
+        let result = is_pack_covariant(mut s, mut types, mut n, mut r, to, EMPTY_TYPE_PACK)?
+        result.within_sub_path(types.names, .Pack(.Tail), .GenericPackMapping(to))
+        return result
+    }
+    let ok = found is .Unmapped && bind_pack(mut s.envs, types, sub, EMPTY_TYPE_PACK)
+    let result = subtyping_answer_for_now(ok)
+    result.within_sub(types.names, .Pack(.Tail))
+    result
+}
+
+/// `super` is a generic pack, and the subtype has no tail.
+priv fn is_nothing_covariant_with_generic<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, super: TypePackId) -> SubtypingResult fails { InternalCompilerError } {
+    let found = lookup_pack(s.envs, current_env(s), types, super)
+    if found is .Mapped(to) {
+        let result = is_pack_covariant(mut s, mut types, mut n, mut r, EMPTY_TYPE_PACK, to)?
+        result.within_super_path(types.names, .Pack(.Tail), .GenericPackMapping(to))
+        return result
+    }
+    let ok = found is .Unmapped && bind_pack(mut s.envs, types, super, EMPTY_TYPE_PACK)
+    let result = subtyping_answer_for_now(ok)
+    result.within_super(types.names, .Pack(.Tail))
+    result
+}

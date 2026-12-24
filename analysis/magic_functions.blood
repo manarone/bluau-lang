@@ -1,0 +1,326 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// The solver provides the operations whose side effects depend on its queue
+/// and module resolver. The constraint supplies both scope and module name.
+@derive(Copy)
+pub struct MagicFunctionCallContext {
+    pub arena: ArenaId
+    pub constraint: ConstraintId
+    pub scope: ScopeId
+    pub module_name: Name
+    pub call_site: luau.ast.ExprId
+    pub arguments: TypePackId
+    pub result: TypePackId
+}
+
+pub trait MagicCallSolver {
+    fn unify_argument(mut solver: Self, mut types: TypeStore, constraint: ConstraintId, actual: TypeId, expected: TypeId) fails { InternalCompilerError }
+    fn report_error(mut solver: Self, move error: TypeError)
+    fn resolve_module(mut solver: Self, mut types: TypeStore, tree: luau.ast.Ast, context: MagicFunctionCallContext) -> Option<TypeId> fails { InternalCompilerError }
+    fn suppress_errors(mut solver: Self, mut types: TypeStore, ty: TypeId) -> bool fails { InternalCompilerError }
+}
+
+pub fn parse_format_string(data: [u8]) -> Vec<TypeId> {
+    let result: Vec<TypeId> = []
+    let i: u64 = 0
+    while i < data.len() {
+        if data[i] != '%' {
+            i += 1
+            continue
+        }
+        i += 1
+        if i < data.len() && data[i] == '%' {
+            i += 1
+            continue
+        }
+        // Skip flags, width and precision up to the conversion specifier.
+        while i < data.len() && !(data[i] >= 'a' && data[i] <= 'z') &&
+            !(data[i] >= 'A' && data[i] <= 'Z') && data[i] != '*' { i += 1 }
+        if i == data.len() { break }
+        result.push(match data[i] {
+            'q' | 's' => STRING_TYPE
+            '*' => UNKNOWN_TYPE
+            'c' | 'd' | 'i' | 'o' | 'u' | 'x' | 'X' | 'e' | 'E' | 'f' | 'g' | 'G' => NUMBER_TYPE
+            _ => ANY_TYPE
+        })
+        i += 1
+    }
+    result
+}
+
+pub fn parse_pattern_string(data: [u8]) -> Vec<TypeId> {
+    let result: Vec<TypeId> = []
+    let depth: i32 = 0
+    let in_set = false
+    let i: u64 = 0
+    while i < data.len() {
+        let ch = data[i]
+        i += 1
+        if ch == '%' {
+            if !in_set && i < data.len() && data[i] == 'b' { i += 2 }
+            i += 1
+        } else if !in_set && ch == '[' {
+            in_set = true
+            if i < data.len() && data[i] == ']' { i += 1 }
+        } else if in_set && ch == ']' {
+            in_set = false
+        } else if !in_set && ch == '(' {
+            if i < data.len() && data[i] == ')' {
+                i += 1
+                result.push(OPTIONAL_NUMBER_TYPE)
+            } else {
+                depth += 1
+                result.push(OPTIONAL_STRING_TYPE)
+            }
+        } else if !in_set && ch == ')' {
+            depth -= 1
+            if depth < 0 { break }
+        }
+    }
+    if depth != 0 || in_set { return [] }
+    if result.is_empty() { result.push(OPTIONAL_STRING_TYPE) }
+    result
+}
+
+priv fn magic_format_args(types: TypeStore, tree: luau.ast.Ast, site: luau.ast.ExprId, first: TypeId) -> Option<Vec<TypeId>> {
+    let .Call { func, args, r#self: method, .. } = tree.expr_kind(site) else { return .None }
+    let args = tree.list(args)
+    if method && tree.expr_kind(func) is .IndexName { expr, .. } &&
+        tree.expr_kind(unwrap_group(tree, expr)) is .ConstantString { value, .. } { return .Some(parse_format_string(tree.bytes(value))) }
+    if !method && !args.is_empty() && tree.expr_kind(args[0]) is .ConstantString { value, .. } {
+        return .Some(parse_format_string(tree.bytes(value)))
+    }
+    if types.followed(first) is .Singleton(.String(name)) { return .Some(parse_format_string(types.names.bytes(name))) }
+    .None
+}
+
+priv fn magic_pack(mut types: TypeStore, a: ArenaId, arguments: TypePackId, level: TypeLevel) -> TypePackId {
+    let (head, tail) = types.flatten(arguments)
+    if tail is .Some(tp) && types.get_pack(tp) is .Variadic(v) { head.push(v.ty) }
+    let options = types.reduce_union(head)
+    let element = if options.is_empty() { NIL_TYPE } else if options.len() == 1 { options[0] }
+        else { types.add_union(a, move options) }
+    let table = TableType { state: .Sealed, level,
+        indexer: .Some(TableIndexer { index_type: NUMBER_TYPE, index_result_type: element }) }
+    let n = types.names.intern("n")
+    table.props.insert(types.names, n, Property.rw(NUMBER_TYPE))
+    let ty = types.add_table(a, move table)
+    types.add_type_pack(a, [ty], .None)
+}
+
+priv fn freeze_table(mut types: TypeStore, arena: ArenaId, input: TypeId) -> Option<TypeId> {
+    let ty = types.follow(input)
+    if types.get(ty) is .Metatable(m) {
+        let table = freeze_table(mut types, arena, m.table)?
+        return .Some(types.add_type(arena, .Metatable(MetatableType { table, ..m })))
+    }
+    if !(types.get(ty) is .Table(_)) { return .None }
+    let state = CloneState {}
+    let result = types.shallow_clone(arena, mut state, ty, true)
+    let .Table(t) = types.get(result) else { return .None }
+    types.tables[t.raw].state = .Sealed
+    let props = Props {}
+    for p in types.tables[t.raw].props.entries {
+        if !p.prop.is_write_only() { props.insert(types.names, p.name, Property { write_ty: .None, ..p.prop }) }
+    }
+    types.tables[t.raw].props = move props
+    .Some(result)
+}
+
+priv fn magic_pattern<S: MagicCallSolver>(magic: MagicFunction, mut solver: S, mut types: TypeStore, tree: luau.ast.Ast,
+    ctx: MagicFunctionCallContext) -> Option<TypePackId> fails { InternalCompilerError } {
+    let .Call { args, r#self: method, .. } = tree.expr_kind(ctx.call_site) else { return .None }
+    let args = tree.list(args)
+    let (params, _) = types.flatten(ctx.arguments)
+    let max: u64 = if magic is .Gmatch { 2 } else if magic is .Match { 3 } else { 4 }
+    let index: u64 = if method { 0 } else { 1 }
+    if params.len() < 2 || params.len() > max || args.len() <= index { return .None }
+    let .ConstantString { value, .. } = tree.expr_kind(args[index]) else { return .None }
+    let plain = magic is .Find && args.len() > index + 2 && tree.expr_kind(args[index + 2]) is .ConstantBool(true)
+    let captures: Vec<TypeId> = if plain { [] } else { parse_pattern_string(tree.bytes(value)) }
+    if !plain && captures.is_empty() { return .None }
+    solver.unify_argument(mut types, ctx.constraint, params[0], STRING_TYPE)?
+    if magic is .Gmatch {
+        let empty = types.add_type_pack(ctx.arena, [], .None)
+        let results = types.add_type_pack(ctx.arena, move captures, .None)
+        let iterator = types.add_function(ctx.arena, FunctionType { arg_types: empty, ret_types: results })
+        return .Some(types.add_type_pack(ctx.arena, [iterator], .None))
+    }
+    let number = types.make_option(ctx.arena, NUMBER_TYPE)
+    if params.len() >= 3 && args.len() > index + 1 { solver.unify_argument(mut types, ctx.constraint, params[2], number)? }
+    if magic is .Find {
+        let boolean = types.make_option(ctx.arena, BOOLEAN_TYPE)
+        if params.len() == 4 && args.len() > index + 2 { solver.unify_argument(mut types, ctx.constraint, params[3], boolean)? }
+        let head: Vec<TypeId> = [number, number]
+        head.append_copy(captures)
+        return .Some(types.add_type_pack(ctx.arena, move head, .None))
+    }
+    .Some(types.add_type_pack(ctx.arena, move captures, .None))
+}
+
+priv fn magic_report<S: MagicCallSolver>(mut solver: S, ctx: MagicFunctionCallContext, loc: luau.ast.Location, move data: TypeErrorData) {
+    solver.report_error(TypeError { module_name: ctx.module_name, location: loc, data: move data })
+}
+
+pub fn MagicFunction.infer<S: MagicCallSolver>(magic: MagicFunction, mut solver: S, mut types: TypeStore,
+    tree: luau.ast.Ast, dfg: DataFlowGraph, ctx: MagicFunctionCallContext) -> bool fails { InternalCompilerError } {
+    let site = tree.expr(ctx.call_site)
+    let .Call { args, .. } = site.kind else { return false }
+    let args = tree.list(args)
+    let a = ctx.arena
+    let result = match magic {
+        .Assert | .SetMetatable | .IsA => return false
+        .Pack => magic_pack(mut types, a, ctx.arguments, TypeLevel {})
+        .Pcall => {
+            let (head, _) = types.flatten(ctx.arguments)
+            if head.is_empty() { return false }
+            let .Function(f) = types.followed(head[0]) else { return false }
+            let (results, tail) = types.flatten(types.functions[f.raw].ret_types)
+            if !results.is_empty() || tail.is_some() { return false }
+            types.add_type_pack(a, [BOOLEAN_TYPE, UNKNOWN_TYPE], .None)
+        }
+        .Select => {
+            if args.is_empty() {
+                magic_report(mut solver, ctx, site.loc, .GenericError(b"select should take 1 or more arguments"))
+                return false
+            }
+            match tree.expr_kind(args[0]) {
+                .ConstantNumber { value, .. } => {
+                    if !(value >= 1.0 && value < 2147483648.0) { return false }
+                    let (head, tail) = types.flatten(ctx.arguments)
+                    let offset = value.to_u64()
+                    if offset < head.len() { types.add_type_pack(a, head.slice(offset, head.len()), tail) }
+                    else { tail ?? EMPTY_TYPE_PACK }
+                }
+                .ConstantString { value, .. } => {
+                    if !tree.bytes(value).eq("#") { return false }
+                    types.add_type_pack(a, [NUMBER_TYPE], .None)
+                }
+                _ => return false
+            }
+        }
+        .Clone => {
+            let (params, _) = types.flatten(ctx.arguments)
+            if args.is_empty() || params.is_empty() {
+                magic_report(mut solver, ctx, tree.arg_location(ctx.call_site), .CountMismatch { expected: 1, actual: 0 })
+                return false
+            }
+            let ty = types.follow(params[0])
+            if !(types.get(ty) is .Table(_)) { return false }
+            let state = CloneState {}
+            let copy = types.shallow_clone(a, mut state, ty, true)
+            if types.get(copy) is .Table(t) { types.tables[t.raw].scope = .Some(ctx.scope) }
+            types.track_interior_free_type(.Some(ctx.scope), copy)
+            types.add_type_pack(a, [copy], .None)
+        }
+        .Freeze => {
+            let params = types.extend_type_pack(a, ctx.arguments, 1)
+            if params.head.is_empty() || args.is_empty() { return false }
+            let target: Option<TypeId> = if dfg.get_def_optional(args[0]) is .Some(def) { ctx.scope.lookup_def(types, def) }
+                else { .None }
+            if target is .Some(t) && !(types.followed(t) is .Blocked(_)) { return false }
+            let frozen = freeze_table(mut types, a, params.head[0])
+            if target is .Some(t) { types.bind(t, frozen ?? ERROR_TYPE) }
+            if frozen is .Some(t) { types.add_type_pack(a, [t], .None) } else { ERROR_TYPE_PACK }
+        }
+        .Find | .Match | .Gmatch => {
+            let .Some(pack) = magic_pattern(magic, mut solver, mut types, tree, ctx)? else { return false }
+            pack
+        }
+        .Format => {
+            let (params, tail) = types.flatten(ctx.arguments)
+            if !params.is_empty() && !solver.suppress_errors(mut types, types.follow(params[0]))? {
+                let .Some(expected) = magic_format_args(types, tree, ctx.call_site, params[0]) else { return false }
+                for i in 0..std.num.min(expected.len(), params.len() - 1) {
+                    solver.unify_argument(mut types, ctx.constraint, params[i + 1], expected[i])?
+                }
+                let count = expected.len() + 1
+                if count != params.len() && (tail.is_none() || count < params.len()) {
+                    magic_report(mut solver, ctx, site.loc, .CountMismatch { expected: count, actual: params.len() })
+                }
+            }
+            types.add_type_pack(a, [STRING_TYPE], .None)
+        }
+        .Require => {
+            if args.len() != 1 {
+                magic_report(mut solver, ctx, site.loc, .GenericError(b"require takes 1 argument"))
+                return false
+            }
+            let valid = true
+            let current = args[0]
+            while tree.expr_kind(current) is .IndexName { expr, index, .. } {
+                let index_location = tree.index_location(current)
+                if tree.names.bytes(index).eq("parent") {
+                    let symbol = types.names.intern("parent")
+                    let use_instead = types.names.intern("Parent")
+                    magic_report(mut solver, ctx, index_location, .DeprecatedApiUsed { symbol, use_instead })
+                    valid = false
+                }
+                current = expr
+            }
+            if !valid { return false }
+            let .Some(ty) = solver.resolve_module(mut types, tree, ctx)? else { return false }
+            types.add_type_pack(a, [ty], .None)
+        }
+    }
+    types.bind_pack(ctx.result, result)
+    true
+}
+
+/// Operations supplied by TypeChecker2 after constraint solving.
+pub trait MagicTypeChecker {
+    fn report_magic_error(mut checker: Self, loc: luau.ast.Location, move error: TypeErrorData)
+    fn test_magic_subtype(mut checker: Self, mut types: TypeStore, actual: TypeOrPack, expected: TypeOrPack, loc: luau.ast.Location) fails { InternalCompilerError }
+    fn suppress_format_errors(mut checker: Self, mut types: TypeStore, ty: TypeId) -> bool fails { InternalCompilerError }
+    /// Use isSubtype in the given scope. On failure, check suppression and
+    /// explain the subtype reasonings before reporting a TypeMismatch.
+    fn check_format_argument(mut checker: Self, mut types: TypeStore, s: ScopeId, actual: TypeId, expected: TypeId, loc: luau.ast.Location) fails { InternalCompilerError }
+}
+
+/// Returns true when the magic callback takes the place of ordinary checking.
+pub fn MagicFunction.type_check<C: MagicTypeChecker>(magic: MagicFunction, mut checker: C, mut types: TypeStore,
+    arena: ArenaId, tree: luau.ast.Ast, call: luau.ast.ExprId, args: TypePackId, scope: ScopeId) -> bool fails { InternalCompilerError } {
+    let loc = tree.expr(call).loc
+    let .Call { args: expressions, .. } = tree.expr_kind(call) else { return false }
+    let expressions = tree.list(expressions)
+    match magic {
+        .Freeze => {
+            let (head, tail) = types.flatten(args)
+            if head.is_empty() && tail.is_none() {
+                checker.report_magic_error(loc, .CountMismatch { expected: 1, maximum: .Some(1), actual: 0, function: b"table.freeze" })
+                return true
+            }
+            if types.first_of_pack(args, false) is .Some(first) {
+                checker.test_magic_subtype(mut types, .Type(types.follow(first)), .Type(TABLE_TYPE), loc)?
+            } else {
+                let expected = types.add_type_pack(arena, [TABLE_TYPE], .None)
+                checker.test_magic_subtype(mut types, .Pack(types.follow_pack(args)), .Pack(expected), loc)?
+                return true
+            }
+            if head.len() > 1 {
+                checker.report_magic_error(loc, .CountMismatch { expected: 1, maximum: .Some(1),
+                    actual: expressions.len(), function: b"table.freeze" })
+            }
+            true
+        }
+        .Format => {
+            let (params, _) = types.flatten(args)
+            if params.is_empty() {
+                checker.report_magic_error(loc, .CountMismatch { expected: 1, actual: 0, is_variadic: true, function: b"string.format" })
+                return true
+            }
+            if checker.suppress_format_errors(mut types, types.follow(params[0]))? { return true }
+            let .Some(expected) = magic_format_args(types, tree, call, params[0]) else { return true }
+            let offset: u64 = if expected.len() == expressions.len() { 0 } else { 1 }
+            for i in 0..std.num.min(expected.len(), params.len() - 1) {
+                let location = if expressions.is_empty() { loc } else {
+                    tree.expr(expressions[std.num.min(expressions.len() - 1, i + offset)]).loc
+                }
+                checker.check_format_argument(mut types, scope, params[i + 1], expected[i], location)?
+            }
+            true
+        }
+        _ => false
+    }
+}

@@ -1,0 +1,160 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn check_sources(files: Map<str, str>, root: str, retain: bool = true) -> Frontend fails { InternalCompilerError } {
+    let f = frontend_fixture()?
+    f.options.retain_full_type_graphs = retain
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } {
+        let r = f.check(root, .None)?
+        assert r.errors.is_empty()
+    }
+    f
+}
+
+priv fn returned_table(f: Frontend, name: str) -> TypeId fails { InternalCompilerError } {
+    let .Some(m) = f.get_module(name, false) else { fail InternalCompilerError { message: "Missing module $name" } }
+    let .Some(tp) = m.return_type else { fail InternalCompilerError { message: "Missing return pack $name" } }
+    let .Some(ty) = f.types.first_of_pack(tp, false) else { fail InternalCompilerError { message: "Missing return type $name" } }
+    f.types.follow(ty)
+}
+
+priv fn exported_property(f: Frontend, ty: TypeId, key: str) -> Property fails { InternalCompilerError } {
+    let .Table(id) = f.types.followed(ty) else { fail InternalCompilerError { message: "Expected a table" } }
+    let .Some(name) = f.types.names.find(key) else { fail InternalCompilerError { message: "Missing name $key" } }
+    let .Some(prop) = f.types.tables[id.raw].props.get(f.types.names, name) else { fail InternalCompilerError { message: "Missing field $key" } }
+    prop
+}
+
+priv fn exported_alias(f: Frontend, module: str, key: str) -> Option<TypeId> {
+    let .Some(m) = f.get_module(module, false) else { return .None }
+    let name = f.types.names.find(key)?
+    let .Some(fun) = m.exported_type_bindings.get_view(name) else { return .None }
+    .Some(fun.ty)
+}
+
+test "builtin_types_point_into_globalTypes_arena" {
+    let files: Map<str, str> = Map.new()
+    files.insert("MainModule", "return {sign=math.sign}")
+    let f = check_sources(files, "MainModule")?
+    let ty = returned_table(f, "MainModule")?
+    assert f.get_module("MainModule", false) is .Some(m) && f.types.arena_of(ty) == m.interface_types && f.types.arenas[m.interface_types.raw].frozen
+    let prop = exported_property(f, ty, "sign")?
+    assert prop.read_ty is .Some(sign) && f.types.arena_of(sign) == f.globals.arena
+}
+
+test "any_persistance_does_not_leak" {
+    let f = frontend_fixture()?
+    f.options.retain_full_type_graphs = false
+    let files: Map<str, str> = Map.new()
+    files.insert("Module/A", "export type A = B\ntype B = A")
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } {
+        assert !f.check("Module/A", .None)?.errors.is_empty()
+    }
+    let ty = exported_alias(f, "Module/A", "A") ?? NO_TYPE
+    assert ty != NO_TYPE && f.types.followed(ty) is .Any
+}
+
+test "do_not_clone_reexports" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "export type A = {p: number}\nreturn {}")
+    files.insert("game/B", "local a = require(game.A)\nexport type B = {q: a.A}\nreturn {}")
+    let f = check_sources(files, "game/B")?
+    let a = exported_alias(f, "game/A", "A")
+    let b = exported_alias(f, "game/B", "B") ?? NO_TYPE
+    assert a.is_some() && b != NO_TYPE
+    assert exported_property(f, b, "q")?.read_ty == a
+}
+
+test "do_not_clone_types_of_reexported_values" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "local exports = {a={p=5}}\nreturn exports")
+    files.insert("game/B", "local a = require(game.A)\nlocal exports = {b=a.a}\nreturn exports")
+    let f = check_sources(files, "game/B")?
+    let a = exported_property(f, returned_table(f, "game/A")?, "a")?
+    let b = exported_property(f, returned_table(f, "game/B")?, "b")?
+    assert a.read_ty == b.read_ty && a.write_ty == b.write_ty
+}
+
+test "exported_tables_have_position_metadata" {
+    let files: Map<str, str> = Map.new()
+    files.insert("MainModule", "\n        return { abc = 22 }\n")
+    let f = check_sources(files, "MainModule")?
+    let ty = returned_table(f, "MainModule")?
+    let prop = exported_property(f, ty, "abc")?
+    assert f.types.get(ty) is .Table(id) && f.types.names.text(f.types.tables[id.raw].definition_module_name) == "MainModule"
+    assert prop.location is .Some(loc) && loc.begin.line == 1 && loc.begin.column == 17 && loc.end.column == 20
+}
+
+test "no_separate_caches_with_the_new_solver" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "--!nonstrict\nlocal exports = {}\nfunction exports.hello() end\nreturn exports")
+    let f = frontend_fixture()?
+    f.options.for_autocomplete = true
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } { let _ = f.check("game/A", .None)? }
+    assert f.get_module("game/A", true) is .None
+    assert f.get_module("game/A", false) is .Some(m) && m.mode == .Nonstrict
+}
+
+test "check_module_references_correct_ast_root" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/workspace/MyScript", "print('Hello World')")
+    let f = check_sources(files, "game/workspace/MyScript")?
+    assert f.node("game/workspace/MyScript") is .Some(node) && node.source.parsed.root is .Some(root) &&
+        node.checked[0] is .Some(checked) && checked.module.types.ast_scopes.lookup(.Stat(root)) == .Some(checked.module.module_scope())
+}
+
+test "dfg_data_cleared_on_retain_type_graphs_unset" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "local a = 1\nlocal b = 2\nlocal c = 3\nreturn {x=a, y=b, z=c}")
+    let f = check_sources(files, "game/A")?
+    assert f.node("game/A") is .Some(a) && a.checked[0] is .Some(m) && m.dfg is .Some(g) && !g.arena.defs.is_empty() && !g.key_arena.keys.is_empty()
+    f.options.retain_full_type_graphs = false
+    let _ = f.mark_dirty("game/A")
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } { let _ = f.check("game/A", .None)? }
+    assert f.node("game/A") is .Some(a) && a.checked[0] is .Some(m) && m.dfg.is_none()
+}
+
+test "get_required_scripts_dirty" {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/MyScript", "print('Hello World')")
+    files.insert("game/MyModule", "return {}")
+    let f = check_sources(files, "game/MyScript")?
+    files.insert("game/MyScript", "local MyModule = require(game.MyModule)")
+    provide { FrontendFiles(files), ConfigResolver.Default } {
+        assert f.get_required_scripts("game/MyScript", TypeCheckLimits {}).is_empty()
+        let _ = f.mark_dirty("game/MyScript")
+        let dependencies = f.get_required_scripts("game/MyScript", TypeCheckLimits {})
+        assert dependencies.len() == 1 && dependencies[0] == "game/MyModule"
+    }
+}
+
+test "queue_check_simple" {
+    let f = frontend_fixture()?
+    let files = frontend_chain()
+    f.queue_module_check("game/B")
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } {
+        let checked = f.check_queued_modules(.None)?
+        assert checked.len() == 2 && checked[0] == "game/A" && checked[1] == "game/B"
+        assert f.get_check_result("game/B", CheckResultOptions { accumulate_nested: true }) is .Some(result) && result.errors.is_empty()
+        assert f.check_queued_modules(.None)?.is_empty()
+    }
+}
+
+test "exported class points to its public instance and private members" {
+    let f = frontend_fixture()?
+    let files: Map<str, str> = Map.new()
+    files.insert("game/A", "export open class Point\n    public x: number\n    private _info: {label: string}\n    function __init(self) self.x = 0 self._info = {label = 'x'} end\nend")
+    provide { FrontendFiles(files), FrontendCallbacks.Default, CheckerClassMode } {
+        assert f.check("game/A", .None)?.errors.is_empty()
+    }
+    let .Some(m) = f.get_module("game/A", false) else { fail InternalCompilerError { message: "Missing class module" } }
+    let .Some(ty) = exported_property(f, returned_table(f, "game/A")?, "Point")?.read_ty else { fail InternalCompilerError { message: "Missing Point" } }
+    let .Extern(cls) = f.types.followed(ty) else { fail InternalCompilerError { message: "Missing class object" } }
+    assert f.types.externs[cls.raw].is_open
+    let .Some(.Obj(instance)) = f.types.externs[cls.raw].relation else { fail InternalCompilerError { message: "Missing instance type" } }
+    assert f.types.arena_of(instance) == m.interface_types && exported_alias(f, "game/A", "Point") == .Some(instance)
+    let .Extern(e) = f.types.followed(instance) else { fail InternalCompilerError { message: "Missing Point instance" } }
+    assert f.types.externs[e.raw].relation is .Some(.Klass(back)) && back == ty
+    let .Some(name) = f.types.names.find("_info") else { fail InternalCompilerError { message: "Missing private name" } }
+    assert f.types.externs[e.raw].private_props.get_cloned(name) is .Some(prop) && f.types.arena_of(prop) == m.interface_types
+}

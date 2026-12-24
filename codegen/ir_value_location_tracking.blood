@@ -1,0 +1,351 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+/// Knows which values can be loaded again from the VM registers they were loaded from or stored to.
+struct IrValueLocationTracking {
+    vm_reg_value: [u32; 256] = [INVALID_INST_IDX; 256]
+    /// When a rematerializable value is stored through a conversion (like NUM_TO_UINT) we record it here to
+    /// invalidate both values when VM reg is invalidated
+    vm_reg_dependent: [u32; 256] = [INVALID_INST_IDX; 256]
+    /// For range/full invalidations, we only want to visit a limited number of data that we have recorded
+    max_reg: i32 = 0
+}
+
+/// The lowering for one architecture, whose register allocator brings values back before their location is overwritten.
+trait ValueLocationHost {
+    fn function_of(h: Self) -> view IrFunction from { h }
+    fn tracking_of(h: Self) -> view IrValueLocationTracking from { h }
+    fn with_tracking(mut h: Self, f: |mut IrFunction, mut IrValueLocationTracking| -> ()) -> ()
+    /// The value is spilled and its restore location is the only place to get it from
+    fn needs_reload(h: Self, inst_idx: u32) -> bool
+    fn restore_value(mut h: Self, inst_idx: u32) -> ()
+    fn logs_locations(h: Self) -> bool
+    /// Appends a comment to the log.
+    fn log_location(mut h: Self, text: str) -> ()
+}
+
+priv fn can_be_rematerialized(cmd: IrCmd) -> bool { cmd == .UINT_TO_NUM || cmd == .INT_TO_NUM }
+
+priv fn can_rematerialize_arguments(f: IrFunction, inst_idx: u32) -> bool {
+    let inst = f.instructions[inst_idx]
+
+    // If this argument is last used in the current instructions, there's no point in preserving it
+    can_be_rematerialized(inst.cmd) && inst.ops[0].kind == .Inst && f.instructions[inst.ops[0].index].last_use != inst_idx
+}
+
+/// The location that a value had before a lazy one is recorded for it. If it was lazy as well, its register loses the value.
+priv fn replace_lazy_location<H: ValueLocationHost>(mut h: H, inst_idx: u32, reg: i32) -> ValueRestoreLocation {
+    let existing = h.function_of().find_restore_location(inst_idx, false)
+    if existing.op.kind == .None { return existing }
+    if existing.lazy {
+        let prev_reg = vm_reg_op(existing.op).to_u32()
+
+        // Remove previous association for the same value
+        h.with_tracking { mut _, mut t => if t.vm_reg_value[prev_reg] == inst_idx { t.vm_reg_value[prev_reg] = INVALID_INST_IDX } }
+    } else if h.logs_locations() {
+        // Location has materialized and can no longer be updated
+        h.log_location("%$inst_idx keeps materialized location R${vm_reg_op(existing.op)}, ignoring R$reg")
+    }
+    existing
+}
+
+fn process_store_location_hint<H: ValueLocationHost>(mut h: H, hint: StoreLocationHint) {
+    assert hint.op.kind == .VmReg
+    if hint.inst_idx == INVALID_INST_IDX || h.function_of().instructions[hint.inst_idx].use_count == 0 { return }
+    let reg = vm_reg_op(hint.op)
+
+    // Check if location has materialized and can no longer be updated
+    let existing_loc = h.function_of().find_restore_location(hint.inst_idx, false)
+    if existing_loc.op.kind != .None && !existing_loc.lazy { return }
+    h.with_tracking { mut _, mut t => t.max_reg = std.num.max(t.max_reg, reg) }
+    let captured = h.function_of().cfg.captured.regs.test(reg.to_u32())
+    invalidate_restore_op(mut h, hint.op, false)
+    if existing_loc.op.kind != .None {
+        // If the location was lazy, it could have been materialized by the invalidation
+        existing_loc = replace_lazy_location(mut h, hint.inst_idx, reg)
+        if existing_loc.op.kind != .None && !existing_loc.lazy { return }
+    }
+    if !captured {
+        h.with_tracking { mut f, mut _ =>
+            f.record_restore_location(hint.inst_idx, ValueRestoreLocation { op: hint.op, kind: hint.kind, lazy: true })
+        }
+        if h.logs_locations() {
+            h.log_location("%${hint.inst_idx} has a ${if existing_loc.op.kind != .None { "new " } else { "" }}lazy restore location R$reg")
+        }
+    }
+    h.with_tracking { mut _, mut t => t.vm_reg_value[reg.to_u32()] = hint.inst_idx }
+}
+
+/// Which locations in VM registers an instruction writes, so that values can no longer be restored from them.
+@derive(Copy, Eq, std.arena.Ordinal)
+priv enum LocationWrites {
+    None
+    /// Only the tag of the register in the first operand, which restore operations of values don't use
+    Tag
+    First
+    Second
+    Third
+    /// A range of registers: see `invalidate_written_range`
+    Range
+}
+
+/// Whether the value that an instruction loads or stores can be restored from the location it uses.
+@derive(Copy, Eq, std.arena.Ordinal)
+priv enum LocationRecord {
+    None
+    Load
+    /// The value is the second operand
+    Store
+    /// The value is the third operand
+    StoreSplit
+    Conversion
+}
+
+/// `LocationWrites` in the lowest 4 bits, and `LocationRecord` above them, for each command.
+const LOCATION_EFFECTS: [u8; 256] = location_effects()
+
+priv fn location_effects() -> [u8; 256] {
+    let effects = [0u8; 256]
+    for i in 0..=IrCmd.FALLBACK_SETPRIVATEFIELD.index() {
+        let cmd = IrCmd.of(i)
+        effects[i] = (get_location_writes(cmd).index() | get_location_record(cmd).index() << 4).to_u8()
+    }
+    effects
+}
+
+/// All commands that reference registers have to be handled explicitly.
+priv fn get_location_writes(cmd: IrCmd) -> LocationWrites {
+    match cmd {
+        // Tag update is a bit tricky, restore operations of values are not affected
+        .STORE_TAG => .Tag
+
+        // While extra field update doesn't invalidate some of the values, it can invalidate a vector type field
+        .STORE_EXTRA | .STORE_POINTER | .STORE_DOUBLE | .STORE_INT | .STORE_VECTOR | .STORE_TVALUE |
+        .STORE_SPLIT_TVALUE => .First
+        .CALL_ATOMIC_GC | .CALL_ATOMIC_GC_GATED | .CALL_ATOMIC_NOGC_VEC => .Third
+        .DO_ARITH | .DO_LEN | .CONSTRUCT | .GET_TABLE | .GET_CACHED_IMPORT => .First
+        .FALLBACK_GETGLOBAL | .FALLBACK_GETTABLEKS | .FALLBACK_DUPCLOSURE | .FALLBACK_NEWCLASS => .Second
+        .ADJUST_STACK_TO_REG | .FASTCALL | .INVOKE_FASTCALL | .INVOKE_FASTPCALL | .CALL | .INVOKE_NAMECALL | .CONCAT | .FORGLOOP |
+        .FORGLOOP_FALLBACK | .FALLBACK_NAMECALL | .FALLBACK_GETVARARGS | .FALLBACK_FORGPREP | .FALLBACK_GETPRIVATEFIELD => .Range
+
+        // The others only read registers, and .CHECK_TAG, .CHECK_TRUTHY, .CHECK_CMP_NUM, .JUMP_CMP_NUM and arithmetic only do so
+        // after optimize_memory_operands_x64
+        _ => .None
+    }
+}
+
+priv fn invalidate_written_range<H: ValueLocationHost>(mut h: H, inst: IrInst) {
+    match inst.cmd {
+        .ADJUST_STACK_TO_REG => invalidate_restore_vm_regs(mut h, vm_reg_op(inst.ops[0]), -1)
+        .FASTCALL => {
+            let count = h.function_of().int_op(inst.ops[3])
+            invalidate_restore_vm_regs(mut h, vm_reg_op(inst.ops[1]), count)
+        }
+
+        // While ADJUST_STACK_TO_REG would semantically define the result range, we need to define it immediately
+        .INVOKE_FASTCALL => {
+            let count = h.function_of().int_op(inst.ops[6])
+            invalidate_restore_vm_regs(mut h, vm_reg_op(inst.ops[1]), count)
+        }
+
+        // Even if result count is limited, all registers starting from function (ra) might be modified
+        .INVOKE_FASTPCALL | .CALL => invalidate_restore_vm_regs(mut h, vm_reg_op(inst.ops[0]), -1)
+        .INVOKE_NAMECALL => invalidate_restore_vm_regs(mut h, vm_reg_op(inst.ops[1]), -1)
+        .CONCAT => {
+            let count = h.function_of().uint_op(inst.ops[1]).to_i32()
+            invalidate_restore_vm_regs(mut h, vm_reg_op(inst.ops[0]), count)
+        }
+
+        // Even if result count is limited, all registers starting from iteration index (ra+2) might be modified
+        .FORGLOOP | .FORGLOOP_FALLBACK => invalidate_restore_vm_regs(mut h, vm_reg_op(inst.ops[0]) + 2, -1)
+        .FALLBACK_NAMECALL => invalidate_restore_vm_regs(mut h, vm_reg_op(inst.ops[1]), 2)
+        .FALLBACK_GETVARARGS => {
+            let count = h.function_of().int_op(inst.ops[2])
+            invalidate_restore_vm_regs(mut h, vm_reg_op(inst.ops[1]), count)
+        }
+        .FALLBACK_FORGPREP => invalidate_restore_vm_regs(mut h, vm_reg_op(inst.ops[1]), 3)
+        .FALLBACK_GETPRIVATEFIELD => {
+            if h.function_of().uint_op(inst.ops[3]) & 1 != 0 { invalidate_restore_vm_regs(mut h, vm_reg_op(inst.ops[1]), 2) }
+            else { invalidate_restore_op(mut h, inst.ops[1], false) }
+        }
+        _ => { assert false } // Not a range
+    }
+}
+
+@inline(always)
+fn before_inst_lowering<H: ValueLocationHost>(mut h: H, inst: IrInst) {
+    let writes = LOCATION_EFFECTS[inst.cmd.index()] & 0xf
+    if writes == LocationWrites.None.index().to_u8() { return }
+    invalidate_written_locations(mut h, inst, writes)
+}
+
+priv fn invalidate_written_locations<H: ValueLocationHost>(mut h: H, inst: IrInst, writes: u8) {
+    if writes == LocationWrites.Range.index().to_u8() { invalidate_written_range(mut h, inst) }
+    else if writes == LocationWrites.Third.index().to_u8() { invalidate_restore_op(mut h, inst.ops[2], false) }
+    else if writes == LocationWrites.Second.index().to_u8() { invalidate_restore_op(mut h, inst.ops[1], false) }
+    else { invalidate_restore_op(mut h, inst.ops[0], writes == LocationWrites.Tag.index().to_u8()) }
+}
+
+priv fn get_location_record(cmd: IrCmd) -> LocationRecord {
+    match cmd {
+        .LOAD_TAG | .LOAD_POINTER | .LOAD_DOUBLE | .LOAD_INT | .LOAD_TVALUE => .Load
+        .STORE_POINTER | .STORE_DOUBLE | .STORE_INT | .STORE_TVALUE => .Store
+        .STORE_SPLIT_TVALUE => .StoreSplit
+        .NUM_TO_UINT | .NUM_TO_INT => .Conversion
+        _ => .None
+    }
+}
+
+@inline(always)
+fn after_inst_lowering<H: ValueLocationHost>(mut h: H, inst: IrInst, inst_idx: u32) {
+    let record = LOCATION_EFFECTS[inst.cmd.index()] >> 4
+    if record == LocationRecord.None.index().to_u8() { return }
+    if record == LocationRecord.Load.index().to_u8() { record_loaded_value(mut h, inst_idx, inst.ops[0]) }
+    else if record == LocationRecord.Store.index().to_u8() { record_stored_value(mut h, inst_idx, inst.ops[1], inst.ops[0]) }
+    else if record == LocationRecord.StoreSplit.index().to_u8() { record_stored_value(mut h, inst_idx, inst.ops[2], inst.ops[0]) }
+    else { record_conversion(mut h, inst, inst_idx) }
+}
+
+priv fn record_loaded_value<H: ValueLocationHost>(mut h: H, inst_idx: u32, location: IrOp) {
+    if location.kind == .VmReg { invalidate_restore_op(mut h, location, false) }
+    record_restore_op(mut h, inst_idx, location)
+}
+
+/// An integer can be computed again from the double number it was converted from.
+priv fn record_conversion<H: ValueLocationHost>(mut h: H, inst: IrInst, inst_idx: u32) {
+    if inst.ops[0].kind != .Inst { return }
+    let owner_loc = h.function_of().find_restore_location(inst.ops[0].index, true)
+    if owner_loc.op.kind != .VmReg || owner_loc.kind != .Double || owner_loc.conversion_cmd != .NOP || owner_loc.lazy { return }
+    let reg = vm_reg_op(owner_loc.op).to_u32()
+    if h.function_of().cfg.captured.regs.test(reg) || h.tracking_of().vm_reg_dependent[reg] != INVALID_INST_IDX { return }
+    let forward_cmd: IrCmd = if inst.cmd == .NUM_TO_UINT { .UINT_TO_NUM } else { .INT_TO_NUM }
+    h.with_tracking { mut f, mut t =>
+        f.record_restore_location(inst_idx, ValueRestoreLocation { conversion_cmd: forward_cmd, source_inst_idx: inst.ops[0].index, ..owner_loc })
+        t.vm_reg_dependent[reg] = inst_idx
+    }
+    if h.logs_locations() { h.log_location("%$inst_idx can be restored from R$reg${get_conversion_cmd_suffix(forward_cmd)}") }
+}
+
+/// If this is not the last use of the stored value, we can restore it from this new location
+/// Additionally, even if it's a last use, it might allow its argument to be restored
+priv fn record_stored_value<H: ValueLocationHost>(mut h: H, store_idx: u32, value: IrOp, location: IrOp) {
+    if value.kind != .Inst { return }
+    if h.function_of().instructions[value.index].last_use != store_idx || can_rematerialize_arguments(h.function_of(), value.index) {
+        record_restore_op(mut h, value.index, location)
+    }
+}
+
+priv fn record_restore_op<H: ValueLocationHost>(mut h: H, inst_idx: u32, location: IrOp) {
+    let inst = h.function_of().instructions[inst_idx]
+    let kind = get_cmd_value_kind(inst.cmd)
+    if location.kind == .VmReg {
+        let reg = vm_reg_op(location)
+
+        // Record location in register memory only if register is not captured
+        let captured = h.function_of().cfg.captured.regs.test(reg.to_u32())
+        h.with_tracking { mut f, mut t =>
+            t.max_reg = std.num.max(t.max_reg, reg)
+            if !captured { f.record_restore_location(inst_idx, ValueRestoreLocation { op: location, kind }) }
+            t.vm_reg_value[reg.to_u32()] = inst_idx
+
+            // Any dependent value has to be cleared in before_inst_lowering before recording new restore operations
+            assert t.vm_reg_dependent[reg.to_u32()] == INVALID_INST_IDX
+        }
+        if !captured && h.logs_locations() { h.log_location("%$inst_idx can be restored from R$reg") }
+        if !can_be_rematerialized(inst.cmd) || inst.ops[0].kind != .Inst { return }
+        let dep_inst_idx = inst.ops[0].index
+        h.with_tracking { mut f, mut t =>
+            if !captured {
+                f.record_restore_location(dep_inst_idx, ValueRestoreLocation { op: location, kind, conversion_cmd: inst.cmd, source_inst_idx: inst_idx })
+            }
+            t.vm_reg_dependent[reg.to_u32()] = dep_inst_idx
+        }
+        if !captured && h.logs_locations() {
+            h.log_location("%$dep_inst_idx can be restored from R$reg${get_conversion_cmd_suffix(inst.cmd)}")
+        }
+    } else if location.kind == .VmConst {
+        h.with_tracking { mut f, mut _ => f.record_restore_location(inst_idx, ValueRestoreLocation { op: location, kind }) }
+        if h.logs_locations() { h.log_location("%$inst_idx can be restored from K${vm_const_op(location)}") }
+    }
+}
+
+/// A value can no longer be restored from `location`, which is about to be overwritten.
+priv fn forget_value_at<H: ValueLocationHost>(mut h: H, inst_idx: u32, location: IrOp, chained: bool) {
+    // If instruction value is spilled and memory location is about to be lost, it has to be restored immediately
+    let needs_reload = h.needs_reload(inst_idx)
+    if needs_reload {
+        // Recorded restore location should be materialized by this point
+        assert !h.function_of().find_restore_location(inst_idx, false).lazy
+        h.restore_value(inst_idx)
+    }
+
+    // If the current location is the one that is being invalidated, we can no longer restore from it
+    let current = h.function_of().find_restore_location(inst_idx, false)
+    if location != current.op { return }
+    h.with_tracking { mut f, mut _ => f.record_restore_location(inst_idx, ValueRestoreLocation {}) }
+    if h.logs_locations() && !h.needs_reload(inst_idx) {
+        let conversion = if chained { get_conversion_cmd_suffix(current.conversion_cmd) } else { "" }
+        h.log_location("%$inst_idx can no longer be restored from R${vm_reg_op(location)}$conversion")
+    }
+}
+
+fn invalidate_restore_op<H: ValueLocationHost>(mut h: H, location: IrOp, skip_value_invalidation: bool) {
+    assert location.kind != .VmConst // VM constants are immutable
+    if location.kind != .VmReg { return }
+    let reg = vm_reg_op(location).to_u32()
+    let inst_idx = h.tracking_of().vm_reg_value[reg]
+    if inst_idx == INVALID_INST_IDX { return }
+
+    // If we are only modifying the tag, we can avoid invalidating tracked location of values
+    if skip_value_invalidation {
+        let kind = get_cmd_value_kind(h.function_of().instructions[inst_idx].cmd)
+        if kind == .Double || kind == .Pointer || kind == .Int { return }
+    }
+    forget_value_at(mut h, inst_idx, location, false)
+
+    // Register loses link with instruction
+    h.with_tracking { mut _, mut t => t.vm_reg_value[reg] = INVALID_INST_IDX }
+
+    // Invalidate chained instruction location as well
+    let dep_inst_idx = h.tracking_of().vm_reg_dependent[reg]
+    if dep_inst_idx == INVALID_INST_IDX { return }
+    forget_value_at(mut h, dep_inst_idx, location, true)
+    h.with_tracking { mut _, mut t => t.vm_reg_dependent[reg] = INVALID_INST_IDX }
+}
+
+/// All registers from `start` if `count` is -1.
+fn invalidate_restore_vm_regs<H: ValueLocationHost>(mut h: H, start: i32, count: i32) {
+    let end = std.num.min(if count == -1 { 255 } else { start + count }, h.tracking_of().max_reg)
+    for reg in start..=end { invalidate_restore_op(mut h, IrOp { kind: .VmReg, index: reg.to_u32() }, false) }
+}
+
+/// Reset value tracking for the sync block
+fn track_exit_sync_entry<H: ValueLocationHost>(mut h: H, block_idx: u32) {
+    h.with_tracking { mut _, mut t =>
+        t.vm_reg_value = [INVALID_INST_IDX; 256]
+        t.vm_reg_dependent = [INVALID_INST_IDX; 256]
+    }
+    let .Some(guard_inst_idx) = h.function_of().block_to_vm_exit_map.lookup(block_idx) else { return }
+    let arg_ops: Vec<IrOp> = []
+    if h.function_of().vm_exit_info.get_view(guard_inst_idx) is .Some(sync_info) { arg_ops = sync_info.arg_ops.clone() }
+    for op in arg_ops {
+        if op.kind != .Inst || !h.needs_reload(op.index) { continue }
+        let location = h.function_of().find_restore_location(op.index, false)
+        if location.op.kind != .VmReg { continue }
+        let reg = vm_reg_op(location.op)
+        h.with_tracking { mut _, mut t =>
+            t.max_reg = std.num.max(t.max_reg, reg)
+            let value = if location.conversion_cmd == .NOP { op.index } else { location.source_inst_idx }
+            if location.conversion_cmd != .NOP {
+                assert t.vm_reg_dependent[reg.to_u32()] == INVALID_INST_IDX
+                t.vm_reg_dependent[reg.to_u32()] = op.index
+            }
+            let previous = t.vm_reg_value[reg.to_u32()]
+            assert previous == INVALID_INST_IDX || previous == value // Unset or same
+            t.vm_reg_value[reg.to_u32()] = value
+        }
+        if h.logs_locations() {
+            h.log_location("%${op.index} can be restored from R$reg${get_conversion_cmd_suffix(location.conversion_cmd)}")
+        }
+    }
+}

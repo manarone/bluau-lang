@@ -1,0 +1,217 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+// Subtyping tests that report why they failed.
+
+/// Why a type isn't a subtype of another, in words.
+pub struct Reasonings {
+    /// the list of reasons
+    reasons: Vec<Vec<u8>> = []
+    /// this should be true if _all_ of the reasons have an error suppressing type, and false otherwise.
+    suppressed: bool = false
+}
+
+/// `Reasonings::toString`
+pub fn Reasonings.into_text(move r: Reasonings) -> Vec<u8> {
+    if r.reasons.is_empty() { return [] }
+    // Upstream's reasons come out of a hash table, so it sorts them to get a stable text.
+    r.reasons.sort_by { a, b => std.bytes.cmp(a, b) }
+    let text: Vec<u8> = if r.reasons.len() < 2 { b"\n" } else { b"\nthis is because " }
+    for reason in r.reasons {
+        if r.reasons.len() > 1 { text.push_str("\n\t * ") }
+        text.push_bytes(reason)
+    }
+    text
+}
+
+/// `testIsSubtype(TypeId, TypeId, Location)`
+priv fn tc_test_subtype(mut c: TypeChecker2, mut types: TypeStore, sub: TypeId, super: TypeId, loc: luau.ast.Location) -> bool fails { InternalCompilerError } {
+    let scope = tc_scope(c)
+    let r = c.subtyping.is_subtype(mut types, mut c.normalizer, mut c.runtime, sub, super, scope)?
+    if r.is_error_suppressing { return r.is_subtype }
+    tc_report_all_at(mut c, types, loc, std.mem.replace(mut r.errors, []))
+    if r.normalization_too_complex { tc_report(mut c, types, loc, .NormalizationTooComplex) }
+    if !r.is_subtype { tc_explain_error(mut c, mut types, .Type(sub), .Type(super), loc, r)? }
+    r.is_subtype
+}
+
+/// `testIsSubtype(TypePackId, TypePackId, Location)`
+priv fn tc_test_pack_subtype(mut c: TypeChecker2, mut types: TypeStore, sub: TypePackId, super: TypePackId, loc: luau.ast.Location) -> bool fails { InternalCompilerError } {
+    let scope = tc_scope(c)
+    let r = c.subtyping.is_pack_subtype(mut types, mut c.normalizer, mut c.runtime, sub, super, scope, [], [])?
+    let errors = std.mem.replace(mut r.errors, [])
+    if tc_suppresses_pack(mut c, mut types, loc, sub)? { tc_report_all(mut c, types, move errors) } else { tc_report_all_at(mut c, types, loc, move errors) }
+    if r.normalization_too_complex { tc_report(mut c, types, loc, .NormalizationTooComplex) }
+    if !r.is_subtype { tc_explain_error(mut c, mut types, .Pack(sub), .Pack(super), loc, r)? }
+    r.is_subtype
+}
+
+priv fn tc_suppression_of(mut c: TypeChecker2, mut types: TypeStore, x: TypeOrPack) -> ErrorSuppression fails { InternalCompilerError } {
+    match x {
+        .Type(ty) => c.normalizer.should_suppress_errors(mut types, ty)?
+        .Pack(tp) => c.normalizer.should_suppress_pack_errors(mut types, tp)?
+    }
+}
+
+/// `explainError`: both are types, or both are packs.
+priv fn tc_explain_error(mut c: TypeChecker2, mut types: TypeStore, sub: TypeOrPack, super: TypeOrPack, loc: luau.ast.Location, r: SubtypingResult) fails { InternalCompilerError } {
+    if r.is_error_suppressing { return }
+    let of_sub = tc_suppression_of(mut c, mut types, sub)?
+    match of_sub.or_else(tc_suppression_of(mut c, mut types, super)?) {
+        .Suppress => return
+        .NormalizationFailed => tc_report(mut c, types, loc, .NormalizationTooComplex)
+        .DoNotSuppress => ()
+    }
+
+    let reasonings = tc_explain_reasonings(mut c, mut types, sub, super, loc, r)?
+    if reasonings.suppressed { return }
+    let reason = Reasonings.into_text(move reasonings)
+    match (sub, super) {
+        (.Type(given_type), .Type(wanted_type)) => tc_report(mut c, types, loc, .TypeMismatch { wanted_type, given_type, reason: move reason })
+        (.Pack(given_tp), .Pack(wanted_tp)) => tc_report(mut c, types, loc, .TypePackMismatch { wanted_tp, given_tp, reason: move reason })
+        _ => ()
+    }
+}
+
+/// `maybeReportSubtypingError`
+priv fn tc_maybe_report_mismatch(mut c: TypeChecker2, mut types: TypeStore, sub: TypeId, super: TypeId, loc: luau.ast.Location) fails { InternalCompilerError } {
+    let of_sub = c.normalizer.should_suppress_errors(mut types, sub)?
+    match of_sub.or_else(c.normalizer.should_suppress_errors(mut types, super)?) {
+        .Suppress => return
+        .NormalizationFailed => tc_report(mut c, types, loc, .NormalizationTooComplex)
+        .DoNotSuppress => ()
+    }
+    tc_report(mut c, types, loc, .TypeMismatch { wanted_type: super, given_type: sub })
+}
+
+/// `explainReasonings`
+priv fn tc_explain_reasonings(mut c: TypeChecker2, mut types: TypeStore, sub: TypeOrPack, super: TypeOrPack, loc: luau.ast.Location, r: SubtypingResult) -> Reasonings fails { InternalCompilerError } {
+    if r.reasoning.is_empty() { return Reasonings {} }
+    let reasons: Vec<Vec<u8>> = []
+    let suppressed = true
+    for i in 0..r.reasoning.len() {
+        let reasoning = r.reasoning.at(i)
+        if reasoning.sub_path.is_empty() && reasoning.super_path.is_empty() { continue }
+
+        let (sub_end, sub_metadata) = types.traverse_path(c.arena, sub, reasoning.sub_path)
+        let (super_end, super_metadata) = types.traverse_path(c.arena, super, reasoning.super_path)
+        if !(sub_end is .Some(_)) || !(super_end is .Some(_)) {
+            tc_report(mut c, types, loc, .InternalError(b"Subtyping test returned a reasoning with an invalid path"))
+            return Reasonings {}
+        }
+        let sub_leaf = sub_end ?? sub
+        let super_leaf = super_end ?? super
+
+        let reason = explain_reasoning(types, reasoning, sub_leaf, super_leaf, sub_metadata, super_metadata)?
+        // we'll only include this in the result if it's a new reason to avoid duplicate diagnostics
+        if !reasons.contains(reason) { reasons.push(move reason) }
+
+        // if we haven't already proved this isn't suppressing, we have to keep checking.
+        if suppressed {
+            suppressed = match (sub_leaf, super_leaf) {
+                (.Type(a), .Type(b)) => tc_suppresses(mut c, mut types, loc, a)? || tc_suppresses(mut c, mut types, loc, b)?
+                (.Pack(a), .Pack(b)) => tc_suppresses_pack(mut c, mut types, loc, a)? || tc_suppresses_pack(mut c, mut types, loc, b)?
+                // Upstream reads the pack out of a type, which crashes.
+                _ => false
+            }
+        }
+    }
+    Reasonings { reasons: move reasons, suppressed }
+}
+
+/// `isTopLevelReturnIndex`
+priv fn is_top_level_return_index(path: TypePath, component_index: u64) -> bool {
+    let i: u64 = 0
+    while i + 1 < component_index {
+        if !(path.components[i] is .Index(PathIndex { kind: .Union | .Intersection, .. })) { return false }
+        i += 1
+    }
+    true
+}
+
+/// The text of the type at the end of a path. An empty type pack has none, so it gets one.
+priv fn leaf_text(types: TypeStore, leaf: TypeOrPack) -> Vec<u8> fails { InternalCompilerError } {
+    let text = match leaf {
+        .Type(ty) => types.to_string(ty)?
+        .Pack(tp) => types.pack_to_string(tp)?
+    }
+    if text.is_empty() { b"()" } else { text }
+}
+
+/// The two return type packs to show if only the one of the subtype always has a single value.
+priv fn return_packs_of_mismatch(types: TypeStore, sub_path: TypePath, sub: PathRenderMetadata, super: PathRenderMetadata) -> Option<(Vec<u8>, Vec<u8>)> fails { InternalCompilerError } {
+    for index in sub.return_type_packs.keys_view() {
+        let .Some(got) = sub.return_type_packs.get_cloned(index) else { continue }
+        if !got.is_singular || !is_top_level_return_index(sub_path, index) { continue }
+        let wanted = super.return_type_packs.get_cloned(index)
+        if wanted is .Some(info) && info.is_singular { continue }
+        let .Some(info) = wanted else { return .None }
+        let expected: Vec<u8> = b"("
+        expected.push_bytes(types.pack_to_string(info.type_pack)?)
+        expected.push(')')
+        return .Some((expected, types.pack_to_string(got.type_pack)?))
+    }
+    .None
+}
+
+/// Joins texts, which can be any bytes.
+priv fn tc_text(parts: [[u8]]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts { out.push_bytes(part) }
+    out
+}
+
+/// The text of one reasoning, whose paths end at these types or packs.
+priv fn explain_reasoning(
+    types: TypeStore, reasoning: SubtypingReasoning, sub_leaf: TypeOrPack, super_leaf: TypeOrPack, sub_metadata: PathRenderMetadata, super_metadata: PathRenderMetadata
+) -> Vec<u8> fails { InternalCompilerError } {
+    if reasoning.is_property_modifier_violation { return explain_property_modifier_violation(types.names, reasoning.sub_path) }
+
+    let relation = match reasoning.variance {
+        .Invariant => "exactly"
+        .Contravariant => "a supertype of"
+        _ => "a subtype of"
+    }
+    let to_be = match reasoning.variance {
+        .Invariant => " to be exactly `"
+        .Contravariant => " to be a supertype of `"
+        _ => " to be `"
+    }
+    let sub = leaf_text(types, sub_leaf)?
+    let super = leaf_text(types, super_leaf)?
+    let base = tc_text(["`", sub, "` is not ", relation, " `", super, "`"])
+    let same_path = reasoning.sub_path == reasoning.super_path
+    let from_sub = reasoning.sub_path.render(types.names, sub_metadata)
+    let from_super = reasoning.super_path.render(types.names, super_metadata)
+
+    if from_super.enclosing_negation is .Some(negation) && from_sub.enclosing_negation.is_none() {
+        let excluded = types.to_string(negation)?
+        return tc_text(["`", sub, "` cannot be `", excluded, "`"])
+    }
+    if from_sub.enclosing_negation is .Some(negation) && from_super.enclosing_negation.is_none() {
+        let excluded = types.to_string(negation)?
+        return tc_text(["`", excluded, "` cannot be `", super, "`"])
+    }
+    if from_sub.prefix.is_empty() && from_super.prefix.is_empty() { return base }
+    if reasoning.variance == .Covariant && same_path && from_sub.subject != from_super.subject {
+        if return_packs_of_mismatch(types, reasoning.sub_path, sub_metadata, super_metadata)? is .Some(packs) {
+            return tc_text(["Expected to return `", packs.0, "`, but got `", packs.1, "`"])
+        }
+    }
+    if !from_sub.subject.is_empty() && from_sub.subject == from_super.subject {
+        return tc_text(["Expected ", from_sub.subject, to_be, super, "`, but got `", sub, "`"])
+    }
+    if same_path && !from_sub.subject.is_empty() && !from_super.subject.is_empty() {
+        return tc_text(["Expected ", from_super.subject, to_be, super, "`, but ", from_sub.prefix, "`", sub, "`"])
+    }
+    if same_path && from_sub.prefix == from_super.prefix {
+        return tc_text([from_sub.prefix, "`", sub, "` in the latter type and `", super, "` in the former type, and ", base])
+    }
+    if !from_sub.prefix.is_empty() && !from_super.prefix.is_empty() {
+        return tc_text([from_sub.prefix, "`", sub, "` and ", from_super.prefix, "`", super, "`, and ", base])
+    }
+    if !from_sub.prefix.is_empty() {
+        return tc_text([from_sub.prefix, "`", sub, "`, which is not ", relation, " `", super, "`"])
+    }
+    tc_text([from_super.prefix, "`", super, "`, and ", base])
+}

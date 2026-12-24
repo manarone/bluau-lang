@@ -1,0 +1,546 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// The pools that own every collectable object, and memory accounting (in place of upstream `lmem.cpp`).
+///
+/// A handle is an index into the pool of its type. The collector returns the slot of a dead object to
+/// the pool's free list. Sizes are charged as upstream would allocate them, so that `gcinfo` and the
+/// pace of the collector are alike.
+namespace luau.vm
+
+// Header sizes of upstream's objects.
+pub const SIZEOF_TABLE: u64 = 48
+pub const SIZEOF_UPVAL: u64 = 40
+pub const SIZEOF_PROTO: u64 = 232
+pub const SIZEOF_CLASS: u64 = 112
+pub const SIZEOF_OBJECT: u64 = 40
+pub const SIZEOF_LOCVAR: u64 = 24
+pub const SIZEOF_FEEDBACK: u64 = 16
+
+/// String and buffer size limit.
+pub const MAXSSIZE: u64 = 1073741824
+/// Userdata size limit.
+pub const MAXUSIZE: u64 = 2147483623
+
+/// The bytecode of a lazily loaded chunk, shared by all of its stubs.
+pub struct LazyChunk {
+    pub data: Vec<u8>,
+    /// The load, every stub and every build in progress.
+    pub refs: u32,
+    pub envt: TableId,
+    pub importenv: TableId,
+    pub memcat: u8,
+    pub version: u8,
+    pub typesversion: u8,
+    pub userdata_remapping: Vec<u8>,
+    /// Offset of each string's length.
+    pub string_offsets: Vec<u32>,
+    /// Offset of each function's maxstacksize byte.
+    pub proto_offsets: Vec<u32>,
+    /// What the embedder wants released with the chunk.
+    pub owner: Option<u64>,
+}
+
+/// A handle with the type of the pool it belongs to.
+@derive(Copy, Eq) pub struct GcRef { pub tag: u32, pub raw: u32 }
+
+/// The mark bits of the slots of a pool and the slots that are free. For the types that most objects have, the marks are apart from
+/// the objects, so that the collector doesn't have to load every object from memory to check or change them.
+@repr(C)
+pub struct Slots { pub marks: Vec<u8> = [], pub free: Vec<u32> = [] }
+
+@repr(C)
+pub struct Heap {
+    pub strings: Vec<Str>,
+    pub tables: Vec<Table>,
+    pub closures: Vec<Closure>,
+    pub protos: Vec<Proto>,
+    pub upvals: Vec<UpVal>,
+    pub threads: Vec<ThreadSlot>,
+    pub udata: Vec<Udata>,
+    pub buffers: Vec<Buffer>,
+    pub classes: Vec<Class>,
+    pub objects: Vec<Object>,
+    pub string_slots: Slots,
+    pub table_slots: Slots,
+    pub closure_slots: Slots,
+    pub free_protos: Vec<u32>,
+    pub free_upvals: Vec<u32>,
+    pub free_threads: Vec<u32>,
+    pub free_udata: Vec<u32>,
+    pub free_buffers: Vec<u32>,
+    pub free_classes: Vec<u32>,
+    pub free_objects: Vec<u32>,
+
+    /// Hash table for strings: the first string of each bucket.
+    pub strt: Vec<u32>,
+    /// Number of strings in the table.
+    pub strt_nuse: u64,
+    pub strt_shift: u32,
+    pub saltmult: u32,
+    pub saltadd: u32,
+
+    pub currentwhite: u8,
+    /// State of the garbage collector.
+    pub gcstate: u8,
+    /// Every Luau closure so far has had an environment with `safeenv` set. This spares the interpreter most checks of the flag.
+    pub safe_envs: bool,
+    pub gcdisabled: u32,
+    /// Gray objects.
+    pub gray: Vec<GcRef>,
+    /// Objects to be traversed atomically.
+    pub grayagain: Vec<GcRef>,
+    /// Weak tables (to be cleared).
+    pub weak: Vec<TableId>,
+    /// When `totalbytes >= gcthreshold`, run a GC step.
+    pub gcthreshold: u64,
+    /// Number of bytes currently allocated.
+    pub totalbytes: u64,
+    pub gcgoal: u64,
+    pub gcstepmul: u64,
+    pub gcstepsize: u64,
+    /// The pool being swept and the position in it.
+    pub sweeppool: u32,
+    pub sweepat: u64,
+    pub sweepend: u64,
+    /// Objects of the current run that are to be freed.
+    pub dead: Vec<u32>,
+    /// First of the double linked list of all open upvalues.
+    pub uvhead: UpvalId,
+    /// Total amount of memory used by each memory category besides the first one, which has the rest of `totalbytes`: programs
+    /// that don't use categories shouldn't have to count everything twice. See `category_bytes`.
+    pub memcatbytes: Vec<u64>,
+    pub gcstats: GcStats,
+    /// The largest single allocation in bytes. A larger one fails with "not enough memory", as if the allocator given to
+    /// `lua_newstate` had returned null. It covers tables, stacks, strings, buffers and userdata.
+    pub alloc_limit: u64,
+    /// What the collector does at every safe point, for tests.
+    pub stress: Stress,
+    pub stressdebt: u64,
+    /// For tests of machine code.
+    pub shuffle: Shuffle,
+
+    pub lazychunks: Vec<LazyChunk>,
+    pub spare: SpareParts,
+    /// What `propagate_quickly` leaves to its caller.
+    rare: Vec<GcRef>,
+    /// Stacks and call frames of freed threads that never grew, for new threads.
+    pub spare_stacks: Vec<Vec<Value>>,
+    pub spare_frames: Vec<Vec<CallInfo>>,
+    /// `Proto.execblock` of freed functions, whose machine code nobody has released yet.
+    pub unused_code: Vec<u32>,
+    /// The memory that has machine code. `luau.native` allocates and frees it.
+    pub code_blocks: Vec<MachineBlock>,
+}
+
+/// How many stacks to keep.
+const MAX_SPARE_STACKS: u64 = 1024
+/// How many table parts of each size to keep at least.
+const MIN_SPARE_PARTS: u64 = 4096
+const SPARE_SIZES: u64 = 7
+
+/// A closure gets this environment.
+@inline(always)
+fn Heap.note_env(mut h: Heap, env: TableId) { if !h.tables[env.raw].safeenv { h.safe_envs = false } }
+
+/// The list for parts of a size, `SPARE_SIZES` if they aren't kept.
+@inline(always) @overflow(wrap)
+fn spare_list(size: u64) -> u64 { if size - 1 < 64 && size & (size - 1) == 0 { size.trailing_zeros() } else { SPARE_SIZES } }
+
+/// How many shapes of tables there are whose parts stay with the slot when the table dies.
+const SHAPES: u64 = 24
+
+/// The shape of a table with parts of these sizes: 0 without any, 1 to 7 for a hash part with up to 64 nodes, 8 to 23 for an array
+/// with up to 16 elements, and `SHAPES` for all others. `nhash` is 0 or a power of two.
+@inline(always) @overflow(wrap)
+fn table_shape(narray: u64, nhash: u64) -> u64 {
+    if narray == 0 {
+        if nhash == 0 { 0 } else if nhash <= 64 { nhash.trailing_zeros() + 1 } else { SHAPES }
+    } else if nhash == 0 && narray <= 16 {
+        narray + 7
+    } else {
+        SHAPES
+    }
+}
+
+/// Memory of freed tables for new tables.
+///
+/// Most programs make many tables of a few shapes. So a free slot keeps its parts, and there is a list of slots for each shape: a
+/// table that dies costs a push, and the next one of its shape finds everything in place. Only when a slot gets another shape do
+/// its parts go to lists of their own: hash parts with up to 64 nodes by the logarithm of their size, and arrays with up to 16
+/// elements by their size.
+pub struct SpareParts {
+    /// Free slots of the table pool by the shape of the parts they have.
+    slots: [Vec<u32>; 24],
+    /// A bit for each list of slots that may not be empty.
+    stocked: u32 = 0,
+    nodes: [Vec<Vec<Node>>; 7],
+    arrays: [Vec<Vec<Value>>; 17],
+    /// How many parts of each size to keep. It grows with the number of tables that were alive at once.
+    limit: u64 = MIN_SPARE_PARTS,
+}
+
+/// Takes the parts out of a table.
+fn SpareParts.strip(mut spare: SpareParts, mut t: Table) {
+    if t.node.len() != 0 { spare.give_nodes(std.mem.take(mut t.node)) }
+    if t.array.len() != 0 { spare.give_array(std.mem.take(mut t.array)) }
+}
+
+/// A free slot without parts, `NONE` if no slot is free.
+@overflow(wrap)
+fn SpareParts.bare_slot(mut spare: SpareParts, mut tables: Vec<Table>) -> u32 {
+    while spare.stocked != 0 {
+        let shape = spare.stocked.trailing_zeros()
+        if spare.slots[shape].try_pop() is .Some(t) {
+            if shape != 0 { spare.strip(mut tables[t]) }
+            return t
+        }
+        spare.stocked &= spare.stocked - 1
+    }
+    NONE
+}
+
+/// The hash part of a new table: `size` empty nodes.
+fn SpareParts.take_nodes(mut spare: SpareParts, size: u64) -> Vec<Node> {
+    let list = spare_list(size)
+    if list < SPARE_SIZES {
+        if spare.nodes[list].try_pop() is .Some(nodes) {
+            std.slice.fill(mut nodes, Node.empty())
+            return move nodes
+        }
+    }
+    Vec.filled(size, Node.empty())
+}
+
+fn SpareParts.take_array(mut spare: SpareParts, size: u64) -> Vec<Value> {
+    if size.wrapping_sub(1) < 16 {
+        if spare.arrays[size].try_pop() is .Some(array) {
+            std.slice.fill(mut array, NIL)
+            return move array
+        }
+    }
+    Vec.filled(size, NIL)
+}
+
+/// A copy of other nodes.
+@inline
+fn SpareParts.copy_nodes(mut spare: SpareParts, from: Vec<Node>) -> Vec<Node> {
+    let size = from.len()
+    if size == 0 { return [] }
+    let list = spare_list(size)
+    if list < SPARE_SIZES {
+        if spare.nodes[list].try_pop() is .Some(nodes) {
+            let copied = std.slice.copy_from(mut nodes, from)
+            assert copied == size
+            return move nodes
+        }
+    }
+    from.clone()
+}
+
+@inline
+fn SpareParts.copy_array(mut spare: SpareParts, from: Vec<Value>) -> Vec<Value> {
+    let size = from.len()
+    if size == 0 { return [] }
+    if size <= 16 {
+        if spare.arrays[size].try_pop() is .Some(array) {
+            let copied = std.slice.copy_from(mut array, from)
+            assert copied == size
+            return move array
+        }
+    }
+    from.clone()
+}
+
+/// Takes the parts of a table that is being freed or resized.
+fn SpareParts.give_nodes(mut spare: SpareParts, move part: Vec<Node>) {
+    let list = spare_list(part.len())
+    // fewer of the large ones, for the sake of memory
+    let limit = if list > 4 { spare.limit >> (list - 3) } else { spare.limit }
+    if list < SPARE_SIZES && spare.nodes[list].len() < limit { spare.nodes[list].push(move part) }
+}
+
+fn SpareParts.give_array(mut spare: SpareParts, move part: Vec<Value>) {
+    let size = part.len()
+    if size.wrapping_sub(1) < 16 && spare.arrays[size].len() < spare.limit { spare.arrays[size].push(move part) }
+}
+
+pub fn Heap.new() -> Heap {
+    Heap {
+        strings: [], tables: [], closures: [], protos: [], upvals: [], threads: [], udata: [], buffers: [], classes: [], objects: [],
+        string_slots: Slots {}, table_slots: Slots {}, closure_slots: Slots {}, free_protos: [], free_upvals: [], free_threads: [], free_udata: [],
+        free_buffers: [], free_classes: [], free_objects: [],
+        strt: [], strt_nuse: 0, strt_shift: 0,
+        saltmult: 0x9e3779b9, saltadd: 0, // default string table salt provides additional Fibonacci hash mixing
+        currentwhite: WHITE0BIT | FIXEDBIT, gcstate: GCS_PAUSE, gcdisabled: 0, gray: [], grayagain: [], weak: [],
+        gcthreshold: 0, totalbytes: 0, gcgoal: LUAI_GCGOAL, gcstepmul: LUAI_GCSTEPMUL, gcstepsize: LUAI_GCSTEPSIZE << 10,
+        sweeppool: 0, sweepat: 0, sweepend: 0, dead: [], uvhead: NO_UPVAL, memcatbytes: Vec.filled(LUA_MEMORY_CATEGORIES, 0u64), gcstats: GcStats {}, alloc_limit: std.u64.MAX,
+        stress: .Off, stressdebt: 0, shuffle: .Off, safe_envs: true, lazychunks: [], rare: [], spare: SpareParts { slots: [[], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], []], nodes: [[], [], [], [], [], [], []], arrays: [[], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], []] }, spare_stacks: [], spare_frames: [], unused_code: [], code_blocks: [],
+    }
+}
+
+@inline(always) @overflow(wrap)
+pub fn Heap.charge(mut h: Heap, bytes: u64, memcat: u8) {
+    h.totalbytes += bytes
+    if memcat != 0 { h.memcatbytes[memcat] += bytes }
+}
+
+@inline(always) @overflow(wrap)
+pub fn Heap.discharge(mut h: Heap, bytes: u64, memcat: u8) {
+    h.totalbytes -= bytes
+    if memcat != 0 { h.memcatbytes[memcat] -= bytes }
+}
+
+/// The bytes that a memory category uses.
+pub fn Heap.category_bytes(h: Heap, memcat: u64) -> u64 {
+    if memcat != 0 { return h.memcatbytes[memcat] }
+    let others: u64 = 0
+    for i in 1..h.memcatbytes.len() { others += h.memcatbytes[i] }
+    h.totalbytes - others
+}
+
+/// The mark bits of a new object.
+@inline(always) pub fn Heap.white(h: Heap) -> u8 { h.currentwhite & WHITEBITS }
+
+@inline(always) pub fn is_white(marked: u8) -> bool { marked & WHITEBITS != 0 }
+@inline(always) pub fn is_black(marked: u8) -> bool { marked & BLACKBIT != 0 }
+@inline(always) pub fn is_gray(marked: u8) -> bool { marked & (WHITEBITS | BLACKBIT) == 0 }
+@inline(always)
+pub fn Heap.is_dead(h: Heap, marked: u8) -> bool { marked & (WHITEBITS | FIXEDBIT) == (h.currentwhite ^ WHITEBITS) & WHITEBITS }
+
+/// The mark bits of a collectable value.
+pub fn Heap.marked_of(h: Heap, tag: u32, raw: u64) -> u8 {
+    match tag {
+        LUA_TSTRING => h.string_slots.marks[raw],
+        LUA_TTABLE => h.table_slots.marks[raw],
+        LUA_TFUNCTION => h.closure_slots.marks[raw],
+        LUA_TUSERDATA => h.udata[raw].marked,
+        LUA_TTHREAD => h.threads[raw].marked,
+        LUA_TBUFFER => h.buffers[raw].marked,
+        LUA_TCLASS => h.classes[raw].marked,
+        LUA_TOBJECT => h.objects[raw].marked,
+        LUA_TPROTO => h.protos[raw].marked,
+        LUA_TUPVAL => h.upvals[raw].marked,
+        _ => 0,
+    }
+}
+
+pub fn Heap.set_marked(mut h: Heap, tag: u32, raw: u64, marked: u8) {
+    match tag {
+        LUA_TSTRING => { h.string_slots.marks[raw] = marked },
+        LUA_TTABLE => { h.table_slots.marks[raw] = marked },
+        LUA_TFUNCTION => { h.closure_slots.marks[raw] = marked },
+        LUA_TUSERDATA => { h.udata[raw].marked = marked },
+        LUA_TTHREAD => { h.threads[raw].marked = marked },
+        LUA_TBUFFER => { h.buffers[raw].marked = marked },
+        LUA_TCLASS => { h.classes[raw].marked = marked },
+        LUA_TOBJECT => { h.objects[raw].marked = marked },
+        LUA_TPROTO => { h.protos[raw].marked = marked },
+        LUA_TUPVAL => { h.upvals[raw].marked = marked },
+        _ => {},
+    }
+}
+
+// Object creation. New objects are white and belong to a memory category.
+
+/// Makes a free slot a new table with the parts that it has, whose elements the caller sets.
+@inline(always)
+fn Table.reset(mut t: Table, memcat: u8, nhash: u64) {
+    t.memcat = memcat
+    t.tmcache = 0xff
+    t.readonly = 0
+    t.safeenv = false
+    t.lsizenode = if nhash != 0 { nhash.trailing_zeros().to_u8() } else { 0 }
+    t.nodemask8 = if nhash != 0 { (nhash - 1).to_u8() } else { 0 }
+    t.lastfree = nhash.to_i32() // all positions are free
+    t.metatable = NO_TABLE
+}
+
+/// Creates an empty table.
+@inline
+pub fn Heap.new_table(mut h: Heap, memcat: u8) -> TableId {
+    let marked = h.white()
+    TableId { raw: make_table(mut h.tables, mut h.table_slots, mut h.spare, mut h.totalbytes, mut h.memcatbytes, marked, memcat, 0, 0) }
+}
+
+/// Takes a slot of the pool for a table when none has the right parts. Its elements may be anything.
+@inline(never) @overflow(wrap)
+fn other_table_slot(mut tables: Vec<Table>, mut slots: Slots, mut spare: SpareParts, narray: u64, nhash: u64) -> u32 {
+    let t = spare.bare_slot(mut tables)
+    if t == NONE {
+        slots.marks.push(FREEBIT)
+        tables.push(Table {
+            memcat: 0, tmcache: 0xff, readonly: 0, safeenv: false, lsizenode: 0, nodemask8: 0, lastfree: 0, metatable: NO_TABLE, array: [], node: [],
+        })
+        t = (tables.len() - 1).to_u32()
+    }
+    if narray != 0 { tables[t].array = spare.take_array(narray) }
+    if nhash != 0 { tables[t].node = spare.take_nodes(nhash) }
+    t
+}
+
+/// Creates a table with room for elements; `nhash` is 0 or a power of two. This and `copy_table` get just the parts of the heap
+/// that they need, so the interpreter loop can go on afterwards without loading its views again.
+@inline(never) @overflow(wrap)
+fn make_table(
+    mut tables: Vec<Table>, mut slots: Slots, mut spare: SpareParts, mut total: u64, mut memcats: Vec<u64>, marked: u8, memcat: u8, narray: u64, nhash: u64,
+) -> u32 {
+    let bytes = SIZEOF_TABLE + narray * 16 + nhash * 32
+    total += bytes
+    if memcat != 0 { memcats[memcat] += bytes }
+    let shape = table_shape(narray, nhash)
+    let t: u32 = 0
+    if shape < SHAPES && (spare.slots[shape].try_pop() is .Some(i)) {
+        t = i
+        if narray != 0 {
+            let array: [Value] = tables[t].array.slice_mut(0, narray)
+            for i in 0..array.len() { array[i] = NIL }
+        } else if nhash != 0 {
+            let nodes: [Node] = tables[t].node.slice_mut(0, nhash)
+            for i in 0..nodes.len() { nodes[i] = Node.empty() }
+        }
+    } else {
+        t = other_table_slot(mut tables, mut slots, mut spare, narray, nhash)
+    }
+    slots.marks[t] = marked
+    tables[t].reset(memcat, nhash)
+    t
+}
+
+/// Copies a table: `luaH_clone`.
+@inline(never) @overflow(wrap)
+fn copy_table(
+    mut tables: Vec<Table>, mut slots: Slots, mut spare: SpareParts, mut total: u64, mut memcats: Vec<u64>, marked: u8, memcat: u8, from: u64,
+) -> u32 {
+    let all: [Table] = tables.slice_mut(0, tables.len())
+    let nhash = all[from].node.len()
+    // most constructors have up to four fields with names
+    if all[from].array.len() == 0 && nhash - 1 < 4 {
+        if spare.slots[nhash.trailing_zeros() + 1].try_pop() is .Some(t) {
+            let bytes = SIZEOF_TABLE + nhash * 32
+            total += bytes
+            if memcat != 0 { memcats[memcat] += bytes }
+            slots.marks[t] = marked
+            all[t].memcat = memcat
+            all[t].tmcache = all[from].tmcache
+            all[t].readonly = 0
+            all[t].safeenv = false
+            all[t].lsizenode = all[from].lsizenode
+            all[t].nodemask8 = all[from].nodemask8
+            all[t].lastfree = all[from].lastfree
+            all[t].metatable = all[from].metatable
+            if nhash == 2 {
+                let old: [Node] = all[from].node.view_of()[0..2]
+                let (a, b) = (old[0], old[1])
+                let new: [Node] = all[t].node.slice_mut(0, 2)
+                new[0] = a
+                new[1] = b
+            } else if nhash == 4 {
+                let old: [Node] = all[from].node.view_of()[0..4]
+                let (a, b, c, d) = (old[0], old[1], old[2], old[3])
+                let new: [Node] = all[t].node.slice_mut(0, 4)
+                new[0] = a
+                new[1] = b
+                new[2] = c
+                new[3] = d
+            } else {
+                let a = all[from].node[0]
+                all[t].node[0] = a
+            }
+            return t
+        }
+    }
+    copy_any_table(mut tables, mut slots, mut spare, mut total, mut memcats, marked, memcat, from)
+}
+
+@inline(never) @overflow(wrap)
+fn copy_any_table(
+    mut tables: Vec<Table>, mut slots: Slots, mut spare: SpareParts, mut total: u64, mut memcats: Vec<u64>, marked: u8, memcat: u8, from: u64,
+) -> u32 {
+    let narray = tables[from].array.len()
+    let nhash = tables[from].node.len()
+    let bytes = SIZEOF_TABLE + narray * 16 + nhash * 32
+    total += bytes
+    if memcat != 0 { memcats[memcat] += bytes }
+    let look = tables[from].shape()
+    let shape = table_shape(narray, nhash)
+    let t: u32 = 0
+    if shape < SHAPES && (spare.slots[shape].try_pop() is .Some(i)) {
+        t = i
+        if nhash != 0 {
+            let node = std.mem.take(mut tables[t].node)
+            let copied = std.slice.copy_from(mut node, tables[from].node)
+            assert copied == nhash
+            tables[t].node = move node
+        } else if narray != 0 {
+            let array = std.mem.take(mut tables[t].array)
+            let copied = std.slice.copy_from(mut array, tables[from].array)
+            assert copied == narray
+            tables[t].array = move array
+        }
+    } else {
+        t = other_table_slot(mut tables, mut slots, mut spare, 0, 0)
+        let node = spare.copy_nodes(tables[from].node)
+        let array = spare.copy_array(tables[from].array)
+        tables[t].node = move node
+        tables[t].array = move array
+    }
+    slots.marks[t] = marked
+    tables[t].reset(memcat, 0)
+    tables[t].adopt(look)
+    t
+}
+
+pub fn Heap.add_closure(mut h: Heap, move c: Closure) -> ClosureId {
+    let marked = h.white()
+    if h.closure_slots.free.try_pop() is .Some(i) {
+        h.closure_slots.marks[i] = marked
+        h.closures[i] = move c
+        ClosureId { raw: i }
+    } else {
+        h.closure_slots.marks.push(marked)
+        h.closures.push(move c)
+        ClosureId { raw: (h.closures.len() - 1).to_u32() }
+    }
+}
+
+pub fn Heap.add_upval(mut h: Heap, uv: UpVal) -> UpvalId {
+    h.charge(SIZEOF_UPVAL, uv.memcat)
+    if h.free_upvals.try_pop() is .Some(i) {
+        h.upvals[i] = uv
+        UpvalId { raw: i }
+    } else {
+        h.upvals.push(uv)
+        UpvalId { raw: (h.upvals.len() - 1).to_u32() }
+    }
+}
+
+/// Userdata larger than 16 bytes will be extended to guarantee 16 byte alignment of subsequent blocks.
+pub fn size_udata(len: u64) -> u64 { 16 + if len > 16 { (len + 15) & 0xfffffffffffffff0 } else { len } }
+
+/// Creates userdata: `luaU_newudata`.
+pub fn Heap.new_udata(mut h: Heap, move data: Vec<u8>, tag: u8, memcat: u8) -> UdataId {
+    h.charge(size_udata(data.len()), memcat)
+    let u = Udata { marked: h.white(), memcat, tag, metatable: NO_TABLE, data: move data }
+    if h.free_udata.try_pop() is .Some(i) {
+        h.udata[i] = move u
+        UdataId { raw: i }
+    } else {
+        h.udata.push(move u)
+        UdataId { raw: (h.udata.len() - 1).to_u32() }
+    }
+}
+
+/// A minimum of 8 bytes is always reserved.
+pub fn size_buffer(len: u64) -> u64 { 8 + if len < 8 { 8 } else { len } }
+
+/// Creates a buffer: `luaB_newbuffer`.
+pub fn Heap.new_buffer(mut h: Heap, move data: Vec<u8>, memcat: u8) -> BufferId {
+    h.charge(size_buffer(data.len()), memcat)
+    let b = Buffer { marked: h.white(), memcat, data: move data }
+    if h.free_buffers.try_pop() is .Some(i) {
+        h.buffers[i] = move b
+        BufferId { raw: i }
+    } else {
+        h.buffers.push(move b)
+        BufferId { raw: (h.buffers.len() - 1).to_u32() }
+    }
+}

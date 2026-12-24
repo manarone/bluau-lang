@@ -1,0 +1,394 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.ast
+
+@derive(Copy, Eq)
+pub enum Mode { NoCheck, Nonstrict, Strict, Definition }
+
+pub struct FragmentParseResumeSettings {
+    pub local_map: Map<Name, LocalId> = Map.new()
+    pub local_stack: Vec<LocalId> = []
+    pub resume_position: Position = Position {}
+}
+
+pub struct ParseOptions {
+    pub allow_declaration_syntax: bool = false
+    pub user_defined_classes: bool = false
+    pub capture_comments: bool = false
+    pub parse_fragment: Option<FragmentParseResumeSettings> = .None
+    pub store_cst_data: bool = false
+    pub no_error_limit: bool = false
+}
+
+pub struct ParseError {
+    pub loc: Location
+    pub message: str
+    // Populated only when a diagnostic quotes non-UTF-8 source.
+    pub raw_message: Option<Vec<u8>> = .None
+}
+
+pub fn ParseError.write_message(error: ParseError, mut out: Vec<u8>) {
+    if error.raw_message is .Some(bytes) { out.push_bytes(bytes) }
+    else { out.push_str(error.message) }
+}
+
+/// The line that the commands print for an error in the file `name`. It quotes the source, so it need not be UTF-8.
+pub fn ParseError.report(error: ParseError, name: str) -> Vec<u8> {
+    let line: Vec<u8> = []
+    line.push_str("$name(${error.loc.begin.line + 1},${error.loc.begin.column + 1}): SyntaxError: ")
+    error.write_message(mut line)
+    line.push('\n')
+    line
+}
+
+pub struct HotComment { pub header: bool, pub loc: Location, pub content: Vec<u8> }
+
+@derive(Copy)
+pub struct Comment { pub kind: Token, pub loc: Location }
+
+pub struct ParseResult<T> {
+    pub ast: Ast
+    pub root: Option<T>
+    pub lines: u32
+    pub hotcomments: Vec<HotComment>
+    pub errors: Vec<ParseError>
+    pub comment_locations: Vec<Comment>
+    pub cst: Cst
+}
+
+pub const PARSE_NAME_ERROR: str = "%error-id%"
+pub const RECURSION_LIMIT: u32 = 1000
+pub const TYPE_LENGTH_LIMIT: u64 = 1000
+pub const ERROR_LIMIT: u64 = 100
+
+@derive(Copy)
+priv struct FunctionScope { vararg: bool, loop_depth: u32 = 0 }
+
+@derive(Copy)
+priv struct Binding {
+    name: ArgumentName
+    annotation: Option<TypeId> = .None
+    colon: Position = MISSING
+    is_const: bool = false
+}
+
+// Record fatal diagnostics where they occur. Only the stop signal travels
+// back through the recursive calls, so no caller needs a ParseError slot.
+@derive(Copy)
+priv struct ParseAbort {}
+
+priv struct Parser {
+    ast: Ast
+    l: Lexer
+    options: ParseOptions
+    errors: Vec<ParseError> = []
+    comments: Vec<Comment> = []
+    hotcomments: Vec<HotComment> = []
+    header: bool = true
+    cst: Cst
+    depth: u32 = 0
+    error_limit: u64 = ERROR_LIMIT
+    suspect: Lexeme = Lexeme {}
+    scopes: Vec<FunctionScope> = []
+    type_function_depth: u32 = 0
+    in_class_method: bool = false
+    locals: Vec<LocalId> = []
+    local_map: Map<Name, LocalId> = Map.new()
+    exports: Set<Name> = Set.new()
+    has_module_return: bool = false
+    stop_end: u32 = 0
+    stop_equals: u32 = 0
+    stop_paren: u32 = 0
+    stop_arrow: u32 = 0
+    error_name: Name
+}
+
+priv fn new_parser(move ast: Ast, move source: Vec<u8>, options: ParseOptions) -> Parser {
+    let _ = ast.names.intern("self")
+    let _ = ast.names.intern("number")
+    let error_name = ast.names.intern(PARSE_NAME_ERROR)
+    let p = Parser { ast, cst: Cst {}, error_name, l: Lexer { source, skip_comments: true }, options: options.clone() }
+    p.scopes.push(FunctionScope { vararg: true })
+    if options.parse_fragment is .Some(f) {
+        p.l.resume(f.resume_position)
+        p.local_map = f.local_map.clone()
+        p.locals = f.local_stack.clone()
+    }
+    next_lexeme(mut p)
+    p.header = false
+    p
+}
+
+priv fn finish<T>(move p: Parser, move result: Result<T, ParseAbort>, single: bool) -> ParseResult<T> {
+    let root: Option<T> = .None
+    let lines: u32 = 0
+    match move result {
+        .Ok(id) => {
+            lines = p.l.current.loc.end.line
+            if !p.l.source.is_empty() && p.l.source[p.l.source.len() - 1] != '\n' { lines += 1 }
+            if single && p.l.next(mut p.ast.names).kind != .Eof {
+                p.errors.push(ParseError { loc: p.l.current.loc, message: "Expected end of file" })
+            } else { root = .Some(id) }
+        }
+        .Err(_) => {
+            p.comments.clear()
+            p.hotcomments.clear()
+        }
+    }
+    ParseResult { ast: p.ast, root, lines, hotcomments: p.hotcomments, errors: p.errors, comment_locations: p.comments, cst: p.cst }
+}
+
+pub fn parse(source: [u8], options: ParseOptions) -> ParseResult<StatId> {
+    parse_into(Ast {}, copy_bytes(source), options)
+}
+
+/// For fragments, pass the tree owning the names and locals in parse_fragment.
+pub fn parse_into(move ast: Ast, move source: Vec<u8>, options: ParseOptions) -> ParseResult<StatId> {
+    let p = new_parser(move ast, move source, options)
+    let result = try parse_chunk(mut p)
+    finish(move p, move result, false)
+}
+
+pub fn parse_expr(source: [u8], options: ParseOptions) -> ParseResult<ExprId> {
+    parse_expr_into(Ast {}, copy_bytes(source), options)
+}
+
+pub fn parse_expr_into(move ast: Ast, move source: Vec<u8>, options: ParseOptions) -> ParseResult<ExprId> {
+    let p = new_parser(move ast, move source, options)
+    let result = try expression(mut p, 0)
+    finish(move p, move result, true)
+}
+
+pub fn parse_type(source: [u8], options: ParseOptions) -> ParseResult<TypeId> {
+    parse_type_into(Ast {}, copy_bytes(source), options)
+}
+
+pub fn parse_type_into(move ast: Ast, move source: Vec<u8>, options: ParseOptions) -> ParseResult<TypeId> {
+    let p = new_parser(move ast, move source, options)
+    let result = try type_annotation(mut p, false)
+    finish(move p, move result, true)
+}
+
+priv fn next_lexeme(mut p: Parser) {
+    let t = p.l.next_with_comments(mut p.ast.names, true)
+    while t.kind is .Comment | .BlockComment | .BrokenComment {
+        if p.options.capture_comments { p.comments.push(Comment { kind: t.kind, loc: t.loc }) }
+        // A broken comment is both a comment and an error token.
+        if t.kind == .BrokenComment { return }
+        if t.kind == .Comment && t.length != 0 && p.l.source[t.start] == '!' {
+            let bytes = t.data(p.l.source)
+            let end = bytes.len()
+            while end > 0 && is_space(bytes[end - 1]) { end -= 1 }
+            p.hotcomments.push(HotComment { header: p.header, loc: t.loc, content: copy_bytes(bytes[1..end]) })
+        }
+        t = p.l.next_with_comments(mut p.ast.names, false)
+    }
+}
+
+priv fn look_token(mut p: Parser) -> Lexeme { p.l.lookahead(mut p.ast.names) }
+
+priv fn consume(mut p: Parser, kind: Token) -> bool {
+    if p.l.current.kind != kind { return false }
+    next_lexeme(mut p)
+    true
+}
+
+priv fn at_name(p: Parser, name: str) -> bool {
+    p.l.current.kind == .Name && p.ast.names.bytes(p.l.current.name).eq(name)
+}
+
+priv fn describe(p: Parser) -> str { p.l.current.description(p.l.source) }
+
+priv fn recurse(mut p: Parser, context: str) fails { ParseAbort } {
+    p.depth += 1
+    if p.depth > RECURSION_LIMIT {
+        fail recursion_error(mut p, context)
+    }
+}
+
+@cold
+priv fn recursion_error(mut p: Parser, context: str) -> ParseAbort {
+    p.errors.push(ParseError { loc: p.l.current.loc,
+        message: "Exceeded allowed recursion depth; simplify your $context to make the code compile" })
+    ParseAbort {}
+}
+
+// Only literal tokens can contribute arbitrary bytes to a diagnostic.
+// Keep the display string usable by editors and preserve the original bytes
+// of the token between its delimiters for byte-oriented output.
+@cold
+priv fn diagnostic_bytes(p: Parser, message: str) -> Option<Vec<u8>> {
+    let t = p.l.current
+    if !(t.kind is .QuotedString | .RawString | .InterpStringBegin | .InterpStringMid |
+        .InterpStringEnd | .InterpStringSimple) { return .None }
+    let bytes = t.data(p.l.source)
+    if (try std.text.from_utf8_slice(bytes)).ok().is_some() { return .None }
+    let desc = describe(p)
+    let start = message.find(desc) catch { std.NotFound {} => return .None }
+    let raw: Vec<u8> = []
+    raw.push_str(message[..start + 1])
+    raw.push_bytes(bytes)
+    raw.push_str(message[start + desc.len() - 1..])
+    .Some(raw)
+}
+
+@cold
+priv fn report(mut p: Parser, loc: Location, move message: str) fails { ParseAbort } {
+    // Consecutive failures at the same token often mean several unwritten
+    // closing delimiters. Only the first diagnostic is useful.
+    if !p.errors.is_empty() && p.errors[p.errors.len() - 1].loc == loc { return }
+    let raw_message = diagnostic_bytes(p, message)
+    p.errors.push(ParseError { loc, message, raw_message })
+    if p.error_limit == 1 { fail ParseAbort {} }
+    if p.errors.len() >= p.error_limit && !p.options.no_error_limit {
+        p.errors.push(ParseError { loc, message: "Reached error limit (${p.error_limit})" })
+        fail ParseAbort {}
+    }
+}
+
+@cold
+priv fn expr_error(mut p: Parser, loc: Location, move expressions: Vec<ExprId>, move message: str) -> ExprId fails { ParseAbort } {
+    report(mut p, loc, move message)?
+    p.ast.add_expr(loc, .Error { expressions: p.ast.add_list(expressions), message_index: p.errors.len().to_u32() - 1 })
+}
+
+@cold
+priv fn stat_error(mut p: Parser, loc: Location, move expressions: Vec<ExprId>, move statements: Vec<StatId>, move message: str) -> StatId fails { ParseAbort } {
+    report(mut p, loc, move message)?
+    p.ast.add_stat(loc, .Error { expressions: p.ast.add_list(expressions), statements: p.ast.add_list(statements), message_index: p.errors.len().to_u32() - 1 })
+}
+
+@cold
+priv fn type_error(mut p: Parser, loc: Location, move types: Vec<TypeId>, move message: str) -> TypeId fails { ParseAbort } {
+    report(mut p, loc, move message)?
+    p.ast.add_ty(loc, .Error { types: p.ast.add_list(types), is_missing: false, message_index: p.errors.len().to_u32() - 1 })
+}
+
+@cold
+priv fn expected(mut p: Parser, kind: Token, context: str) fails { ParseAbort } {
+    let detail = if context.is_empty() { "" } else { " when parsing $context" }
+    report(mut p, p.l.current.loc, "Expected ${kind.description()}$detail, got ${describe(p)}")?
+}
+
+priv fn skip_extra(mut p: Parser, kind: Token) -> bool {
+    if look_token(mut p).kind != kind { return false }
+    next_lexeme(mut p)
+    next_lexeme(mut p)
+    true
+}
+
+priv fn expect(mut p: Parser, kind: Token, context: str) -> bool fails { ParseAbort } {
+    if consume(mut p, kind) { return true }
+    expected(mut p, kind, context)?
+    let _ = skip_extra(mut p, kind)
+    false
+}
+
+@cold
+priv fn mismatch(mut p: Parser, kind: Token, open: Lexeme, extra: str) fails { ParseAbort } {
+    let pos = open.loc.begin
+    let at = if p.l.current.loc.begin.line == pos.line { "column ${pos.column + 1}" } else { "line ${pos.line + 1}" }
+    report(mut p, p.l.current.loc, "Expected ${kind.description()} (to close ${open.kind.description()} at $at), got ${describe(p)}$extra")?
+}
+
+priv fn stop_recovery(p: Parser) -> bool {
+    match p.l.current.kind {
+        .Eof => true
+        .ReservedEnd => p.stop_end != 0
+        .Char('=') => p.stop_equals != 0
+        .Char(')') => p.stop_paren != 0
+        .SkinnyArrow => p.stop_arrow != 0
+        _ => false
+    }
+}
+
+priv fn expect_match(mut p: Parser, c: u8, open: Lexeme, search: bool) -> bool fails { ParseAbort } {
+    let k = Token.Char(c)
+    if consume(mut p, k) { return true }
+    mismatch(mut p, k, open, "")?
+    if !search { return skip_extra(mut p, k) }
+    // Search only the previous token's line, leaving outer delimiters alone.
+    let line = p.l.previous.end.line
+    while p.l.current.loc.begin.line == line && p.l.current.kind != k && !stop_recovery(p) { next_lexeme(mut p) }
+    consume(mut p, k)
+}
+
+priv fn expect_end(mut p: Parser, kind: Token, open: Lexeme) -> bool fails { ParseAbort } {
+    let pos = open.loc.begin
+    if p.l.current.kind != kind {
+        let suspect = p.suspect
+        let extra = if suspect.kind != .Eof && suspect.loc.begin.line > pos.line {
+            "; did you forget to close ${suspect.kind.description()} at line ${suspect.loc.begin.line + 1}?"
+        } else { "" }
+        mismatch(mut p, kind, open, extra)?
+        return skip_extra(mut p, kind)
+    }
+    // Misleading indentation can help explain a later missing end.
+    if p.l.current.loc.begin.line != pos.line && p.l.current.loc.begin.column != pos.column && p.suspect.loc.begin.line < pos.line {
+        p.suspect = open
+    }
+    next_lexeme(mut p)
+    true
+}
+
+priv fn parse_name_opt(mut p: Parser, context: str) -> Option<ArgumentName> fails { ParseAbort } {
+    if p.l.current.kind != .Name {
+        expected(mut p, .Name, context)?
+        return .None
+    }
+    let name = ArgumentName { name: p.l.current.name, loc: p.l.current.loc }
+    next_lexeme(mut p)
+    .Some(name)
+}
+
+priv fn parse_name(mut p: Parser, context: str, full_error: bool) -> ArgumentName fails { ParseAbort } {
+    if parse_name_opt(mut p, context)? is .Some(name) { return name }
+    ArgumentName { name: p.error_name, loc: if full_error { p.l.current.loc } else { Location.span(p.l.current.loc.begin, 0) } }
+}
+
+priv fn parse_index_name(mut p: Parser, context: str, pos: Position) -> ArgumentName fails { ParseAbort } {
+    if parse_name_opt(mut p, context)? is .Some(name) { return name }
+    if p.l.current.name != NO_NAME && p.l.current.kind != .Attribute && p.l.current.loc.begin.line == pos.line {
+        let name = ArgumentName { name: p.l.current.name, loc: p.l.current.loc }
+        next_lexeme(mut p)
+        return name
+    }
+    ArgumentName { name: p.error_name, loc: Location.span(p.l.current.loc.begin, 0) }
+}
+
+priv fn push_local(mut p: Parser, b: Binding) -> LocalId {
+    let depth = p.scopes.len() - 1
+    let name = b.name.name
+    let id = p.ast.add_local(Local { name, loc: b.name.loc, shadow: p.local_map.lookup(name),
+        function_depth: depth.to_u32(), loop_depth: p.scopes[depth].loop_depth, annotation: b.annotation, is_const: b.is_const })
+    p.locals.push(id)
+    p.local_map.insert(name, id)
+    id
+}
+
+priv fn restore_locals(mut p: Parser, base: u64) {
+    while p.locals.len() > base {
+        let id = p.locals[p.locals.len() - 1]
+        p.locals.truncate(p.locals.len() - 1)
+        let local = p.ast.locals[id.raw]
+        if local.shadow is .Some(old) { p.local_map.insert(local.name, old) }
+        else { let _ = p.local_map.remove(local.name) }
+    }
+}
+
+priv fn stored_pos(found: bool, pos: Position) -> Position { if found { pos } else { MISSING } }
+
+
+pub fn parse_mode(comments: [HotComment]) -> Option<Mode> {
+    for comment in comments {
+        if !comment.header { continue }
+        if comment.content.view_of().eq("nocheck") { return .Some(.NoCheck) }
+        if comment.content.view_of().eq("nonstrict") { return .Some(.Nonstrict) }
+        if comment.content.view_of().eq("strict") { return .Some(.Strict) }
+    }
+    .None
+}
+
+pub fn parse_error_summary(errors: [ParseError]) -> str {
+    if errors.len() == 1 { return errors[0].message.clone() }
+    "${errors.len()} parse errors"
+}

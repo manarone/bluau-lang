@@ -1,0 +1,200 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn ac_keywords(mut entries: Map<str, AutocompleteEntry>, words: [str]) {
+    for word in words { if !entries.contains(word) { entries.insert(word.clone(), AutocompleteEntry { kind: .Keyword }) } }
+}
+
+priv fn ac_identifier(c: Completion) -> bool {
+    ac_expr(c, 0) is .Some(e) && c.tree.expr_kind(e) is .Global(_) | .Local { .. }
+}
+
+priv fn ac_block(c: Completion, offset: u64) -> bool {
+    ac_stat(c, offset) is .Some(s) && c.tree.stat_kind(s) is .Block { .. }
+}
+
+priv fn ac_unclosed(c: Completion, body: luau.ast.StatId) -> bool {
+    c.tree.stat_kind(body) is .Block { has_end: false, .. }
+}
+
+priv fn ac_error_in_block(c: Completion) -> bool {
+    ac_block(c, 2) && ac_stat(c, 1) is .Some(parent) && c.tree.stat_kind(parent) is .Error { .. } && ac_identifier(c)
+}
+
+@derive(Copy) priv enum ExtractKind { For, ForIn, If, While, Repeat }
+
+priv fn ac_extract(c: Completion, kind: ExtractKind) -> Option<luau.ast.StatId> {
+    let candidates: [u64; 3] = [0, 1, 3]
+    for i in candidates {
+        let .Some(s) = ac_stat(c, i) else { continue }
+        if i == 1 && !ac_block(c, 2) { continue }
+        if i == 3 && !ac_error_in_block(c) { continue }
+        let ok = match kind {
+            .For => c.tree.stat_kind(s) is .For { .. }
+            .ForIn => c.tree.stat_kind(s) is .ForIn { .. }
+            .If => c.tree.stat_kind(s) is .If { .. }
+            .While => c.tree.stat_kind(s) is .While { .. }
+            .Repeat => c.tree.stat_kind(s) is .Repeat { .. }
+        }
+        if ok { return .Some(s) }
+    }
+    .None
+}
+
+priv fn ac_in_local_names(c: Completion) -> bool {
+    for i in 0..c.nodes.len() {
+        if ac_expr(c, i) is .Some(e) && c.tree.expr_kind(e) is .Function(f) && c.tree.function(f).arg_location is .Some(loc) && loc.contains(c.pos) { return true }
+        let .Some(s) = ac_stat(c, i) else { continue }
+        match c.tree.stat_kind(s) {
+            .Local { vars, .. } => {
+                for local in c.tree.list(vars) { if c.tree.local(local).loc.contains_closed(c.pos) { return true } }
+            }
+            .LocalFunction { name, .. } => return c.tree.local(name).loc.contains_closed(c.pos)
+            .Block { body, .. } if body.is_empty() => ()
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn ac_in_loop(c: Completion) -> bool {
+    for i in 0..c.nodes.len() {
+        if ac_expr(c, i) is .Some(e) && c.tree.expr_kind(e) is .Function(_) { return false }
+        if ac_at(c, i) is .Some(.Type(a)) && c.tree.type_kind(a) is .Function { .. } { return false }
+        let .Some(s) = ac_stat(c, i) else { continue }
+        match c.tree.stat_kind(s) {
+            .Function { .. } | .LocalFunction { .. } | .TypeFunction { .. } => return false
+            .While { body, .. } | .For { body, .. } | .ForIn { body, .. } | .Repeat { body, .. } => {
+                if c.tree.stat(body).loc.contains(c.pos) { return true }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn ac_being_defined(c: Completion, local: luau.ast.LocalId) -> bool {
+    for node in c.nodes {
+        if node is .Stat(s) && c.tree.stat_kind(s) is .Local { vars, .. } {
+            for v in c.tree.list(vars) { if local == v { return true } }
+        }
+    }
+    false
+}
+
+priv fn ac_bindings(c: Completion, mut t: TypeStore, mut r: Matcher, expression: bool, mut entries: Map<str, AutocompleteEntry>) fails { InternalCompilerError } {
+    let expected: Option<TypeId> = if expression { ac_expected(c, t, c.pos) } else { .None }
+    let next = c.scope
+    while next is .Some(s) {
+        next = t.scopes[s.raw].parent
+        // The first binding of a name counts, so take the newest first: that is the declaration which shadows the others.
+        // Upstream iterates an unordered_map, which has new entries in front except when two share a bucket.
+        let n = t.scopes[s.raw].bindings.len()
+        for k in 0..n {
+            let i = n - 1 - k
+            let sym = t.scopes[s.raw].bindings.keys_view()[i]
+            let binding = t.scopes[s.raw].bindings.values_view()[i]
+            let loc = binding.location
+            if sym.local is .Some(local) {
+                if loc.end >= c.pos || (expression && ac_being_defined(c, local)) { continue }
+            } else if loc != (luau.ast.Location {}) && loc.contains_closed(c.pos) { continue }
+            let name = t.names.text(sym.name)
+            if entries.contains(name) { continue }
+            let ty = binding.type_id
+            let correct = ac_correct(c, mut t, mut r, ty, expected)?
+            entries.insert(name, AutocompleteEntry { kind: .Binding, ty: .Some(ty), deprecated: binding.deprecated || ac_deprecated(t, ty),
+                type_correct: correct, documentation_symbol: binding.documentation_symbol, parens: ac_parens(c, t, ty, correct) })
+        }
+    }
+}
+
+priv fn ac_statement(c: Completion, mut t: TypeStore, mut r: Matcher, mut entries: Map<str, AutocompleteEntry>) -> AutocompleteContext fails { InternalCompilerError } {
+    if ac_in_local_names(c) {
+        if ac_expr(c, 0) is .Some(e) && !(c.tree.expr_kind(e) is .Function(_)) { ac_keywords(mut entries, ["and", "or", "not"]) }
+        return .Statement
+    }
+    ac_bindings(c, mut t, mut r, false, mut entries)?
+    ac_keywords(mut entries, ["while", "if", "local", "repeat", "function", "do", "for", "return", "type", "export", "const"])
+    if ac_in_loop(c) { ac_keywords(mut entries, ["break", "continue"]) }
+    for node in c.nodes {
+        let unfinished = match node {
+            .Stat(s) => match c.tree.stat_kind(s) {
+                .ForIn { body, .. } | .For { body, .. } | .While { body, .. } => ac_unclosed(c, body)
+                .If { thenbody, elsebody, .. } => {
+                    if elsebody is .Some(other) && c.tree.stat_kind(other) is .Block { .. } { ac_unclosed(c, other) }
+                    else { ac_unclosed(c, thenbody) }
+                }
+                .Block { has_end, .. } => !has_end
+                _ => false
+            }
+            .Expr(e) => c.tree.expr_kind(e) is .Function(f) && ac_unclosed(c, c.tree.function(f).body)
+            _ => false
+        }
+        if unfinished { ac_keywords(mut entries, ["end"]); break }
+    }
+    if ac_stat(c, 1) is .Some(s) {
+        match c.tree.stat_kind(s) {
+            .If { elsebody, .. } => {
+                if elsebody.is_none() || (c.tree.else_location(s) is .Some(loc) && loc.contains_closed(c.pos)) { ac_keywords(mut entries, ["else", "elseif"]) }
+            }
+            .Repeat { body, .. } if ac_unclosed(c, body) => ac_keywords(mut entries, ["until"])
+            _ => ()
+        }
+    }
+    if ac_error_in_block(c) && ac_stat(c, 3) is .Some(s) && c.tree.stat_kind(s) is .If { elsebody: .None, .. } {
+        ac_keywords(mut entries, ["else", "elseif"])
+    }
+    if ac_extract(c, .Repeat) is .Some(s) && c.tree.stat_kind(s) is .Repeat { body, .. } && ac_unclosed(c, body) { ac_keywords(mut entries, ["until"]) }
+    .Statement
+}
+
+priv fn ac_if_expression(c: Completion, mut entries: Map<str, AutocompleteEntry>) -> bool {
+    if c.nodes.len() < 2 { return false }
+    if ac_expr(c, 0) is .Some(e) && c.tree.expr_kind(e) is .IfElse { condition_local, .. } {
+        return !(c.tree.condition_equals(condition_local) is .Some(loc) && c.pos >= loc.end)
+    }
+    let .Some(parent) = ac_expr(c, 1) else { return false }
+    let .IfElse { condition, has_then, true_expr, has_else, condition_local, .. } = c.tree.expr_kind(parent) else { return false }
+    if !has_then && c.tree.condition_equals(condition_local) is .Some(loc) && c.pos >= loc.end { return false }
+    if c.tree.expr(condition).loc.contains_closed(c.pos) { return false }
+    if !has_then { ac_keywords(mut entries, ["then"]); return true }
+    if c.tree.expr(true_expr).loc.contains_closed(c.pos) { return false }
+    if !has_else { ac_keywords(mut entries, ["else", "elseif"]); return true }
+    false
+}
+
+priv fn ac_condition_binding(c: Completion) -> bool {
+    let .Some(parent) = ac_stat(c, 1) else { return false }
+    let (expr, missing) = match c.tree.stat_kind(parent) {
+        .If { condition, then_position, condition_local: .None, .. } => (condition, !then_position.has_value())
+        .While { condition, has_do, condition_local: .None, .. } => (condition, !has_do)
+        _ => return false
+    }
+    let cond: view luau.ast.ExprNode = c.tree.expr(expr)
+    if ac_block(c, 0) { return missing && cond.kind is .Error { .. } && c.pos <= cond.loc.end }
+    ac_expr(c, 0) is .Some(e) && c.tree.expr(e).loc == cond.loc && (ac_identifier(c) || c.tree.expr_kind(e) is .Error { .. })
+}
+
+priv fn ac_expression(c: Completion, mut t: TypeStore, mut r: Matcher, mut entries: Map<str, AutocompleteEntry>) -> AutocompleteContext fails { InternalCompilerError } {
+    if ac_expr(c, 0) is .Some(e) && c.tree.expr_kind(e) is .IndexName { .. } {
+        if c.m.types.ast_types.lookup(e) is .Some(ty) { ac_props(c, mut t, mut r, ty, .Point, mut entries)? }
+        return .Expression
+    }
+    if ac_if_expression(c, mut entries) { return .Keyword }
+    if ac_expr(c, 0) is .Some(e) && c.tree.expr_kind(e) is .Function(_) { return .Unknown }
+    ac_bindings(c, mut t, mut r, true, mut entries)?
+    if ac_identifier(c) && c.nodes.len() > 2 && ac_stat(c, 1) is .Some(s) && c.tree.stat_kind(s) is .Function { .. } { return .Expression }
+    let expected = ac_expected(c, t, c.pos)
+    let nil_correct = ac_correct(c, mut t, mut r, NIL_TYPE, expected)?
+    let true_correct = ac_correct(c, mut t, mut r, TRUE_TYPE, expected)?
+    let false_correct = ac_correct(c, mut t, mut r, FALSE_TYPE, expected)?
+    entries.insert("if", AutocompleteEntry { kind: .Keyword })
+    entries.insert("true", AutocompleteEntry { kind: .Keyword, ty: .Some(BOOLEAN_TYPE), type_correct: true_correct })
+    entries.insert("false", AutocompleteEntry { kind: .Keyword, ty: .Some(BOOLEAN_TYPE), type_correct: false_correct })
+    entries.insert("nil", AutocompleteEntry { kind: .Keyword, ty: .Some(NIL_TYPE), type_correct: nil_correct })
+    entries.insert("not", AutocompleteEntry { kind: .Keyword })
+    entries.insert("function", AutocompleteEntry { kind: .Keyword, type_correct: if ac_expected_function(c, t) { .Correct } else { .None } })
+    if ac_condition_binding(c) { ac_keywords(mut entries, ["local", "const"]) }
+    if expected is .Some(ty) { ac_string_singleton(c, t, ty, true, mut entries) }
+    .Expression
+}

@@ -1,0 +1,218 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.cli.reduce
+
+priv struct Reducer {
+    parsed: luau.ast.ParseResult<luau.ast.StatId>
+    root: luau.ast.StatId
+    script: str
+    command: std.sys.Command
+    search: str
+    step: u64 = 0
+}
+
+@derive(Copy)
+priv struct WriteError { status: u8 }
+
+priv fn write_script(r: Reducer, minify: bool) needs { std.sys.Fs, std.sys.Stdio } fails { WriteError } {
+    let source = luau.ast.pretty_print_with_types(r.parsed.ast, r.root, r.parsed.cst)
+    let out: Vec<u8> = []
+    for comment in r.parsed.hotcomments {
+        out.push_str("--!")
+        out.push_bytes(comment.content)
+        out.push('\n')
+    }
+    if minify {
+        let newline = false
+        for c in source {
+            if !newline || c != '\n' { out.push(c) }
+            newline = c == '\n'
+        }
+    } else { out.push_bytes(source) }
+    let file = std.sys.Fs.open(r.script, .Truncate) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.write_out("Unable to open temp script to ${r.script}\n") ?? {}
+            fail WriteError { status: 2 }
+        }
+    }
+    defer std.sys.Fs.close(move file) ?? {}
+    if (try std.sys.Fs.write_all(file, out)) is .Err(_) {
+        std.sys.Stdio.write_out("Unable to write to temp script ${r.script}\n") ?? {}
+        fail WriteError { status: 3 }
+    }
+}
+
+// As with popen, inherit stdin and stderr. Only a match in one line of
+// stdout matters, including when the command exits unsuccessfully.
+priv fn search_output(mut child: std.sys.IoChild, search: str) -> bool {
+    let chunk = std.bytes.Bytes.new()
+    let line: Vec<u8> = []
+    loop {
+        chunk.clear()
+        let done = (child.read_stdout_some(mut chunk) ?? 0) == 0
+        for c in chunk.view_of() {
+            line.push(c)
+            if c == '\n' {
+                if search.is_empty() || std.bytes.find(line, 0, line.len(), search) < line.len() { return true }
+                line.clear()
+            }
+        }
+        if done { return search.is_empty() || std.bytes.find(line, 0, line.len(), search) < line.len() }
+    }
+}
+
+priv fn run(mut r: Reducer) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { WriteError } {
+    write_script(r, false)?
+    r.step += 1
+    let step = "${r.step}"
+    let padding: view str = "    "[std.num.min(4u64, step.len())..]
+    std.sys.Stdio.write_out("Step $padding$step...\n") ?? {}
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Inherit
+    opts.stderr = .Inherit
+    let child = std.sys.spawn_io(r.command, opts) ?? return false
+    let found = search_output(mut child, r.search)
+    if (try std.sys.IoChild.close_exit(move child)) is .Err(_) { return false }
+    found
+}
+
+priv fn statements(a: luau.ast.Ast, block: luau.ast.StatId) -> [luau.ast.StatId] from a fails { WriteError } {
+    if a.stat_kind(block) is .Block { body, .. } { return a.list(body) }
+    fail WriteError { status: 1 }
+}
+
+priv fn nested(a: luau.ast.Ast, id: luau.ast.StatId, mut out: Vec<luau.ast.StatId>) fails { WriteError } {
+    match a.stat_kind(id) {
+        .Block { body, .. } => { for item in a.list(body) { out.push(item) } }
+        .If { thenbody, elsebody, .. } => {
+            for item in statements(a, thenbody)? { out.push(item) }
+            if elsebody is .Some(other) { nested(a, other, mut out)? }
+        }
+        .While { body, .. } | .Repeat { body, .. } | .For { body, .. } | .ForIn { body, .. } => { for item in statements(a, body)? { out.push(item) } }
+        .Function { func, .. } | .LocalFunction { func, .. } => {
+            if a.expr_kind(func) is .Function(f) { for item in statements(a, a.function(f).body)? { out.push(item) } }
+        }
+        _ => ()
+    }
+}
+
+priv fn attempt(mut r: Reducer, block: luau.ast.StatId, move body: Vec<luau.ast.StatId>) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { WriteError }
+{
+    let .Block { has_end, .. } = r.parsed.ast.stat_kind(block) else { return false }
+    let old = std.mem.replace(mut r.parsed.ast.stats[block.raw].kind, luau.ast.Stat.Block { body: r.parsed.ast.add_list(body), has_end })
+    if run(mut r)? { return true }
+    r.parsed.ast.stats[block.raw].kind = old
+    false
+}
+
+// Try every chunk's complement before the chunks themselves. After a
+// successful reduction restart on the shorter body at a coarser granularity.
+priv fn delete_children(mut r: Reducer, block: luau.ast.StatId) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { WriteError }
+{
+    let changed = false
+    let chunks: u64 = 2
+    loop {
+        let size = statements(r.parsed.ast, block)?.len()
+        if size <= 1 { return changed }
+        let width = std.num.max(1, size / chunks)
+        let removed = false
+        for keep in [false, true] {
+            let at: u64 = 0
+            while at < size {
+                let end = std.num.min(size, at + width)
+                let trial: Vec<luau.ast.StatId> = []
+                let body = statements(r.parsed.ast, block)?
+                if keep { for item in body[at..end] { trial.push(item) } }
+                else {
+                    for item in body[..at] { trial.push(item) }
+                    for item in body[end..] { trial.push(item) }
+                }
+                if attempt(mut r, block, move trial)? {
+                    removed = true
+                    break
+                }
+                at = end
+            }
+            if removed { break }
+        }
+        if removed {
+            changed = true
+            chunks = std.num.max(2, chunks - 1)
+        } else {
+            chunks *= 2
+            if chunks > size { return changed }
+        }
+    }
+}
+
+priv fn walk(mut r: Reducer) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { WriteError } {
+    let queue: Vec<luau.ast.StatId> = [r.root]
+    let at: u64 = 0
+    while at < queue.len() {
+        let block = queue[at]
+        at += 1
+        loop {
+            let changed = delete_children(mut r, block)?
+            // Promoted statements are tried immediately at the same index.
+            // Only chunk deletion restarts the outer loop in Reduce.cpp.
+            let i: u64 = 0
+            while i < statements(r.parsed.ast, block)?.len() {
+                let body = statements(r.parsed.ast, block)?
+                let trial = body[..i].to_vec()
+                nested(r.parsed.ast, body[i], mut trial)?
+                for item in body[i + 1..] { trial.push(item) }
+                if !attempt(mut r, block, move trial)? { i += 1 }
+            }
+            if !changed { break }
+        }
+        for stat in statements(r.parsed.ast, block)? {
+            r.parsed.ast.visit(.Stat(stat)) { node =>
+                if node is .Stat(s) && r.parsed.ast.stat_kind(s) is .Block { .. } {
+                    queue.push(s)
+                    return false
+                }
+                !(node is .Type(_) | .TypePack(_))
+            }
+        }
+    }
+}
+
+priv fn reduce(mut r: Reducer) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { WriteError } {
+    if !run(mut r)? {
+        std.sys.Stdio.write_out("Could not find failure string in the unmodified script!  Check your commandline arguments\n") ?? {}
+        return 2
+    }
+    walk(mut r)?
+    write_script(r, true)?
+    std.sys.Stdio.write_out("Done!  Check ${r.script}\n") ?? {}
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let args = std.os.args()
+    if args.len() != 3 || args[0] == "--help" || args[1] == "--help" || args[2] == "--help" {
+        let program = std.os.argv0_bytes() ?? std.bytes.Bytes.new()
+        std.sys.Stdio.write_out("Syntax: ${std.text.from_utf8_lossy(program.view_of())} script command \"search text\"\n") ?? {}
+        std.sys.Stdio.write_out("    Within command, use {} as a stand-in for the script being reduced\n") ?? {}
+        return 1
+    }
+    let script = args[0]
+    let .Some(source) = luau.cli.common.read_file(script) else {
+        std.sys.Stdio.write_out("Could not read source $script\n") ?? {}
+        return 1
+    }
+    std.sys.Stdio.write_out("Script: $script\n") ?? {}
+    let parsed = luau.ast.parse_into(luau.ast.Ast {}, move source, luau.ast.ParseOptions { capture_comments: true, store_cst_data: true })
+    if !parsed.errors.is_empty() {
+        std.sys.Stdio.write_out("Parse errors\n") ?? {}
+        return 1
+    }
+    let .Some(root) = parsed.root else { return 1 }
+    let command = std.sys.command("/bin/sh")
+    std.sys.arg(mut command, "-c")
+    let escaped = script.replace("\"", "\\\"")
+    std.sys.arg(mut command, args[1].replace("{}", "\"$escaped\""))
+    let reducer = Reducer { parsed, root, script: script.clone(), command, search: args[2].clone() }
+    reduce(mut reducer) catch { WriteError { status } => status }
+}

@@ -1,0 +1,702 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+pub struct RefinementKey {
+    pub parent: Option<RefinementKeyId>
+    pub def: DefId
+    pub prop_name: Option<Vec<u8>>
+}
+
+pub struct RefinementKeyArena { pub keys: Vec<RefinementKey> = [] }
+
+pub fn RefinementKeyArena.get(a: RefinementKeyArena, id: RefinementKeyId) -> view RefinementKey from a { a.keys[id.raw] }
+
+pub fn RefinementKeyArena.leaf(mut a: RefinementKeyArena, def: DefId) -> RefinementKeyId {
+    let id = RefinementKeyId { raw: a.keys.len().to_u32() }
+    a.keys.push(RefinementKey { parent: .None, def, prop_name: .None })
+    id
+}
+
+pub fn RefinementKeyArena.node(mut a: RefinementKeyArena, parent: Option<RefinementKeyId>, def: DefId, prop: [u8]) -> RefinementKeyId {
+    let id = RefinementKeyId { raw: a.keys.len().to_u32() }
+    a.keys.push(RefinementKey { parent, def, prop_name: .Some(prop.to_vec()) })
+    id
+}
+
+@derive(Copy)
+pub struct DataFlowResult { pub def: DefId, pub key: Option<RefinementKeyId> = .None }
+
+pub struct DataFlowGraph {
+    pub arena: DefArena = DefArena {}
+    pub key_arena: RefinementKeyArena = RefinementKeyArena {}
+    pub exprs: Vec<Option<DataFlowResult>> = []
+    pub local_defs: Vec<Option<DefId>> = []
+    pub declared_defs: Map<luau.ast.StatId, DefId> = Map.new()
+    pub def_to_symbol: Map<DefId, FlowSymbol> = Map.new()
+}
+
+pub fn DataFlowGraph.get_def_optional(g: DataFlowGraph, e: luau.ast.ExprId) -> Option<DefId> {
+    if e.raw < g.exprs.len() && g.exprs[e.raw] is .Some(r) { .Some(r.def) } else { .None }
+}
+
+pub fn DataFlowGraph.get_def(g: DataFlowGraph, e: luau.ast.ExprId) -> DefId fails { NotFound } {
+    let .Some(d) = g.get_def_optional(e) else { fail NotFound {} }
+    d
+}
+
+pub fn DataFlowGraph.get_refinement_key(g: DataFlowGraph, e: luau.ast.ExprId) -> Option<RefinementKeyId> {
+    if e.raw < g.exprs.len() && g.exprs[e.raw] is .Some(r) { r.key } else { .None }
+}
+
+pub fn DataFlowGraph.get_symbol_from_def(g: DataFlowGraph, id: DefId) -> Option<FlowSymbol> { g.def_to_symbol.lookup(id) }
+
+@derive(Copy, Eq)
+priv enum DfgScopeKind { Linear, Loop, Function }
+@derive(Copy, Eq)
+priv struct DfgScopeId { raw: u32 }
+@derive(Eq, Hash)
+priv struct DfgProperty { parent: DefId, name: Vec<u8> }
+
+priv struct DfgScope {
+    parent: Option<DfgScopeId> = .None
+    kind: DfgScopeKind = .Linear
+    bindings: Map<FlowSymbol, DefId> = Map.new()
+    props: Map<DfgProperty, DefId> = Map.new()
+    objects: Set<DefId> = Set.new()
+}
+
+priv struct FunctionCaptures {
+    defs: Map<FlowSymbol, Vec<DefId>> = Map.new()
+    versions: Map<FlowSymbol, Vec<DefId>> = Map.new()
+    offsets: Map<FlowSymbol, u64> = Map.new()
+}
+
+priv struct DfgBuilder {
+    graph: DataFlowGraph = DataFlowGraph {}
+    scopes: Vec<DfgScope> = []
+    current: DfgScopeId = DfgScopeId { raw: 0 }
+    captures: FunctionCaptures = FunctionCaptures {}
+}
+
+pub fn build_data_flow_graph(tree: luau.ast.Ast, root: luau.ast.StatId, base: u32) -> DataFlowGraph {
+    let b = DfgBuilder {}
+    b.graph.arena.base = base
+    for i in 0..tree.exprs.len() { b.graph.exprs.push(.None) }
+    for i in 0..tree.locals.len() { b.graph.local_defs.push(.None) }
+    b.scopes.push(DfgScope {})
+    let _ = dfg_block(mut b, tree, root)
+    for i in 0..b.captures.defs.len() {
+        let sym = b.captures.defs.keys_view()[i]
+        let operands: Vec<DefId> = []
+        if b.captures.versions.get_view(sym) is .Some(versions) {
+            let offset = b.captures.offsets.lookup(sym) ?? 0
+            for j in offset..versions.len() { b.graph.arena.collect_operands(versions[j], mut operands) }
+        }
+        for id in b.captures.defs.values_view()[i] {
+            b.graph.arena.defs[id.raw - base].kind = .Phi(operands.clone())
+        }
+    }
+    b.graph
+}
+
+priv fn dfg_child(mut b: DfgBuilder, kind: DfgScopeKind) -> DfgScopeId {
+    let id = DfgScopeId { raw: b.scopes.len().to_u32() }
+    b.scopes.push(DfgScope { parent: .Some(b.current), kind })
+    id
+}
+
+priv fn dfg_bound(b: DfgBuilder, scope: DfgScopeId, sym: FlowSymbol) -> Option<DefId> {
+    let cursor = Option.Some(scope)
+    while cursor is .Some(id) {
+        if b.scopes[id.raw].bindings.lookup(sym) is .Some(def) { return .Some(def) }
+        cursor = b.scopes[id.raw].parent
+    }
+    .None
+}
+
+priv fn dfg_prop(b: DfgBuilder, scope: DfgScopeId, prop: DfgProperty) -> Option<DefId> {
+    let cursor = Option.Some(scope)
+    while cursor is .Some(id) {
+        if b.scopes[id.raw].props.lookup(prop) is .Some(def) { return .Some(def) }
+        cursor = b.scopes[id.raw].parent
+    }
+    .None
+}
+
+priv fn dfg_put_prop(mut b: DfgBuilder, scope: DfgScopeId, move prop: DfgProperty, def: DefId) {
+    let _ = b.scopes[scope.raw].objects.insert(prop.parent)
+    b.scopes[scope.raw].props.insert(move prop, def)
+}
+
+priv fn dfg_inherit(mut b: DfgBuilder, parent: DfgScopeId, child: DfgScopeId) {
+    for i in 0..b.scopes[child.raw].bindings.len() {
+        let sym = b.scopes[child.raw].bindings.keys_view()[i]
+        if dfg_bound(b, parent, sym).is_some() {
+            let def = b.scopes[child.raw].bindings.values_view()[i]
+            b.scopes[parent.raw].bindings.insert(sym, def)
+        }
+    }
+    for i in 0..b.scopes[child.raw].props.len() {
+        let key = b.scopes[child.raw].props.keys_view()[i].clone()
+        let def = b.scopes[child.raw].props.values_view()[i]
+        dfg_put_prop(mut b, parent, move key, def)
+    }
+}
+
+priv fn dfg_join(mut b: DfgBuilder, a: DfgScopeId, other: DfgScopeId) {
+    let p = b.current
+    let branches: [DfgScopeId; 2] = [a, other]
+    for pass in 0..2 {
+        let branch = branches[pass]
+        for i in 0..b.scopes[branch.raw].bindings.len() {
+            let sym = b.scopes[branch.raw].bindings.keys_view()[i]
+            let x = b.scopes[branch.raw].bindings.values_view()[i]
+            let y = if pass == 0 && b.scopes[other.raw].bindings.lookup(sym) is .Some(d) { Option.Some(d) }
+                else { dfg_bound(b, p, sym) }
+            if y is .Some(d) {
+                // Refinements are keyed on DefId. A trivial phi would break them.
+                let joined = if x == d { x } else { b.graph.arena.join(x, d) }
+                b.scopes[p.raw].bindings.insert(sym, joined)
+            }
+        }
+    }
+    // At a loop join the first input aliases the destination. Inserting
+    // a new object in the destination also makes it present in that input,
+    // so only objects already present there acquire properties from the body.
+    for pass in 0..2 {
+        let branch = branches[pass]
+        for i in 0..b.scopes[branch.raw].props.len() {
+            let key = b.scopes[branch.raw].props.keys_view()[i].clone()
+            if pass == 1 && (b.scopes[a.raw].props.contains(key) ||
+                (a == p && !b.scopes[a.raw].objects.contains(key.parent))) { continue }
+            let x = b.scopes[branch.raw].props.values_view()[i]
+            let y = if pass == 0 && b.scopes[other.raw].props.lookup(key) is .Some(d) { Option.Some(d) }
+                else { dfg_prop(b, p, key) }
+            let joined = if y is .Some(d) { b.graph.arena.join(d, x) } else { x }
+            dfg_put_prop(mut b, p, move key, joined)
+        }
+    }
+    for i in 0..b.scopes[other.raw].objects.len() {
+        let obj = b.scopes[other.raw].objects.items_view()[i]
+        let _ = b.scopes[p.raw].objects.insert(obj)
+    }
+}
+
+priv fn dfg_bind(mut b: DfgBuilder, scope: DfgScopeId, sym: FlowSymbol, def: DefId) {
+    b.scopes[scope.raw].bindings.insert(sym, def)
+    b.captures.versions.push_entry(sym, def)
+}
+
+priv fn dfg_lookup(mut b: DfgBuilder, sym: FlowSymbol, loc: luau.ast.Location) -> DefId {
+    let cursor = Option.Some(b.current)
+    let crossed_loop = false
+    while cursor is .Some(id) {
+        crossed_loop = crossed_loop || b.scopes[id.raw].kind == .Loop
+        if b.scopes[id.raw].bindings.lookup(sym) is .Some(def) { return def }
+        if b.scopes[id.raw].kind == .Function {
+            let empty: Vec<DefId> = []
+            let def = b.graph.arena.phi(empty)
+            b.captures.defs.push_entry(sym, def)
+            if !crossed_loop { b.scopes[b.current.raw].bindings.insert(sym, def) }
+            return def
+        }
+        cursor = b.scopes[id.raw].parent
+    }
+    let def = b.graph.arena.fresh_cell(sym, loc, false)
+    let current = b.current
+    dfg_bind(mut b, current, sym, def)
+    def
+}
+
+priv fn dfg_lookup_prop(mut b: DfgBuilder, parent: DefId, name: [u8], loc: luau.ast.Location) -> DefId {
+    let prop = DfgProperty { parent, name: name.to_vec() }
+    let scope = b.current
+    let cursor = Option.Some(scope)
+    let symbol = b.graph.arena.get(parent).name
+    while cursor is .Some(id) {
+        if b.scopes[id.raw].props.lookup(prop) is .Some(def) { return def }
+        if b.scopes[id.raw].kind == .Function && !b.scopes[id.raw].objects.contains(parent) &&
+            b.graph.arena.get(parent).kind is .Phi(ops) && ops.is_empty() {
+            let def = b.graph.arena.fresh_cell(symbol, loc, false)
+            dfg_put_prop(mut b, scope, move prop, def)
+            return def
+        }
+        cursor = b.scopes[id.raw].parent
+    }
+    let result = if b.graph.arena.get(parent).kind is .Phi(ops) {
+        let operands = ops.clone()
+        let defs: Vec<DefId> = []
+        for d in operands { defs.push(dfg_lookup_prop(mut b, d, name, loc)) }
+        b.graph.arena.phi(defs)
+    } else { b.graph.arena.fresh_cell(symbol, loc, false) }
+    dfg_put_prop(mut b, scope, move prop, result)
+    result
+}
+
+@derive(Copy, Eq)
+priv enum DfgFlow { Normal, Returns, Throws, Breaks, Continues }
+
+pub fn does_call_error(tree: luau.ast.Ast, id: luau.ast.ExprId) -> bool {
+    let .Call { func, args, .. } = tree.expr_kind(id) else { return false }
+    let args = tree.list(args)
+    let callee = func
+    while tree.expr_kind(callee) is .Group(e) { callee = e }
+    let .Global(name) = tree.expr_kind(callee) else { return false }
+    tree.names.bytes(name).eq("error") || (tree.names.bytes(name).eq("assert") &&
+        (args.is_empty() || tree.expr_kind(args[0]) is .ConstantBool(false)))
+}
+
+priv fn dfg_block(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.StatId) -> DfgFlow {
+    let .Block { body, .. } = tree.stat_kind(id) else { return .Normal }
+    let flow = DfgFlow.Normal
+    for stat in tree.list(body) {
+        let next = dfg_stat(mut b, tree, stat)
+        if flow == .Normal { flow = next }
+    }
+    flow
+}
+
+priv fn dfg_annotation(mut b: DfgBuilder, tree: luau.ast.Ast, local: luau.ast.LocalId) {
+    if tree.local(local).annotation is .Some(ty) { dfg_type(mut b, tree, .Type(ty)) }
+}
+
+priv fn dfg_local(mut b: DfgBuilder, local: luau.ast.LocalId, def: DefId) {
+    let scope = b.current
+    b.graph.local_defs[local.raw] = .Some(def)
+    dfg_bind(mut b, scope, .Local(local), def)
+}
+
+priv fn dfg_new_local(mut b: DfgBuilder, tree: luau.ast.Ast, local: luau.ast.LocalId) {
+    let def = b.graph.arena.fresh_cell(.Local(local), tree.local(local).loc, false)
+    dfg_local(mut b, local, def)
+}
+
+priv fn dfg_if(mut b: DfgBuilder, tree: luau.ast.Ast, local: Option<luau.ast.LocalId>, yes: luau.ast.StatId, no: Option<luau.ast.StatId>) -> DfgFlow {
+    if local is .Some(l) { dfg_annotation(mut b, tree, l) }
+    let parent = b.current
+    let a = dfg_child(mut b, .Linear)
+    let other = dfg_child(mut b, .Linear)
+    b.current = a
+    if local is .Some(l) { dfg_new_local(mut b, tree, l) }
+    let first = dfg_stat(mut b, tree, yes)
+    b.current = other
+    let second = if no is .Some(s) { dfg_stat(mut b, tree, s) } else { DfgFlow.Normal }
+    b.current = parent
+    // If one branch doesn't fall through, inherit just the other branch.
+    if first != .Normal && second == .Normal { dfg_inherit(mut b, parent, other) }
+    else if first == .Normal && second != .Normal { dfg_inherit(mut b, parent, a) }
+    else if first == .Normal && second == .Normal { dfg_join(mut b, a, other) }
+    if first == second { first }
+    else if first is .Returns | .Throws && second is .Returns | .Throws { .Returns }
+    else { .Normal }
+}
+
+priv fn dfg_loop(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.StatId, body: luau.ast.StatId) {
+    // As in Luau, this models the first iteration only. A returning or
+    // throwing body cannot contribute state to code after the loop.
+    let parent = b.current
+    let child = dfg_child(mut b, .Loop)
+    b.current = child
+    match tree.stat_kind(id) {
+        .While { condition, condition_local, .. } => {
+            let _ = dfg_expr(mut b, tree, condition)
+            if condition_local is .Some(l) {
+                let def = b.graph.arena.fresh_cell(.Local(l), tree.local(l).loc, false)
+                dfg_annotation(mut b, tree, l)
+                dfg_local(mut b, l, def)
+            }
+        }
+        .For { var, .. } => {
+            dfg_annotation(mut b, tree, var)
+            dfg_new_local(mut b, tree, var)
+        }
+        .ForIn { vars, values, .. } => {
+            for l in tree.list(vars) {
+                dfg_annotation(mut b, tree, l)
+                dfg_new_local(mut b, tree, l)
+            }
+            for e in tree.list(values) { let _ = dfg_expr(mut b, tree, e) }
+        }
+        _ => ()
+    }
+    let flow = dfg_stat(mut b, tree, body)
+    b.current = parent
+    if !(flow is .Returns | .Throws) { dfg_join(mut b, parent, child) }
+}
+
+priv fn dfg_stat(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.StatId) -> DfgFlow {
+    let parent = b.current
+    match tree.stat_kind(id) {
+        .Block { .. } => {
+            let child = dfg_child(mut b, .Linear)
+            b.current = child
+            let flow = dfg_block(mut b, tree, id)
+            b.current = parent
+            dfg_inherit(mut b, parent, child)
+            return flow
+        }
+        .If { condition, condition_local, thenbody, elsebody, .. } => {
+            let _ = dfg_expr(mut b, tree, condition)
+            return dfg_if(mut b, tree, condition_local, thenbody, elsebody)
+        }
+        .While { body, .. } | .ForIn { body, .. } => dfg_loop(mut b, tree, id, body)
+        .For { r#from, to, step, body, .. } => {
+            let _ = dfg_expr(mut b, tree, r#from)
+            let _ = dfg_expr(mut b, tree, to)
+            if step is .Some(e) { let _ = dfg_expr(mut b, tree, e) }
+            dfg_loop(mut b, tree, id, body)
+        }
+        .Repeat { body, condition, .. } => {
+            let child = dfg_child(mut b, .Loop)
+            b.current = child
+            let flow = dfg_block(mut b, tree, body)
+            let _ = dfg_expr(mut b, tree, condition)
+            b.current = parent
+            dfg_inherit(mut b, parent, child)
+            if !(flow is .Breaks | .Continues) { return flow }
+        }
+        .Break => return .Breaks
+        .Continue => return .Continues
+        .Return(list) => {
+            for e in tree.list(list) { let _ = dfg_expr(mut b, tree, e) }
+            return .Returns
+        }
+        .Expr(e) => {
+            let _ = dfg_expr(mut b, tree, e)
+            if does_call_error(tree, e) { return .Throws }
+        }
+        .Local { vars, values, .. } => {
+            let values = tree.list(values)
+            let vars = tree.list(vars)
+            let defs: Vec<DefId> = []
+            for e in values { defs.push(dfg_expr(mut b, tree, e).def) }
+            for i in 0..vars.len() {
+                let local = vars[i]
+                dfg_annotation(mut b, tree, local)
+                // Clip aliases, while retaining subscriptedness for refinements.
+                let sub = i < defs.len() && b.graph.arena.contains_subscripted_definition(defs[i])
+                let def = b.graph.arena.fresh_cell(.Local(local), tree.local(local).loc, sub)
+                if i < values.len() && tree.expr_kind(values[i]) is .Table(_) { def = defs[i] }
+                dfg_local(mut b, local, def)
+            }
+        }
+        .Assign { vars, values } => {
+            let vars = tree.list(vars)
+            let defs: Vec<DefId> = []
+            for e in tree.list(values) { defs.push(dfg_expr(mut b, tree, e).def) }
+            for i in 0..vars.len() {
+                let def = if i < defs.len() { defs[i] } else { b.graph.arena.fresh_cell(.None, tree.expr(vars[i]).loc, false) }
+                dfg_lvalue(mut b, tree, vars[i], def)
+            }
+        }
+        .CompoundAssign { value, var, .. } => {
+            let _ = dfg_expr(mut b, tree, value)
+            let _ = dfg_expr(mut b, tree, var)
+        }
+        .Function { name, func } => dfg_function_statement(mut b, tree, name, func)
+        .LocalFunction { name, func, .. } => {
+            let def = b.graph.arena.fresh_cell(.Local(name), tree.stat(id).loc, false)
+            dfg_local(mut b, name, def)
+            let _ = dfg_expr_inner(mut b, tree, func)
+        }
+        .TypeAlias { .. } | .DeclareExternType { .. } => {
+            b.current = dfg_child(mut b, .Linear)
+            dfg_type(mut b, tree, .Stat(id))
+            b.current = parent
+        }
+        .TypeFunction { body, .. } => {
+            // Type functions run with disjoint globals, even for identically
+            // named aliases in the enclosing module.
+            let saved = std.mem.replace(mut b.captures, FunctionCaptures {})
+            b.current = DfgScopeId { raw: 0 }
+            b.current = dfg_child(mut b, .Linear)
+            let _ = dfg_expr_inner(mut b, tree, body)
+            b.current = parent
+            b.captures = move saved
+        }
+        .DeclareGlobal { .. } | .DeclareFunction(_) => {
+            let (name, name_location) = match tree.stat_kind(id) {
+                .DeclareGlobal { name, name_location, .. } => (name, name_location)
+                .DeclareFunction(f) => (tree.declared_function(f).name, tree.declared_function(f).name_location)
+                _ => return .Normal
+            }
+            let def = b.graph.arena.fresh_cell(.Global(name), name_location, false)
+            b.graph.declared_defs.insert(id, def)
+            dfg_bind(mut b, parent, .Global(name), def)
+            if tree.stat_kind(id) is .DeclareFunction(f) {
+                b.current = dfg_child(mut b, .Linear)
+                dfg_generics(mut b, tree, tree.list(tree.declared_function(f).generics), tree.list(tree.declared_function(f).generic_packs))
+            }
+            dfg_type(mut b, tree, .Stat(id))
+            if tree.stat_kind(id) is .DeclareFunction(_) { b.current = parent }
+        }
+        .Error { statements, expressions, .. } => {
+            b.current = dfg_child(mut b, .Linear)
+            for s in tree.list(statements) { let _ = dfg_stat(mut b, tree, s) }
+            for e in tree.list(expressions) { let _ = dfg_expr(mut b, tree, e) }
+            b.current = parent
+        }
+        .Class { expr_name, local_name, super, members, .. } => {
+            // In `class A extends A`, the second `A` should refer to existing names, so we visit it first
+            if super is .Some(e) { let _ = dfg_expr(mut b, tree, e) }
+            if local_name is .Some(local) {
+                dfg_new_local(mut b, tree, local)
+            } else if expr_name is .Some(e) {
+                let def = b.graph.arena.fresh_cell(.None, tree.expr(e).loc, false)
+                dfg_lvalue(mut b, tree, e, def)
+            }
+            for member in tree.list(members) {
+                match member {
+                    .Property { ty, .. } => if ty is .Some(t) { dfg_type(mut b, tree, .Type(t)) }
+                    .Method { function, .. } => { let _ = dfg_expr(mut b, tree, function) }
+                }
+            }
+        }
+        .TryCatch { .. } => () // Debug-only syntax.
+    }
+    .Normal
+}
+
+priv fn dfg_generics(mut b: DfgBuilder, tree: luau.ast.Ast, generics: [luau.ast.GenericTypeId], packs: [luau.ast.GenericTypePackId]) {
+    for g in generics { dfg_type(mut b, tree, .GenericType(g)) }
+    for g in packs { dfg_type(mut b, tree, .GenericTypePack(g)) }
+}
+
+priv fn dfg_type(mut b: DfgBuilder, tree: luau.ast.Ast, node: luau.ast.NodeId) {
+    if node is .Expr(e) {
+        let _ = dfg_expr(mut b, tree, e)
+        return
+    }
+    if node is .Type(id) && tree.type_kind(id) is .Function { generics, generic_packs, .. } {
+        dfg_generics(mut b, tree, tree.list(generics), tree.list(generic_packs))
+    }
+    let children: Vec<luau.ast.NodeId> = []
+    tree.children(node, mut children)
+    for child in children { dfg_type(mut b, tree, child) }
+}
+
+priv fn dfg_type_args(mut b: DfgBuilder, tree: luau.ast.Ast, args: [luau.ast.TypeOrPack]) {
+    for arg in args {
+        match arg {
+            .Type(t) => dfg_type(mut b, tree, .Type(t))
+            .TypePack(p) => dfg_type(mut b, tree, .TypePack(p))
+        }
+    }
+}
+
+priv fn dfg_function_statement(mut b: DfgBuilder, tree: luau.ast.Ast, name: luau.ast.ExprId, func: luau.ast.ExprId) {
+    let incoming = b.graph.arena.fresh_cell(.None, tree.expr(name).loc, false)
+    dfg_lvalue(mut b, tree, name, incoming)
+    let parent = b.current
+    let signature = dfg_child(mut b, .Function)
+    b.current = signature
+    // Recursive global functions and one-level methods on local tables use
+    // the ungeneralized definition rather than the captured receiver's type.
+    if b.graph.get_def_optional(name) is .Some(def) {
+        match tree.expr_kind(name) {
+            .Global(n) => b.scopes[signature.raw].bindings.insert(.Global(n), def)
+            .IndexName { expr, index, .. } => {
+                if tree.expr_kind(expr) is .Local { local, .. } {
+                    let receiver = dfg_lookup(mut b, .Local(local), tree.expr(func).loc)
+                    dfg_put_prop(mut b, signature, DfgProperty { parent: receiver, name: tree.names.bytes(index).to_vec() }, def)
+                }
+            }
+            _ => ()
+        }
+    }
+    if tree.expr_kind(func) is .Function(f) { let _ = dfg_function(mut b, tree, func, f) }
+    if tree.expr_kind(name) is .Local { local, .. } {
+        let sym = FlowSymbol.Local(local)
+        if b.captures.versions.get_view(sym) is .Some(versions) {
+            b.captures.offsets.insert(sym, versions.len() - 1)
+        }
+    }
+    b.current = parent
+}
+
+priv fn dfg_function(mut b: DfgBuilder, tree: luau.ast.Ast, expr: luau.ast.ExprId, id: luau.ast.FunctionId) -> DataFlowResult {
+    let f = tree.function(id)
+    let loc = tree.expr(expr).loc
+    let name = if f.debugname == luau.ast.NO_NAME { FlowSymbol.None } else { FlowSymbol.Global(f.debugname) }
+    let signature = b.current
+    if f.r#self is .Some(l) {
+        let def = b.graph.arena.fresh_cell(name, loc, false)
+        dfg_local(mut b, l, def)
+    }
+    for l in tree.list(f.args) {
+        dfg_annotation(mut b, tree, l)
+        let def = b.graph.arena.fresh_cell(.Local(l), tree.local(l).loc, false)
+        b.graph.local_defs[l.raw] = .Some(def)
+        dfg_bind(mut b, signature, .Local(l), def)
+    }
+    if f.vararg_annotation is .Some(t) { dfg_type(mut b, tree, .TypePack(t)) }
+    if f.return_annotation is .Some(t) { dfg_type(mut b, tree, .TypePack(t)) }
+    let _ = dfg_stat(mut b, tree, f.body)
+    DataFlowResult { def: b.graph.arena.fresh_cell(name, loc, false) }
+}
+
+priv fn dfg_expr(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.ExprId) -> DataFlowResult {
+    // A single definition per expression is essential for constraint generation.
+    if b.graph.exprs[id.raw] is .Some(r) { return r }
+    let result = dfg_expr_inner(mut b, tree, id)
+    if b.graph.exprs[id.raw].is_none() { b.graph.exprs[id.raw] = .Some(result) }
+    result
+}
+
+priv fn dfg_read(mut b: DfgBuilder, sym: FlowSymbol, loc: luau.ast.Location) -> DataFlowResult {
+    let def = dfg_lookup(mut b, sym, loc)
+    b.graph.def_to_symbol.insert(def, sym)
+    DataFlowResult { def, key: .Some(b.graph.key_arena.leaf(def)) }
+}
+
+priv fn dfg_index(mut b: DfgBuilder, base: DataFlowResult, name: [u8], loc: luau.ast.Location) -> DataFlowResult {
+    let def = dfg_lookup_prop(mut b, base.def, name, loc)
+    DataFlowResult { def, key: .Some(b.graph.key_arena.node(base.key, def, name)) }
+}
+
+priv fn dfg_is_freeze(tree: luau.ast.Ast, func: luau.ast.ExprId) -> bool {
+    tree.expr_kind(func) is .IndexName { expr, index, .. } && tree.names.bytes(index).eq("freeze") &&
+        tree.expr_kind(expr) is .Global(n) && tree.names.bytes(n).eq("table")
+}
+
+// Table constructors and assignments use the zero-terminated spelling,
+// while a string index lookup uses the literal's full byte length.
+priv fn dfg_field_name(bytes: [u8]) -> Vec<u8> {
+    for i in 0..bytes.len() { if bytes[i] == 0 { return bytes[..i].to_vec() } }
+    bytes.to_vec()
+}
+
+priv fn dfg_expr_inner(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.ExprId) -> DataFlowResult {
+    let loc = tree.expr(id).loc
+    let sub = false
+    match tree.expr_kind(id) {
+        .Group(e) => return dfg_expr(mut b, tree, e)
+        .Local { local, .. } => return dfg_read(mut b, .Local(local), tree.local(local).loc)
+        .Global(n) => return dfg_read(mut b, .Global(n), loc)
+        .Call { func, args, type_arguments, .. } => {
+            let args = tree.list(args)
+            let _ = dfg_expr(mut b, tree, func)
+            dfg_type_args(mut b, tree, tree.call_types(type_arguments))
+            for arg in args { let _ = dfg_expr(mut b, tree, arg) }
+            if args.len() > 1 && dfg_is_freeze(tree, func) && tree.expr_kind(args[0]).is_lvalue() {
+                let first = dfg_expr_inner(mut b, tree, args[0])
+                b.current = dfg_child(mut b, .Linear)
+                dfg_lvalue(mut b, tree, args[0], first.def)
+            }
+            // A call can return a subscripted value even if its arguments aren't.
+            sub = true
+        }
+        .IndexName { expr, index, .. } => {
+            let parent = dfg_expr(mut b, tree, expr)
+            return dfg_index(mut b, parent, tree.names.bytes(index), loc)
+        }
+        .IndexExpr { expr, index } => {
+            let parent = dfg_expr(mut b, tree, expr)
+            let _ = dfg_expr(mut b, tree, index)
+            if tree.expr_kind(index) is .ConstantString { value, .. } { return dfg_index(mut b, parent, tree.bytes(value), loc) }
+            sub = true
+        }
+        .Function(f) => {
+            let saved = b.current
+            b.current = dfg_child(mut b, .Function)
+            let result = dfg_function(mut b, tree, id, f)
+            b.current = saved
+            return result
+        }
+        .Table(items) => {
+            let def = b.graph.arena.fresh_cell(.None, loc, false)
+            let _ = b.scopes[b.current.raw].objects.insert(def)
+            for item in tree.list(items) {
+                let result = dfg_expr(mut b, tree, item.value)
+                if item.key is .Some(key) {
+                    let _ = dfg_expr(mut b, tree, key)
+                    if tree.expr_kind(key) is .ConstantString { value, .. } {
+                        let scope = b.current
+                        dfg_put_prop(mut b, scope, DfgProperty { parent: def, name: dfg_field_name(tree.bytes(value)) }, result.def)
+                    }
+                }
+            }
+            return DataFlowResult { def }
+        }
+        .Unary { expr, .. } => { let _ = dfg_expr(mut b, tree, expr) }
+        .Binary { left, right, op } => {
+            let lhs = dfg_expr(mut b, tree, left)
+            let rhs = dfg_expr(mut b, tree, right)
+            sub = (op is .And | .Or) && (b.graph.arena.contains_subscripted_definition(lhs.def) ||
+                b.graph.arena.contains_subscripted_definition(rhs.def))
+        }
+        .TypeAssertion { expr, annotation } => {
+            let result = dfg_expr(mut b, tree, expr)
+            dfg_type(mut b, tree, .Type(annotation))
+            return result
+        }
+        .IfElse { condition, true_expr, false_expr, condition_local, .. } => {
+            let _ = dfg_expr(mut b, tree, condition)
+            if condition_local is .Some(l) {
+                dfg_annotation(mut b, tree, l)
+                let saved = b.current
+                b.current = dfg_child(mut b, .Linear)
+                dfg_new_local(mut b, tree, l)
+                let _ = dfg_expr(mut b, tree, true_expr)
+                b.current = saved
+            } else { let _ = dfg_expr(mut b, tree, true_expr) }
+            let _ = dfg_expr(mut b, tree, false_expr)
+        }
+        .InterpString { expressions, .. } => { for e in tree.list(expressions) { let _ = dfg_expr(mut b, tree, e) } }
+        .Instantiate { expr, type_arguments } => {
+            dfg_type_args(mut b, tree, tree.list(type_arguments))
+            return dfg_expr(mut b, tree, expr)
+        }
+        .Error { expressions, .. } => {
+            let saved = b.current
+            b.current = dfg_child(mut b, .Linear)
+            for e in tree.list(expressions) { let _ = dfg_expr(mut b, tree, e) }
+            b.current = saved
+        }
+        .ConstantNil | .ConstantBool(_) | .ConstantNumber { .. } | .ConstantString { .. } | .Varargs => ()
+    }
+    DataFlowResult { def: b.graph.arena.fresh_cell(.None, loc, sub) }
+}
+
+priv fn dfg_lvalue(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.ExprId, incoming: DefId) {
+    if b.graph.exprs[id.raw].is_some() { return }
+    let loc = tree.expr(id).loc
+    let sub = b.graph.arena.contains_subscripted_definition(incoming)
+    let def = match tree.expr_kind(id) {
+        .Local { upvalue: true, .. } | .Error { .. } => {
+            let _ = dfg_expr(mut b, tree, id)
+            return
+        }
+        .Local { local, .. } => {
+            let d = b.graph.arena.fresh_cell(.Local(local), loc, sub)
+            let scope = b.current
+            dfg_bind(mut b, scope, .Local(local), d)
+            d
+        }
+        .Global(n) => {
+            let d = b.graph.arena.fresh_cell(.Global(n), loc, sub)
+            let scope = b.current
+            dfg_bind(mut b, scope, .Global(n), d)
+            d
+        }
+        .IndexName { expr, index, .. } => {
+            let parent = dfg_expr(mut b, tree, expr).def
+            let d = b.graph.arena.fresh_cell(.Global(index), loc, sub)
+            let scope = b.current
+            dfg_put_prop(mut b, scope, DfgProperty { parent, name: tree.names.bytes(index).to_vec() }, d)
+            d
+        }
+        .IndexExpr { expr, index } => {
+            let parent = dfg_expr(mut b, tree, expr).def
+            let _ = dfg_expr(mut b, tree, index)
+            if tree.expr_kind(index) is .ConstantString { value, .. } {
+                let d = b.graph.arena.fresh_cell(.None, loc, sub)
+                let scope = b.current
+                dfg_put_prop(mut b, scope, DfgProperty { parent, name: dfg_field_name(tree.bytes(value)) }, d)
+                d
+            } else { b.graph.arena.fresh_cell(.None, loc, true) }
+        }
+        _ => return
+    }
+    b.graph.exprs[id.raw] = .Some(DataFlowResult { def })
+}

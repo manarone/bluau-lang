@@ -1,0 +1,475 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+@derive(Copy, Eq)
+pub enum Relation {
+    /// No A is a B or vice versa
+    Disjoint
+    /// Every A is in B and vice versa
+    Coincident
+    /// Some As are in B and some Bs are in A.  ex (number | string) <-> (string | boolean)
+    Intersects
+    /// Every A is in B
+    Subset
+    /// Every B is in A
+    Superset
+}
+
+pub fn Relation.flip(r: Relation) -> Relation {
+    match r {
+        .Subset => .Superset
+        .Superset => .Subset
+        _ => r
+    }
+}
+
+/// `SimplifierSeenSet`: pairs of types. Nearly all of these sets are made for one call of `relate` and get one or two
+/// pairs, so the first few are in the struct itself and cost no allocation.
+pub struct TypePairs {
+    priv count: u64 = 0
+    priv few: [u64; 4] = [0, 0, 0, 0]
+    /// Every pair, once there are more. Open addressing, at most half full, where zero is a free slot.
+    priv table: Vec<u64> = []
+}
+
+/// The length of `few`.
+priv const PAIRS_INSIDE: u64 = 4
+
+/// Never zero.
+@inline
+@overflow(wrap)
+priv fn pair_key(a: TypeId, b: TypeId) -> u64 { ((a.raw.to_u64() + 1) << 32) | b.raw.to_u64() }
+
+/// The slot that has this pair, or the free one where it belongs.
+@overflow(wrap)
+priv fn find_pair(table: [u64], key: u64) -> u64 {
+    let mask = table.len() - 1
+    let h = key * 0x9e37_79b9_7f4a_7c15
+    let i = (h ^ (h >> 32)) & mask
+    while table[i] != 0 && table[i] != key { i = (i + 1) & mask }
+    i
+}
+
+/// Answers whether the pair is new.
+pub fn TypePairs.insert(mut s: TypePairs, a: TypeId, b: TypeId) -> bool {
+    let key = pair_key(a, b)
+    if s.table.is_empty() {
+        for i in 0..PAIRS_INSIDE {
+            if i == s.count {
+                s.few[i] = key
+                s.count += 1
+                return true
+            }
+            if s.few[i] == key { return false }
+        }
+    }
+    insert_in_table(mut s, key)
+}
+
+priv fn insert_in_table(mut s: TypePairs, key: u64) -> bool {
+    if s.table.is_empty() {
+        s.table = Vec.filled(32, 0)
+        for k in s.few {
+            let i = find_pair(s.table, k)
+            s.table[i] = k
+        }
+    }
+    let i = find_pair(s.table, key)
+    if s.table[i] != 0 { return false }
+    s.table[i] = key
+    s.count += 1
+    if s.count * 2 > s.table.len() {
+        let old = std.mem.replace(mut s.table, Vec.filled(s.table.len() * 4, 0))
+        for k in old {
+            if k == 0 { continue }
+            let j = find_pair(s.table, k)
+            s.table[j] = k
+        }
+    }
+    true
+}
+
+pub fn TypePairs.contains(s: TypePairs, a: TypeId, b: TypeId) -> bool {
+    let key = pair_key(a, b)
+    if !s.table.is_empty() { return s.table[find_pair(s.table, key)] != 0 }
+    for i in 0..PAIRS_INSIDE {
+        if i == s.count { return false }
+        if s.few[i] == key { return true }
+    }
+    false
+}
+
+@inline priv fn TypePairs.is_empty(s: TypePairs) -> bool { s.count == 0 }
+
+@inline priv fn is_type_variable(ty: Type) -> bool { ty is .Free(_) | .Generic(_) | .Blocked(_) | .PendingExpansion(_) }
+
+/// Whether nothing is known about a type yet. It intersects everything but `any` and `unknown`, which are supersets.
+@inline
+priv fn is_open_type(ty: Type) -> bool { ty is .Free(_) | .Generic(_) | .Blocked(_) | .PendingExpansion(_) | .TypeFunctionInstance(_) }
+
+/// A cheap and approximate subtype test
+pub fn TypeStore.relate(types: TypeStore, left: TypeId, right: TypeId) -> Relation {
+    let l = types.follow(left)
+    let r = types.follow(right)
+    if l == r { return .Coincident }
+    let lt = types.get(l)
+    let rt = types.get(r)
+    if (is_open_type(lt) && !(rt is .Any | .Unknown)) || (is_open_type(rt) && !(lt is .Any | .Unknown)) { return .Intersects }
+    let seen = TypePairs {}
+    relate_seen(types, l, r, mut seen)
+}
+
+/// Whether relating a type can come back to it.
+@inline
+priv fn can_relate_cycle(ty: Type) -> bool { ty is .Union(_) | .Negation(_) | .Table(_) }
+
+priv fn relate_seen(types: TypeStore, left: TypeId, right: TypeId, mut seen: TypePairs) -> Relation {
+    // TODO nice to have: Relate functions of equal argument and return arity
+    let l = types.follow(left)
+    let r = types.follow(right)
+    if l == r { return .Coincident }
+    let lt = types.get(l)
+    let rt = types.get(r)
+
+    // The first pair only has to be remembered if there can be more, and most calls end with the first.
+    if !seen.is_empty() || can_relate_cycle(lt) || can_relate_cycle(rt) {
+        // TODO: is this right at all?
+        // The thinking here is that this is a cycle if we get here, and therefore its coincident.
+        // This also answers so for a pair that isn't in a cycle, but that two properties share.
+        if !seen.insert(l, r) { return .Coincident }
+    }
+
+    if lt is .Unknown {
+        return match rt {
+            .Any => .Subset
+            .Unknown => .Coincident
+            .Error(_) => .Disjoint
+            _ => .Superset
+        }
+    }
+    if rt is .Unknown { return relate_seen(types, r, l, mut seen).flip() }
+
+    if lt is .Any { return if rt is .Any { .Coincident } else { .Superset } }
+    if rt is .Any { return relate_seen(types, r, l, mut seen).flip() }
+
+    // Type variables
+    // * FreeType
+    // * GenericType
+    // * BlockedType
+    // * PendingExpansionType
+
+    // Tops and bottoms
+    // * ErrorType
+    // * AnyType
+    // * NeverType
+    // * UnknownType
+
+    // Concrete
+    // * PrimitiveType
+    // * SingletonType
+    // * FunctionType
+    // * TableType
+    // * MetatableType
+    // * ExternType
+    // * UnionType
+    // * IntersectionType
+    // * NegationType
+
+    if is_type_variable(lt) || is_type_variable(rt) { return .Intersects }
+
+    // if either type is a type function, we cannot know if they'll be related.
+    if lt is .TypeFunctionInstance(_) || rt is .TypeFunctionInstance(_) { return .Intersects }
+
+    if lt is .Error(_) { return if rt is .Error(_) { .Coincident } else { .Disjoint } }
+    if rt is .Error(_) { return relate_seen(types, r, l, mut seen).flip() }
+
+    if lt is .Never { return if rt is .Never { .Coincident } else { .Subset } }
+    if rt is .Never { return relate_seen(types, r, l, mut seen).flip() }
+
+    if lt is .Intersection(_) || rt is .Intersection(_) { return .Intersects }
+
+    if lt is .Union(u) {
+        return if types.is_flat_union(u) {
+            relate_options(types, types.unions[u.raw].options, r, mut seen)
+        } else {
+            relate_options(types, types.union_options(u), r, mut seen)
+        }
+    }
+    if rt is .Union(u) {
+        return if types.is_flat_union(u) {
+            relate_to_options(types, l, types.unions[u.raw].options, mut seen)
+        } else {
+            relate_to_options(types, l, types.union_options(u), mut seen)
+        }
+    }
+
+    if rt is .Negation(negated) {
+        return match relate_seen(types, l, negated, mut seen) {
+            // number & ~number
+            .Coincident => .Disjoint
+            // ~number & ~string
+            // number & ~string
+            .Disjoint => if lt is .Negation(_) { .Intersects } else { .Subset }
+            // ~(false?) & ~boolean
+            .Intersects => .Intersects
+            // "hello" & ~string
+            .Subset => .Disjoint
+            // ~function & ~(false?)  -> ~function
+            // boolean & ~(false?)    -> true
+            // string & ~"hello"      -> string & ~"hello"
+            .Superset => .Intersects
+        }
+    }
+    if lt is .Negation(_) { return relate_seen(types, r, l, mut seen).flip() }
+
+    match lt {
+        .Primitive(lp) => match rt {
+            .Primitive(rp) => if lp.kind == rp.kind { .Coincident } else { .Disjoint }
+            .Singleton(.String(_)) => if lp.kind == .String { .Superset } else { .Disjoint }
+            .Singleton(.Bool(_)) => if lp.kind == .Boolean { .Superset } else { .Disjoint }
+            .Function(_) => if lp.kind == .Function { .Superset } else { .Disjoint }
+            .Table(_) => if lp.kind == .Table { .Superset } else { .Disjoint }
+            .Metatable(_) | .Extern(_) => .Disjoint
+            _ => if lp.kind == .Function || lp.kind == .Table { .Disjoint } else { .Intersects }
+        }
+        .Singleton(ls) => match rt {
+            .Function(_) | .Table(_) | .Metatable(_) | .Extern(_) => .Disjoint
+            .Primitive(_) => relate_seen(types, r, l, mut seen).flip()
+            .Singleton(rs) => if ls == rs { .Coincident } else { .Disjoint }
+            _ => .Intersects
+        }
+        .Function(_) => match rt {
+            .Primitive(rp) => if rp.kind == .Function { .Subset } else { .Disjoint }
+            _ => .Intersects
+        }
+        .Table(a) => match rt {
+            .Primitive(rp) => if rp.kind == .Table { .Subset } else { .Disjoint }
+            .Table(b) => relate_tables(types, a, b, mut seen)
+            .Extern(cls) => relate_table_to_extern_type(types, a, cls, mut seen)
+            // TODO metatables
+            _ => .Disjoint
+        }
+        .Extern(a) => match rt {
+            .Extern(b) => {
+                if types.is_subclass(a, b) { return .Subset }
+                if types.is_subclass(b, a) { .Superset } else { .Disjoint }
+            }
+            .Table(b) => relate_table_to_extern_type(types, b, a, mut seen).flip()
+            _ => .Disjoint
+        }
+        _ => .Intersects
+    }
+}
+
+/// A union and something that isn't one. `options` needn't be followed.
+priv fn relate_options(types: TypeStore, options: [TypeId], right: TypeId, mut seen: TypePairs) -> Relation {
+    // If the union is empty, then
+    // left is `never`, so it's a subset of right.
+    // We check above if left or right is never, so
+    // this would be a strict subset, unless right
+    // is also an empty union.
+    if options.is_empty() {
+        return if types.get(right) is .Union(u) && types.union_options(u).is_empty() { .Coincident } else { .Subset }
+    }
+    // Otherwise, if all elements of the union
+    // are disjoint with `right`, then the entire
+    // union is disjoint with `right`.
+    let all_disjoint = true
+    for option in options {
+        let r = relate_seen(types, option, right, mut seen)
+        if r is .Superset | .Coincident { return .Superset }
+        if r != .Disjoint { all_disjoint = false }
+    }
+    if all_disjoint { .Disjoint } else { .Intersects }
+}
+
+priv fn relate_to_options(types: TypeStore, left: TypeId, options: [TypeId], mut seen: TypePairs) -> Relation {
+    // If the union is empty, then
+    // right is `never`, so it's a superset of left.
+    // We check above if left or right is never, so
+    // this would be a strict superset.
+    if options.is_empty() { return .Superset }
+    // Otherwise, if all elements of the union
+    // are disjoint with `left`, then the entire
+    // union is disjoint with `left`.
+    let all_disjoint = true
+    for option in options {
+        let r = relate_seen(types, left, option, mut seen)
+        if r is .Subset | .Coincident { return .Subset }
+        if r != .Disjoint { all_disjoint = false }
+    }
+    if all_disjoint { .Disjoint } else { .Intersects }
+}
+
+priv fn relate_table_to_extern_type(types: TypeStore, table: TableId, cls: ExternId, mut seen: TypePairs) -> Relation {
+    // If either the table or the extern type have an indexer, just bail.
+    // There's rapidly diminishing returns on doing something smart for
+    // indexers compared to refining exact members.
+    if types.tables[table.raw].indexer.is_some() || types.externs[cls.raw].indexer.is_some() { return .Intersects }
+
+    for p in types.tables[table.raw].props.entries {
+        let .Some(in_extern) = types.lookup_extern_type_prop(cls, p.name) else { continue }
+        // If either of these properties are disjoint read-write or write-only, bail.
+        if !(p.prop.is_read_only() || p.prop.is_shared()) || !(in_extern.is_read_only() || in_extern.is_shared()) { return .Intersects }
+        let .Some(ours) = p.prop.read_ty else { continue }
+        let .Some(theirs) = in_extern.read_ty else { continue }
+        // For all examples, consider:
+        //
+        //  declare extern type Foobar with
+        //      prop: string | number
+        //  end
+        //
+        match relate_seen(types, ours, theirs, mut seen) {
+            // Consider `{ read prop: boolean }` and `Foobar`, these types are
+            // disjoint as `_.prop` would be `never.
+            .Disjoint => return .Disjoint
+            // Consider `{ read prop: string | number }` and `Foobar`, we don't really
+            // learn anything about these types.
+            .Coincident => ()
+            // Consider `{ read prop: string | boolean }` and `Foobar`, these types
+            // intersect (imagine a `Foobar` initialized with `prop = "foo"`).
+            .Intersects => return .Intersects
+            // Consider `{ read prop: string }` and `Foobar`: we should _roughly_
+            // consider this the same as intersecting.
+            .Subset => return .Intersects
+            // This is the only mildly interesting case, consider
+            // `{ read prop: string | number | boolean }` and `Foobar`.
+            // We can _probably_ consider `Foobar` the subset here.
+            .Superset => ()
+        }
+    }
+    // If all the properties of the table were either coincident or
+    // supersets of the extern property, then we claim that the table
+    // is a superset.
+    .Superset
+}
+
+/// The relationship between the single property on the right and its corresponding property
+/// in the left table.
+priv fn relate_table_to_prop(types: TypeStore, left: TableId, right: view Prop, mut seen: TypePairs) -> Relation {
+    // If the left table does not have the property at all,
+    // assume an intersection.
+    let .Some(i) = types.tables[left.raw].props.find(types.names, right.name) else { return .Intersects }
+    let left_prop: view Property = types.tables[left.raw].props.entries[i].prop
+    let right_prop: view Property = right.prop
+    let .Some(left_read) = left_prop.read_ty else { return .Intersects }
+    let .Some(right_read) = right_prop.read_ty else { return .Intersects }
+
+    if left_prop.is_shared() && right_prop.is_shared() {
+        return match relate_seen(types, left_read, right_read, mut seen) {
+            // The two read properties are disjoint, so the tables are disjoint, e.g.:
+            //
+            //  { y: string, x: number? } & { read x: string }
+            //
+            .Disjoint => .Disjoint
+            .Coincident => .Coincident
+            // For _all_ other cases, two shared properties indicate a non-empty intersection.
+            //
+            // If the left property is a subset, intersection implies a widening of
+            // write type of the left property, as in:
+            //
+            //  { y: string, x: number } & { x: number? }
+            //
+            // If the left property is a superset, intersection implies a narrowing
+            // of the read type of the left property, as in:
+            //
+            //  { y: string, x: number? } & { x: number }
+            //
+            // Intersection applies both of the above cases: a widened write type and
+            // a narrowed read type:
+            //
+            //  { y: string, x: number? } & { x: string? }
+            //
+            _ => .Intersects
+        }
+    }
+
+    // Otherwise we want to hard match on the case of:
+    //
+    //  { ..., x: T } & { read x: U }
+    //
+    // ... or ...
+    //
+    //  { ..., read x: T } & { read x: U }
+    //
+    // We will use the relation between T and U here.
+    if !right_prop.is_read_only() { return .Intersects }
+
+    match relate_seen(types, left_read, right_read, mut seen) {
+        // The two read properties are disjoint, so the tables are disjoint, e.g.:
+        //
+        //  { y: string, x: number? } & { read x: string }
+        //
+        .Disjoint => .Disjoint
+        // If the two read types are coincident, then the left property is a
+        // subset if it also has a write part.
+        .Coincident => if left_prop.write_ty.is_some() { .Subset } else { .Coincident }
+        // If the left table's property is a subset of the right property, then
+        // the left table is a subset, as in:
+        //
+        //  { y: string, x: number } & { read x: number? } => these tables intersect
+        .Subset => .Subset
+        // If the left table's property is a superset of the right property, then
+        // the two tables intersect, as in:
+        //
+        //  { y: string, x: number? } & { read x: number }
+        //
+        .Superset => .Intersects
+        // If the left table's property intersects with the right property, then
+        // the two tables intersect, as in:
+        //
+        //  { y: string, x: number? } & { read x: string? } => these tables intersect
+        .Intersects => .Intersects
+    }
+}
+
+priv fn relate_tables(types: TypeStore, left: TableId, right: TableId, mut seen: TypePairs) -> Relation {
+    let l = left.raw
+    let r = right.raw
+    // FIXME CLI-189216: As noted in the body this is not complete.
+    if types.tables[l].state != .Sealed || types.tables[r].state != .Sealed { return .Intersects }
+
+    if types.tables[r].props.len() == 1 && types.tables[r].indexer.is_none() {
+        let res = relate_table_to_prop(types, left, types.tables[r].props.entries[0], mut seen)
+        // If the single property is coincident with the member in the left table, then
+        // by width subtyping the left table is a subset.
+        return if res is .Coincident { .Subset } else { res }
+    }
+
+    if types.tables[l].props.len() == 1 && types.tables[l].indexer.is_none() {
+        let res = relate_table_to_prop(types, right, types.tables[l].props.entries[0], mut seen).flip()
+        // If the single property is coincident with the member in the right table, then
+        // by width subtyping the right table is a subset (so we return superset).
+        return if res is .Coincident { .Superset } else { res }
+    }
+
+    // This can potentially not account for something like
+    //
+    //  { x: number, y: number } & { x: number, y: number, z: number }
+    //
+    // ... where we _ought_ to say superset.
+    if types.tables[l].props.len() != types.tables[r].props.len() { return .Intersects }
+    if types.tables[l].indexer.is_some() != types.tables[r].indexer.is_some() { return .Intersects }
+
+    let has_subset = false
+    for p in types.tables[r].props.entries {
+        match relate_table_to_prop(types, left, p, mut seen) {
+            .Disjoint => return .Disjoint
+            // We're being _very_ conservative here. We could update this in the future to
+            // account for a case like:
+            //
+            //  (T & { x: number }) & (T & { read x: number? })
+            //
+            // ... by running this loop twice.
+            .Superset | .Intersects => return .Intersects
+            .Subset => has_subset = true
+            .Coincident => ()
+        }
+    }
+
+    if types.tables[l].indexer is .Some(a) && types.tables[r].indexer is .Some(b) {
+        if relate_seen(types, a.index_type, b.index_type, mut seen) != .Coincident { return .Intersects }
+        if relate_seen(types, a.index_result_type, b.index_result_type, mut seen) != .Coincident { return .Intersects }
+    }
+    if has_subset { .Subset } else { .Coincident }
+}

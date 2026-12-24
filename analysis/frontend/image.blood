@@ -1,0 +1,681 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+// Modules are checked in stores of their own, which begin as copies of the frontend's. What a module gives to others is
+// copied out as a `ModuleImage` and into the store of whoever needs it, where it stays. So a store holds the builtins, then
+// the modules that were needed so far, in any order, and then the item (a module, or modules that require each other) that is
+// being checked. Three rules keep an item's result the same whatever else is in its store:
+//
+// - Imported types are frozen, and all else that a check leaves behind is taken out again with `rewind`.
+// - Whatever sorts types asks `cmp_age`, which goes by item and not by when a module arrived.
+// - The numbers of an item's free and generic types come from a range of its own.
+
+/// The kinds of ids that mean something else in every store.
+priv const TY: u64 = 0
+priv const PACK: u64 = 1
+priv const TYPE_FUN: u64 = 2
+priv const USER_FUNC: u64 = 3
+
+@derive(Copy) pub struct IdStart { at: [u32; 4] = [0, 0, 0, 0] }
+
+/// Where the things of an item start in a store, and how many of each kind there are.
+@derive(Copy) pub struct Place { item: u32, first: IdStart, count: IdStart = IdStart {} }
+
+/// The last place that starts at or before `raw`. One that is empty starts where the next one does.
+priv fn place_of(places: [Place], kind: u64, raw: u32) -> u64 {
+    let low: u64 = 0
+    let high = places.len()
+    while high - low > 1 {
+        let mid = low + (high - low) / 2
+        if places[mid].first.at[kind] <= raw { low = mid } else { high = mid }
+    }
+    low
+}
+
+/// Sorts what every store has first, then the imported modules by item, then the rest.
+priv fn cmp_imported(places: [Place], kind: u64, a: u32, b: u32) -> Ordering {
+    let last = places[places.len() - 1]
+    let end = last.first.at[kind] + last.count.at[kind]
+    let start = places[0].first.at[kind]
+    if a >= end || b >= end || a < start || b < start { return a.cmp(b) }
+    let x = places[place_of(places, kind, a)].item
+    let y = places[place_of(places, kind, b)].item
+    // Within an item the order is that of the store it was checked in.
+    if x == y { a.cmp(b) } else { x.cmp(y) }
+}
+
+/// Which type was made first, for what upstream sorts by address: a type that is made later nearly always has a higher one.
+/// Types from other modules count as made in the order of the build queue.
+pub fn TypeStore.cmp_age(types: TypeStore, a: TypeId, b: TypeId) -> Ordering {
+    if types.imports.is_empty() { a.raw.cmp(b.raw) } else { cmp_imported(types.imports, TY, a.raw, b.raw) }
+}
+
+pub fn TypeStore.cmp_pack_age(types: TypeStore, a: TypePackId, b: TypePackId) -> Ordering {
+    if types.imports.is_empty() { a.raw.cmp(b.raw) } else { cmp_imported(types.imports, PACK, a.raw, b.raw) }
+}
+
+/// The last numbers that the kinds of types got which have some: see `INDEX` and the others. Messages can show them.
+@derive(Copy) pub struct Counters { at: [u32; 5] = [0, 0, 0, 0, 0] }
+
+priv const INDEX: u64 = 0
+priv const ERROR_INDEX: u64 = 1
+priv const ERROR_PACK_INDEX: u64 = 2
+priv const BLOCKED_PACK_INDEX: u64 = 3
+priv const PENDING_INDEX: u64 = 4
+
+/// How much is in a store. `rewind` takes out whatever was added since.
+@derive(Copy)
+pub struct StoreMark {
+    ids: IdStart
+    counters: Counters
+    frees: u32, generics: u32, pending_expansions: u32, functions: u32, tables: u32, externs: u32
+    unions: u32, intersections: u32, instances: u32
+    free_packs: u32, generic_packs: u32, packs: u32, instance_packs: u32
+    arenas: u32, scopes: u32, logs: u32, tag_lists: u32
+}
+
+pub fn TypeStore.mark(types: TypeStore) -> StoreMark {
+    StoreMark {
+        ids: IdStart { at: [types.nodes.len().to_u32(), types.pack_nodes.len().to_u32(), types.type_funs.len().to_u32(), types.user_funcs.len().to_u32()] }
+        counters: Counters { at: [types.last_index, types.last_error_index, types.last_error_pack_index, types.last_blocked_pack_index, types.last_pending_expansion_index] }
+        frees: types.frees.len().to_u32(), generics: types.generics.len().to_u32(), pending_expansions: types.pending_expansions.len().to_u32()
+        functions: types.functions.len().to_u32(), tables: types.tables.len().to_u32(), externs: types.externs.len().to_u32()
+        unions: types.unions.len().to_u32(), intersections: types.intersections.len().to_u32(), instances: types.instances.len().to_u32()
+        free_packs: types.free_packs.len().to_u32(), generic_packs: types.generic_packs.len().to_u32(), packs: types.packs.len().to_u32()
+        instance_packs: types.instance_packs.len().to_u32()
+        arenas: types.arenas.len().to_u32(), scopes: types.scopes.len().to_u32(), logs: types.logs.len().to_u32(), tag_lists: types.tag_lists.len().to_u32()
+    }
+}
+
+pub fn TypeStore.set_counters(mut types: TypeStore, c: Counters) {
+    types.last_index = c.at[INDEX]
+    types.last_error_index = c.at[ERROR_INDEX]
+    types.last_error_pack_index = c.at[ERROR_PACK_INDEX]
+    types.last_blocked_pack_index = c.at[BLOCKED_PACK_INDEX]
+    types.last_pending_expansion_index = c.at[PENDING_INDEX]
+}
+
+/// Each item numbers its free and generic types from a range of its own: two of them are the same type if their numbers
+/// are equal, also in a store that has both. The first item goes on where the frontend's store stopped.
+@derive(Copy) pub struct ItemCounters { base: Counters = Counters {}, stride: u32 = 0 }
+
+pub fn ItemCounters.new(types: TypeStore, items: u64) -> ItemCounters {
+    let base = types.mark().counters
+    let highest: u32 = 0
+    for n in base.at { highest = std.num.max(highest, n) }
+    ItemCounters { base, stride: std.num.min(1u32 << 22, (std.u32.MAX - highest) / (items.to_u32() + 1)) }
+}
+
+pub fn ItemCounters.start(i: ItemCounters, item: u32) -> Counters {
+    let start = i.base
+    for k in 0..5 { start.at[k] += item * i.stride }
+    start
+}
+
+/// Names stay: nothing depends on their numbers.
+pub fn TypeStore.rewind(mut types: TypeStore, m: StoreMark) {
+    types.nodes.truncate(m.ids.at[TY].to_u64())
+    types.pack_nodes.truncate(m.ids.at[PACK].to_u64())
+    types.type_funs.truncate(m.ids.at[TYPE_FUN].to_u64())
+    types.user_funcs.truncate(m.ids.at[USER_FUNC].to_u64())
+    types.frees.truncate(m.frees.to_u64())
+    types.generics.truncate(m.generics.to_u64())
+    types.pending_expansions.truncate(m.pending_expansions.to_u64())
+    types.functions.truncate(m.functions.to_u64())
+    types.tables.truncate(m.tables.to_u64())
+    types.externs.truncate(m.externs.to_u64())
+    types.unions.truncate(m.unions.to_u64())
+    types.intersections.truncate(m.intersections.to_u64())
+    types.instances.truncate(m.instances.to_u64())
+    types.free_packs.truncate(m.free_packs.to_u64())
+    types.generic_packs.truncate(m.generic_packs.to_u64())
+    types.packs.truncate(m.packs.to_u64())
+    types.instance_packs.truncate(m.instance_packs.to_u64())
+    types.arenas.truncate(m.arenas.to_u64())
+    types.scopes.truncate(m.scopes.to_u64())
+    types.logs.truncate(m.logs.to_u64())
+    types.tag_lists.truncate(m.tag_lists.to_u64())
+    types.set_counters(m.counters)
+}
+
+/// Consecutive nodes of a store: from the first of each kind up to the end.
+@derive(Copy) priv struct NodeRange { ty: u32 = 0, ty_end: u32 = 0, pack: u32 = 0, pack_end: u32 = 0 }
+
+priv fn nodes_since(types: TypeStore, ty: u64, pack: u64) -> NodeRange {
+    NodeRange { ty: ty.to_u32(), ty_end: types.nodes.len().to_u32(), pack: pack.to_u32(), pack_end: types.pack_nodes.len().to_u32() }
+}
+
+/// From the first node of an arena to its last.
+pub fn TypeStore.arena_nodes(types: TypeStore, arena: ArenaId) -> NodeRange {
+    let range = NodeRange {}
+    let runs = types.arenas[arena.raw].runs
+    if !runs.is_empty() { range.ty = runs[0].0; range.ty_end = runs[runs.len() - 1].1 }
+    let packs = types.arenas[arena.raw].pack_runs
+    if !packs.is_empty() { range.pack = packs[0].0; range.pack_end = packs[packs.len() - 1].1 }
+    range
+}
+
+/// What another module sees of one that is checked.
+priv struct ImageMember {
+    name: Name
+    kind: SourceCodeType = .None
+    human_readable_name: str = ""
+    return_type: Option<TypePackId> = .None
+    exported_type_bindings: Map<Name, TypeFun> = Map.new()
+}
+
+/// How much of an image belongs to the interface.
+@derive(Copy) priv struct InterfaceSize { types: u64 = 0, packs: u64 = 0, uses: u64 = 0, names: u64 = 0, tags: u64 = 0, deprecated: u64 = 0 }
+
+/// Marks the numbers of an item's own types in its image.
+priv const OWN: u32 = 0x8000_0000
+
+/// The types of a checked item that outlive the check, on their way to other stores.
+///
+/// Its ids are of three kinds. Those below `base` are the same in every store. The item's own ones have the bit `OWN` and count
+/// from 0. Those in between belong to the items in `uses`, which gives each of them a range. The payload of a node, its names
+/// and its tags are indexes into the lists here.
+///
+/// The interface comes first, and only that goes to the stores of other items. After it is what only errors mention.
+priv struct ModuleImage {
+    base: IdStart
+    uses: Vec<Place> = []
+    interface: InterfaceSize = InterfaceSize {}
+    /// How many numbers of each kind the item used up.
+    counted: Counters = Counters {}
+
+    base_names: u32
+    names: Vec<Vec<u8>> = []
+    base_tags: u32
+    tags: Vec<Vec<Name>> = []
+    arenas: Vec<Option<ModuleId>> = []
+    /// See the fields of `TypeStore` with these names.
+    has_deprecated_functions: bool = false
+    deprecated_properties: Vec<Name> = []
+
+    nodes: Vec<TypeNode> = []
+    pack_nodes: Vec<TypePackNode> = []
+    frees: Vec<FreeType> = []
+    generics: Vec<GenericType> = []
+    pending_expansions: Vec<PendingExpansionType> = []
+    functions: Vec<FunctionType> = []
+    tables: Vec<TableType> = []
+    externs: Vec<ExternType> = []
+    unions: Vec<UnionType> = []
+    intersections: Vec<IntersectionType> = []
+    instances: Vec<TypeFunctionInstanceType> = []
+    free_packs: Vec<FreeTypePack> = []
+    generic_packs: Vec<GenericTypePack> = []
+    packs: Vec<TypePack> = []
+    instance_packs: Vec<TypeFunctionInstanceTypePack> = []
+
+    type_funs: Vec<TypeFun> = []
+    user_funcs: Vec<UserDefinedFunctionData> = []
+    codes: Vec<(ModuleId, luau.ast.StatId, RuntimeCode)> = []
+    members: Vec<ImageMember> = []
+}
+
+// Out of a store
+
+@derive(Copy) priv struct RankedRange { first: u32, end: u32, rank: u32 }
+
+priv const NO_SLOT: u32 = std.u32.MAX
+
+priv struct Exporter {
+    base: IdStart
+    /// Where the item's own things start in the store.
+    own: IdStart
+    imports: Vec<Place>
+    /// Where each import is in `uses`.
+    use_of: Vec<u32>
+    uses: Vec<Place> = []
+    next_use: IdStart
+    types: Vec<RankedRange> = []
+    packs: Vec<RankedRange> = []
+    base_names: u32
+    slots: Vec<u32>
+    names: Vec<Name> = []
+    base_tags: u32
+    tag_lists: Vec<Tags> = []
+    base_scopes: u32
+}
+
+priv fn ranked(ranges: [RankedRange], raw: u32) -> Option<u32> {
+    for r in ranges { if raw >= r.first && raw < r.end { return .Some(r.rank + raw - r.first) } }
+    .None
+}
+
+/// The number in the image of something that was imported.
+priv fn exported_use(mut e: Exporter, kind: u64, raw: u32) -> u32 {
+    let i = place_of(e.imports, kind, raw)
+    if e.use_of[i] == NO_SLOT {
+        e.use_of[i] = e.uses.len().to_u32()
+        e.uses.push(Place { item: e.imports[i].item, first: e.next_use, count: e.imports[i].count })
+        for k in 0..4 { e.next_use.at[k] += e.imports[i].count.at[k] }
+    }
+    e.uses[e.use_of[i]].first.at[kind] + raw - e.imports[i].first.at[kind]
+}
+
+priv fn exported(mut e: Exporter, kind: u64, raw: u32) -> u32 {
+    if raw < e.base.at[kind] { raw } else if raw >= e.own.at[kind] { OWN | (raw - e.own.at[kind]) } else { exported_use(mut e, kind, raw) }
+}
+
+impl IdMap for Exporter {
+    fn ty(mut m: Self, id: TypeId) -> TypeId {
+        if id.raw < m.base.at[TY] || id == NO_TYPE { return id }
+        if id.raw < m.own.at[TY] { return TypeId { raw: exported_use(mut m, TY, id.raw) } }
+        // A copy that hit a limit can still mention types of the module that nothing reaches any more.
+        if ranked(m.types, id.raw) is .Some(rank) { TypeId { raw: OWN | rank } } else { ANY_TYPE }
+    }
+    fn pack(mut m: Self, id: TypePackId) -> TypePackId {
+        if id.raw < m.base.at[PACK] || id == NO_TYPE_PACK { return id }
+        if id.raw < m.own.at[PACK] { return TypePackId { raw: exported_use(mut m, PACK, id.raw) } }
+        if ranked(m.packs, id.raw) is .Some(rank) { TypePackId { raw: OWN | rank } } else { ANY_TYPE_PACK }
+    }
+    fn name(mut m: Self, id: Name) -> Name {
+        if id.raw < m.base_names { return id }
+        let i = id.raw - m.base_names
+        if m.slots[i] == NO_SLOT {
+            m.slots[i] = m.names.len().to_u32()
+            m.names.push(id)
+        }
+        Name { raw: m.base_names + m.slots[i] }
+    }
+    fn tags(mut m: Self, id: Tags) -> Tags {
+        if id.raw < m.base_tags { return id }
+        for i in 0..m.tag_lists.len() { if m.tag_lists[i].raw == id.raw { return Tags { raw: m.base_tags + i.to_u32() } } }
+        m.tag_lists.push(id)
+        Tags { raw: m.base_tags + m.tag_lists.len().to_u32() - 1 }
+    }
+    fn scope(mut m: Self, id: ScopeId) -> Option<ScopeId> { if id.raw < m.base_scopes { .Some(id) } else { .None } }
+    fn type_fun(mut m: Self, id: TypeFunId) -> TypeFunId { TypeFunId { raw: exported(mut m, TYPE_FUN, id.raw) } }
+    fn user_func(mut m: Self, id: UserFuncId) -> UserFuncId { UserFuncId { raw: exported(mut m, USER_FUNC, id.raw) } }
+    fn index(mut m: Self, i: u32) -> u32 { i }
+    fn error_index(mut m: Self, i: u32) -> u32 { i }
+    fn error_pack_index(mut m: Self, i: u32) -> u32 { i }
+}
+
+priv fn note_deprecated(mut image: ModuleImage, props: Props) {
+    for p in props.entries {
+        if p.prop.deprecated && !image.deprecated_properties.contains(p.name) { image.deprecated_properties.push(p.name) }
+    }
+}
+
+priv fn export_type(mut types: TypeStore, mut e: Exporter, mut image: ModuleImage, id: TypeId) -> Type {
+    match types.get(id) {
+        .Free(f) => {
+            let copy = types.frees[f.raw]
+            move_free(mut e, mut copy)
+            image.frees.push(copy)
+            .Free(FreeId { raw: image.frees.len().to_u32() - 1 })
+        }
+        .Generic(g) => {
+            let copy = types.generics[g.raw]
+            move_generic(mut e, mut copy)
+            image.generics.push(copy)
+            .Generic(GenericId { raw: image.generics.len().to_u32() - 1 })
+        }
+        .PendingExpansion(p) => {
+            let x = std.mem.replace(mut types.pending_expansions[p.raw], PendingExpansionType { name: EMPTY_NAME })
+            move_pending(mut e, mut x)
+            image.pending_expansions.push(move x)
+            .PendingExpansion(PendingExpansionId { raw: image.pending_expansions.len().to_u32() - 1 })
+        }
+        .Function(f) => {
+            let x = std.mem.replace(mut types.functions[f.raw], FunctionType { arg_types: NO_TYPE_PACK, ret_types: NO_TYPE_PACK })
+            move_function(mut e, mut x)
+            if x.is_deprecated_function { image.has_deprecated_functions = true }
+            image.functions.push(move x)
+            .Function(FunctionId { raw: image.functions.len().to_u32() - 1 })
+        }
+        .Table(t) => {
+            let x = std.mem.replace(mut types.tables[t.raw], TableType {})
+            move_table(mut e, mut x)
+            note_deprecated(mut image, x.props)
+            image.tables.push(move x)
+            .Table(TableId { raw: image.tables.len().to_u32() - 1 })
+        }
+        .Extern(c) => {
+            let x = std.mem.replace(mut types.externs[c.raw], ExternType { name: EMPTY_NAME })
+            move_extern(mut e, mut x)
+            note_deprecated(mut image, x.props)
+            image.externs.push(move x)
+            .Extern(ExternId { raw: image.externs.len().to_u32() - 1 })
+        }
+        .Union(u) => {
+            let x = std.mem.replace(mut types.unions[u.raw], UnionType {})
+            move_tys(mut e, mut x.options)
+            image.unions.push(move x)
+            .Union(UnionId { raw: image.unions.len().to_u32() - 1 })
+        }
+        .Intersection(i) => {
+            let x = std.mem.replace(mut types.intersections[i.raw], IntersectionType {})
+            move_tys(mut e, mut x.parts)
+            image.intersections.push(move x)
+            .Intersection(IntersectionId { raw: image.intersections.len().to_u32() - 1 })
+        }
+        .TypeFunctionInstance(t) => {
+            let x = std.mem.replace(mut types.instances[t.raw], TypeFunctionInstanceType { function: .User })
+            move_instance(mut e, mut x)
+            image.instances.push(move x)
+            .TypeFunctionInstance(InstanceId { raw: image.instances.len().to_u32() - 1 })
+        }
+        small => moved_type(mut e, small)
+    }
+}
+
+priv fn export_pack(mut types: TypeStore, mut e: Exporter, mut image: ModuleImage, id: TypePackId) -> TypePackVar {
+    match types.get_pack(id) {
+        .Free(f) => {
+            let copy = types.free_packs[f.raw]
+            move_free_pack(mut e, mut copy)
+            image.free_packs.push(copy)
+            .Free(FreePackId { raw: image.free_packs.len().to_u32() - 1 })
+        }
+        .Generic(g) => {
+            let copy = types.generic_packs[g.raw]
+            move_generic_pack(mut e, mut copy)
+            image.generic_packs.push(copy)
+            .Generic(GenericPackId { raw: image.generic_packs.len().to_u32() - 1 })
+        }
+        .Pack(p) => {
+            let x = std.mem.replace(mut types.packs[p.raw], TypePack {})
+            move_type_pack(mut e, mut x)
+            image.packs.push(move x)
+            .Pack(PackId { raw: image.packs.len().to_u32() - 1 })
+        }
+        .TypeFunctionInstance(t) => {
+            let x = std.mem.replace(mut types.instance_packs[t.raw], TypeFunctionInstanceTypePack { function: .User })
+            move_tys(mut e, mut x.type_arguments)
+            move_packs(mut e, mut x.pack_arguments)
+            image.instance_packs.push(move x)
+            .TypeFunctionInstance(InstancePackId { raw: image.instance_packs.len().to_u32() - 1 })
+        }
+        small => moved_pack_var(mut e, small)
+    }
+}
+
+priv fn export_nodes(mut types: TypeStore, mut e: Exporter, mut image: ModuleImage, range: NodeRange, arenas: [ArenaId]) {
+    for raw in range.ty..range.ty_end {
+        let node = types.nodes[raw]
+        let ty = export_type(mut types, mut e, mut image, TypeId { raw })
+        let bound_to = e.ty(node.bound_to)
+        let documentation_symbol = moved_name(mut e, node.documentation_symbol)
+        image.nodes.push(TypeNode { ty, bound_to, arena: arena_slot(arenas, node.arena), persistent: node.persistent, documentation_symbol })
+    }
+    for raw in range.pack..range.pack_end {
+        let node = types.pack_nodes[raw]
+        let tp = export_pack(mut types, mut e, mut image, TypePackId { raw })
+        image.pack_nodes.push(TypePackNode { tp, arena: arena_slot(arenas, node.arena), persistent: node.persistent })
+    }
+}
+
+priv fn arena_slot(arenas: [ArenaId], arena: ArenaId) -> ArenaId {
+    for i in 0..arenas.len() { if arenas[i] == arena { return ArenaId { raw: i.to_u32() } } }
+    ArenaId { raw: 0 }
+}
+
+/// Moves the names and tag lists that were met since the last time into the image.
+priv fn export_names(types: TypeStore, mut e: Exporter, mut image: ModuleImage) {
+    for i in image.tags.len()..e.tag_lists.len() {
+        let list = types.tag_list(e.tag_lists[i]).to_vec()
+        move_names(mut e, mut list)
+        image.tags.push(move list)
+    }
+    for i in image.names.len()..e.names.len() { image.names.push(types.names.bytes(e.names[i]).to_vec()) }
+}
+
+/// Takes the results of an item out of the store it was checked in, which can only be rewound afterwards. The modules
+/// then have the ids of the image. `base` is what all stores begin with, and `start` where the item's own things do.
+priv fn export_image(mut types: TypeStore, runtime: TypeFunctionRuntime, base: StoreMark, start: StoreMark, base_names: u32,
+    interfaces: [NodeRange], errors: NodeRange, mut slots: Vec<u32>, mut checked: Vec<CheckedModule>, owners: [ModuleId]) -> ModuleImage {
+    while slots.len() < types.names.len() { slots.push(NO_SLOT) }
+    let imports = std.mem.take(mut types.imports)
+    let e = Exporter { base: base.ids, own: start.ids, use_of: Vec.filled(imports.len(), NO_SLOT), imports: move imports, next_use: base.ids,
+        base_names, slots: std.mem.take(mut slots), base_tags: base.tag_lists, base_scopes: base.scopes }
+    let image = ModuleImage { base: base.ids, base_names, base_tags: base.tag_lists }
+    let ty_rank: u32 = 0
+    let pack_rank: u32 = 0
+    for i in 0..interfaces.len() + 1 {
+        let r = if i < interfaces.len() { interfaces[i] } else { errors }
+        e.types.push(RankedRange { first: r.ty, end: r.ty_end, rank: ty_rank })
+        e.packs.push(RankedRange { first: r.pack, end: r.pack_end, rank: pack_rank })
+        ty_rank += r.ty_end - r.ty
+        pack_rank += r.pack_end - r.pack
+    }
+    let arenas: Vec<ArenaId> = []
+    for result in checked {
+        arenas.push(result.module.interface_types)
+        image.arenas.push(types.arenas[result.module.interface_types.raw].owning_module)
+    }
+    for r in interfaces { export_nodes(mut types, mut e, mut image, r, arenas) }
+    for i in start.ids.at[TYPE_FUN].to_u64()..types.type_funs.len() {
+        let fun = types.type_funs[i].clone()
+        move_type_fun(mut e, mut fun)
+        image.type_funs.push(move fun)
+    }
+    for i in start.ids.at[USER_FUNC].to_u64()..types.user_funcs.len() { image.user_funcs.push(moved_user_func(mut e, types.user_funcs[i])) }
+    for owner in owners {
+        for (id, code) in runtime_codes(runtime, owner) {
+            image.codes.push((owner, id, RuntimeCode { name: e.name(code.name), has_errors: code.has_errors, bytecode: code.bytecode.clone() }))
+        }
+    }
+    for result in mut checked { move_module(mut e, mut result.module) }
+    for result in checked {
+        let m = result.module
+        image.members.push(ImageMember { name: m.name, kind: m.kind, human_readable_name: m.human_readable_name.clone(), return_type: m.return_type,
+            exported_type_bindings: m.exported_type_bindings.clone() })
+    }
+    export_names(types, mut e, mut image)
+    image.interface = InterfaceSize { types: image.nodes.len(), packs: image.pack_nodes.len(), uses: e.uses.len(), names: image.names.len(), tags: image.tags.len(),
+        deprecated: image.deprecated_properties.len() }
+
+    export_nodes(mut types, mut e, mut image, errors, arenas)
+    for result in mut checked { move_errors(mut e, mut result.module.errors) }
+    export_names(types, mut e, mut image)
+    for name in e.names { e.slots[name.raw - base_names] = NO_SLOT }
+    slots = std.mem.take(mut e.slots)
+    image.uses = std.mem.take(mut e.uses)
+    let end = types.mark().counters
+    for k in 0..5 { image.counted.at[k] = end.at[k] - start.counters.at[k] }
+    types.imports = std.mem.take(mut e.imports)
+    image
+}
+
+/// What `finish_group` leaves in a module, apart from its errors.
+priv fn move_module<M: IdMap>(mut m: M, mut module: Module) {
+    module.name = m.name(module.name)
+    module.return_type = moved_pack(mut m, module.return_type)
+    module.exported_type_bindings = moved_type_funs(mut m, std.mem.replace(mut module.exported_type_bindings, Map.new()))
+    module.types.declared_globals = moved_name_map(mut m, module.types.declared_globals)
+    for id in mut module.types.type_function_aliases { id = m.type_fun(id) }
+}
+
+// Into a store
+
+priv struct Importer {
+    base: IdStart
+    /// Where the item's own things go.
+    target: IdStart
+    uses: Vec<Place>
+    /// Where the things of each of `uses` are in the new store.
+    targets: Vec<IdStart>
+    base_names: u32
+    names: Vec<Name>
+    base_tags: u32
+    tag_lists: Vec<Tags> = []
+    renumber: Renumber = Renumber {}
+}
+
+/// Closes the gaps between the ranges of `ItemCounters` in the store that keeps the results, which isn't meant to run out
+/// of numbers after some checks: `less` has what to subtract for each item. Other stores leave the numbers as they are.
+priv struct Renumber { ranges: ItemCounters = ItemCounters {}, less: Vec<Counters> = [] }
+
+@inline
+priv fn Importer.moved(m: Importer, kind: u64, raw: u32) -> u32 {
+    if raw < m.base.at[kind] { return raw }
+    if raw >= OWN { return raw - OWN + m.target.at[kind] }
+    let i = place_of(m.uses, kind, raw)
+    raw - m.uses[i].first.at[kind] + m.targets[i].at[kind]
+}
+
+priv fn Importer.renumbered(m: Importer, kind: u64, i: u32) -> u32 {
+    let base = m.renumber.ranges.base.at[kind]
+    if m.renumber.ranges.stride == 0 || i <= base { return i }
+    let item = (i - base - 1) / m.renumber.ranges.stride
+    if item < m.renumber.less.len() { i.wrapping_sub(m.renumber.less[item].at[kind]) } else { i }
+}
+
+impl IdMap for Importer {
+    fn ty(mut m: Self, id: TypeId) -> TypeId { if id == NO_TYPE { id } else { TypeId { raw: m.moved(TY, id.raw) } } }
+    fn pack(mut m: Self, id: TypePackId) -> TypePackId { if id == NO_TYPE_PACK { id } else { TypePackId { raw: m.moved(PACK, id.raw) } } }
+    fn name(mut m: Self, id: Name) -> Name { if id.raw < m.base_names { id } else { m.names[id.raw - m.base_names] } }
+    fn tags(mut m: Self, id: Tags) -> Tags { if id.raw < m.base_tags { id } else { m.tag_lists[id.raw - m.base_tags] } }
+    fn scope(mut m: Self, id: ScopeId) -> Option<ScopeId> { .Some(id) }
+    fn type_fun(mut m: Self, id: TypeFunId) -> TypeFunId { TypeFunId { raw: m.moved(TYPE_FUN, id.raw) } }
+    fn user_func(mut m: Self, id: UserFuncId) -> UserFuncId { UserFuncId { raw: m.moved(USER_FUNC, id.raw) } }
+    fn index(mut m: Self, i: u32) -> u32 { m.renumbered(INDEX, i) }
+    fn error_index(mut m: Self, i: u32) -> u32 { m.renumbered(ERROR_INDEX, i) }
+    fn error_pack_index(mut m: Self, i: u32) -> u32 { m.renumbered(ERROR_PACK_INDEX, i) }
+}
+
+/// Puts an image into a store, with or without what only its errors mention. `placed` says where each item is in that store;
+/// those in `uses` must be there.
+priv fn import_image(mut types: TypeStore, mut runtime: TypeFunctionRuntime, image: ModuleImage, placed: [Option<IdStart>], whole: bool, move renumber: Renumber = Renumber {}) -> Importer {
+    let target = types.mark().ids
+    let name_count = if whole { image.names.len() } else { image.interface.names }
+    let names: Vec<Name> = Vec.with_capacity(name_count)
+    for i in 0..name_count { names.push(types.names.intern(image.names[i])) }
+    let use_count = if whole { image.uses.len() } else { image.interface.uses }
+    let uses: Vec<Place> = Vec.with_capacity(use_count)
+    let targets: Vec<IdStart> = Vec.with_capacity(use_count)
+    for i in 0..use_count {
+        uses.push(image.uses[i])
+        targets.push(placed[image.uses[i].item] ?? IdStart {})
+    }
+    let m = Importer { base: image.base, target, uses: move uses, targets: move targets, base_names: image.base_names, names: move names, base_tags: image.base_tags, renumber: move renumber }
+    for i in 0..if whole { image.tags.len() } else { image.interface.tags } {
+        let copy = image.tags[i].clone()
+        move_names(mut m, mut copy)
+        m.tag_lists.push(types.make_tags(move copy))
+    }
+    if image.has_deprecated_functions { types.has_deprecated_functions = true }
+    let deprecated_count = if whole { image.deprecated_properties.len() } else { image.interface.deprecated }
+    for i in 0..deprecated_count { types.note_deprecated_property(m.name(image.deprecated_properties[i])) }
+    let arenas: Vec<ArenaId> = []
+    for owner in image.arenas {
+        let arena = types.new_arena()
+        types.arenas[arena.raw].owning_module = owner
+        arenas.push(arena)
+    }
+    let type_count = if whole { image.nodes.len() } else { image.interface.types }
+    for i in 0..type_count {
+        let node = image.nodes[i]
+        let ty = import_type(mut types, mut m, image, node.ty)
+        let id = types.add_type(arenas[node.arena.raw], ty)
+        types.nodes[id.raw].bound_to = m.ty(node.bound_to)
+        types.nodes[id.raw].persistent = node.persistent
+        types.nodes[id.raw].documentation_symbol = moved_name(mut m, node.documentation_symbol)
+    }
+    let pack_count = if whole { image.pack_nodes.len() } else { image.interface.packs }
+    for i in 0..pack_count {
+        let node = image.pack_nodes[i]
+        let tp = import_pack(mut types, mut m, image, node.tp)
+        let id = types.add_pack(arenas[node.arena.raw], tp)
+        types.pack_nodes[id.raw].persistent = node.persistent
+    }
+    for fun in image.type_funs {
+        let copy = fun.clone()
+        move_type_fun(mut m, mut copy)
+        types.type_funs.push(move copy)
+    }
+    for data in image.user_funcs { types.user_funcs.push(moved_user_func(mut m, data)) }
+    for entry in image.codes {
+        add_runtime_code(mut runtime, entry.0, entry.1, RuntimeCode { name: m.name(entry.2.name), has_errors: entry.2.has_errors, bytecode: entry.2.bytecode.clone() })
+    }
+    for arena in arenas { types.freeze(arena) }
+    m
+}
+
+priv fn import_type(mut types: TypeStore, mut m: Importer, image: ModuleImage, ty: Type) -> Type {
+    match ty {
+        .Free(f) => {
+            let copy = image.frees[f.raw]
+            move_free(mut m, mut copy)
+            types.frees.push(copy)
+            .Free(FreeId { raw: types.frees.len().to_u32() - 1 })
+        }
+        .Generic(g) => {
+            let copy = image.generics[g.raw]
+            move_generic(mut m, mut copy)
+            types.generics.push(copy)
+            .Generic(GenericId { raw: types.generics.len().to_u32() - 1 })
+        }
+        .PendingExpansion(p) => {
+            let copy = image.pending_expansions[p.raw].clone()
+            move_pending(mut m, mut copy)
+            types.pending_expansions.push(move copy)
+            .PendingExpansion(PendingExpansionId { raw: types.pending_expansions.len().to_u32() - 1 })
+        }
+        .Function(f) => {
+            let copy = image.functions[f.raw].clone()
+            move_function(mut m, mut copy)
+            types.make_function(move copy)
+        }
+        .Table(t) => {
+            let copy = image.tables[t.raw].clone()
+            move_table(mut m, mut copy)
+            types.make_table(move copy)
+        }
+        .Extern(e) => {
+            let copy = image.externs[e.raw].clone()
+            move_extern(mut m, mut copy)
+            types.make_extern(move copy)
+        }
+        .Union(u) => {
+            let copy = image.unions[u.raw].options.clone()
+            move_tys(mut m, mut copy)
+            types.make_union(move copy)
+        }
+        .Intersection(i) => {
+            let copy = image.intersections[i.raw].parts.clone()
+            move_tys(mut m, mut copy)
+            types.make_intersection(move copy)
+        }
+        .TypeFunctionInstance(t) => {
+            let copy = image.instances[t.raw].clone()
+            move_instance(mut m, mut copy)
+            types.make_instance(move copy)
+        }
+        small => moved_type(mut m, small)
+    }
+}
+
+priv fn import_pack(mut types: TypeStore, mut m: Importer, image: ModuleImage, tp: TypePackVar) -> TypePackVar {
+    match tp {
+        .Free(f) => {
+            let copy = image.free_packs[f.raw]
+            move_free_pack(mut m, mut copy)
+            types.free_packs.push(copy)
+            .Free(FreePackId { raw: types.free_packs.len().to_u32() - 1 })
+        }
+        .Generic(g) => {
+            let copy = image.generic_packs[g.raw]
+            move_generic_pack(mut m, mut copy)
+            types.generic_packs.push(copy)
+            .Generic(GenericPackId { raw: types.generic_packs.len().to_u32() - 1 })
+        }
+        .Pack(p) => {
+            let copy = image.packs[p.raw].clone()
+            move_type_pack(mut m, mut copy)
+            types.make_pack(move copy.head, copy.tail)
+        }
+        .TypeFunctionInstance(t) => {
+            let copy = image.instance_packs[t.raw].clone()
+            move_tys(mut m, mut copy.type_arguments)
+            move_packs(mut m, mut copy.pack_arguments)
+            types.make_instance_pack(move copy)
+        }
+        small => moved_pack_var(mut m, small)
+    }
+}

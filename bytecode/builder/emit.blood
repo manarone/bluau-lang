@@ -1,0 +1,146 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.bytecode
+
+pub fn BytecodeBuilder.emit_abc(mut b: BytecodeBuilder, op: u32, a: u32, rb: u32, c: u32) {
+    b.emit_aux(op | ((a & 255) << 8) | ((rb & 255) << 16) | (c << 24))
+}
+
+pub fn BytecodeBuilder.emit_ad(mut b: BytecodeBuilder, op: u32, a: u32, d: i32) {
+    b.emit_aux(op | ((a & 255) << 8) | (d.to_u32() << 16))
+}
+
+pub fn BytecodeBuilder.emit_e(mut b: BytecodeBuilder, op: u32, e: i32) {
+    b.emit_aux(op | (e.to_u32() << 8))
+}
+
+pub fn BytecodeBuilder.emit_aux(mut b: BytecodeBuilder, aux: u32) {
+    b.body.insns.push(aux)
+    b.body.lines.push(b.debug_line)
+}
+
+priv fn undo_locals(mut locals: Vec<Local>, end: u32) {
+    locals.retain { l => l.startpc != end }
+    for l in mut locals {
+        if l.endpc == end { l.endpc -= 1 }
+    }
+}
+
+pub fn BytecodeBuilder.undo_emit(mut b: BytecodeBuilder, op: u32) {
+    assert insn_op(b.last_instruction()) == op
+    let end = b.get_debug_pc()
+    undo_locals(mut b.body.debug_locals, end)
+    undo_locals(mut b.body.typed_locals, end)
+    b.body.insns.truncate(end.to_u64() - 1)
+    b.body.lines.truncate(end.to_u64() - 1)
+}
+
+pub fn BytecodeBuilder.last_instruction(b: BytecodeBuilder) -> u32 { b.body.insns[b.body.insns.len() - 1] }
+pub fn BytecodeBuilder.emit_label(b: BytecodeBuilder) -> u32 { b.get_debug_pc() }
+
+pub fn BytecodeBuilder.patch_jump_d(mut b: BytecodeBuilder, source: u32, target: u32) -> bool {
+    let i = b.body.insns[source]
+    assert is_jump_d(insn_op(i)) && insn_d(i) == 0
+    assert target <= b.body.insns.len()
+    let offset = target.to_i32() - source.to_i32() - 1
+    if offset.to_i16().to_i32() == offset {
+        b.body.insns[source] |= offset.to_u32() << 16
+    } else if offset.abs() < MAX_JUMP_DISTANCE {
+        b.has_long_jumps = true
+    } else { return false }
+    b.jumps.push(Jump { source, target })
+    true
+}
+
+pub fn BytecodeBuilder.patch_skip_c(mut b: BytecodeBuilder, source: u32, target: u32) -> bool {
+    let i = b.body.insns[source]
+    assert (is_skip_c(insn_op(i)) || is_fast_call(insn_op(i))) && insn_c(i) == 0
+    if target <= source || target - source > 256 { return false }
+    b.body.insns[source] |= (target - source - 1) << 24
+    true
+}
+
+pub fn BytecodeBuilder.patch_aux(mut b: BytecodeBuilder, target_aux: u32, new_value: i32) {
+    b.body.insns[target_aux] = new_value.to_u32()
+}
+
+pub fn BytecodeBuilder.fold_jumps(mut b: BytecodeBuilder) {
+    // Folding can replace jumps with returns, invalidating the trampoline pass.
+    if b.has_long_jumps { return }
+    for jump in mut b.jumps {
+        let source = jump.source
+        let insn = b.body.insns[source]
+        let target = get_jump_target(insn, source).to_u32()
+        let dest = b.body.insns[target]
+        // Only follow forward jumps so this always terminates.
+        while insn_op(dest) == LOP_JUMP && insn_d(dest) >= 0 {
+            target = get_jump_target(dest, target).to_u32()
+            dest = b.body.insns[target]
+        }
+        let offset = target.to_i32() - source.to_i32() - 1
+        if insn_op(insn) == LOP_JUMP && insn_op(dest) == LOP_RETURN {
+            b.body.insns[source] = dest
+        } else if offset.to_i16().to_i32() == offset {
+            b.body.insns[source] = (insn & 65535) | (offset.to_u32() << 16)
+        }
+        jump.target = target
+    }
+}
+
+priv fn remap_locals(mut locals: Vec<Local>, remap: [u32]) {
+    for l in mut locals {
+        // endpc is exclusive. Keep empty ranges empty even at a trampoline.
+        l.endpc = if l.startpc == l.endpc { remap[l.endpc] } else { remap[l.endpc - 1] + 1 }
+        l.startpc = remap[l.startpc]
+    }
+}
+
+// A trampoline triples the size in the worst case, so expand potentially affected jumps too.
+priv fn needs_trampoline(j: Jump) -> bool { (j.target.to_i32() - j.source.to_i32() - 1).abs() >= 32767 / 3 }
+
+pub fn BytecodeBuilder.expand_jumps(mut b: BytecodeBuilder, mut has_long_jump_error: bool) -> Vec<u32> {
+    if !b.has_long_jumps { return [] }
+    b.jumps.sort_by { x, y => x.source.cmp(y.source) }
+    let remap = Vec.with_capacity<u32>(b.body.insns.len())
+    let code = Vec.with_capacity<u32>(b.body.insns.len())
+    let lines = Vec.with_capacity<u32>(b.body.lines.len())
+    let next: u64 = 0
+    for pc in 0..b.body.insns.len() {
+        if next < b.jumps.len() && b.jumps[next].source == pc {
+            if needs_trampoline(b.jumps[next]) {
+                // Fallthrough skips JUMPX. The original instruction branches back to it.
+                code.push(LOP_JUMP | (1 << 16))
+                code.push(LOP_JUMPX)
+                lines.push(b.body.lines[pc])
+                lines.push(b.body.lines[pc])
+            }
+            next += 1
+        }
+        remap.push(code.len().to_u32())
+        code.push(b.body.insns[pc])
+        lines.push(b.body.lines[pc])
+    }
+    assert next == b.jumps.len()
+    for jump in b.jumps {
+        let pc = remap[jump.source]
+        let offset = remap[jump.target].to_i32() - pc.to_i32() - 1
+        if offset.abs() + 1 >= MAX_JUMP_DISTANCE {
+            has_long_jump_error = true
+            return []
+        }
+        if needs_trampoline(jump) {
+            code[pc - 1] = LOP_JUMPX | ((offset + 1).to_u32() << 8)
+            code[pc] = (code[pc] & 65535) | 0xfffe0000
+        } else {
+            assert offset.to_i16().to_i32() == offset
+            code[pc] = (code[pc] & 65535) | (offset.to_u32() << 16)
+        }
+    }
+    b.body.insns = move code
+    b.body.lines = move lines
+    remap_locals(mut b.body.debug_locals, remap)
+    remap_locals(mut b.body.typed_locals, remap)
+    for slot in mut b.body.fb_slots {
+        if slot is .CallTarget(pc) && pc != INVALID_INST_IDX { slot = .CallTarget(remap[pc]) }
+    }
+    remap
+}

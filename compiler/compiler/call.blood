@@ -1,0 +1,198 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.compiler
+
+@derive(Copy)
+priv struct Call {
+    target: u32
+    count: u32
+    top: bool
+    mult: bool
+    regs: u32
+}
+
+priv fn move_results(mut c: Compiler, call: Call) {
+    if !call.top {
+        for i in 0..call.count.to_u64() {
+            c.b.emit_abc(luau.bytecode.LOP_MOVE, call.target + i.to_u32(), call.regs + i.to_u32(), 0)
+        }
+    }
+}
+
+priv fn select_vararg(mut c: Compiler, a: luau.ast.Ast, func: luau.ast.ExprId, arg: luau.ast.ExprId, call: Call) fails { CompileAbort } {
+    let regs = call.regs
+    let reg = expr_reg(c, a, arg)
+    if reg == INVALID {
+        reg = regs + 1
+        temp_top(mut c, a, arg, reg)?
+    }
+    let label = c.b.emit_label()
+    c.b.emit_abc(luau.bytecode.LOP_FASTCALL1, luau.bytecode.LBF_SELECT_VARARG, reg, 0)
+    compile_expr(mut c, a, func, regs, true)?
+    if reg != regs + 1 { c.b.emit_abc(luau.bytecode.LOP_MOVE, regs + 1, reg, 0) }
+    c.b.emit_abc(luau.bytecode.LOP_GETVARARGS, regs + 2, 0, 0)
+    patch_skip(mut c, a.expr(func).loc, label)?
+    c.b.emit_abc(luau.bytecode.LOP_CALL, regs, 0, 2)
+    move_results(mut c, call)
+}
+
+priv fn fastcall(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, func: luau.ast.ExprId, args: [luau.ast.ExprId], call: Call, id: u32, extra: i32) fails { CompileAbort } {
+    let op = if args.len() == 1 { luau.bytecode.LOP_FASTCALL1 }
+        else if extra >= 0 || (args.len() == 2 && known(c.p.constants[args[1].raw])) { luau.bytecode.LOP_FASTCALL2K }
+        else if args.len() == 2 { luau.bytecode.LOP_FASTCALL2 }
+        else { luau.bytecode.LOP_FASTCALL3 }
+    let operands: [u32; 3] = [0; 3]
+    for i in 0..args.len() {
+        if i > 0 && op == luau.bytecode.LOP_FASTCALL2K {
+            let cid = constant_index(mut c, a, args[i])?
+            operands[i] = check_constant(mut c.error, cid, loc)?
+        } else {
+            let reg = expr_reg(c, a, args[i])
+            if reg == INVALID {
+                let top = c.top
+                let dest = call.regs + 1 + i.to_u32()
+                c.top = dest + 1
+                reg = auto_temp(mut c, a, args[i], dest, INVALID)?
+                c.top = top
+            }
+            operands[i] = reg
+        }
+    }
+    let label = c.b.emit_label()
+    c.b.emit_abc(op, id, operands[0], 0)
+    if op == luau.bytecode.LOP_FASTCALL3 { c.b.emit_aux(operands[1] | (operands[2] << 8)) }
+    else if op != luau.bytecode.LOP_FASTCALL1 { c.b.emit_aux(if extra >= 0 { extra.to_u32() } else { operands[1] }) }
+    // Set up a traditional call frame for the fallback path without clobbering arguments.
+    for i in 0..args.len() {
+        let dest = call.regs + 1 + i.to_u32()
+        if i > 0 && op == luau.bytecode.LOP_FASTCALL2K { load_k(mut c, dest, operands[i]) }
+        else if operands[i] != dest { c.b.emit_abc(luau.bytecode.LOP_MOVE, dest, operands[i], 0) }
+    }
+    compile_expr(mut c, a, func, call.regs, true)?
+    patch_skip(mut c, a.expr(func).loc, label)?
+    c.b.emit_abc(luau.bytecode.LOP_CALL, call.regs, args.len().to_u32() + 1, if call.mult { 0 } else { call.count + 1 })
+    move_results(mut c, call)
+}
+
+priv fn builtin_remark(mut c: Compiler, a: luau.ast.Ast, func: luau.ast.ExprId, args: [luau.ast.ExprId]) {
+    let b = get_builtin(c.p, a, func)
+    if b.method == luau.ast.NO_NAME { return }
+    let suffix: str = if !args.is_empty() && is_mult_ret(c, a, args[args.len() - 1]) { "+" } else { "" }
+    let name = a.names.text(b.method)
+    if b.object != luau.ast.NO_NAME { name = "${a.names.text(b.object)}.$name" }
+    c.b.add_debug_remark("builtin $name/${args.len()}$suffix")
+}
+
+priv fn try_fastcall(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, func: luau.ast.ExprId, args: [luau.ast.ExprId], call: Call, id: u32) -> bool fails { CompileAbort } {
+    if id == luau.bytecode.LBF_BIT32_EXTRACT && args.len() == 3 &&
+        c.p.constants[args[1].raw] is .Number(field) && c.p.constants[args[2].raw] is .Number(width) {
+        let f = as_int(field).to_u32()
+        let w = as_int(width).to_u32()
+        if f < 32 && w > 0 && w <= 32 - f {
+            let cid = check_constant(mut c.error, c.b.add_constant_number((f | ((w - 1) << 5)).to_f64()), loc)?
+            fastcall(mut c, a, loc, func, args, call, luau.bytecode.LBF_BIT32_EXTRACTK, cid.to_i32())?
+            return true
+        }
+    }
+    if args.is_empty() || args.len() > 3 { return false }
+    if args.len() == 3 {
+        let useful = false
+        for x in args { if expr_reg(c, a, x) != INVALID { useful = true } }
+        if !useful { return false }
+    }
+    if is_mult_ret(c, a, args[args.len() - 1]) {
+        let info = builtin_info(id)
+        if c.opt < 2 || args.len().to_i32() != info.params || !info.none_safe { return false }
+    }
+    fastcall(mut c, a, loc, func, args, call, id, -1)?
+    true
+}
+
+// The caller frees the registers.
+priv fn compile_call(mut c: Compiler, a: luau.ast.Ast, x: luau.ast.ExprId, target: u32, count: u32, top: bool, mult: bool) fails { CompileAbort } {
+    let .Call { func, args, r#self: method, table_call, .. } = a.expr_kind(x) else { return }
+    let args = a.list(args)
+    let loc = a.expr(x).loc
+    line(mut c, loc)
+    if !method && a.expr_kind(func) is .Global(g) && g == c.require_name { c.has_require = true }
+    if c.opt >= 2 && !method && function_expr(c, a, func) is .Some(id) {
+        if c.functions[id.raw].can_inline {
+            if try_inline(mut c, a, x, id, target, count, mult)? { return }
+        } else if a.function(id).vararg { c.b.add_debug_remark("inlining failed: function is variadic") }
+        else if c.functions[id.raw].id == std.u32.MAX { c.b.add_debug_remark("inlining failed: can't inline recursive calls") }
+        else if c.getfenv || c.setfenv { c.b.add_debug_remark("inlining failed: module uses getfenv/setfenv") }
+    }
+    let n = args.len().to_u32()
+    let nargs = 1 + bit(method) + n
+    let reuse: u32 = if top { count } else { 0 }
+    let regs = alloc(mut c, loc, std.num.max(nargs, count) - reuse)? - reuse
+    let call = Call { target, count, top, mult, regs }
+    let id = if c.opt >= 1 && !method { c.p.builtins[x.raw].to_u32() } else { luau.bytecode.LBF_NONE }
+    if id != luau.bytecode.LBF_NONE && c.b.needs_debug_remarks() { builtin_remark(mut c, a, func, args) }
+    if id == luau.bytecode.LBF_SELECT_VARARG {
+        if !mult && count == 1 { return select_vararg(mut c, a, func, args[0], call)? }
+        id = luau.bytecode.LBF_NONE
+    }
+    if id != luau.bytecode.LBF_NONE && try_fastcall(mut c, a, loc, func, args, call, id)? { return }
+    let pcall = INVALID
+    if !method && a.expr_kind(func) is .Global(g) && can_import(c, g) {
+        if g == c.pcall_name && n >= 1 { pcall = 0 }
+        if g == c.xpcall_name && n >= 2 { pcall = 1 }
+    }
+    let self_reg: u32 = 0
+    if method {
+        let .IndexName { expr, .. } = a.expr_kind(func) else { return }
+        self_reg = expr_reg(c, a, expr)
+        if self_reg == INVALID {
+            self_reg = regs
+            temp_top(mut c, a, expr, regs)?
+        }
+    } else if id == luau.bytecode.LBF_NONE && pcall == INVALID { temp_top(mut c, a, func, regs)? }
+    let mult_call = false
+    let construct = c.p.options.user_defined_classes && !method && table_call && id == luau.bytecode.LBF_NONE && pcall == INVALID
+    if construct && args.len() == 1 && a.expr_kind(args[0]) is .Table(items) {
+        let old = c.top
+        c.top = regs + 2
+        compile_table(mut c, a, args[0], a.list(items), regs + 1, true, regs)?
+        c.top = old
+    } else {
+        for i in 0..args.len() {
+            let dest = regs + 1 + bit(method) + i.to_u32()
+            if i + 1 == args.len() { mult_call = temp_mult_ret(mut c, a, args[i], dest)? }
+            else { temp_top(mut c, a, args[i], dest)? }
+        }
+    }
+    line_end(mut c, a.expr(func).loc)
+    if method {
+        let .IndexName { expr, index, private_access, .. } = a.expr_kind(func) else { return }
+        let index_location = a.index_location(func)
+        line(mut c, index_location)
+        if private_access { private_access_get(mut c, index, a.expr(func).loc, regs, self_reg, true)? }
+        else {
+            let cid = name_id(mut c, a, index, a.expr(func).loc)?
+            c.b.emit_abc(luau.bytecode.LOP_NAMECALL, regs, self_reg, c.names[index.raw].hash)
+            c.b.emit_aux(cid)
+            hint(mut c, a, expr, self_reg, luau.bytecode.LBC_TYPE_TABLE, 2)
+        }
+    } else if id != luau.bytecode.LBF_NONE || pcall != INVALID {
+        let label = c.b.emit_label()
+        if pcall != INVALID { c.b.emit_abc(luau.bytecode.LOP_FASTPCALL, pcall, n - bit(mult_call), 0) }
+        else { c.b.emit_abc(luau.bytecode.LOP_FASTCALL, id, 0, 0) }
+        compile_expr(mut c, a, func, regs, true)?
+        patch_skip(mut c, a.expr(func).loc, label)?
+    }
+    if construct {
+        let label = c.b.emit_label()
+        c.b.emit_abc(luau.bytecode.LOP_FINCONSTRUCT, regs + 1, 0, 0)
+        patch_skip(mut c, loc, label)?
+    }
+    // A feedback guard cannot interrupt a variadic producer/consumer sequence.
+    let inputs: u32 = if mult_call { 0 } else { nargs }
+    let results: u32 = if mult { 0 } else { count + 1 }
+    if id == luau.bytecode.LBF_NONE && pcall == INVALID && !c.main && !mult_call && !mult && !construct {
+        let pc = c.b.get_debug_pc()
+        let slot = c.b.add_call_target_slot(pc)
+        c.b.emit_abc(luau.bytecode.LOP_CALLFB, regs, inputs, results)
+        c.b.emit_aux(slot)
+    } else { c.b.emit_abc(luau.bytecode.LOP_CALL, regs, inputs, results) }
+    move_results(mut c, call)
+}

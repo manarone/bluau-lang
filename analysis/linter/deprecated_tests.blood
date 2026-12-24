@@ -1,0 +1,643 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+// Supply the function identities from the fixture, including recursive
+// references. Declaration-file attributes are parsed in a separate tree.
+priv fn deprecated_type(mut facts: LintFacts, tree: luau.ast.Ast, attr: luau.ast.AttrId) -> TypeId {
+    let args = tree.deprecated_info(attr)
+    let info = LintDeprecation {}
+    if args.use is .Some(value) { info.replacement = .Some(std.text.from_utf8_lossy(value)) }
+    if args.reason is .Some(value) { info.reason = .Some(std.text.from_utf8_lossy(value)) }
+    lint_fact(mut facts, .Function { returns: 1, deprecated: .Some(move info) })
+}
+
+priv fn deprecated_fixture(source: str, declaration: str) -> Vec<luau.config.LintWarning> {
+    let p = luau.ast.parse(source, luau.ast.ParseOptions {})
+    lint_test_facts(p, deprecated_facts(p.ast, declaration))
+}
+
+priv fn deprecated_facts(tree: luau.ast.Ast, declaration: str) -> LintFacts {
+    let facts = LintFacts {}
+    let functions: Map<FlowSymbol, TypeId> = Map.new()
+    let methods: Map<luau.ast.Name, TypeId> = Map.new()
+    let record = lint_fact(mut facts, .Table { name: .None, indexer: .Missing })
+    if !declaration.is_empty() {
+        let defs = luau.ast.parse(declaration, luau.ast.ParseOptions { allow_declaration_syntax: true })
+        for i in 0..defs.ast.attrs.len() {
+            if defs.ast.attrs[i].ty != .Deprecated { continue }
+            let t = deprecated_type(mut facts, defs.ast, luau.ast.AttrId { raw: i.to_u32() })
+            if declaration.contains("extern type Foo") { methods.insert(tree.names.get("bar"), t) }
+            else if declaration.contains("declare Hooty") { methods.insert(tree.names.get("tooty"), t) }
+            else { functions.insert(.Global(tree.names.get("bar")), t) }
+        }
+    }
+    for i in 0..tree.exprs.len() {
+        let id = luau.ast.ExprId { raw: i.to_u32() }
+        let .Function(f) = tree.expr_kind(id) else { continue }
+        let .Some(attr) = tree.get_attribute(tree.list(tree.function(f).attributes), .Deprecated) else { continue }
+        let ty = deprecated_type(mut facts, tree, attr)
+        facts.exprs.insert(id, ty)
+    }
+    for stat in tree.stats {
+        match stat.kind {
+            .LocalFunction { name, func, .. } => {
+                if facts.exprs.lookup(func) is .Some(t) { functions.insert(.Local(name), t) }
+            }
+            .Local { vars, values, .. } if vars.len() == 1 && values.len() == 1 => {
+                let vars = tree.list(vars)
+                let values = tree.list(values)
+                if facts.exprs.lookup(values[0]) is .Some(t) { functions.insert(.Local(vars[0]), t) }
+            }
+            .Function { name, func } => {
+                let .Some(t) = facts.exprs.lookup(func) else { continue }
+                match tree.expr_kind(name) {
+                    .Global(n) => functions.insert(.Global(n), t)
+                    .IndexName { index, .. } => methods.insert(index, t)
+                    _ => ()
+                }
+            }
+            _ => ()
+        }
+    }
+    for i in 0..tree.exprs.len() {
+        let id = luau.ast.ExprId { raw: i.to_u32() }
+        match tree.expr_kind(id) {
+            .Local { local, .. } => if functions.lookup(.Local(local)) is .Some(t) { facts.exprs.insert(id, t) }
+            .Global(n) => if functions.lookup(.Global(n)) is .Some(t) { facts.exprs.insert(id, t) }
+            .IndexName { expr, index, .. } => {
+                if methods.lookup(index) is .Some(t) {
+                    facts.exprs.insert(expr, record)
+                    facts.props.insert((record, tree.names.text(index)), LintProperty { read: .Some(t) })
+                }
+            }
+            .Call { func, .. } if lint_global_named(tree, func, "f") => {
+                // In the closure fixture flipFlop returns its local invert.
+                for j in 0..tree.locals.len() {
+                    let local = luau.ast.LocalId { raw: j.to_u32() }
+                    if tree.names.text(tree.local(local).name) == "invert" && functions.lookup(.Local(local)) is .Some(t) {
+                        facts.exprs.insert(func, t)
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    facts
+}
+
+priv fn check_deprecation(w: luau.config.LintWarning, line: u32, begin: u32, end: u32, text: str) {
+    assert w.code == .DeprecatedApi
+    assert w.location.begin == luau.ast.Position { line, column: begin }
+    assert w.location.end == luau.ast.Position { line, column: end }
+    assert w.text == text
+}
+
+priv fn lint_composite_fixture(source: str, nested: bool) -> Vec<luau.config.LintWarning> {
+    let p = luau.ast.parse(source, luau.ast.ParseOptions {})
+    let facts = LintFacts {}
+    let functions: Vec<TypeId> = []
+    for i in 0..p.ast.attrs.len() {
+        functions.push(deprecated_type(mut facts, p.ast, luau.ast.AttrId { raw: i.to_u32() }))
+    }
+    let base = lint_fact(mut facts, .Table { name: .Some("typeof(module)"), indexer: .Missing })
+    let empty = lint_fact(mut facts, .Table { name: .None, indexer: .Other })
+    let intersection = lint_fact(mut facts, .Intersection([base, empty]))
+    let union = lint_fact(mut facts, .Union([base, empty]))
+    let projected = if nested { lint_fact(mut facts, .Intersection([union, empty])) } else { base }
+    let with_meta = lint_fact(mut facts, .Metatable { table: projected, metatable: empty })
+    let meta = lint_fact(mut facts, .Table { name: .None, indexer: .Missing })
+    let with_index = lint_fact(mut facts, .Metatable { table: empty, metatable: meta })
+    facts.props.insert((base, "foo"), LintProperty { read: .Some(functions[0]) })
+    facts.props.insert((meta, "__index"), LintProperty { read: .Some(projected) })
+
+    // Union of intersections and intersection of unions from the overload fixture.
+    if functions.len() == 6 {
+        let groups: Vec<Vec<TypeId>> = [
+            [functions[0], functions[1], functions[2]], [functions[2], functions[3]], [functions[4], functions[5]]
+        ]
+        let intersections: Vec<TypeId> = []
+        let unions: Vec<TypeId> = []
+        for group in groups {
+            intersections.push(lint_fact(mut facts, .Intersection(group.clone())))
+            unions.push(lint_fact(mut facts, .Union(group.clone())))
+        }
+        let us = lint_fact(mut facts, .Union(move intersections))
+        let xs = lint_fact(mut facts, .Intersection(move unions))
+        facts.props.insert((base, "foo"), LintProperty { read: .Some(us) })
+        facts.props.insert((empty, "foo"), LintProperty { read: .Some(xs) })
+    }
+    for i in 0..p.ast.exprs.len() {
+        let id = luau.ast.ExprId { raw: i.to_u32() }
+        let .IndexName { expr, .. } = p.ast.expr_kind(id) else { continue }
+        let .Local { local, .. } = p.ast.expr_kind(expr) else { continue }
+        let target = match p.ast.names.text(p.ast.local(local).name) {
+            "intersection" => if nested { projected } else { intersection }
+            "union" => union
+            "withMetatable" => with_meta
+            "withIndex" => with_index
+            "unionContainer" => base
+            "intersectionContainer" => empty
+            _ => continue
+        }
+        facts.exprs.insert(expr, target)
+        // The checker records a projected member type on composite lookups.
+        if nested || target == intersection || target == union { facts.exprs.insert(id, functions[0]) }
+    }
+    lint_test_facts(p, move facts)
+}
+
+test "Linter.DeprecatedAttribute" {
+    let warnings = deprecated_fixture("""
+
+        @deprecated
+        local function testfun(x)
+            return x + 1
+        end
+
+        testfun(1)
+        """, "")
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 6, 0, 7, "Function 'testfun' is deprecated")
+    warnings = deprecated_fixture("""
+
+        @deprecated
+        function testfun(x)
+            return x + 1
+        end
+
+        testfun(1)
+        """, "")
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 6, 0, 7, "Function 'testfun' is deprecated")
+    warnings = deprecated_fixture("""
+
+        @deprecated
+        local function testfun(x:number):number
+            return x + 1
+        end
+
+        if math.random(2) == 2 then
+            testfun(1)
+        end
+        """, "")
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 7, 4, 11, "Function 'testfun' is deprecated")
+    warnings = deprecated_fixture("""
+
+        @deprecated
+        local function testfun(x:number)
+            return x + 1
+        end
+
+        g(testfun)
+        """, "")
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 6, 2, 9, "Function 'testfun' is deprecated")
+    warnings = deprecated_fixture("""
+
+        @deprecated
+        local function testfun(x):number
+            if x == 1 then
+                return x
+            else
+                return 1 + testfun(x - 1)
+            end
+        end
+
+        testfun(1)
+        """, "")
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 10, 0, 7, "Function 'testfun' is deprecated")
+    warnings = deprecated_fixture("""
+
+        function flipFlop()
+            local state = false
+
+            @deprecated
+            local function invert()
+                state = !state
+                return state
+            end
+
+            return invert
+        end
+
+        f = flipFlop()
+        assert(f() == true)
+        """, "")
+    assert warnings.len() == 2
+    check_deprecation(warnings[0], 10, 11, 17, "Function 'invert' is deprecated")
+    check_deprecation(warnings[1], 14, 7, 8, "Function 'f' is deprecated")
+    warnings = deprecated_fixture("""
+
+        @deprecated
+        function flipFlop()
+            local state = false
+
+            local function invert()
+                state = !state
+                return state
+            end
+
+            return invert
+        end
+
+        f = flipFlop()
+        assert(f() == true)
+        """, "")
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 13, 4, 12, "Function 'flipFlop' is deprecated")
+    warnings = deprecated_fixture("""
+
+        @deprecated
+        local function doTheThing()
+            print("doing")
+        end
+
+        doTheThing()
+
+        local function shadow()
+            local function doTheThing()
+                print("doing!")
+            end
+
+            doTheThing()
+        end
+
+        shadow()
+        """, "")
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 6, 0, 10, "Function 'doTheThing' is deprecated")
+    warnings = deprecated_fixture("""
+
+        @deprecated
+        function fibonacci(n)
+            if n == 0 then
+                return 0
+            elseif n == 1 then
+                return 1
+            else
+                return fibonacci(n - 1) + fibonacci(n - 2)
+            end
+        end
+
+        fibonacci(5)
+        """, "")
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 12, 0, 9, "Function 'fibonacci' is deprecated")
+    warnings = deprecated_fixture("""
+
+        @deprecated
+        function odd(x)
+            if x == 0 then
+                return false
+            else
+                return even(x - 1)
+            end
+        end
+
+        @deprecated
+        function even(x)
+            if x == 0 then
+                return true
+            else
+                return odd(x - 1)
+            end
+        end
+
+        assert(odd(1) == true)
+        assert(even(0) == true)
+        """, "")
+    assert warnings.len() == 4
+    check_deprecation(warnings[0], 6, 15, 19, "Function 'even' is deprecated")
+    check_deprecation(warnings[1], 15, 15, 18, "Function 'odd' is deprecated")
+    check_deprecation(warnings[2], 19, 7, 10, "Function 'odd' is deprecated")
+    check_deprecation(warnings[3], 20, 7, 11, "Function 'even' is deprecated")
+    warnings = deprecated_fixture("""
+
+        Account = { balance=0 }
+
+        @deprecated
+        function Account:deposit(v)
+            self.balance = self.balance + v
+        end
+
+        Account:deposit(200.00)
+        """, "")
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 8, 0, 15, "Member 'Account.deposit' is deprecated")
+    warnings = deprecated_fixture("""
+
+        Account = { balance=0 }
+
+        function getAccount()
+            return Account
+        end
+
+        @deprecated
+        function Account:deposit (v)
+            self.balance = self.balance + v
+        end
+
+        (getAccount()):deposit(200.00)
+        """, "")
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 12, 0, 22, "Member 'deposit' is deprecated")
+    warnings = deprecated_fixture("""
+
+        local foo = @deprecated function()
+        end
+
+        foo()
+        """, "")
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 4, 0, 3, "Function 'foo' is deprecated")
+}
+
+test "Linter.DeprecatedAttributeOnFunctionInCompositeTable" {
+    let warnings = lint_composite_fixture("""
+
+                local module = {}
+
+                @deprecated
+                function module:foo(arg: string?): number?
+                    return 0
+                end
+
+                local intersection = module :: typeof(module) & {}
+                intersection:foo()
+
+                local union = module :: typeof(module) | { foo: typeof(module.foo), extra: boolean }
+                union:foo()
+
+                type WithMetatable = setmetatable<typeof(module), {}>
+                local withMetatable: WithMetatable = nil :: any
+                withMetatable:foo()
+
+                type WithIndex = setmetatable<{}, { __index: typeof(module) }>
+                local withIndex: WithIndex = nil :: any
+                withIndex:foo()
+        """, false)
+    assert warnings.len() == 4
+    assert warnings[0].text == "Member 'foo' is deprecated"
+    assert warnings[1].text == "Member 'foo' is deprecated"
+    assert warnings[2].text == "Member 'foo' is deprecated"
+    assert warnings[3].text == "Member 'foo' is deprecated"
+}
+
+test "Linter.DeprecatedAttributeOnFunctionInCompositeTable2" {
+    let warnings = lint_composite_fixture("""
+
+                local module = {}
+
+                @deprecated
+                function module:foo(arg: string?): number?
+                    return 0
+                end
+
+                type A = typeof(module) & {}
+                type B = (A | { }) & {}
+
+                local intersection = module :: B
+                intersection:foo()
+
+                local union = module :: B | { foo: typeof(module.foo), extra: boolean }
+                union:foo()
+
+                type WithMetatable = setmetatable<B, {}>
+                local withMetatable: WithMetatable = nil :: any
+                withMetatable:foo()
+
+                type WithIndex = setmetatable<{}, { __index: B }>
+                local withIndex: WithIndex = nil :: any
+                withIndex:foo()
+        """, true)
+    assert warnings.len() == 4
+    assert warnings[0].text == "Member 'foo' is deprecated"
+    assert warnings[1].text == "Member 'foo' is deprecated"
+    assert warnings[2].text == "Member 'foo' is deprecated"
+    assert warnings[3].text == "Member 'foo' is deprecated"
+}
+
+test "Linter.DeprecatedAttributeOnNestedCompositeFunctions" {
+    let warnings = lint_composite_fixture("""
+
+                local deprecatedNumber = @deprecated function(value: number): number
+                    return value
+                end
+                local deprecatedString = @deprecated function(value: string): string
+                    return value
+                end
+                local deprecatedBoolean = @deprecated function(value: boolean): boolean
+                    return value
+                end
+                local deprecatedThread = @deprecated function(value: thread): thread
+                    return value
+                end
+                local deprecatedTable = @deprecated function(value: {}): {}
+                    return value
+                end
+                local deprecatedNil = @deprecated function(value: nil): nil
+                    return value
+                end
+
+                type UnionOfIntersections =
+                    (typeof(deprecatedNumber) & typeof(deprecatedString) & typeof(deprecatedBoolean)) |
+                    (typeof(deprecatedBoolean) & typeof(deprecatedThread)) |
+                    (typeof(deprecatedTable) & typeof(deprecatedNil))
+                local unionContainer: { foo: UnionOfIntersections } = nil :: any
+                local _ = unionContainer.foo
+
+                type IntersectionOfUnions =
+                    (typeof(deprecatedNumber) | typeof(deprecatedString) | typeof(deprecatedBoolean)) &
+                    (typeof(deprecatedBoolean) | typeof(deprecatedThread)) &
+                    (typeof(deprecatedTable) | typeof(deprecatedNil))
+                local intersectionContainer: { foo: IntersectionOfUnions } = nil :: any
+                local _ = intersectionContainer.foo
+        """, false)
+    assert warnings.len() == 2
+    check_deprecation(warnings[0], 25, 18, 36, "Member 'foo' is deprecated")
+    check_deprecation(warnings[1], 32, 18, 43, "Member 'foo' is deprecated")
+}
+
+test "Linter.DeprecatedAttributeWithParams" {
+    let warnings = deprecated_fixture("""
+
+        @[deprecated{ use = "prodfun", reason = "Too old." }]
+        local function testfun(x)
+            return x + 1
+        end
+
+        testfun(1)
+        """, "")
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 6, 0, 7, "Function 'testfun' is deprecated, use 'prodfun' instead. Too old.")
+    warnings = deprecated_fixture("""
+
+        @[deprecated{ use = "prodfun", reason = "Too old." }]
+        function testfun(x)
+            return x + 1
+        end
+
+        testfun(1)
+        """, "")
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 6, 0, 7, "Function 'testfun' is deprecated, use 'prodfun' instead. Too old.")
+    warnings = deprecated_fixture("""
+
+        @[deprecated{ use = "prodfun" }]
+        local function testfun(x)
+            return x + 1
+        end
+
+        testfun(1)
+        """, "")
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 6, 0, 7, "Function 'testfun' is deprecated, use 'prodfun' instead")
+    warnings = deprecated_fixture("""
+
+        @[deprecated{ use = "prodfun" }]
+        function testfun(x)
+            return x + 1
+        end
+
+        testfun(1)
+        """, "")
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 6, 0, 7, "Function 'testfun' is deprecated, use 'prodfun' instead")
+    warnings = deprecated_fixture("""
+
+        @[deprecated{ reason = "Too old." }]
+        local function testfun(x)
+            return x + 1
+        end
+
+        testfun(1)
+        """, "")
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 6, 0, 7, "Function 'testfun' is deprecated. Too old.")
+    warnings = deprecated_fixture("""
+
+        @[deprecated{ reason = "Too old." }]
+        function testfun(x)
+            return x + 1
+        end
+
+        testfun(1)
+        """, "")
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 6, 0, 7, "Function 'testfun' is deprecated. Too old.")
+    warnings = deprecated_fixture("""
+
+        Account = { balance=0 }
+
+        @[deprecated{use = 'credit', reason = 'It sounds cool'}]
+        function Account:deposit(v)
+            self.balance = self.balance + v
+        end
+
+        Account:deposit(200.00)
+        """, "")
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 8, 0, 15, "Member 'Account.deposit' is deprecated, use 'credit' instead. It sounds cool")
+    warnings = deprecated_fixture("""
+
+        Account = { balance=0 }
+
+        function getAccount()
+            return Account
+        end
+
+        @[deprecated{use = 'credit', reason = 'It sounds cool'}]
+        function Account:deposit (v)
+            self.balance = self.balance + v
+        end
+
+        (getAccount()):deposit(200.00)
+        """, "")
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 12, 0, 22, "Member 'deposit' is deprecated, use 'credit' instead. It sounds cool")
+    warnings = deprecated_fixture("""
+
+        bar(2)
+        """, """
+
+        @[deprecated{use = 'foo', reason = 'Do better.'}] declare function bar(x: number): string
+        """)
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 1, 0, 3, "Function 'bar' is deprecated, use 'foo' instead. Do better.")
+    warnings = deprecated_fixture("""
+
+        print(Hooty:tooty(2.0))
+        """, """
+
+        declare Hooty : {
+            tooty : @[deprecated{use = 'foo', reason = 'bar'}] @checked (number) -> number
+        }
+        """)
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 1, 6, 17, "Member 'Hooty.tooty' is deprecated, use 'foo' instead. bar")
+    warnings = deprecated_fixture("""
+
+        local foo = Foo.new()
+        print(foo:bar(2.0))
+        """, """
+
+        declare extern type Foo with
+           @[deprecated{use = 'foo', reason = 'baz'}]
+           function bar(self, value: number) : number
+        end
+
+        declare Foo: {
+           new: () -> Foo
+        }
+        """)
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 2, 6, 13, "Member 'bar' is deprecated, use 'foo' instead. baz")
+}
+
+test "Linter.DeprecatedAttributeFunctionDeclaration" {
+    let warnings = deprecated_fixture("""
+
+        bar(2)
+        """, """
+
+        @deprecated declare function bar(x: number): string
+        """)
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 1, 0, 3, "Function 'bar' is deprecated")
+}
+
+test "Linter.DeprecatedAttributeTableDeclaration" {
+    let warnings = deprecated_fixture("""
+
+        print(Hooty:tooty(2.0))
+        """, """
+
+        declare Hooty : {
+            tooty : @deprecated @checked (number) -> number
+        }
+        """)
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 1, 6, 17, "Member 'Hooty.tooty' is deprecated")
+}
+
+test "Linter.DeprecatedAttributeMethodDeclaration" {
+    let warnings = deprecated_fixture("""
+
+        local foo = Foo.new()
+        print(foo:bar(2.0))
+        """, """
+
+        declare extern type Foo with
+           @deprecated
+           function bar(self, value: number) : number
+        end
+
+        declare Foo: {
+           new: () -> Foo
+        }
+        """)
+    assert warnings.len() == 1
+    check_deprecation(warnings[0], 2, 6, 13, "Member 'bar' is deprecated")
+}

@@ -1,0 +1,571 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv const NORMALIZE_CACHE_LIMIT: u64 = 100_000
+priv const NORMALIZER_INITIAL_FUEL: i32 = 3000
+
+/// `SolverMode`
+@derive(Copy, Eq) pub enum SolverMode { Old, New }
+
+/// `UnifierCounters`. A limit of zero is no limit.
+@derive(Copy)
+pub struct UnifierCounters {
+    pub recursion_count: u32 = 0
+    pub recursion_limit: u32 = 0
+    pub iteration_count: u32 = 0
+    pub iteration_limit: u32 = 0
+}
+
+/// Why normalizing stops early. Upstream returns `NormalizationResult`s that nearly every caller passes on when they
+/// aren't `True`, and throws `NormalizerHitLimits` when it runs out of fuel.
+priv enum NormalizeStop {
+    /// `NormalizationResult::False`: this can't be normalized.
+    False
+    /// `NormalizationResult::HitLimits`
+    HitLimits
+    /// `NormalizerHitLimits`
+    OutOfFuel
+    /// Another exception, from the simplifier.
+    Internal(InternalCompilerError)
+}
+
+/// What a call from outside may still spend. Calls within a call share its fuel.
+@derive(Copy) priv struct Fuel { in_use: bool = false, left: i32 = 0 }
+
+@inline
+priv fn consume_fuel(mut f: Fuel) fails { NormalizeStop } {
+    if f.in_use {
+        f.left -= 1
+        if f.left <= 0 { fail .OutOfFuel }
+    }
+}
+
+/// A normalized type that the normalizer keeps: upstream's `std::shared_ptr<const NormalizedType>`.
+///
+/// Read it with `normalizer.normal(id)`, and give it back with `normalizer.release(id)` when done. An id that is never
+/// released stays valid and costs the memory. As the id borrows nothing, it can be held while normalizing other types.
+@derive(Copy, Eq) pub struct NormalId { priv raw: u32 }
+
+priv struct NormalSlot { norm: NormalizedType, users: u32 }
+
+/// Turns types into normalized types and back, and answers whether types have any values.
+///
+/// It keeps its caches between calls, so make one for each module and keep it, as upstream does.
+pub struct Normalizer {
+    pub arena: ArenaId
+    pub solver_mode: SolverMode
+    pub cache_inhabitance: bool
+    pub cache_limit: u64 = NORMALIZE_CACHE_LIMIT
+    pub initial_fuel: i32 = NORMALIZER_INITIAL_FUEL
+    /// Upstream has them, and the next field, in the `UnifierSharedState`, which has nothing else that the new solver
+    /// uses. Subtyping counts in them too.
+    pub counters: UnifierCounters
+    /// Whether type functions are being reduced with this normalizer. Reducing them then does nothing.
+    pub reentrant_type_reduction: bool = false
+    priv fuel: Fuel = Fuel {}
+    priv cached_normals: Map<TypeId, NormalId> = Map.new()
+    priv normals: Vec<NormalSlot> = []
+    priv free_normals: Vec<u32> = []
+    priv sets: SetCache = SetCache {}
+    priv cached_is_inhabited: Map<TypeId, bool> = Map.new()
+    priv cached_is_inhabited_intersection: Map<(TypeId, TypeId), bool> = Map.new()
+}
+
+pub fn Normalizer.new(arena: ArenaId, solver_mode: SolverMode, cache_inhabitance: bool) -> Normalizer {
+    Normalizer {
+        arena, solver_mode, cache_inhabitance,
+        counters: UnifierCounters { recursion_limit: TYPE_INFER_RECURSION_LIMIT }
+    }
+}
+
+/// `nullptr` in upstream is `.None` here: then the typechecker should emit a "too complex" error
+pub fn Normalizer.normalize(mut n: Normalizer, mut types: TypeStore, ty: TypeId) -> Option<NormalId> fails { InternalCompilerError } {
+    if n.cached_normals.get_cloned(ty) is .Some(id) {
+        n.normals[id.raw].users += 1
+        return .Some(id)
+    }
+    let norm = NormalizedType.new()
+    let seen = TypeIds {}
+    let entry = enter_normalizer(mut n)
+    let result = try union_normal_with_ty(mut n, mut types, mut norm, ty, mut seen, -1)
+    leave_normalizer(mut n, entry)
+    if result is .Err(stop) {
+        if stop is .Internal(e) { fail e.clone() }
+        return .None
+    }
+
+    if norm.is_unknown(types) {
+        norm.clear()
+        norm.tops = UNKNOWN_TYPE
+    }
+    let is_cacheable = norm.is_cacheable
+    let id = n.keep(move norm)
+    if is_cacheable {
+        n.normals[id.raw].users += 1
+        n.cached_normals.insert(ty, id)
+    }
+    .Some(id)
+}
+
+/// The normalized type that `normalize` answered.
+pub fn Normalizer.normal(n: Normalizer, id: NormalId) -> view NormalizedType from n { n.normals[id.raw].norm }
+
+/// Gives back what `normalize` answered. Its memory is free once the cache has forgotten it too.
+pub fn Normalizer.release(mut n: Normalizer, id: NormalId) {
+    n.normals[id.raw].users -= 1
+    if n.normals[id.raw].users == 0 {
+        n.normals[id.raw].norm = NormalizedType.new()
+        n.free_normals.push(id.raw)
+    }
+}
+
+/// The same with one user more.
+pub fn Normalizer.share(mut n: Normalizer, id: NormalId) -> NormalId {
+    n.normals[id.raw].users += 1
+    id
+}
+
+/// Keeps a normalized type for one user.
+priv fn Normalizer.keep(mut n: Normalizer, move norm: NormalizedType) -> NormalId {
+    if n.free_normals.try_pop() is .Some(raw) {
+        n.normals[raw].norm = move norm
+        n.normals[raw].users = 1
+        return NormalId { raw }
+    }
+    n.normals.push(NormalSlot { norm: move norm, users: 1 })
+    NormalId { raw: n.normals.len().to_u32() - 1 }
+}
+
+pub fn Normalizer.clear_caches(mut n: Normalizer) {
+    for i in 0..n.cached_normals.len() { n.release(n.cached_normals.values_view()[i]) }
+    n.cached_normals.clear()
+    n.sets = SetCache {}
+}
+
+// Limits
+
+/// What a call from outside found: `FuelInitializer`, and the recursion count that unwinding would restore.
+@derive(Copy) priv struct NormalizerEntry { owns_fuel: bool, recursion_count: u32 }
+
+priv fn enter_normalizer(mut n: Normalizer) -> NormalizerEntry {
+    let owns_fuel = !n.fuel.in_use
+    if owns_fuel { n.fuel = Fuel { in_use: true, left: n.initial_fuel } }
+    NormalizerEntry { owns_fuel, recursion_count: n.counters.recursion_count }
+}
+
+priv fn leave_normalizer(mut n: Normalizer, entry: NormalizerEntry) {
+    if entry.owns_fuel { n.fuel.in_use = false }
+    n.counters.recursion_count = entry.recursion_count
+}
+
+/// `RecursionCounter` and `withinResourceLimits`. Whoever succeeds takes one from the recursion count at the end.
+priv fn enter_recursion(mut n: Normalizer) fails { NormalizeStop } {
+    n.counters.recursion_count += 1
+    if !n.within_resource_limits() { fail .HitLimits }
+}
+
+priv fn Normalizer.within_resource_limits(mut n: Normalizer) -> bool {
+    // If cache is too large, clear it
+    let usage = n.cached_normals.len() + n.sets.len() + n.cached_is_inhabited.len() + n.cached_is_inhabited_intersection.len()
+    if usage > n.cache_limit {
+        n.clear_caches()
+        return false
+    }
+    // Check the recursion count
+    n.counters.recursion_limit == 0 || n.counters.recursion_limit >= n.counters.recursion_count
+}
+
+pub fn Normalizer.use_new_solver(n: Normalizer) -> bool { n.solver_mode == .New }
+
+// Inhabitance
+
+/// `isInhabited(const NormalizedType*)`
+pub fn Normalizer.is_normal_inhabited(mut n: Normalizer, mut types: TypeStore, id: NormalId) -> NormalizationResult fails { InternalCompilerError } {
+    let seen = TypeIds {}
+    let entry = enter_normalizer(mut n)
+    let steps = inhabitance_steps(n.normals[id.raw].norm)
+    let result = try run_inhabitance(mut n, mut types, steps, mut seen)
+    leave_normalizer(mut n, entry)
+    normalization_result(result)?
+}
+
+priv fn normalization_result(result: Result<bool, NormalizeStop>) -> NormalizationResult fails { InternalCompilerError } {
+    match result {
+        .Ok(yes) => if yes { .True } else { .False }
+        .Err(.Internal(e)) => fail e.clone()
+        .Err(.False) => .False
+        .Err(_) => .HitLimits
+    }
+}
+
+/// Check for inhabitance
+pub fn Normalizer.is_inhabited(mut n: Normalizer, mut types: TypeStore, ty: TypeId) -> NormalizationResult fails { InternalCompilerError } {
+    if n.cache_inhabitance && n.cached_is_inhabited.get_cloned(ty) is .Some(yes) { return if yes { .True } else { .False } }
+    let seen = TypeIds {}
+    let entry = enter_normalizer(mut n)
+    let result = try is_type_inhabited(mut n, mut types, ty, mut seen)
+    leave_normalizer(mut n, entry)
+    let answer = normalization_result(result)?
+    if n.cache_inhabitance && answer != .HitLimits { n.cached_is_inhabited.insert(ty, answer == .True) }
+    answer
+}
+
+pub fn Normalizer.is_intersection_inhabited(mut n: Normalizer, mut types: TypeStore, left: TypeId, right: TypeId) -> NormalizationResult fails { InternalCompilerError } {
+    let entry = enter_normalizer(mut n)
+    let result = try is_intersection_type_inhabited(mut n, mut types, left, right)
+    leave_normalizer(mut n, entry)
+    normalization_result(result)?
+}
+
+/// Upstream calls itself for the type variables of a normalized type and for its tables. As this must not hold a borrow
+/// of the normalized type, which can be one of the normalizer's own, it first lists the calls.
+@derive(Copy)
+priv enum InhabitanceStep {
+    /// Enters a normalized type at this depth, after leaving what is as deep or deeper.
+    Enter(u32)
+    /// It has a part that is inhabited.
+    Inhabited
+    /// Checks a table of the normalized type at this depth.
+    Table(TypeId, u32)
+}
+
+priv fn inhabitance_steps(norm: NormalizedType) -> Vec<InhabitanceStep> {
+    let steps: Vec<InhabitanceStep> = []
+    list_inhabitance_steps(norm, 1, mut steps)
+    steps
+}
+
+priv fn list_inhabitance_steps(norm: NormalizedType, depth: u32, mut steps: Vec<InhabitanceStep>) {
+    steps.push(.Enter(depth))
+    if norm.has_simple_part() {
+        steps.push(.Inhabited)
+        return
+    }
+    for slot in norm.tyvars.slots { if slot.present { list_inhabitance_steps(slot.inter, depth + 1, mut steps) } }
+    for table in norm.tables.items() { steps.push(.Table(table, depth)) }
+}
+
+/// `isInhabited(const NormalizedType*, DenseHashSet<TypeId>& seen)`
+priv fn run_inhabitance(mut n: Normalizer, mut types: TypeStore, steps: Vec<InhabitanceStep>, mut seen: TypeIds) -> bool fails { NormalizeStop } {
+    let base = n.counters.recursion_count
+    let answer = false
+    for step in steps {
+        match step {
+            .Enter(depth) => {
+                n.counters.recursion_count = base + depth - 1
+                enter_recursion(mut n)?
+                consume_fuel(mut n.fuel)?
+            }
+            .Inhabited => answer = true
+            .Table(table, depth) => {
+                n.counters.recursion_count = base + depth
+                answer = is_type_inhabited(mut n, mut types, table, mut seen)?
+            }
+        }
+        if answer { break }
+    }
+    n.counters.recursion_count = base
+    answer
+}
+
+/// `isInhabited(TypeId, DenseHashSet<TypeId>& seen)`
+priv fn is_type_inhabited(mut n: Normalizer, mut types: TypeStore, start: TypeId, mut seen: TypeIds) -> bool fails { NormalizeStop } {
+    enter_recursion(mut n)?
+    consume_fuel(mut n.fuel)?
+    // TODO: use log.follow(ty), CLI-64291
+    let ty = types.follow(start)
+    let answer = match types.get(ty) {
+        .Never => false
+        .Table(t) => {
+            if seen.insert_raw(ty) {
+                for i in 0..types.tables[t.raw].props.len() {
+                    let prop = types.tables[t.raw].props.entries[i].prop
+                    // A table enclosing a read property whose type is uninhabitable is also itself uninhabitable,
+                    // but not its write property. That just means the write property doesn't exist, and so is readonly.
+                    if prop.read_ty is .Some(read) && !is_type_inhabited(mut n, mut types, read, mut seen)? { break false }
+                } else {
+                    true
+                }
+            } else {
+                true
+            }
+        }
+        .Metatable(m) => {
+            if seen.insert_raw(ty) {
+                is_type_inhabited(mut n, mut types, m.table, mut seen)? && is_type_inhabited(mut n, mut types, m.metatable, mut seen)?
+            } else {
+                true
+            }
+        }
+        .Union(_) | .Intersection(_) => if seen.insert_raw(ty) { is_normalized_inhabited(mut n, mut types, ty, mut seen)? } else { true }
+        _ => true
+    }
+    n.counters.recursion_count -= 1
+    answer
+}
+
+priv fn is_normalized_inhabited(mut n: Normalizer, mut types: TypeStore, ty: TypeId, mut seen: TypeIds) -> bool fails { NormalizeStop } {
+    let found = normalize_within(mut n, mut types, ty)?
+    let .Some(id) = found else {
+        enter_recursion(mut n)?
+        fail .HitLimits
+    }
+    let steps = inhabitance_steps(n.normals[id.raw].norm)
+    n.release(id)
+    run_inhabitance(mut n, mut types, steps, mut seen)?
+}
+
+/// `normalize`, for calls from inside.
+priv fn normalize_within(mut n: Normalizer, mut types: TypeStore, ty: TypeId) -> Option<NormalId> fails { NormalizeStop } {
+    n.normalize(mut types, ty) catch { InternalCompilerError { kind, message, module_name, location } =>
+        fail .Internal(InternalCompilerError { kind, message, module_name, location }) }
+}
+
+/// `isIntersectionInhabited(TypeId, TypeId, SeenTablePropPairs&, DenseHashSet<TypeId>&)`
+priv fn is_intersection_type_inhabited(mut n: Normalizer, mut types: TypeStore, start_left: TypeId, start_right: TypeId) -> bool fails { NormalizeStop } {
+    consume_fuel(mut n.fuel)?
+    let left = types.follow(start_left)
+    let right = types.follow(start_right)
+    // We're asking if intersection is inhabited between left and right but we've already seen them ....
+    if n.cache_inhabitance && n.cached_is_inhabited_intersection.get_cloned((left, right)) is .Some(yes) { return yes }
+
+    let seen = TypeIds {}
+    let norm = NormalizedType.new()
+    normalize_intersection_of(mut n, mut types, left, right, mut norm, mut seen) catch {
+        NormalizeStop.False => {
+            if n.cache_inhabitance { n.cached_is_inhabited_intersection.insert((left, right), false) }
+            return false
+        }
+        _ => ?
+    }
+    let steps = inhabitance_steps(norm)
+    let answer = run_inhabitance(mut n, mut types, steps, mut seen)?
+    if n.cache_inhabitance { n.cached_is_inhabited_intersection.insert((left, right), answer) }
+    answer
+}
+
+/// `normalizeIntersections`
+priv fn normalize_intersection_of(mut n: Normalizer, mut types: TypeStore, left: TypeId, right: TypeId, mut out: NormalizedType, mut seen: TypeIds) fails { NormalizeStop } {
+    consume_fuel(mut n.fuel)?
+    let norm = NormalizedType.with_tops(UNKNOWN_TYPE)
+    // Now we need to intersect the two types
+    intersect_normal_with_ty(mut n, mut types, mut norm, left, mut seen)?
+    intersect_normal_with_ty(mut n, mut types, mut norm, right, mut seen)?
+    union_normals(mut n, mut types, mut out, norm, -1)?
+}
+
+/// The index of a type variable, and 0 for anything else that counts as one.
+priv fn tyvar_index(types: TypeStore, ty: TypeId) -> i64 {
+    match types.get(ty) {
+        .Generic(g) => types.generics[g.raw].index.to_i64()
+        .Free(f) => types.frees[f.raw].index.to_i64()
+        .Blocked(b) => b.index.to_i64()
+        _ => 0
+    }
+}
+
+priv fn is_pack_cacheable(types: TypeStore, tp: TypePackId, mut seen: TypeIds) -> bool {
+    let it = types.iterate_pack(tp)
+    while it.next(types) is .Some(ty) { if !is_type_cacheable(types, ty, mut seen) { return false } }
+    if it.tail() is .Some(tail) { !(types.get_pack(tail) is .Free(_) | .Blocked(_) | .TypeFunctionInstance(_)) } else { true }
+}
+
+priv fn is_type_cacheable(types: TypeStore, start: TypeId, mut seen: TypeIds) -> bool {
+    if !seen.insert_raw(start) { return true }
+    match types.followed(start) {
+        .Free(_) | .Blocked(_) | .PendingExpansion(_) => false
+        .TypeFunctionInstance(t) => {
+            for ty in types.instances[t.raw].type_arguments { if !is_type_cacheable(types, ty, mut seen) { return false } }
+            for tp in types.instances[t.raw].pack_arguments { if !is_pack_cacheable(types, tp, mut seen) { return false } }
+            true
+        }
+        _ => true
+    }
+}
+
+// ------- Cached TypeIds
+
+/// The unions and intersections already made, by the set of what they are made of: `cachedUnions`,
+/// `cachedIntersections` and `cachedTypeIds`.
+priv struct SetCache {
+    /// By the hash of a set, the first set that has it.
+    first: Map<u64, u32> = Map.new()
+    sets: Vec<CachedSet> = []
+    unions: u64 = 0
+    intersections: u64 = 0
+}
+
+priv struct CachedSet {
+    ids: Vec<TypeId>
+    /// The next set with the same hash.
+    next: Option<u32>
+    union: TypeId = NO_TYPE
+    intersection: TypeId = NO_TYPE
+}
+
+/// How many entries upstream's three caches have.
+priv fn SetCache.len(c: SetCache) -> u64 { c.sets.len() + c.unions + c.intersections }
+
+priv fn SetCache.find(c: SetCache, set: TypeIds) -> Option<u32> {
+    let current = c.first.get_cloned(set.hash_of())
+    while current is .Some(i) {
+        if c.sets[i].ids.len() == set.len() && c.sets[i].ids.all({ ty => set.contains_raw(ty) }) { return .Some(i) }
+        current = c.sets[i].next
+    }
+    .None
+}
+
+/// `cacheTypeIds`
+priv fn SetCache.intern(mut c: SetCache, mut set: TypeIds) -> u32 {
+    if c.find(set) is .Some(i) { return i }
+    let hash = set.hash_of()
+    let i = c.sets.len().to_u32()
+    c.sets.push(CachedSet { ids: set.take(), next: c.first.get_cloned(hash) })
+    c.first.insert(hash, i)
+    i
+}
+
+/// `cached[cacheTypeIds(std::move(set))] = ty`
+priv fn SetCache.put(mut c: SetCache, mut set: TypeIds, ty: TypeId, unite: bool) {
+    let i = c.intern(mut set)
+    if unite {
+        if c.sets[i].union == NO_TYPE { c.unions += 1 }
+        c.sets[i].union = ty
+    } else {
+        if c.sets[i].intersection == NO_TYPE { c.intersections += 1 }
+        c.sets[i].intersection = ty
+    }
+}
+
+priv fn SetCache.get(c: SetCache, set: TypeIds, unite: bool) -> Option<TypeId> {
+    let i = c.find(set)?
+    let ty = if unite { c.sets[i].union } else { c.sets[i].intersection }
+    if ty == NO_TYPE { .None } else { .Some(ty) }
+}
+
+priv fn union_type(mut n: Normalizer, mut types: TypeStore, start_here: TypeId, start_there: TypeId) -> TypeId fails { NormalizeStop } {
+    consume_fuel(mut n.fuel)?
+    let here = types.follow(start_here)
+    let there = types.follow(start_there)
+    if here == there { return here }
+    if types.get(here) is .Never || types.get(there) is .Any { return there }
+    if types.get(there) is .Never || types.get(here) is .Any { return here }
+
+    let tmps = TypeIds {}
+    for ty in [here, there] {
+        if types.get(ty) is .Union(u) {
+            let options = TypeIds {}
+            for option in types.union_options(u) {
+                let _ = options.insert_raw(option)
+                let _ = tmps.insert_raw(option)
+            }
+            n.sets.put(mut options, ty, true)
+        } else {
+            let _ = tmps.insert_raw(ty)
+        }
+    }
+    if n.sets.get(tmps, true) is .Some(ty) { return ty }
+
+    let result = types.union_of(n.arena, tmps.items())
+    n.sets.put(mut tmps, result, true)
+    result
+}
+
+priv fn intersection_type(mut n: Normalizer, mut types: TypeStore, start_here: TypeId, start_there: TypeId) -> TypeId fails { NormalizeStop } {
+    consume_fuel(mut n.fuel)?
+    let here = types.follow(start_here)
+    let there = types.follow(start_there)
+    if here == there { return here }
+    if types.get(here) is .Never || types.get(there) is .Any { return here }
+    if types.get(there) is .Never || types.get(here) is .Any { return there }
+
+    let tmps = TypeIds {}
+    for ty in [here, there] {
+        if types.get(ty) is .Intersection(i) {
+            let parts = TypeIds {}
+            for part in types.intersection_parts(i) {
+                let _ = parts.insert_raw(part)
+                let _ = tmps.insert_raw(part)
+            }
+            n.sets.put(mut parts, ty, false)
+        } else {
+            let _ = tmps.insert_raw(ty)
+        }
+    }
+    if tmps.len() == 1 { return tmps.front() }
+    if n.sets.get(tmps, false) is .Some(ty) { return ty }
+
+    let result = types.add_intersection(n.arena, tmps.items().to_vec())
+    n.sets.put(mut tmps, result, false)
+    result
+}
+
+// -------- Convert back from a normalized type to a type
+
+/// The normalized type must not be one of the normalizer's own; see `type_from_normal` for those.
+pub fn type_from_normalized(mut types: TypeStore, arena: ArenaId, norm: NormalizedType) -> TypeId {
+    if norm.tops != NEVER_TYPE { return norm.tops }
+    let result: Vec<TypeId> = []
+    if norm.booleans != NEVER_TYPE { result.push(norm.booleans) }
+    push_extern_types(mut types, arena, norm.extern_types, mut result)
+    if norm.errors != NEVER_TYPE { result.push(norm.errors) }
+
+    if norm.functions.is_top {
+        result.push(FUNCTION_TYPE)
+    } else if norm.functions.parts.len() == 1 {
+        result.push(norm.functions.parts.front())
+    } else if !norm.functions.parts.is_empty() {
+        result.push(types.add_intersection(arena, norm.functions.parts.items().to_vec()))
+    }
+
+    if norm.nils != NEVER_TYPE { result.push(norm.nils) }
+    if norm.numbers != NEVER_TYPE { result.push(norm.numbers) }
+    if norm.strings.is_string() {
+        result.push(STRING_TYPE)
+    } else if norm.strings.is_union() {
+        for x in norm.strings.singletons { result.push(x.ty) }
+    } else {
+        let parts: Vec<TypeId> = [STRING_TYPE]
+        for x in norm.strings.singletons { parts.push(types.add_type(arena, .Negation(x.ty))) }
+        result.push(types.add_intersection(arena, move parts))
+    }
+    if norm.threads != NEVER_TYPE { result.push(THREAD_TYPE) }
+    if norm.buffers != NEVER_TYPE { result.push(BUFFER_TYPE) }
+    for table in norm.tables.items() { result.push(table) }
+
+    for slot in norm.tyvars.slots {
+        if !slot.present { continue }
+        if slot.inter.tops == NEVER_TYPE {
+            let ty = type_from_normalized(mut types, arena, slot.inter)
+            result.push(types.intersection_of(arena, [slot.ty, ty]))
+        } else {
+            result.push(slot.ty)
+        }
+    }
+
+    if result.is_empty() { return NEVER_TYPE }
+    if result.len() == 1 { return result[0] }
+    types.add_union(arena, move result)
+}
+
+priv fn push_extern_types(mut types: TypeStore, arena: ArenaId, extern_types: NormalizedExternType, mut result: Vec<TypeId>) {
+    let shapes = extern_types.shape_extensions.items()
+    let parts: Vec<TypeId> = []
+    for part in extern_types.parts {
+        if part.negations.is_empty() && shapes.is_empty() {
+            parts.push(part.ty)
+            continue
+        }
+        let intersection: Vec<TypeId> = [part.ty]
+        for negation in part.negations.items() { intersection.push(types.add_type(arena, .Negation(negation))) }
+        for shape in shapes { intersection.push(shape) }
+        parts.push(types.add_intersection(arena, move intersection))
+    }
+    if parts.is_empty() { return }
+    if parts.len() == 1 { result.push(parts[0]) } else { result.push(types.add_union(arena, move parts)) }
+}
+
+/// `typeFromNormal`
+pub fn Normalizer.type_from_normal(n: Normalizer, mut types: TypeStore, id: NormalId) -> TypeId {
+    type_from_normalized(mut types, n.arena, n.normals[id.raw].norm)
+}

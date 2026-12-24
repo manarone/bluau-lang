@@ -1,0 +1,274 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv const GRAPH_REDUCTION_MAXIMUM_STEPS: u64 = 1_000_000
+
+@derive(Copy, Eq)
+pub enum Reduction {
+    /// Either reducible, or waiting for more information.
+    MaybeOk
+    /// No reduction, e.g. over generics or free types.
+    Irreducible
+    /// No reduction, and definitely an error.
+    Erroneous
+}
+
+pub struct TypeFunctionReductionResult {
+    pub result: Option<TypeId> = .None
+    pub reduction_status: Reduction = .MaybeOk
+    pub blocked_types: Vec<TypeId> = []
+    pub blocked_packs: Vec<TypePackId> = []
+    pub error: Option<Vec<u8>> = .None
+    pub messages: Vec<Vec<u8>> = []
+}
+
+/// Remembers which types have no type function instances in them, for a checker that asks about the same types again and
+/// again. What it knows is in the runtime that it is used with: see `InstanceWalk`.
+pub struct TypeFunctionAbsenceCache { priv number: u32 = 0 }
+
+priv struct FunctionReducer {
+    location: luau.ast.Location
+    arena: ArenaId
+    force: bool
+    queued: Vec<TypeId>
+    /// How far `queued` has been worked off.
+    cursor: u64 = 0
+    cyclic: TypeIds
+    irreducible: TypeIds = TypeIds {}
+    result: FunctionGraphReductionResult = FunctionGraphReductionResult {}
+}
+
+/// Don't step into this type again. The last one in the queue doesn't need a note.
+priv fn set_irreducible(mut r: FunctionReducer, ty: TypeId) {
+    if r.cursor < r.queued.len() { let _ = r.irreducible.insert_raw(ty) }
+}
+
+@derive(Copy, Eq)
+priv enum FunctionSkip { Cyclic, Irreducible, Stuck, Generic, Defer, Okay }
+
+/// `testForSkippability`
+priv fn skippability(r: FunctionReducer, types: TypeStore, root: TypeId) -> FunctionSkip {
+    let start = types.follow(root)
+    if !(types.get(start) is .Intersection(_)) { return skippability_of(r, types, start) }
+    let queue: Vec<TypeId> = [start]
+    let seen = TypeIds {}
+    let pos: u64 = 0
+    while pos < queue.len() {
+        let ty = queue[pos]
+        pos += 1
+        if !seen.insert_raw(ty) { continue }
+        if types.get(ty) is .Intersection(i) {
+            for part in types.intersections[i.raw].parts { queue.push(types.follow(part)) }
+            continue
+        }
+        let skip = skippability_of(r, types, ty)
+        if skip != .Okay { return skip }
+    }
+    .Okay
+}
+
+priv fn skippability_of(r: FunctionReducer, types: TypeStore, ty: TypeId) -> FunctionSkip {
+    match types.get(ty) {
+        .TypeFunctionInstance(i) => match types.instances[i.raw].state {
+            .Stuck => .Stuck
+            .Solved => .Generic
+            .Unsolved => if r.cyclic.contains_raw(ty) { .Cyclic } else if r.irreducible.contains_raw(ty) { .Irreducible } else { .Defer }
+        }
+        .Generic(_) => .Generic
+        _ => .Okay
+    }
+}
+
+priv fn set_instance_state(mut types: TypeStore, arena: ArenaId, ty: TypeId, state: TypeFunctionInstanceState) {
+    if types.arena_of(ty) == arena && types.get(ty) is .TypeFunctionInstance(i) { types.instances[i.raw].state = state }
+}
+
+priv fn test_parameters(mut r: FunctionReducer, mut types: TypeStore, subject: TypeId, i: InstanceId) -> bool {
+    let generic = types.instances[i.raw].function.can_reduce_generics()
+    for arg in types.instances[i.raw].type_arguments {
+        let skip = skippability(r, types, arg)
+        if skip is .Defer {
+            r.queued.push(subject)
+            return false
+        }
+        if skip is .Stuck | .Irreducible || (skip is .Generic && !generic) {
+            set_irreducible(mut r, subject)
+            if skip is .Stuck { set_instance_state(mut types, r.arena, subject, .Stuck) }
+            if skip is .Generic { set_instance_state(mut types, r.arena, subject, .Solved) }
+            return false
+        }
+    }
+    for arg in types.instances[i.raw].pack_arguments {
+        let tp = types.follow_pack(arg)
+        if types.get_pack(tp) is .TypeFunctionInstance(_) {
+            r.queued.push(subject)
+            return false
+        }
+        if !generic && types.get_pack(tp) is .Generic(_) {
+            set_irreducible(mut r, subject)
+            return false
+        }
+    }
+    true
+}
+
+priv fn handle_reduction(mut r: FunctionReducer, mut types: TypeStore, subject: TypeId, i: InstanceId, move reduction: TypeFunctionReductionResult) -> bool {
+    let location = r.location
+    for message in move reduction.messages {
+        r.result.messages.push(TypeError { location, data: .UserDefinedTypeFunctionError(move message) })
+    }
+    // Binding an instance to itself would create a self-bound type.
+    if reduction.result is .Some(t) && types.follow(t) == subject {
+        reduction.result = .None
+        reduction.reduction_status = .Erroneous
+    }
+    if reduction.result is .Some(t) {
+        if types.arena_of(subject) != r.arena {
+            r.result.errors.push(TypeError { location, data: .InternalError(b"Attempting to modify a type function instance from another arena") })
+        } else {
+            types.bind(subject, t)
+            let _ = r.result.reduced_types.insert(subject)
+        }
+        return true
+    }
+    set_irreducible(mut r, subject)
+    if reduction.error is .Some(message) {
+        r.result.errors.push(TypeError { location, data: .UserDefinedTypeFunctionError(message.clone()) })
+    }
+    if reduction.reduction_status != .MaybeOk || r.force {
+        if types.instances[i.raw].state == .Unsolved {
+            let state = if reduction.reduction_status == .Irreducible { TypeFunctionInstanceState.Solved } else { TypeFunctionInstanceState.Stuck }
+            set_instance_state(mut types, r.arena, subject, state)
+        }
+        if types.instances[i.raw].function != .User {
+            r.result.errors.push(TypeError { location, data: .UninhabitedTypeFunction(subject) })
+        }
+    } else {
+        for b in reduction.blocked_types { let _ = r.result.blocked_types.insert(b) }
+        for b in reduction.blocked_packs { let _ = r.result.blocked_packs.insert(b) }
+    }
+    false
+}
+
+pub fn is_blocked_or_unsolved_type(types: TypeStore, ty: TypeId) -> bool {
+    match types.get(ty) {
+        .TypeFunctionInstance(i) => types.instances[i.raw].state == .Unsolved
+        .Blocked(_) | .PendingExpansion(_) => true
+        _ => false
+    }
+}
+
+/// The shared reentrancy guard covers reduction -> overload resolution -> subtyping -> reduction.
+/// An alias called in a user-defined type function starts a separate reduction.
+pub struct TypeFunctionRuntime {
+    pub allow_evaluation: bool = true
+    /// Per-invocation VM budgets. Zero leaves the corresponding budget unlimited.
+    pub instruction_limit: u64 = 0
+    pub memory_limit: u64 = 0
+    priv functions: Map<(ModuleId, luau.ast.StatId), RuntimeCode> = Map.new()
+    priv environments: Map<ModuleId, RuntimeEnvironments> = Map.new()
+    /// The types that scripts have. What `environments` and the VMs refer to comes first, `pool_kept` of it. The rest
+    /// belongs to the calls that are running.
+    priv pool: RuntimePool = RuntimePool {}
+    priv pool_kept: RuntimePoolSize = RuntimePoolSize {}
+    /// VMs that no call uses.
+    priv idle: Vec<RuntimeSession> = []
+    priv walk: InstanceWalk = InstanceWalk {}
+}
+
+pub fn TypeFunctionRuntime.new() -> TypeFunctionRuntime { TypeFunctionRuntime {} }
+
+impl TypeFunctionSolver for TypeFunctionRuntime {
+    fn reduce_type_functions(
+        mut runtime: Self, mut types: TypeStore, mut n: Normalizer, mut s: Subtyping, ty: TypeId,
+        location: luau.ast.Location, scope: ScopeId
+    ) -> TypeFunctionReduction fails { InternalCompilerError } {
+        let ctx = TypeFunctionContext { arena: s.arena, scope, limits: s.limits }
+        let graph = ConstraintGraph {}
+        let result = reduce_type_functions(mut types, mut n, mut s, mut runtime, graph, ctx, .Type(ty), location, true)?
+        TypeFunctionReduction {
+            errors: move result.errors,
+            is_blocked: !result.blocked_types.is_empty() || !result.blocked_packs.is_empty(),
+            is_reduced: result.reduced_types.contains(ty)
+        }
+    }
+}
+
+pub fn reduce_type_functions(
+    mut types: TypeStore, mut n: Normalizer, mut s: Subtyping, mut runtime: TypeFunctionRuntime, graph: ConstraintGraph,
+    ctx: TypeFunctionContext, entry: TypeOrPack, location: luau.ast.Location, force: bool
+) -> FunctionGraphReductionResult fails { InternalCompilerError } {
+    reduce_reachable(mut types, mut n, mut s, mut runtime, graph, ctx, entry, location, force, 0)?
+}
+
+pub fn reduce_type_functions_cached(
+    mut types: TypeStore, mut n: Normalizer, mut s: Subtyping, mut runtime: TypeFunctionRuntime, graph: ConstraintGraph,
+    ctx: TypeFunctionContext, entry: TypeOrPack, location: luau.ast.Location, force: bool, mut cache: TypeFunctionAbsenceCache
+) -> FunctionGraphReductionResult fails { InternalCompilerError } {
+    if cache.number == 0 {
+        runtime.walk.caches += 1
+        cache.number = runtime.walk.caches
+    }
+    reduce_reachable(mut types, mut n, mut s, mut runtime, graph, ctx, entry, location, force, cache.number)?
+}
+
+priv fn reduce_reachable(
+    mut types: TypeStore, mut n: Normalizer, mut s: Subtyping, mut runtime: TypeFunctionRuntime, graph: ConstraintGraph,
+    ctx: TypeFunctionContext, entry: TypeOrPack, location: luau.ast.Location, force: bool, absent: u32
+) -> FunctionGraphReductionResult fails { InternalCompilerError } {
+    if n.reentrant_type_reduction || !collect_instances(mut runtime.walk, types, entry, absent) { return FunctionGraphReductionResult {} }
+    n.reentrant_type_reduction = true
+    defer { n.reentrant_type_reduction = false }
+    // A user-defined type function can start another reduction with the same runtime.
+    let r = FunctionReducer {
+        location, arena: ctx.arena, force
+        queued: std.mem.replace(mut runtime.walk.found, []), cyclic: std.mem.replace(mut runtime.walk.cyclic, TypeIds {})
+    }
+    let packs = std.mem.replace(mut runtime.walk.found_packs, [])
+    let fresh: Vec<TypeId> = []
+    let args: Vec<TypeId> = []
+    while r.cursor < r.queued.len() {
+        if r.cursor > GRAPH_REDUCTION_MAXIMUM_STEPS {
+            r.result.errors.push(TypeError { location, data: .CodeTooComplex })
+            break
+        }
+        let subject = types.follow(r.queued[r.cursor])
+        r.cursor += 1
+        if r.irreducible.contains_raw(subject) { continue }
+        let .TypeFunctionInstance(i) = types.get(subject) else { continue }
+        let function = types.instances[i.raw].function
+        if function == .User && has_unscoped_generic(types, mut runtime.walk, subject)? {
+            set_irreducible(mut r, subject)
+            let _ = r.result.irreducible_types.insert(subject)
+            if types.instances[i.raw].state == .Unsolved { set_instance_state(mut types, ctx.arena, subject, .Solved) }
+            continue
+        }
+        let cyclic = r.cyclic.contains_raw(subject) && types.instances[i.raw].state == .Unsolved
+        if !test_parameters(mut r, mut types, subject, i) && !cyclic { continue }
+        // LuauTypeFamilyUseGuesserDepth defaults to -1. The guesser is used for annotation suggestions only.
+        args.clear()
+        args.append_copy(types.instances[i.raw].type_arguments)
+        let reduction = reduce_instance_function(mut types, mut n, mut s, mut runtime, graph, ctx, subject, i, args, mut fresh)?
+        if handle_reduction(mut r, mut types, subject, i, move reduction) {
+            r.queued.append_copy(fresh)
+            if ctx.constraint.is_some() { r.result.fresh_instances.append_copy(fresh) }
+        }
+        fresh.clear()
+    }
+    // There are no pack-valued type functions in Luau 0.751. A pack may still contain type instances.
+    for tp in packs {
+        if types.followed_pack(tp) is .TypeFunctionInstance(_) {
+            r.result.errors.push(TypeError { location, data: .UninhabitedTypePackFunction(types.follow_pack(tp)) })
+        }
+    }
+    move r.result
+}
+
+impl TypeFunctionReducer for TypeFunctionRuntime {
+    fn reduce_functions(
+        mut r: Self, mut types: TypeStore, mut n: Normalizer, mut s: Subtyping, graph: ConstraintGraph,
+        ctx: TypeFunctionContext, entry: TypeOrPack, force: bool
+    ) -> FunctionGraphReductionResult fails { InternalCompilerError } {
+        reduce_type_functions(mut types, mut n, mut s, mut r, graph, ctx, entry, ctx.constraint_location, force)?
+    }
+}

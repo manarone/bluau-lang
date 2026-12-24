@@ -1,0 +1,280 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+// Class syntax is debug-only in 0.751. The AST still represents these declarations, so the checker also handles trees
+// that have them.
+
+/// `visit(AstStatClass*)`
+priv fn tc_class(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, id: luau.ast.StatId) fails { InternalCompilerError } {
+    let .Class { expr_name, local_name, super, members, .. } = tree.stat_kind(id) else { return }
+    let loc = tree.stat(id).loc
+    let class_name = types.name_of(tree, cg_class_name(tree, local_name, expr_name))
+    let super_instance: Option<ExternId> = .None
+    if super is .Some(expr) {
+        tc_expr(mut c, mut types, tree, expr, .RValue)?
+        tc_extends_clause(mut c, mut types, tree, loc, expr, class_name)?
+        // Subtlety: The extends clause names an expression, so the type of this
+        // expression will be the class object, not the instance type that we're
+        // inheriting from.
+        super_instance = types.get_class_instance_type(tc_lookup(mut c, mut types, tree, expr)?)
+        if super_instance is .Some(e) { tc_member_overrides(mut c, mut types, tree, loc, tree.list(members), class_name, e)? }
+    }
+
+    let instance: Option<ExternId> = .None
+    if c.module.types.ast_class_instance_types.get_cloned(id) is .Some(ty) && types.followed(ty) is .Extern(e) { instance = .Some(e) }
+    if instance is .Some(e) {
+        let _ = c.class_stack.insert(e)
+    } else {
+        tc_missing_class_type(mut c, types, loc, class_name)
+    }
+
+    let has_private_prop = false
+    let has_constructor = false
+    for member in tree.list(members) {
+        match member {
+            .Property { ty, access, .. } => {
+                if ty is .Some(annotation) { tc_type(mut c, mut types, tree, annotation)? }
+                if access is .Private { has_private_prop = true }
+            }
+            .Method { function, function_name, name_location, .. } => {
+                tc_expr(mut c, mut types, tree, function, .RValue)?
+                if tree.names.bytes(function_name).eq("__init") {
+                    tc_constructor(mut c, mut types, tree, tree.list(members), function, name_location, super_instance)?
+                    has_constructor = true
+                }
+            }
+        }
+    }
+
+    if instance is .Some(e) { let _ = c.class_stack.remove(e) }
+    if has_private_prop && !has_constructor {
+        tc_report(mut c, types, loc, .MissingConstructor { class_name, super_name: EMPTY_NAME, needed_for_private_props: true })
+    }
+}
+
+priv fn tc_missing_class_type(mut c: TypeChecker2, types: TypeStore, loc: luau.ast.Location, class_name: Name) {
+    let message = tc_text(["Internal error: Type inference failed to record the type of class '", types.names.bytes(class_name), "'"])
+    tc_report(mut c, types, loc, .InternalError(move message))
+}
+
+/// `checkExtendsClause`
+priv fn tc_extends_clause(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, loc: luau.ast.Location, super: luau.ast.ExprId, class_name: Name) fails { InternalCompilerError } {
+    // The extends clause technically contains an expression, so we expect
+    // its type to be a class type (not an instance type!)
+    let base_class = types.follow(tc_lookup(mut c, mut types, tree, super)?)
+    let problem: Option<ClassExtensionContext> = match types.get(base_class) {
+        .Error(_) => return
+        .Extern(e) => match types.externs[e.raw].relation {
+            .None => .Some(.NotAClass)
+            .Some(.Klass(_)) => .Some(.BaseIsClassInstance)
+            .Some(.Obj(_)) => if types.externs[e.raw].is_open { .None } else { .Some(.ClassIsNotOpen) }
+        }
+        _ => .Some(.NotAClass)
+    }
+    if problem is .Some(context) {
+        tc_report(mut c, types, tree.expr(super).loc, .InvalidClassExtension { context, base_class })
+        return
+    }
+    if tc_scope(c).lookup_type(types, class_name).is_none() { tc_missing_class_type(mut c, types, loc, class_name) }
+}
+
+/// `checkMemberOverrides`
+priv fn tc_member_overrides(
+    mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, loc: luau.ast.Location, members: [luau.ast.ClassMember], class_name: Name, super: ExternId
+) fails { InternalCompilerError } {
+    let has_constructor = false
+    for member in members {
+        match member {
+            .Property { name, name_location, .. } => {
+                let property = types.name_of(tree, name)
+                if types.prop_in_inheritance_chain(super, property) is .Some(super_name) {
+                    tc_report(mut c, types, name_location, .IllegalClassPropertyOverride { property, class_name, super_name })
+                }
+            }
+            .Method { function_name, name_location, function, .. } => {
+                let method = types.name_of(tree, function_name)
+                if tree.names.bytes(function_name).eq("__init") { has_constructor = true }
+                if tc_illegal_override(mut c, mut types, tree, method, function, super)? is .Some(super_name) {
+                    tc_report(mut c, types, name_location, .IncompatibleClassMethodOverride { method, class_name, super_name })
+                }
+            }
+        }
+    }
+    if has_constructor { return }
+    let init = types.names.intern("__init")
+    if types.prop_in_inheritance_chain(super, init) is .Some(super_name) {
+        tc_report(mut c, types, loc, .MissingConstructor { class_name, super_name, needed_for_private_props: false })
+    }
+}
+
+/// `checkMethodOverride`: answers the superclass whose method this one can't override.
+priv fn tc_illegal_override(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, method: Name, function: luau.ast.ExprId, start: ExternId) -> Option<Name> fails { InternalCompilerError } {
+    let super = start
+    let super_type = NO_TYPE
+    loop {
+        // Ordinary methods live directly on the instance ExternType's `props`; metamethods (including
+        // the comparison metamethods checked below) are instead stored on its `metatable`.
+        let prop = types.externs[super.raw].props.get(types.names, method)
+        if prop.is_none() && types.externs[super.raw].metatable is .Some(mt) && types.followed(mt) is .Table(t) { prop = types.tables[t.raw].props.get(types.names, method) }
+        if prop is .Some(p) {
+            super_type = p.read_ty?
+            break
+        }
+        let .Extern(next) = types.followed(types.externs[super.raw].parent?) else { return .None }
+        super = next
+    }
+    let .Function(super_function) = types.followed(super_type) else { return .None }
+    let super_name = types.externs[super.raw].name
+
+    // __eq/__lt/__le cannot be overridden once a superclass defines them: their silent fallback
+    // to physical equality makes a subclass override too easy to miss from the base type alone.
+    if method == META_EQ || method == META_LT || method == META_LE { return .Some(super_name) }
+
+    let sub_type = tc_lookup(mut c, mut types, tree, function)?
+    let .Function(sub_function) = types.followed(sub_type) else { return .None }
+    let scope = tc_scope(c)
+    if types.functions[sub_function.raw].has_self && types.functions[super_function.raw].has_self {
+        // self is a different nominal type on each side by design, so it's excluded before the
+        // subtype check.
+        sub_type = without_self(mut types, c.arena, sub_function)?
+        super_type = without_self(mut types, c.arena, super_function)?
+    }
+    if c.subtyping.is_subtype(mut types, mut c.normalizer, mut c.runtime, sub_type, super_type, scope)?.is_subtype { .None } else { .Some(super_name) }
+}
+
+/// The type of a method without its first parameter, or nothing if it has none.
+priv fn without_self(mut types: TypeStore, arena: ArenaId, f: FunctionId) -> Option<TypeId> {
+    let (head, tail) = types.flatten(types.functions[f.raw].arg_types)
+    if head.is_empty() { return .None }
+    let arg_types = types.add_type_pack(arena, head[1..].to_vec(), tail)
+    let ret_types = types.functions[f.raw].ret_types
+    .Some(types.add_function(arena, FunctionType { arg_types, ret_types }))
+}
+
+// Constructors
+
+/// `FindUninitializedAccesses`: looks for uses of `self` in a constructor before all fields are set.
+priv struct UninitializedAccesses {
+    this: luau.ast.LocalId
+    uninitialized: NameHashSet = NameHashSet {}
+    methods: Set<Name> = Set.new()
+    violating_ref: Option<luau.ast.Location> = .None
+    /// The first use of each field, in `violating_order`'s order.
+    violating_fields: Map<Name, luau.ast.Location> = Map.new()
+    violating_order: NameHashSet = NameHashSet {}
+    /// Nothing if there is no base class constructor or it's been called
+    super_constructor: Option<TypeId>
+}
+
+/// The name in `self.name` or `self["name"]`.
+priv fn field_of_self(mut types: TypeStore, tree: luau.ast.Ast, this: luau.ast.LocalId, expr: luau.ast.ExprId) -> Option<Name> {
+    let is_self = match tree.expr_kind(expr) {
+        .IndexName { expr: base, .. } | .IndexExpr { expr: base, .. } => tree.expr_kind(base) is .Local { local, .. } && local == this
+        _ => false
+    }
+    if !is_self { return .None }
+    match tree.expr_kind(expr) {
+        .IndexName { index, .. } => .Some(types.name_of(tree, index))
+        .IndexExpr { index, .. } => if tree.expr_kind(index) is .ConstantString { value, .. } { .Some(types.names.intern(tree.bytes(value))) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn tc_find_uninitialized(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, mut a: UninitializedAccesses, node: luau.ast.NodeId) fails { InternalCompilerError } {
+    let has_uninitialized = !a.uninitialized.is_empty()
+    if node is .Expr(id) {
+        let loc = tree.expr(id).loc
+        match tree.expr_kind(id) {
+            .Local { local, .. } => {
+                if local == a.this && (has_uninitialized || a.super_constructor.is_some()) { a.violating_ref = .Some(loc) }
+                return
+            }
+            .IndexName { expr, .. } | .IndexExpr { expr, .. } if tree.expr_kind(expr) is .Local { local, .. } && local == a.this => {
+                if a.super_constructor.is_some() {
+                    a.violating_ref = .Some(loc)
+                    return
+                }
+                if field_of_self(mut types, tree, a.this, id) is .Some(field) {
+                    // We don't report on fields that simply don't exist. Other machinery will report that.
+                    // We just care about fields that do exist, haven't been initialized, and are being used as rvalues.
+                    if a.uninitialized.contains(types.names, field) {
+                        if a.violating_order.insert(types.names, field) { a.violating_fields.insert(field, loc) }
+                    } else if a.methods.contains(field) && has_uninitialized {
+                        a.violating_ref = .Some(loc)
+                    }
+                    return
+                }
+            }
+            // If self is cast, we don't report
+            .TypeAssertion { expr, .. } if tree.expr_kind(expr) is .Local { local, .. } && local == a.this => return
+            .Call { func, args, .. } => {
+                let args = tree.list(args)
+                if a.super_constructor is .Some(constructor) && tc_lookup(mut c, mut types, tree, func)? == constructor && !args.is_empty() {
+                    for i in 1..args.len() { tc_find_uninitialized(mut c, mut types, tree, mut a, .Expr(args[i]))? }
+                    if tree.expr_kind(args[0]) is .Local { local, .. } && local == a.this { a.super_constructor = .None }
+                    return
+                }
+            }
+            _ => ()
+        }
+    }
+    // As with upstream's default visitor, annotations aren't visited.
+    if node is .Type(_) | .TypePack(_) { return }
+    let children: Vec<luau.ast.NodeId> = []
+    tree.children(node, mut children)
+    for child in children { tc_find_uninitialized(mut c, mut types, tree, mut a, child)? }
+}
+
+/// `visitConstructor`
+priv fn tc_constructor(
+    mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, members: [luau.ast.ClassMember], function: luau.ast.ExprId, name_location: luau.ast.Location, super: Option<ExternId>
+) fails { InternalCompilerError } {
+    let .Function(f) = tree.expr_kind(function) else { return }
+    if tree.function(f).args.is_empty() {
+        tc_report(mut c, types, name_location, .SyntaxError(b"__init must have at least one parameter."))
+        return
+    }
+    let this = tree.list(tree.function(f).args)[0]
+    if !tree.names.bytes(tree.local(this).name).eq("self") {
+        tc_report(mut c, types, tree.local(this).loc, .SyntaxError(b"__init's first parameter must be named 'self'."))
+        return
+    }
+
+    let a = UninitializedAccesses { this, super_constructor: .None }
+    for member in members {
+        match member {
+            .Property { name, ty, .. } => {
+                // Unannotated fields are assumed to be nilable.
+                let .Some(annotation) = ty else { continue }
+                if c.module.types.ast_resolved_types.get_cloned(annotation) is .Some(resolved) {
+                    let scope = tc_scope(c)
+                    if c.subtyping.is_subtype(mut types, mut c.normalizer, mut c.runtime, NIL_TYPE, resolved, scope)?.is_subtype { continue }
+                    // TODO CLI-222651: Also support error suppressing types
+                }
+                let field = types.name_of(tree, name)
+                let _ = a.uninitialized.insert(types.names, field)
+            }
+            .Method { function_name, .. } => { let _ = a.methods.insert(types.name_of(tree, function_name)) }
+        }
+    }
+    let init = types.names.intern("__init")
+    if super is .Some(e) && types.externs[e.raw].props.get(types.names, init) is .Some(prop) && prop.read_ty is .Some(ty) { a.super_constructor = .Some(types.follow(ty)) }
+
+    let .Block { body, .. } = tree.stat_kind(tree.function(f).body) else { return }
+    for stat in tree.list(body) {
+        // We check assignments which are executed unconditionally if super constructor was called or doesn't exist
+        if tree.stat_kind(stat) is .Assign { vars, values } && a.super_constructor.is_none() {
+            // First search initializers for offending field accesses
+            for value in tree.list(values) { tc_find_uninitialized(mut c, mut types, tree, mut a, .Expr(value))? }
+            // Then note which fields we've initialized
+            for var in tree.list(vars) { if field_of_self(mut types, tree, this, var) is .Some(field) { a.uninitialized.erase(types.names, field) } }
+        } else {
+            tc_find_uninitialized(mut c, mut types, tree, mut a, .Stat(stat))?
+        }
+    }
+
+    if a.violating_ref is .Some(loc) { tc_report(mut c, types, loc, .UninitializedFieldAccess(.None)) }
+    for field in a.violating_order.names() {
+        if a.violating_fields.get_cloned(field) is .Some(loc) { tc_report(mut c, types, loc, .UninitializedFieldAccess(.Some(field))) }
+    }
+}

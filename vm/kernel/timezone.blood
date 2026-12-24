@@ -1,0 +1,311 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// Local time. Upstream calls `localtime_r`; this reads what that reads, a TZif file (RFC 8536) or a POSIX `TZ`
+/// string, and gives the same answers for the times `os.date` takes, which are never before 1970. Three rarities of
+/// glibc are left out: the `TZDIR` variable, the leap seconds of the `right/` zones, and the `posixrules` file for
+/// a `TZ` string that names daylight saving time without its rules, which get today's rules of the United States.
+///
+/// The binding does the reading, once per VM:
+///
+/// ```blood
+/// let tz = std.sys.Env.var("TZ")                 // may be missing
+/// let path = zone_path(tz)                       // the file to read
+/// let zone = TimeZone.load(tz, data)             // `data` is `.None` when it can't be read
+/// ```
+namespace luau.vm.kernel
+
+/// A kind of local time in a TZif file. The abbreviation is a range of `TimeZone.names`.
+@derive(Copy) priv struct ZoneType { offset: i32, isdst: bool, from: u64, to: u64 }
+
+@derive(Copy, Eq) priv enum ChangeKind {
+    /// Day of the year from 0.
+    DayZero
+    /// Day of the year from 1, never counting February 29.
+    Julian
+    /// Week `n` (5 is the last one) and weekday `d` of month `m`.
+    MonthWeek
+}
+
+/// When a clock changes, and what it shows until then.
+priv struct ZoneRule {
+    name: str
+    offset: i32
+    kind: ChangeKind
+    m: i64
+    n: i64
+    d: i64
+    secs: i64
+}
+
+/// Local time by rule: standard time, and daylight saving time from the first change to the second.
+priv struct ZoneRules { standard: ZoneRule, daylight: ZoneRule }
+
+/// A time zone.
+pub struct TimeZone {
+    priv times: Vec<i64>
+    /// For each of `times`, the type from then on.
+    priv kinds: Vec<u8>
+    priv types: Vec<ZoneType>
+    priv names: Vec<u8>
+    /// From the last of `times` on.
+    priv rules: Option<ZoneRules>
+}
+
+/// The file with the data of the time zone the `TZ` environment variable names.
+pub fn zone_path(tz: Option<str>) -> str {
+    let .Some(name) = tz else { return "/etc/localtime" }
+    let rest: view str = if name.starts_with(":") { name[1..] } else { name[..] }
+    if name.is_empty() { return "/usr/share/zoneinfo/Universal" }
+    if rest.starts_with("/") { return rest.to_owned() }
+    "/usr/share/zoneinfo/$rest"
+}
+
+/// The time zone for `TZ` and the bytes of the file `zone_path` named. Without a usable file, `TZ` is a POSIX
+/// string, and UTC if it is missing.
+pub fn TimeZone.load(tz: Option<str>, data: Option<[u8]>) -> TimeZone {
+    if data is .Some(bytes) {
+        if parse_tzif(bytes) is .Some(zone) { return zone }
+    }
+    let text: str = if tz is .Some(name) { name.clone() } else { "" }
+    if text.is_empty() || text == ":" || text == "/etc/localtime" || text == ":/etc/localtime" { text = "UTC0" }
+    TimeZone { times: [], kinds: [], types: [], names: [], rules: .Some(parse_posix(if text.starts_with(":") { text[1..] } else { text[..] })) }
+}
+
+@inline
+priv fn be32(data: [u8], at: u64) -> i64 { std.bytes.load_u32_le(data, at).swap_bytes().to_i32().to_i64() }
+
+@inline
+priv fn be64(data: [u8], at: u64) -> i64 { std.bytes.load_u64_le(data, at).swap_bytes().to_i64() }
+
+/// The sizes in a TZif header.
+@derive(Copy) priv struct TzifCounts { utc: u64, wall: u64, leap: u64, times: u64, types: u64, chars: u64 }
+
+priv const TZIF_HEADER: u64 = 44
+
+priv fn tzif_counts(data: [u8], at: u64) -> Option<TzifCounts> {
+    if data.len() < at + TZIF_HEADER || data[at..at + 4] != b"TZif" { return .None }
+    let count: [u64; 6] = [0; 6]
+    for i in 0..6u64 { count[i] = std.bytes.load_u32_le(data, at + 20 + 4 * i).swap_bytes().to_u64() }
+    .Some(TzifCounts { utc: count[0], wall: count[1], leap: count[2], times: count[3], types: count[4], chars: count[5] })
+}
+
+/// How many bytes follow the header when times take `width` bytes.
+priv fn TzifCounts.size(c: TzifCounts, width: u64) -> u64 {
+    c.times * (width + 1) + c.types * 6 + c.chars + c.leap * (width + 4) + c.wall + c.utc
+}
+
+priv fn parse_tzif(data: [u8]) -> Option<TimeZone> {
+    let at: u64 = 0
+    let width: u64 = 4
+    let c = tzif_counts(data, 0)?
+    if data[4] != 0 {
+        // the second block has 64-bit times
+        at = TZIF_HEADER + c.size(4)
+        width = 8
+        c = tzif_counts(data, at)?
+    }
+    at += TZIF_HEADER
+    if c.types == 0 || data.len() < at + c.size(width) { return .None }
+
+    let zone = TimeZone { times: [], kinds: [], types: [], names: [], rules: .None }
+    for i in 0..c.times {
+        zone.times.push(if width == 8 { be64(data, at + i * 8) } else { be32(data, at + i * 4) })
+        let kind: u8 = data[at + c.times * width + i]
+        if kind >= c.types { return .None }
+        zone.kinds.push(kind)
+    }
+    at += c.times * (width + 1)
+    let chars: [u8] = data[at + c.types * 6..at + c.types * 6 + c.chars]
+    for i in 0..c.types {
+        let from: u64 = data[at + i * 6 + 5].to_u64()
+        if from > c.chars { return .None }
+        let to: u64 = std.bytes.find_byte(chars, from, chars.len(), 0)
+        zone.types.push(ZoneType { offset: be32(data, at + i * 6).to_i32(), isdst: data[at + i * 6 + 4] != 0, from, to })
+    }
+    zone.names = chars.to_vec()
+    at += c.types * 6 + c.chars + c.leap * (width + 4) + c.wall + c.utc
+    // the footer: a POSIX string between two newlines
+    if width == 8 && at < data.len() && data[at] == '\n' {
+        let end: u64 = std.bytes.find_byte(data, at + 1, data.len(), '\n')
+        if end < data.len() && end > at + 1 { zone.rules = .Some(parse_posix(std.text.from_utf8_lossy(data[at + 1..end]))) }
+    }
+    .Some(zone)
+}
+
+/// Reads a POSIX `TZ` string such as `EST5EDT,M3.2.0,M11.1.0`. What can't be read is left as unnamed UTC, as glibc
+/// does.
+priv fn parse_posix(text: str) -> ZoneRules {
+    let rules = ZoneRules {
+        standard: ZoneRule { name: "", offset: 0, kind: .DayZero, m: 0, n: 0, d: 0, secs: 0 },
+        daylight: ZoneRule { name: "", offset: 0, kind: .DayZero, m: 0, n: 0, d: 0, secs: 0 },
+    }
+    let s: [u8] = text
+    let at: u64 = 0
+    if !parse_zone_name(s, mut at, mut rules.standard) { return rules }
+    let c: u8 = byte_or_nul(s, at)
+    if c != '-' && c != '+' && !is_digit(c) { return rules }
+    let .Some(offset) = parse_zone_offset(s, mut at) else { return rules }
+    rules.standard.offset = offset
+    if at >= s.len() {
+        // there is no daylight saving time
+        rules.daylight.offset = offset
+        rules.daylight.name = rules.standard.name.clone()
+        return rules
+    }
+    if parse_zone_name(s, mut at, mut rules.daylight) {
+        rules.daylight.offset = parse_zone_offset(s, mut at) ?? offset + 3600
+    }
+    if parse_change(s, mut at, mut rules.standard, 3, 2) { let _ = parse_change(s, mut at, mut rules.daylight, 11, 1) }
+    rules
+}
+
+/// Three letters or more, or anything but spaces in angle brackets.
+priv fn parse_zone_name(s: [u8], mut at: u64, mut rule: ZoneRule) -> bool {
+    let quoted: bool = byte_or_nul(s, at) == '<'
+    let from: u64 = if quoted { at + 1 } else { at }
+    let to: u64 = from
+    while to < s.len() {
+        let d: u32 = digit_value(s[to])
+        if (d >= 10 && d < 36) || (quoted && (d < 10 || s[to] == '+' || s[to] == '-')) { to += 1 } else { break }
+    }
+    if to - from < 3 || (quoted && byte_or_nul(s, to) != '>') { return false }
+    rule.name = std.text.from_utf8_lossy(s[from..to])
+    at = if quoted { to + 1 } else { to }
+    true
+}
+
+/// `hh[:mm[:ss]]`, or `.None` if there is no number. Fields that are missing are left alone.
+priv fn parse_clock(s: [u8], mut at: u64, mut fields: [i64; 3]) -> bool {
+    let any: bool = false
+    for i in 0..3u64 {
+        let from: u64 = if i > 0 { at + 1 } else { at }
+        if i > 0 && byte_or_nul(s, at) != ':' { break }
+        let n = parse_ulong(s, from, 10)
+        if n.end == from { break }
+        fields[i] = n.value.to_u16().to_i64()
+        at = n.end
+        any = true
+    }
+    any
+}
+
+/// The seconds east of UTC; the text counts them to the west.
+priv fn parse_zone_offset(s: [u8], mut at: u64) -> Option<i32> {
+    let c: u8 = byte_or_nul(s, at)
+    if c == '-' || c == '+' { at += 1 }
+    let fields: [i64; 3] = [0, 0, 0]
+    if !parse_clock(s, mut at, mut fields) { return .None }
+    let secs: i64 = std.num.min(fields[2], 59) + std.num.min(fields[1], 59) * 60 + std.num.min(fields[0], 24) * 3600
+    .Some((if c == '-' { secs } else { -secs }).to_i32())
+}
+
+/// `Jn`, `n` or `Mm.n.d`, then `/time`; without a rule, week `n` of month `m`, the rules of the United States.
+priv fn parse_change(s: [u8], mut at: u64, mut rule: ZoneRule, m: i64, n: i64) -> bool {
+    if byte_or_nul(s, at) == ',' { at += 1 }
+    let c: u8 = byte_or_nul(s, at)
+    if c == 'J' || is_digit(c) {
+        rule.kind = if c == 'J' { .Julian } else { .DayZero }
+        let from: u64 = if c == 'J' { at + 1 } else { at }
+        let day = parse_ulong(s, from, 10)
+        if day.end == from || day.value > 365 || (c == 'J' && day.value == 0) { return false }
+        rule.d = day.value.to_i64()
+        at = day.end
+    } else if c == 'M' {
+        // glibc also uses what it read of a rule it refuses
+        let month = parse_ulong(s, at + 1, 10)
+        if month.value < 1 || month.value > 12 { return false }
+        rule.kind = .MonthWeek
+        rule.m = month.value.to_i64()
+        if byte_or_nul(s, month.end) != '.' { return false }
+        let week = parse_ulong(s, month.end + 1, 10)
+        rule.n = week.value.to_u16().to_i64()
+        if week.end == month.end + 1 || byte_or_nul(s, week.end) != '.' { return false }
+        let day = parse_ulong(s, week.end + 1, 10)
+        rule.d = day.value.to_u16().to_i64()
+        if day.end == week.end + 1 || rule.n < 1 || rule.n > 5 || rule.d > 6 { return false }
+        at = day.end
+    } else if c == 0 {
+        rule.kind = .MonthWeek
+        rule.m = m
+        rule.n = n
+        rule.d = 0
+    } else {
+        return false
+    }
+    let next: u8 = byte_or_nul(s, at)
+    if next != 0 && next != '/' && next != ',' { return false }
+    if next != '/' {
+        rule.secs = 7200 // 2:00 AM
+    } else {
+        at += 1
+        if at >= s.len() { return false }
+        let negative: bool = s[at] == '-'
+        if negative { at += 1 }
+        let fields: [i64; 3] = [2, 0, 0]
+        let _ = parse_clock(s, mut at, mut fields)
+        let secs: i64 = fields[0] * 3600 + fields[1] * 60 + fields[2]
+        rule.secs = if negative { -secs } else { secs }
+    }
+    true
+}
+
+/// When the clock changes in `year`, in seconds since 1970.
+@overflow(wrap)
+priv fn ZoneRule.change(r: ZoneRule, year: i64) -> i64 {
+    // glibc counts these days in 32 bits, which overflow after some five million years
+    let first: i64 = if year > 1970 { days_to_year(year).to_i32().to_i64() } else { 0 }
+    let days: i64 = match r.kind {
+        .DayZero => r.d
+        .Julian => r.d - 1 + (if r.d >= 60 && is_leap(year) { 1 } else { 0 })
+        .MonthWeek => {
+            let start: i64 = days_to_month(year, r.m)
+            let end: i64 = days_to_month(year, r.m + 1)
+            let weekday: i64 = ((days_to_year(year) + start) % 7 + 11) % 7
+            let d: i64 = start + r.d - weekday
+            if d < start { d += 7 }
+            for i in 1..r.n {
+                if d + 7 >= end { break }
+                d += 7
+            }
+            d
+        }
+    }
+    (first + days) * SECONDS_PER_DAY - r.offset.to_i64() + r.secs
+}
+
+/// The local date of `t`, or `.None` when `t` is before 1970 or out of range: `os.date` returns nil.
+pub fn TimeZone.date(z: TimeZone, t: i64) -> Option<Date> {
+    if t < 0 { return .None }
+    let count: u64 = z.times.len()
+    if z.rules is .Some(rules) {
+        // without a year for the rules, what was last known goes on
+        let utc = date_at(t, 0, false, "")
+        if z.types.len() == 0 || (count > 0 && t >= z.times[count - 1] && utc is .Some(_)) {
+            let year: i64 = utc?.tm_year + 1900
+            let start: i64 = rules.standard.change(year)
+            let end: i64 = rules.daylight.change(year)
+            let isdst: bool = if start > end { t < end || t >= start } else { t >= start && t < end }
+            return if isdst {
+                date_at(t, rules.daylight.offset, true, rules.daylight.name)
+            } else {
+                date_at(t, rules.standard.offset, false, rules.standard.name)
+            }
+        }
+    }
+    let kind: u64 = 0
+    if count == 0 || t < z.times[0] {
+        // before any change: the first type that is not daylight saving time
+        while kind < z.types.len() && z.types[kind].isdst { kind += 1 }
+        if kind == z.types.len() { kind = 0 }
+    } else {
+        // the last change that is not after t
+        let lo: u64 = 0
+        let hi: u64 = count
+        while lo + 1 < hi {
+            let mid: u64 = (lo + hi) / 2
+            if t < z.times[mid] { hi = mid } else { lo = mid }
+        }
+        kind = z.kinds[lo].to_u64()
+    }
+    let ty: ZoneType = z.types[kind]
+    date_at(t, ty.offset, ty.isdst, std.text.from_utf8_lossy(z.names.view_of()[ty.from..ty.to]))
+}

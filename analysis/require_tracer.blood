@@ -1,0 +1,115 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+pub struct RequireTraceResult {
+    pub exprs: Map<luau.ast.NodeId, ModuleInfo> = Map.new()
+    pub require_list: Vec<(str, luau.ast.Location)> = []
+}
+
+priv struct RequireTracer {
+    locals: Map<luau.ast.LocalId, luau.ast.ExprId> = Map.new()
+    calls: Vec<(luau.ast.ExprId, luau.ast.ExprId)> = []
+}
+
+priv fn trace_require_node(mut t: RequireTracer, tree: luau.ast.Ast, node: luau.ast.NodeId) -> bool {
+    match node {
+        .Expr(e) => match tree.expr_kind(e) {
+            // Suppress require() :: any. Annotations elsewhere may use typeof.
+            .TypeAssertion { .. } => return false
+            .Call { func, args, .. } => {
+                let args = tree.list(args)
+                if !args.is_empty() && tree.expr_kind(func) is .Global(name) && tree.names.bytes(name).eq("require") {
+                    t.calls.push((e, args[0]))
+                }
+            }
+            _ => ()
+        }
+        .Stat(s) => match tree.stat_kind(s) {
+            .Local { vars, values, .. } => {
+                let values = tree.list(values)
+                let vars = tree.list(vars)
+                for i in 0..std.num.min(vars.len(), values.len()) { t.locals.insert(vars[i], values[i]) }
+            }
+            .Assign { vars, .. } => {
+                for var in tree.list(vars) {
+                    if tree.expr_kind(var) is .Local { local, .. } { let _ = t.locals.remove(local) }
+                }
+            }
+            _ => ()
+        }
+        _ => ()
+    }
+    true
+}
+
+priv fn dependent_node(t: RequireTracer, tree: luau.ast.Ast, node: luau.ast.NodeId) -> Option<luau.ast.NodeId> {
+    match node {
+        .Expr(e) => match tree.expr_kind(e) {
+            .Local { local, .. } => .Some(.Expr(t.locals.lookup(local)?))
+            .IndexName { expr, .. } | .IndexExpr { expr, .. } | .Group(expr) => .Some(.Expr(expr))
+            .Call { func, r#self: true, .. } => {
+                if tree.expr_kind(func) is .IndexName { expr, .. } { .Some(.Expr(expr)) } else { .None }
+            }
+            .TypeAssertion { annotation, .. } => .Some(.Type(annotation))
+            _ => .None
+        }
+        .Type(id) => match tree.type_kind(id) {
+            .Group(ty) => .Some(.Type(ty))
+            .Typeof(expr) => .Some(.Expr(expr))
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+pub fn trace_requires(tree: luau.ast.Ast, root: luau.ast.StatId, current_module: str) -> RequireTraceResult needs { FileResolver } {
+    resolve_requires(find_requires(tree, root), tree, current_module)
+}
+
+/// The same for a caller that can't wait for its turn: nothing if that would show.
+priv fn trace_requires_early(tree: luau.ast.Ast, root: luau.ast.StatId, current_module: str) -> Option<RequireTraceResult> needs { FileResolver, SourceReader } {
+    let t = find_requires(tree, root)
+    for call in t.calls { if !SourceReader.resolves_quietly(current_module, tree, call.1) { return .None } }
+    .Some(resolve_requires(t, tree, current_module))
+}
+
+priv fn find_requires(tree: luau.ast.Ast, root: luau.ast.StatId) -> RequireTracer {
+    let t = RequireTracer {}
+    tree.visit(.Stat(root)) { node => trace_require_node(mut t, tree, node) }
+    t
+}
+
+priv fn resolve_requires(t: RequireTracer, tree: luau.ast.Ast, current_module: str) -> RequireTraceResult needs { FileResolver } {
+    let result = RequireTraceResult {}
+    let work: Vec<luau.ast.NodeId> = []
+    for call in t.calls { work.push(.Expr(call.1)) }
+    // Append dependencies while walking the list, then resolve in reverse.
+    let i: u64 = 0
+    while i < work.len() {
+        if dependent_node(t, tree, work[i]) is .Some(dep) { work.push(dep) }
+        i += 1
+    }
+    while (try work.pop()).ok() is .Some(node) {
+        if result.exprs.contains(node) { continue }
+        let dep = dependent_node(t, tree, node)
+        let context = if dep is .Some(d) { result.exprs.lookup(d) }
+            else { Option.Some(ModuleInfo { name: current_module.clone() }) }
+        let info: Option<ModuleInfo> = match node {
+            .Expr(e) => {
+                if dep.is_some() && context.is_some() && tree.expr_kind(e) is .Local { .. } | .Group(_) | .TypeAssertion { .. } {
+                    move context
+                } else { FileResolver.resolve_module(context, tree, e) }
+            }
+            .Type(_) if dep.is_some() => move context
+            _ => .None
+        }
+        if info is .Some(value) { result.exprs.insert(node, value.clone()) }
+    }
+    for call in t.calls {
+        if result.exprs.lookup(.Expr(call.1)) is .Some(info) {
+            result.require_list.push((info.name.clone(), tree.expr(call.0).loc))
+            result.exprs.insert(.Expr(call.0), info.clone())
+        } else { result.exprs.insert(.Expr(call.0), ModuleInfo {}) }
+    }
+    result
+}

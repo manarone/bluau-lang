@@ -1,0 +1,334 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+// This code is based on Lua 5.x implementation licensed under MIT License; see LICENSE-lua.txt for details
+/// `string.pack`, `string.packsize` and `string.unpack` (upstream `lstrlib.cpp`).
+///
+/// ```blood
+/// let p = Packer.new()
+/// let arg: u32 = 1
+/// while p.next(fmt, mut out)? is .Some(item) {
+///     arg += 1
+///     if item.takes_string() { p.push_string(item, arg, str, mut out)? } else { p.push_number(item, arg, num, mut out)? }
+/// }
+/// ```
+///
+/// ```blood
+/// let u = Unpacker.new(init, data.len())? // init is 1 when missing
+/// while u.next(fmt, data)? is .Some(value) { /* push the value */ }
+/// // then push u.position()
+/// ```
+namespace luau.vm.kernel
+
+/// Maximum size for the binary representation of an integer.
+priv const MAX_INT_SIZE: i64 = 16
+
+/// The default of the `!` option: enough for doubles and pointers.
+priv const MAX_ALIGN: i64 = 8
+
+@derive(Copy, Eq) priv enum PackKind {
+    Int // signed integers
+    Uint // unsigned integers
+    Float // floating-point numbers
+    Char // fixed-length strings
+    Text // strings with prefixed length
+    ZeroText // zero-terminated strings
+    Padding // padding
+    PadAlign // padding for alignment
+    Nop // no-op (configuration or spaces)
+}
+
+@derive(Copy) priv struct PackOption { kind: PackKind, size: u64 }
+
+/// A pack option that takes an argument.
+@derive(Copy) pub struct PackItem { priv kind: PackKind, priv size: u64 }
+
+/// Whether the argument is a string; otherwise it is a number.
+pub fn PackItem.takes_string(o: PackItem) -> bool {
+    match o.kind {
+        .Char | .Text | .ZeroText => true
+        .Int | .Uint | .Float | .Padding | .PadAlign | .Nop => false
+    }
+}
+
+/// Reads a format (upstream `Header`).
+@derive(Copy) priv struct PackReader { at: u64, little: bool, max_align: u64 }
+
+priv fn PackReader.new() -> PackReader { PackReader { at: 0, little: true, max_align: 1 } }
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Reads an integer numeral, or returns `df` if there is none (upstream `getnum`).
+@overflow(wrap)
+priv fn PackReader.number(mut h: PackReader, fmt: [u8], df: i64) -> i64 fails { Fault } {
+    if !is_digit(byte_or_nul(fmt, h.at)) { return df }
+    let a: i64 = 0
+    while is_digit(byte_or_nul(fmt, h.at)) {
+        if a > 214748363 { fail Fault.error("size specifier is too large") }
+        a = a * 10 + (fmt[h.at] - '0').to_i64()
+        h.at += 1
+    }
+    if a > MAX_STRING_SIZE.to_i64() { fail Fault.error("size specifier is too large") }
+    a
+}
+
+/// Reads an integer numeral and raises an error if it is larger than the maximum size for integers (upstream
+/// `getnumlimit`).
+priv fn PackReader.number_limit(mut h: PackReader, fmt: [u8], df: i64) -> u64 fails { Fault } {
+    let sz: i64 = h.number(fmt, df)?
+    if sz > MAX_INT_SIZE || sz <= 0 { fail Fault.error("integral size ($sz) out of limits [1,16]") }
+    sz.to_u64()
+}
+
+/// Reads and classifies the next option (upstream `getoption`).
+priv fn PackReader.option(mut h: PackReader, fmt: [u8]) -> PackOption fails { Fault } {
+    let c: u8 = byte_or_nul(fmt, h.at)
+    h.at += 1
+    match c {
+        'b' => PackOption { kind: .Int, size: 1 }
+        'B' => PackOption { kind: .Uint, size: 1 }
+        'h' => PackOption { kind: .Int, size: 2 }
+        'H' => PackOption { kind: .Uint, size: 2 }
+        'l' => PackOption { kind: .Int, size: 8 }
+        'L' => PackOption { kind: .Uint, size: 8 }
+        'j' => PackOption { kind: .Int, size: 4 }
+        'J' | 'T' => PackOption { kind: .Uint, size: 4 }
+        'f' => PackOption { kind: .Float, size: 4 }
+        'd' | 'n' => PackOption { kind: .Float, size: 8 }
+        'i' => PackOption { kind: .Int, size: h.number_limit(fmt, 4)? }
+        'I' => PackOption { kind: .Uint, size: h.number_limit(fmt, 4)? }
+        's' => PackOption { kind: .Text, size: h.number_limit(fmt, 4)? }
+        'c' => {
+            let size: i64 = h.number(fmt, -1)?
+            if size == -1 { fail Fault.error("missing size for format option 'c'") }
+            PackOption { kind: .Char, size: size.to_u64() }
+        }
+        'z' => PackOption { kind: .ZeroText, size: 0 }
+        'x' => PackOption { kind: .Padding, size: 1 }
+        'X' => PackOption { kind: .PadAlign, size: 0 }
+        ' ' => PackOption { kind: .Nop, size: 0 }
+        '<' | '=' => {
+            h.little = true
+            PackOption { kind: .Nop, size: 0 }
+        }
+        '>' => {
+            h.little = false
+            PackOption { kind: .Nop, size: 0 }
+        }
+        '!' => {
+            h.max_align = h.number_limit(fmt, MAX_ALIGN)?
+            PackOption { kind: .Nop, size: 0 }
+        }
+        _ => fail fault_quoting("invalid format option '", c, "'")
+    }
+}
+
+/// An option with the padding it needs in front.
+@derive(Copy) priv struct PackDetails { kind: PackKind, size: u64, padding: u64 }
+
+/// Reads, classifies, and fills other details about the next option (upstream `getdetails`). The `X` option
+/// always gets its full alignment, other options are limited by the maximum alignment. The `c` option needs no
+/// alignment despite its size.
+@overflow(wrap)
+priv fn PackReader.details(mut h: PackReader, fmt: [u8], total: u64) -> PackDetails fails { Fault } {
+    let o = h.option(fmt)?
+    let align: u64 = o.size // usually, alignment follows size
+    if o.kind is .PadAlign { // 'X' gets alignment from following option
+        let next = if byte_or_nul(fmt, h.at) == 0 { PackOption { kind: .Char, size: 0 } } else { h.option(fmt)? }
+        align = next.size
+        if next.kind is .Char || align == 0 { fail Fault.argument(1, "invalid next option for option 'X'") }
+    }
+    let padding: u64 = 0
+    if align > 1 && !(o.kind is .Char) {
+        align = std.num.min(align, h.max_align) // enforce maximum alignment
+        if align & (align - 1) != 0 { fail Fault.argument(1, "format asks for alignment not power of 2") }
+        padding = (align - (total & (align - 1))) & (align - 1)
+    }
+    PackDetails { kind: o.kind, size: o.size, padding }
+}
+
+/// The state of `string.pack`.
+@derive(Copy) pub struct Packer {
+    priv reader: PackReader
+    /// Size of the result so far.
+    priv total: u64
+}
+
+pub fn Packer.new() -> Packer { Packer { reader: PackReader.new(), total: 0 } }
+
+/// Reads options up to the next one that takes an argument, or to the end of the format, and appends their
+/// padding.
+pub fn Packer.next(mut p: Packer, fmt: [u8], mut out: std.bytes.Bytes) -> Option<PackItem> fails { Fault } {
+    while byte_or_nul(fmt, p.reader.at) != 0 {
+        let d = p.reader.details(fmt, p.total)?
+        p.total += d.padding + d.size
+        push_fill(0, d.padding, mut out)
+        match d.kind {
+            .Padding => out.push_byte(0)
+            .PadAlign | .Nop => {}
+            .Int | .Uint | .Float | .Char | .Text | .ZeroText => return .Some(PackItem { kind: d.kind, size: d.size })
+        }
+    }
+    .None
+}
+
+/// Appends the low `size` bytes of `n`, with the sign in the bytes past the eighth (upstream `packint`).
+@overflow(wrap)
+priv fn push_int(mut out: std.bytes.Bytes, n: u64, little: bool, size: u64, negative: bool) {
+    let buf: [u8; 16] = [if negative { 0xff } else { 0 }; 16]
+    std.bytes.store_u64_le_slice(mut buf, 0, n)
+    if little {
+        out.push_bytes(buf[..size])
+        return
+    }
+    let i: u64 = size
+    while i > 0 {
+        i -= 1
+        out.push_byte(buf[i])
+    }
+}
+
+/// Appends a number for `item`; `arg` is the number of the argument, for errors.
+@overflow(wrap)
+pub fn Packer.push_number(mut p: Packer, item: PackItem, arg: u32, n: f64, mut out: std.bytes.Bytes) fails { Fault } {
+    let size: u64 = item.size
+    if item.kind is .Float {
+        if size == 4 {
+            push_int(mut out, n.to_f32().to_bits().to_u64(), p.reader.little, 4, false)
+        } else {
+            push_int(mut out, n.to_bits(), p.reader.little, 8, false)
+        }
+        return
+    }
+    let v: i64 = num_to_long(n)
+    if item.kind is .Int {
+        if size < 8 { // need overflow check?
+            let lim: i64 = 1 << (size.to_i64() * 8 - 1)
+            if v < 0 - lim || v >= lim { fail Fault.argument(arg, "integer overflow") }
+        }
+        push_int(mut out, v.to_u64(), p.reader.little, size, v < 0)
+        return
+    }
+    if size < 8 && v.to_u64() >> (size * 8) != 0 { fail Fault.argument(arg, "unsigned overflow") }
+    push_int(mut out, v.to_u64(), p.reader.little, size, false)
+}
+
+/// Appends a string for `item`; `arg` is the number of the argument, for errors.
+pub fn Packer.push_string(mut p: Packer, item: PackItem, arg: u32, s: [u8], mut out: std.bytes.Bytes) fails { Fault } {
+    if item.kind is .Char { // fixed-size string
+        if s.len() > item.size { fail Fault.argument(arg, "string longer than given size") }
+        out.push_bytes(s)
+        push_fill(0, item.size - s.len(), mut out) // pad extra space
+    } else if item.kind is .Text { // strings with length count
+        if item.size < 8 && s.len() >> (item.size * 8) != 0 {
+            fail Fault.argument(arg, "string length does not fit in given size")
+        }
+        push_int(mut out, s.len(), p.reader.little, item.size, false) // pack length
+        out.push_bytes(s)
+        p.total += s.len()
+    } else { // zero-terminated string
+        if c_strlen(s) != s.len() { fail Fault.argument(arg, "string contains zeros") }
+        out.push_bytes(s)
+        out.push_byte(0) // add zero at the end
+        p.total += s.len() + 1
+    }
+}
+
+/// `string.packsize(fmt)`
+pub fn pack_size(fmt: [u8]) -> u64 fails { Fault } {
+    let h = PackReader.new()
+    let total: u64 = 0
+    while byte_or_nul(fmt, h.at) != 0 {
+        let d = h.details(fmt, total)?
+        if d.kind is .Text || d.kind is .ZeroText { fail Fault.argument(1, "variable-length format") }
+        total += d.size + d.padding // total space used by option
+        if total > MAX_STRING_SIZE { fail Fault.argument(1, "format result too large") }
+    }
+    total
+}
+
+/// The state of `string.unpack`.
+@derive(Copy) pub struct Unpacker {
+    priv reader: PackReader
+    priv pos: u64
+}
+
+/// A value `string.unpack` read.
+@derive(Copy) pub enum Unpacked {
+    Number { value: f64 }
+    /// These bytes of the data.
+    Text { from: u64, to: u64 }
+}
+
+/// `init` is the third argument, 1 when missing; `len` is the size of the data.
+pub fn Unpacker.new(init: i32, len: u64) -> Unpacker fails { Fault } {
+    let at: i32 = relative_position(init, len)
+    let pos: u64 = if at > 0 { at.to_u64() - 1 } else { 0 }
+    if pos > len { fail Fault.argument(3, "initial position out of string") }
+    Unpacker { reader: PackReader.new(), pos }
+}
+
+/// The one-based position after what was read: the last result.
+pub fn Unpacker.position(u: Unpacker) -> u64 { u.pos + 1 }
+
+/// Reads an integer (upstream `unpackint`). If its size is smaller than 8 and it is signed, extends the sign; if
+/// it is larger, checks that the bytes past the eighth do not cause an overflow.
+@overflow(wrap)
+priv fn read_int(data: [u8], little: bool, signed: bool) -> u64 fails { Fault } {
+    let size: u64 = data.len()
+    let limit: u64 = std.num.min(size, 8)
+    let res: u64 = 0
+    let i: u64 = limit
+    while i > 0 {
+        i -= 1
+        res = res << 8 | data[if little { i } else { size - 1 - i }].to_u64()
+    }
+    if size < 8 {
+        if signed {
+            let mask: u64 = 1 << (size * 8 - 1)
+            res = (res ^ mask) - mask
+        }
+    } else {
+        let mask: u8 = if signed && res >> 63 == 1 { 0xff } else { 0 }
+        for j in limit..size {
+            if data[if little { j } else { size - 1 - j }] != mask {
+                fail Fault.error("$size-byte integer does not fit into Lua Integer")
+            }
+        }
+    }
+    res
+}
+
+/// The next value, or `.None` at the end of the format.
+pub fn Unpacker.next(mut u: Unpacker, fmt: [u8], data: [u8]) -> Option<Unpacked> fails { Fault } {
+    while byte_or_nul(fmt, u.reader.at) != 0 {
+        let d = u.reader.details(fmt, u.pos)?
+        if d.padding + d.size > data.len() - u.pos { fail Fault.argument(2, "data string too short") }
+        let from: u64 = u.pos + d.padding // skip alignment
+        let to: u64 = from + d.size
+        u.pos = to
+        let little: bool = u.reader.little
+        match d.kind {
+            .Int => return .Some(.Number(read_int(data[from..to], little, true)?.to_i64().to_f64()))
+            .Uint => return .Some(.Number(read_int(data[from..to], little, false)?.to_f64()))
+            .Float => {
+                let bits: u64 = read_int(data[from..to], little, false)?
+                return .Some(.Number(if d.size == 4 { std.f32.from_bits(bits.to_u32()).to_f64() } else { std.f64.from_bits(bits) }))
+            }
+            .Char => return .Some(.Text { from, to })
+            .Text => {
+                let len: u64 = read_int(data[from..to], little, false)?
+                if len > data.len() - to { fail Fault.argument(2, "data string too short") }
+                u.pos = to + len // skip string
+                return .Some(.Text { from: to, to: to + len })
+            }
+            .ZeroText => {
+                let end: u64 = std.bytes.find_byte(data, from, data.len(), 0)
+                if end >= data.len() { fail Fault.argument(2, "unfinished string for format 'z'") }
+                u.pos = end + 1 // skip string plus final '\0'
+                return .Some(.Text { from, to: end })
+            }
+            .Padding | .PadAlign | .Nop => {}
+        }
+    }
+    .None
+}

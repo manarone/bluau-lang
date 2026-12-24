@@ -1,0 +1,575 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// The type of a property, and whether it is _definitely_ derived as the result of an indexer.
+/// We use this to determine whether or not code like:
+///
+///   t.lol = nil;
+///
+/// ... is legal. If `t: { [string]: ~nil }` then this is legal as
+/// there's no guarantee on whether "lol" specifically exists.
+/// However, if `t: { lol: ~nil }`, then we cannot allow assignment as
+/// that would remove "lol" from the table entirely.
+@derive(Copy) priv struct FoundProp { ty: TypeId, is_index: bool = false }
+
+/// One lookup: `lookupTableProp`, and the state that `lookupTablePropHelper` passes along.
+priv struct PropLookup {
+    at: Dispatch
+    name: Name
+    context: ValueContext
+    in_conditional: bool = false
+    suppress_simplification: bool = false
+    /// Set for an access to a private field of a user-defined class: where it is.
+    private_location: Option<luau.ast.Location> = .None
+    /// What types are we blocked on for determining this type?
+    blocked_types: TypeIds = TypeIds {}
+    cache: Map<TypeId, Option<FoundProp>> = Map.new()
+}
+
+/// `lookupTablePropHelper`
+priv fn lookup_table_prop(mut s: ConstraintSolver, mut types: TypeStore, mut l: PropLookup, start: TypeId) -> Option<FoundProp> fails { InternalCompilerError } {
+    let subject = types.follow(start)
+    if l.cache.get_cloned(subject) is .Some(entry) { return entry }
+    l.cache.insert(subject, .None)
+    let result = lookup_uncached_prop(mut s, mut types, mut l, subject)?
+    l.cache.insert(subject, result)
+    result
+}
+
+/// The type to read or to write a property, if it has it.
+priv fn type_in_context(prop: Property, context: ValueContext) -> Option<TypeId> { if context is .RValue { prop.read_ty } else { prop.write_ty } }
+
+priv fn found(ty: Option<TypeId>) -> Option<FoundProp> { if ty is .Some(t) { .Some(FoundProp { ty: t }) } else { .None } }
+
+priv fn lookup_uncached_prop(mut s: ConstraintSolver, mut types: TypeStore, mut l: PropLookup, subject: TypeId) -> Option<FoundProp> fails { InternalCompilerError } {
+    if s.is_blocked(types, subject) {
+        l.blocked_types.insert(types, subject)
+        return .None
+    }
+    match types.get(subject) {
+        .Any | .Never | .Error(_) => .Some(FoundProp { ty: subject })
+        .Table(t) => if l.private_location.is_some() { .None } else { lookup_prop_in_table(mut s, mut types, mut l, t) }
+        .Metatable(m) => {
+            // TODO __newindex: CLI-199848
+            let result = lookup_table_prop(mut s, mut types, mut l, m.table)?
+            if l.context is .LValue || result.is_some() || !l.blocked_types.is_empty() { return result }
+            lookup_prop_in_metatable(mut s, mut types, mut l, types.follow(m.metatable))?
+        }
+        .Extern(e) => lookup_prop_in_extern_type(types, l, e)
+        .Primitive(p) => {
+            let .Some(meta) = p.metatable else {
+                // if we are in a conditional context, we treat the property as present
+                // and `unknown` because we may be _refining_ a table to include that
+                // property.
+                return if l.in_conditional && p.kind == .Table { found(.Some(UNKNOWN_TYPE)) } else { .None }
+            }
+            let .Table(t) = types.followed(meta) else { return .None }
+            let .Some(index) = types.tables[t.raw].props.get(types.names, META_INDEX) else { return .None }
+            // if the property is write-only, then surely we cannot read from it.
+            let .Some(read) = index.read_ty else { return found(.Some(ERROR_TYPE)) }
+            lookup_table_prop(mut s, mut types, mut l, read)?
+        }
+        .Free(f) => lookup_prop_in_free_type(mut s, mut types, mut l, subject, f)?
+        .Union(u) => lookup_prop_in_all(mut s, mut types, mut l, types.union_options(u), true)?
+        .Intersection(i) => lookup_prop_in_all(mut s, mut types, mut l, types.intersection_parts(i), false)?
+        _ => .None
+    }
+}
+
+priv fn lookup_prop_in_table(mut s: ConstraintSolver, mut types: TypeStore, mut l: PropLookup, t: TableId) -> Option<FoundProp> {
+    let prop = types.tables[t.raw].props.get(types.names, l.name)
+    if prop is .Some(p) && type_in_context(p, l.context) is .Some(ty) { return .Some(FoundProp { ty }) }
+
+    if types.tables[t.raw].indexer is .Some(indexer) {
+        if s.is_blocked(types, indexer.index_type) {
+            l.blocked_types.insert(types, indexer.index_type)
+            return .None
+        }
+        // CLI-169235: This is silly but this needs to use the same
+        // logic as `index<_, _>`
+        let literal = types.add_type(s.arena, .Singleton(.String(l.name)))
+        if types.fast_is_subtype(literal, indexer.index_type) { return .Some(FoundProp { ty: indexer.index_result_type, is_index: true }) }
+    }
+
+    if types.tables[t.raw].state == .Free {
+        let scope = types.tables[t.raw].scope
+        let result = types.fresh_type(s.arena, scope, Polarity.MIXED)
+        types.track_interior_free_type(scope, result)
+        let new = if l.context is .RValue {
+            Property { read_ty: .Some(result), ..(prop ?? Property {}) }
+        } else if prop is .Some(p) && p.is_read_only() {
+            // We do infer read-only properties, but we do not infer
+            // separate read and write types.
+            //
+            // If we encounter a case where a free table has a read-only
+            // property that we subsequently sense a write to, we make
+            // the judgement that the property is read-write and that
+            // both the read and write types are the same.
+            Property { write_ty: p.read_ty, ..p }
+        } else {
+            Property.rw(result)
+        }
+        types.tables[t.raw].props.insert(types.names, l.name, new)
+        return found(new.read_ty)
+    }
+
+    // If we are in a conditional context, we treat the property as present
+    // and `unknown` because we may be _refining_ a table to include that
+    // property.
+    if l.in_conditional { found(.Some(UNKNOWN_TYPE)) } else { .None }
+}
+
+priv fn lookup_prop_in_metatable(mut s: ConstraintSolver, mut types: TypeStore, mut l: PropLookup, metatable: TypeId) -> Option<FoundProp> fails { InternalCompilerError } {
+    match types.get(metatable) {
+        .Blocked(_) => {
+            l.blocked_types.insert(types, metatable)
+            .None
+        }
+        .Table(t) => {
+            let .Some(index) = types.tables[t.raw].props.get(types.names, META_INDEX) else { return .None }
+            // TODO: __index can be an overloaded function.
+
+            // if the property is write-only, then surely we cannot read from it.
+            let .Some(read) = index.read_ty else { return found(.Some(ERROR_TYPE)) }
+            let index_type = types.follow(read)
+            let .Function(f) = types.get(index_type) else { return lookup_table_prop(mut s, mut types, mut l, index_type)? }
+            let rets = types.extend_type_pack(s.arena, types.functions[f.raw].ret_types, 1)
+            // This should probably be an error: We need the first result of the MT.__index method,
+            // but it returns 0 values.  See CLI-68672
+            found(.Some(if rets.head.len() == 1 { rets.head[0] } else { NIL_TYPE }))
+        }
+        .Metatable(_) => lookup_table_prop(mut s, mut types, mut l, metatable)?
+        _ => .None
+    }
+}
+
+priv fn lookup_prop_in_extern_type(types: TypeStore, l: PropLookup, e: ExternId) -> Option<FoundProp> {
+    if l.private_location is .Some(location) { return found(types.lookup_private_prop(e, l.name, location)) }
+    if types.lookup_extern_type_prop(e, l.name) is .Some(p) { return found(type_in_context(p, l.context)) }
+    // For user-defined classes, the instance metatable holds metamethods (e.g. __add)
+    // directly in its props rather than under an __index table. Upstream looks into that of any extern type, but only if
+    // user-defined classes are enabled.
+    if types.externs[e.raw].relation.is_some() && types.externs[e.raw].metatable is .Some(meta) && types.get(meta) is .Table(t) {
+        if types.tables[t.raw].props.get(types.names, l.name) is .Some(p) { return found(type_in_context(p, l.context)) }
+    }
+    if types.externs[e.raw].indexer is .Some(indexer) { .Some(FoundProp { ty: indexer.index_result_type, is_index: true }) } else { .None }
+}
+
+priv fn lookup_prop_in_free_type(mut s: ConstraintSolver, mut types: TypeStore, mut l: PropLookup, subject: TypeId, free: FreeId) -> Option<FoundProp> fails { InternalCompilerError } {
+    // If we see a private field access, we just bind to the top object type and give up
+    if l.private_location.is_some() {
+        let _ = s.unify_types(mut types, l.at, subject, OBJECT_TYPE)?
+        return .None
+    }
+
+    let upper = types.follow(types.frees[free.raw].upper_bound)
+    if types.get(upper) is .Table(_) | .Primitive(_) {
+        // Here, the result is empty if this is a sealed table or a primitive that lacks the property.
+        // When this happens, we still want to add to the upper bound of the type.
+        let result = lookup_table_prop(mut s, mut types, mut l, upper)?
+        if result.is_some() { return result }
+    }
+
+    let scope = types.frees[free.raw].scope
+    let new_upper = types.add_table(s.arena, TableType { state: .Free, scope })
+    types.track_interior_free_type(.Some(l.at.scope), new_upper)
+    let ty = types.fresh_type(s.arena, scope, Polarity.MIXED)
+    types.track_interior_free_type(scope, ty)
+    if types.get(new_upper) is .Table(t) {
+        types.tables[t.raw].props.insert(types.names, l.name, if l.context is .RValue { Property.readonly(ty) } else { Property.rw(ty) })
+    }
+    let _ = s.unify_types(mut types, l.at, subject, new_upper)?
+    found(.Some(ty))
+}
+
+/// Looks the property up in every option of a union, or in every part of an intersection.
+priv fn lookup_prop_in_all(mut s: ConstraintSolver, mut types: TypeStore, mut l: PropLookup, list: [TypeId], is_union: bool) -> Option<FoundProp> fails { InternalCompilerError } {
+    // If we're reading from a union, the result can be that of any of its options.
+    // If we're in an lvalue context, we need the common type here,
+    // so if there are more than one result types then we mint an
+    // intersection.
+    let makes_union = is_union && l.context is .RValue
+    let is_index = !makes_union
+    let options: Vec<TypeId> = []
+    for ty in list {
+        let .Some(result) = lookup_table_prop(mut s, mut types, mut l, ty)? else { continue }
+        if !options.contains(result.ty) { options.push(result.ty) }
+        is_index = if makes_union { is_index || result.is_index } else { is_index && result.is_index }
+    }
+    // Upstream has a `std::set` of pointers. A type that was made later nearly always has a higher address.
+    options.sort_by { a, b => types.cmp_age(a, b) }
+    if options.is_empty() { return .None }
+    let ty = if options.len() == 1 { options[0] } else if options.len() == 2 && !l.suppress_simplification {
+        if makes_union { types.simplify_union(s.arena, options[0], options[1])?.result } else { types.simplify_intersection(s.arena, options[0], options[1])?.result }
+    } else if makes_union { types.add_union(s.arena, move options) } else { types.add_intersection(s.arena, move options) }
+    .Some(FoundProp { ty, is_index })
+}
+
+/// Blocks on what the lookup found to be blocked. Answers whether there was anything.
+priv fn block_on_lookup(mut s: ConstraintSolver, types: TypeStore, l: PropLookup) -> bool {
+    for ty in l.blocked_types.items() { let _ = s.block(types, l.at, ty) }
+    !l.blocked_types.is_empty()
+}
+
+priv fn dispatch_has_prop(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, c: HasPropConstraint) -> bool fails { InternalCompilerError } {
+    let subject = types.follow(c.subject_type)
+    let result_type = types.follow(c.result_type)
+    if s.is_blocked(types, subject) { return s.block(types, at, subject) }
+    if types.get_table_type(subject) is .Some(t) {
+        let still_growing = types.tables[t.raw].state == .Unsealed && types.tables[t.raw].remaining_props > 0
+        if still_growing && !types.tables[t.raw].props.contains(types.names, c.prop) { return s.block(types, at, subject) }
+    }
+
+    // It doesn't matter whether this type came from an indexer or not.
+    let l = PropLookup {
+        at, name: c.prop, context: .RValue, in_conditional: c.in_conditional, suppress_simplification: c.suppress_simplification
+        private_location: if c.private_field { .Some(at.location) } else { .None }
+    }
+    let result = lookup_table_prop(mut s, mut types, mut l, subject)?
+    if block_on_lookup(mut s, types, l) { return false }
+    s.bind(mut types, at, result_type, if result is .Some(p) { p.ty } else { ANY_TYPE })
+    true
+}
+
+/// `subject` is a table, or something with a table inside. Answers false if this is about `subject` already.
+priv fn index_type(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, start: TypeId, start_index: TypeId, result: TypeId, mut seen: Set<TypeId>, depth: u32) -> bool fails { InternalCompilerError } {
+    if depth >= SOLVER_RECURSION_LIMIT { fail InternalCompilerError.recursion_limit("ConstraintSolver::tryDispatchHasIndexer") }
+    let subject = types.follow(start)
+    let index = types.follow(start_index)
+    if !seen.insert(subject) { return false }
+
+    match types.get(subject) {
+        .Any => s.bind(mut types, at, result, ANY_TYPE)
+        .Free(f) => return index_free_type(mut s, mut types, at, f, index, result, mut seen, depth)?
+        .Table(t) => {
+            if types.tables[t.raw].indexer is .Some(indexer) {
+                bind_to_index_result(mut s, mut types, at, indexer, index, result)?
+            } else if types.tables[t.raw].state == .Unsealed {
+                // FIXME this is greedy.
+                let scope = types.tables[t.raw].scope
+                let free_result = types.fresh_type(s.arena, scope, Polarity.MIXED)
+                types.track_interior_free_type(scope, free_result)
+                s.bind(mut types, at, result, free_result)
+                types.tables[t.raw].indexer = .Some(TableIndexer { index_type: index, index_result_type: result })
+            } else {
+                s.bind(mut types, at, result, ERROR_TYPE)
+            }
+        }
+        .Metatable(m) => return index_type(mut s, mut types, at, m.table, index, result, mut seen, depth + 1)?
+        .Extern(e) => {
+            if types.externs[e.raw].indexer is .Some(indexer) {
+                bind_to_index_result(mut s, mut types, at, indexer, index, result)?
+            } else {
+                s.bind(mut types, at, result, if types.is_string(index) { UNKNOWN_TYPE } else { ERROR_TYPE })
+            }
+        }
+        // Indexing into an intersection of types is roughly akin to overload
+        // selection: for every type in the intersection where it is well typed
+        // to index into _that_ type, we construct an intersection of said result
+        // types.
+        .Intersection(i) => {
+            let builder = IntersectionBuilder {}
+            // We need to distinguish between the empty case (there
+            // were no valid indexable types) and the bottom type (one of the
+            // indexable result types was never).
+            let success = false
+            for part in types.intersection_parts(i) {
+                let .Some(ty) = index_part(mut s, mut types, at, part, index, mut seen, depth)? else { continue }
+                if types.get(ty) is .Error(_) { continue }
+                success = true
+                builder.add(types, ty)
+            }
+            let ty = if success { builder.build(mut types, s.arena) } else { ERROR_TYPE }
+            s.bind(mut types, at, result, ty)
+        }
+        // Indexing into a union of types means constructing a union of
+        // results: we don't know _which_ type it could be.
+        .Union(u) => {
+            let builder = UnionBuilder {}
+            let success = false
+            for option in types.union_options(u) {
+                let .Some(ty) = index_part(mut s, mut types, at, option, index, mut seen, depth)? else { continue }
+                success = true
+                builder.add(types, ty)
+            }
+            let ty = if success { builder.build(mut types, s.arena) } else { ERROR_TYPE }
+            s.bind(mut types, at, result, ty)
+        }
+        _ => s.bind(mut types, at, result, ERROR_TYPE)
+    }
+    true
+}
+
+/// The result of indexing one part of an intersection or union, unless we've cut a recursive loop short.
+priv fn index_part(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, part: TypeId, index: TypeId, mut seen: Set<TypeId>, depth: u32) -> Option<TypeId> fails { InternalCompilerError } {
+    let ty = types.add_type(s.arena, types.make_blocked())
+    if types.get(ty) is .Blocked(b) { types.set(ty, .Blocked(BlockedType { owner: .Some(at.id), ..b })) }
+    if index_type(mut s, mut types, at, part, index, ty, mut seen, depth + 1)? { .Some(types.follow(ty)) } else { .None }
+}
+
+priv fn bind_to_index_result(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, indexer: TableIndexer, index: TypeId, result: TypeId) fails { InternalCompilerError } {
+    let _ = s.unify_types(mut types, at, index, indexer.index_type)?
+    s.bind(mut types, at, result, indexer.index_result_type)
+}
+
+priv fn index_free_type(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, f: FreeId, index: TypeId, result: TypeId, mut seen: Set<TypeId>, depth: u32) -> bool fails { InternalCompilerError } {
+    let upper = types.follow(types.frees[f.raw].upper_bound)
+    if types.get(upper) is .Table(t) && types.tables[t.raw].indexer is .Some(indexer) {
+        bind_to_index_result(mut s, mut types, at, indexer, index, result)?
+        return true
+    }
+    if types.get(upper) is .Metatable(m) { return index_type(mut s, mut types, at, m.table, index, result, mut seen, depth + 1)? }
+
+    let scope = types.frees[f.raw].scope
+    let free_result = types.fresh_type(s.arena, scope, Polarity.MIXED)
+    types.track_interior_free_type(scope, free_result)
+    s.bind(mut types, at, result, free_result)
+
+    let table = types.add_table(s.arena, TableType { indexer: .Some(TableIndexer { index_type: index, index_result_type: free_result }), scope, state: .Unsealed })
+    let simplified = types.follow(types.simplify_intersection(s.arena, types.frees[f.raw].upper_bound, table)?.result)
+    if types.get(simplified) is .Never { s.bind(mut types, at, free_result, ERROR_TYPE) } else { types.frees[f.raw].upper_bound = simplified }
+    true
+}
+
+priv fn dispatch_has_indexer(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, c: HasIndexerConstraint) -> bool fails { InternalCompilerError } {
+    let subject = types.follow(c.subject_type)
+    let index = types.follow(c.index_type)
+    if s.is_blocked(types, subject) { return s.block(types, at, subject) }
+    if s.is_blocked(types, index) { return s.block(types, at, index) }
+    // Upstream also has a `BlockedTypeFinder` here, but only visits the subject with it, which finds nothing.
+
+    let seen: Set<TypeId> = Set.new()
+    let result = index_type(mut s, mut types, at, subject, index, c.result_type, mut seen, 0)?
+    // CLI-205496: This implies that we also need an edge representing
+    // having an indexer, which is terrifying.
+    if result { s.unblock(types, subject) }
+    result
+}
+
+/// 1. lhs_type is a class that already has the prop
+/// 2. lhs_type is a table that already has the prop (or a union or
+///    intersection that has the prop in aggregate)
+/// 3. lhs_type has a metatable that already has the prop
+/// 4. lhs_type is an unsealed table that does not have the prop, but has a
+///    string indexer
+/// 5. lhs_type is an unsealed table that does not have the prop or a string
+///    indexer
+///
+/// Important: In every codepath through this function, the type `c.prop_type`
+/// must be bound to something, even if it's just the error type.
+priv fn dispatch_assign_prop(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, c: AssignPropConstraint) -> bool fails { InternalCompilerError } {
+    let lhs = types.follow(c.lhs_type)
+    let rhs = types.follow(c.rhs_type)
+    if s.is_blocked(types, lhs) { return s.block(types, at, lhs) }
+
+    if types.get(lhs) is .Extern(e) {
+        // This could be an extern type which needs to index with brackets, and then it has no private props.
+        let target = if c.private_field { types.lookup_private_prop(e, c.prop_name, at.location) } else {
+            (types.lookup_extern_type_prop(e, c.prop_name) ?? Property {}).write_ty
+        }
+        s.bind(mut types, at, c.prop_type, target ?? ANY_TYPE)
+        if target is .Some(ty) { let _ = s.unify_types(mut types, at, rhs, if c.private_field { c.prop_type } else { ty })? }
+        return true
+    }
+    if c.private_field {
+        s.bind(mut types, at, c.prop_type, ANY_TYPE)
+        let _ = s.unify_types(mut types, at, lhs, OBJECT_TYPE)?
+        return true
+    }
+
+    // Handle the case that lhs_type is a table that already has the property or
+    // a matching indexer. This also handles unions and intersections.
+    let free_upper: Option<TypeId> = if types.get(lhs) is .Free(f) { .Some(types.follow(types.frees[f.raw].upper_bound)) } else { .None }
+    let l = PropLookup { at, name: c.prop_name, context: .LValue }
+    let result = lookup_table_prop(mut s, mut types, mut l, lhs)?
+    if block_on_lookup(mut s, types, l) { return false }
+    if result is .Some(p) {
+        let ty = if p.is_index { types.add_union(s.arena, [p.ty, NIL_TYPE]) } else { p.ty }
+        s.bind(mut types, at, c.prop_type, ty)
+        let _ = s.unify_types(mut types, at, rhs, p.ty)?
+        return true
+    }
+
+    if free_upper is .Some(upper) {
+        let new_upper = types.add_table(s.arena, TableType { state: .Free, scope: .Some(at.scope) })
+        types.track_interior_free_type(.Some(at.scope), new_upper)
+        if types.get(new_upper) is .Table(t) { types.tables[t.raw].props.insert(types.names, c.prop_name, Property.rw(rhs)) }
+        // Food for thought: Could we block if simplification encounters a blocked type?
+        let simplified = types.simplify_intersection(s.arena, upper, new_upper)?.result
+        if types.get(lhs) is .Free(f) { types.frees[f.raw].upper_bound = simplified }
+        s.bind(mut types, at, c.prop_type, rhs)
+        return true
+    }
+
+    if types.get(lhs) is .Metatable(m) { lhs = types.follow(m.table) }
+    let assigned = if types.get(lhs) is .Table(t) { assign_new_prop(mut s, mut types, at, lhs, t, rhs, c)? } else { false }
+    if !assigned { s.bind(mut types, at, c.prop_type, ERROR_TYPE) }
+    true
+}
+
+/// Handle the case where the lhs type is a table that does not have the
+/// named property. It could be a table with a string indexer, or an unsealed
+/// or free table that can grow. Answers false if it can't.
+priv fn assign_new_prop(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, lhs: TypeId, t: TableId, rhs: TypeId, c: AssignPropConstraint) -> bool fails { InternalCompilerError } {
+    let can_grow = types.tables[t.raw].state is .Unsealed | .Free
+    if types.tables[t.raw].props.get(types.names, c.prop_name) is .Some(p) {
+        let prop = p
+        if prop.write_ty.is_none() {
+            if !can_grow { return false }
+            prop.write_ty = prop.read_ty
+            types.tables[t.raw].props.insert(types.names, c.prop_name, prop)
+        }
+        let write = prop.write_ty ?? ERROR_TYPE
+        s.bind(mut types, at, c.prop_type, write)
+        let _ = s.unify_types(mut types, at, rhs, write)?
+        return true
+    }
+
+    if types.tables[t.raw].indexer is .Some(indexer) && types.maybe_string(indexer.index_type) {
+        s.bind(mut types, at, c.prop_type, rhs)
+        let _ = s.unify_types(mut types, at, rhs, indexer.index_result_type)?
+        return true
+    }
+    if !can_grow { return false }
+
+    // eg if inserting a free type 'a into a table {| |}, anything that
+    // might affect {| |} is now known to potentially affect 'a
+    s.graph.copy_dependencies_of(types, lhs, rhs)
+    s.bind(mut types, at, c.prop_type, rhs)
+    types.tables[t.raw].props.insert(types.names, c.prop_name, Property { location: c.prop_location, ..Property.rw(rhs) })
+    if types.tables[t.raw].state == .Unsealed && c.decrement_prop_count {
+        types.tables[t.raw].remaining_props -= 1
+        // For some code like:
+        //
+        //  local T = {}
+        //  function T:foo()
+        //         return T:bar(5)
+        //  end
+        //  function T:bar(i)
+        //        return i
+        //  end
+        //
+        // We need to wake up an unsealed table if it previously
+        // was blocked on missing a member. In the above, we may
+        // try to solve for `hasProp T "bar"`, block, then never
+        // wake up without forcing a constraint.
+        s.unblock(types, lhs)
+    }
+    true
+}
+
+/// Assigns to an element of a table, if it has an indexer or can grow one.
+priv fn assign_table_index(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, t: TableId, index: TypeId, rhs: TypeId, prop_type: TypeId) -> bool fails { InternalCompilerError } {
+    if types.tables[t.raw].indexer is .Some(indexer) {
+        let _ = s.unify_types(mut types, at, index, indexer.index_type)?
+        // Unifying can replace the indexer, so look again.
+        let _ = s.unify_types(mut types, at, rhs, (types.tables[t.raw].indexer ?? indexer).index_result_type)?
+        let element = types.union_of(s.arena, [(types.tables[t.raw].indexer ?? indexer).index_result_type, NIL_TYPE])
+        s.bind(mut types, at, prop_type, element)
+        return true
+    }
+    if !(types.tables[t.raw].state is .Unsealed | .Free) { return false }
+    types.tables[t.raw].indexer = .Some(TableIndexer { index_type: index, index_result_type: rhs })
+    s.bind(mut types, at, prop_type, rhs)
+    true
+}
+
+/// The indexer of an extern type, or else of its closest ancestor that has one.
+priv fn inherited_indexer(types: TypeStore, e: ExternId) -> Option<TableIndexer> {
+    let current = e
+    loop {
+        if types.externs[current.raw].indexer is .Some(indexer) { return .Some(indexer) }
+        let .Some(parent) = types.externs[current.raw].parent else { return .None }
+        let .Extern(next) = types.get(parent) else { return .None }
+        current = next
+    }
+}
+
+/// 0. lhs_type could be an intersection or union.
+/// 1. lhs_type is a class with an indexer
+/// 2. lhs_type is a table with an indexer, or it has a metatable that has an indexer
+/// 3. lhs_type is a free or unsealed table and can grow an indexer
+///
+/// Important: In every codepath through this function, the type `c.prop_type`
+/// must be bound to something, even if it's just the error type.
+priv fn dispatch_assign_index(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, c: AssignIndexConstraint) -> bool fails { InternalCompilerError } {
+    let lhs = types.follow(c.lhs_type)
+    let index = types.follow(c.index_type)
+    let rhs = types.follow(c.rhs_type)
+    if s.is_blocked(types, lhs) { return s.block(types, at, lhs) }
+
+    match types.get(lhs) {
+        .Free(f) => {
+            if types.followed(types.frees[f.raw].upper_bound) is .Table(t) && assign_table_index(mut s, mut types, at, t, index, rhs, c.prop_type)? { return true }
+            let new_upper = types.add_table(s.arena, TableType {
+                indexer: .Some(TableIndexer { index_type: index, index_result_type: rhs }), scope: .Some(at.scope), state: .Free
+            })
+            let _ = s.unify_types(mut types, at, lhs, new_upper)?
+            let element = if types.get(new_upper) is .Table(t) && types.tables[t.raw].indexer is .Some(indexer) { indexer.index_result_type } else { rhs }
+            s.bind(mut types, at, c.prop_type, element)
+            return true
+        }
+        .Table(t) => if assign_table_index(mut s, mut types, at, t, index, rhs, c.prop_type)? { return true }
+        .Extern(e) => {
+            // Without an indexer, upstream forgets to bind the type of the property.
+            if inherited_indexer(types, e) is .Some(indexer) {
+                let _ = s.unify_types(mut types, at, index, indexer.index_type)?
+                let _ = s.unify_types(mut types, at, rhs, indexer.index_result_type)?
+                let element = types.add_union(s.arena, [indexer.index_result_type, NIL_TYPE])
+                s.bind(mut types, at, c.prop_type, element)
+            }
+            return true
+        }
+        .Intersection(i) => {
+            let parts = TypeIds {}
+            for part in types.intersection_parts(i) {
+                match types.followed(part) {
+                    .Table(t) => {
+                        if types.tables[t.raw].indexer is .Some(indexer) {
+                            let _ = s.unify_types(mut types, at, index, indexer.index_type)?
+                            parts.insert(types, (types.tables[t.raw].indexer ?? indexer).index_result_type)
+                        }
+                        if types.tables[t.raw].state is .Unsealed | .Free {
+                            types.tables[t.raw].indexer = .Some(TableIndexer { index_type: index, index_result_type: rhs })
+                            parts.insert(types, rhs)
+                        }
+                    }
+                    .Extern(e) => {
+                        if inherited_indexer(types, e) is .Some(indexer) {
+                            let _ = s.unify_types(mut types, at, index, indexer.index_type)?
+                            parts.insert(types, indexer.index_result_type)
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            let result = types.simplify_intersection_of(s.arena, parts).result
+            let _ = s.unify_types(mut types, at, rhs, result)?
+            // Upstream goes on here, and so gives the property the error type.
+        }
+        .Union(u) => {
+            let index_parts = TypeIds {}
+            let result_parts = TypeIds {}
+            for option in types.union_options(u) {
+                let indexer: Option<TableIndexer> = match types.followed(option) {
+                    .Table(t) => types.tables[t.raw].indexer
+                    .Extern(e) => inherited_indexer(types, e)
+                    _ => .None
+                }
+                let .Some(i) = indexer else { continue }
+                index_parts.insert(types, i.index_type)
+                result_parts.insert(types, i.index_result_type)
+            }
+            let common_index = types.simplify_intersection_of(s.arena, index_parts).result
+            let _ = s.unify_types(mut types, at, index, common_index)?
+            let result = types.simplify_intersection_of(s.arena, result_parts).result
+            let _ = s.unify_types(mut types, at, rhs, result)?
+            s.bind(mut types, at, c.prop_type, result)
+            return true
+        }
+        _ => ()
+    }
+    // Other types do not support index assignment.
+    s.bind(mut types, at, c.prop_type, ERROR_TYPE)
+    true
+}

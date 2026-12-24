@@ -1,0 +1,161 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn ti_expr(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.ExprId) -> WithPredicate<TypeId> needs { TypeCheckInterrupt } {
+    ti_expected(mut c, mut types, tree, s, id, .None, false)
+}
+
+priv fn ti_expected(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.ExprId, expected: Option<TypeId>, force: bool) -> WithPredicate<TypeId> needs { TypeCheckInterrupt } {
+    c.check_depth += 1
+    if c.options.check_recursion_limit > 0 && c.check_depth >= c.options.check_recursion_limit {
+        c.check_depth -= 1
+        ti_error(mut c, tree.expr(id).loc, .CodeTooComplex)
+        return WithPredicate { ty: ERROR_TYPE }
+    }
+    let result = ti_expr_inner(mut c, mut types, tree, s, id, expected, force)
+    result.ty = types.follow(result.ty)
+    if !c.module.types.ast_types.contains(id) { c.module.types.ast_types.insert(id, result.ty) }
+    if expected is .Some(ty) { c.module.types.ast_expected_types.insert(id, ty) }
+    c.check_depth -= 1
+    result
+}
+
+priv fn ti_expr_inner(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.ExprId, expected: Option<TypeId>, force: bool) -> WithPredicate<TypeId> needs { TypeCheckInterrupt } {
+    let loc = tree.expr(id).loc
+    let ty = match tree.expr_kind(id) {
+        .Group(inner) => return ti_expected(mut c, mut types, tree, s, inner, expected, false)
+        .ConstantNil => NIL_TYPE
+        .ConstantBool(b) => if force || (expected is .Some(t) && types.maybe_singleton(t)) {
+            if b { TRUE_TYPE } else { FALSE_TYPE }
+        } else { BOOLEAN_TYPE }
+        .ConstantString { value, .. } => if force || (expected is .Some(t) && types.maybe_singleton(t)) {
+            types.add_type(c.arena, types.make_string_singleton(tree.bytes(value)))
+        } else { STRING_TYPE }
+        .ConstantNumber { .. } => NUMBER_TYPE
+        .Local { local, .. } => return ti_variable(mut c, mut types, tree, s, id, tree.local(local).name)
+        .Global(name) => return ti_variable(mut c, mut types, tree, s, id, name)
+        .Varargs => {
+            let pack = types.scopes[s.raw].vararg_pack ?? ERROR_TYPE_PACK
+            match types.get_pack(pack) {
+                .Pack(_) => types.first_of_pack(pack, true) ?? NIL_TYPE
+                .Free(_) => {
+                    let head = ti_fresh(c, mut types, s)
+                    let tail = ti_fresh_pack(c, mut types, s)
+                    types.set_pack(pack, types.make_pack([head], .Some(tail)))
+                    head
+                }
+                .Variadic(v) => v.ty
+                .Generic(_) => {
+                    ti_message(mut c, loc, "Trying to get a type from a variadic type parameter")
+                    ERROR_TYPE
+                }
+                _ => ERROR_TYPE
+            }
+        }
+        .Call { .. } => {
+            let result = ti_expr_pack(mut c, mut types, tree, s, id)
+            let tp = types.follow_pack(result.ty)
+            let first = match types.get_pack(tp) {
+                .Pack(_) => types.first_of_pack(tp, true) ?? NIL_TYPE
+                .Free(_) => {
+                    let head = ti_fresh(c, mut types, s)
+                    let tail = ti_fresh_pack(c, mut types, s)
+                    let pack = types.add_type_pack(c.arena, [head], .Some(tail))
+                    ti_unify_pack(mut c, mut types, s, pack, tp, loc, .Arg)
+                    head
+                }
+                .Variadic(v) => v.ty
+                .Generic(_) => ANY_TYPE
+                _ => ERROR_TYPE
+            }
+            return WithPredicate { ty: first, predicates: result.predicates }
+        }
+        .IndexName { expr, index, .. } => {
+            let base = ti_expr(mut c, mut types, tree, s, expr).ty
+            if types.try_get_lvalue(tree, id) is .Some(lvalue) && ti_resolve(mut c, mut types, s, lvalue) is .Some(value) {
+                return WithPredicate { ty: value, predicates: [.Truthy { lvalue, location: loc }] }
+            }
+            let lhs = ti_strip(mut c, mut types, base, tree.expr(expr).loc)
+            let name = types.name_of(tree, index)
+            ti_index(mut c, mut types, s, lhs, name, loc, true) ?? ERROR_TYPE
+        }
+        .IndexExpr { expr, index } => return ti_subscript(mut c, mut types, tree, s, id, expr, index)
+        .Function(fn_id) => ti_lambda(mut c, mut types, tree, s, id, fn_id, expected)
+        .Table(items) => ti_table(mut c, mut types, tree, s, loc, tree.list(items), expected)
+        .Unary { op, expr } => return ti_unary(mut c, mut types, tree, s, loc, op, expr)
+        .Binary { op, left, right } => return ti_binary(mut c, mut types, tree, s, loc, op, left, right, expected)
+        .TypeAssertion { expr, annotation } => {
+            let target = ti_type(mut c, mut types, tree, s, annotation)
+            let result = ti_expected(mut c, mut types, tree, s, expr, .Some(target), false)
+            if !ti_can(mut c, mut types, s, target, result.ty, loc) && !ti_can(mut c, mut types, s, result.ty, target, loc) {
+                ti_error(mut c, loc, .TypesAreUnrelated { left: result.ty, right: target })
+            }
+            return WithPredicate { ty: target, predicates: result.predicates }
+        }
+        .IfElse { condition, true_expr, false_expr, condition_local, .. } => {
+            let (preds, then_scope) = ti_condition(mut c, mut types, tree, s, condition, condition_local, tree.expr(true_expr).loc)
+            let yes = ti_expected(mut c, mut types, tree, then_scope, true_expr, expected, false).ty
+            let else_scope = ti_child(mut c, mut types, s, tree.expr(false_expr).loc)
+            ti_refine(mut c, mut types, else_scope, preds, false)
+            let no = ti_expected(mut c, mut types, tree, else_scope, false_expr, expected, false).ty
+            if yes == no { yes } else { ti_reduce(mut types, c.arena, [yes, no]) }
+        }
+        .InterpString { expressions, .. } => {
+            for e in tree.list(expressions) { let _ = ti_expr(mut c, mut types, tree, s, e) }
+            STRING_TYPE
+        }
+        .Instantiate { expr, type_arguments } => {
+            let base = ti_expr(mut c, mut types, tree, s, expr).ty
+            ti_explicit(mut c, mut types, tree, s, base, tree.list(type_arguments), expr, tree.expr(expr).loc)
+        }
+        .Error { expressions, .. } => {
+            let old = c.module.errors.len()
+            for e in tree.list(expressions) { let _ = ti_expr(mut c, mut types, tree, s, e) }
+            c.module.errors.truncate(old)
+            ERROR_TYPE
+        }
+    }
+    WithPredicate { ty }
+}
+
+priv fn ti_variable(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.ExprId, n: luau.ast.Name) -> WithPredicate<TypeId> {
+    let location = tree.expr(id).loc
+    if types.try_get_lvalue(tree, id) is .Some(lvalue) {
+        if ti_resolve(mut c, mut types, s, lvalue) is .Some(ty) {
+            return WithPredicate { ty, predicates: [.Truthy { lvalue, location }] }
+        }
+    }
+    ti_error(mut c, location, .UnknownSymbol { name: types.name_of(tree, n), context: .Binding })
+    WithPredicate { ty: ERROR_TYPE }
+}
+
+priv fn ti_condition(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.ExprId, local: Option<luau.ast.LocalId>, loc: luau.ast.Location) -> (Vec<Predicate>, ScopeId) needs { TypeCheckInterrupt } {
+    let expected: Option<TypeId> = .None
+    if local is .Some(v) && tree.local(v).annotation is .Some(a) { expected = .Some(ti_type(mut c, mut types, tree, s, a)) }
+    let result = ti_expected(mut c, mut types, tree, s, id, expected, false)
+    let child = ti_child(mut c, mut types, s, loc)
+    if local is .Some(v) {
+        let ty = if expected is .Some(t) && !(types.followed(t) is .Error(_)) { t }
+            else if c.nonstrict { ANY_TYPE } else { ti_fresh(c, mut types, s) }
+        let location = tree.local(v).loc
+        ti_unify(mut c, mut types, s, result.ty, ty, location)
+        let base = types.symbol_of_local(tree, v)
+        types.scopes[child.raw].bindings.insert(base, Binding { type_id: ty, location })
+        ti_refine(mut c, mut types, child, [.Truthy { lvalue: LValue { base }, location }], true)
+    }
+    ti_refine(mut c, mut types, child, result.predicates, true)
+    (result.predicates, child)
+}
+
+priv fn ti_expr_pack(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.ExprId) -> WithPredicate<TypePackId> needs { TypeCheckInterrupt } {
+    let result: WithPredicate<TypePackId> = match tree.expr_kind(id) {
+        .Call { .. } => ti_call(mut c, mut types, tree, s, id)
+        .Varargs => WithPredicate { ty: types.scopes[s.raw].vararg_pack ?? ERROR_TYPE_PACK }
+        _ => {
+            let ty = ti_expr(mut c, mut types, tree, s, id).ty
+            WithPredicate { ty: types.add_type_pack(c.arena, [ty], .None) }
+        }
+    }
+    if types.contains_never(result.ty) { return WithPredicate { ty: UNINHABITABLE_TYPE_PACK } }
+    result
+}

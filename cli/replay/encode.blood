@@ -1,0 +1,130 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.cli.replay
+
+/// The recorder numbers nodes in depth-first order. Intern before descending
+/// so sharing and recursive edges survive an operation that changes bindings.
+priv struct Encoder {
+    ids: Map<luau.analysis.TypeOrPack, u64> = Map.new()
+    nodes: Vec<std.json.Value> = []
+}
+
+priv fn graph_name(t: luau.analysis.TypeStore, value: Option<luau.analysis.Name>) -> std.json.Value {
+    if value is .Some(name) { .Str(t.names.text(name)) } else { .Null }
+}
+
+priv fn ref_node(mut g: Encoder, t: luau.analysis.TypeStore, value: luau.analysis.TypeOrPack) -> std.json.Value {
+    let key: luau.analysis.TypeOrPack = match value { .Type(ty) => .Type(t.follow(ty)), .Pack(tp) => .Pack(t.follow_pack(tp)) }
+    if g.ids.lookup(key) is .Some(index) { return num(index) }
+    let i = g.nodes.len()
+    g.ids.insert(key, i)
+    g.nodes.push(.Null)
+    let node = if i >= 384 { array([.Str("opaque")]) } else {
+        match key {
+            .Type(ty) => describe_type(mut g, t, ty)
+            .Pack(tp) => describe_pack(mut g, t, tp)
+        }
+    }
+    g.nodes[i] = move node
+    num(i)
+}
+
+priv fn encode_graph(t: luau.analysis.TypeStore, root: luau.analysis.TypeOrPack, right: Option<luau.analysis.TypeOrPack>) -> std.json.Value {
+    let g = Encoder {}
+    let a = ref_node(mut g, t, root)
+    let b: std.json.Value = if right is .Some(id) { ref_node(mut g, t, id) } else { .Null }
+    array([move a, move b, array(move g.nodes)])
+}
+
+priv fn encode_types(mut g: Encoder, t: luau.analysis.TypeStore, values: [luau.analysis.TypeId]) -> std.json.Value {
+    let ids: Vec<std.json.Value> = []
+    for id in values { ids.push(ref_node(mut g, t, .Type(id))) }
+    array(move ids)
+}
+
+priv fn encode_packs(mut g: Encoder, t: luau.analysis.TypeStore, values: [luau.analysis.TypePackId]) -> std.json.Value {
+    let ids: Vec<std.json.Value> = []
+    for id in values { ids.push(ref_node(mut g, t, .Pack(id))) }
+    array(move ids)
+}
+
+priv fn opt_ref(mut g: Encoder, t: luau.analysis.TypeStore, value: Option<luau.analysis.TypeId>) -> std.json.Value {
+    if value is .Some(ty) { ref_node(mut g, t, .Type(ty)) } else { .Null }
+}
+
+priv fn encode_props(mut g: Encoder, t: luau.analysis.TypeStore, props: luau.analysis.Props) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for p in props.entries {
+        rows.push(array([.Str(t.names.text(p.name)), opt_ref(mut g, t, p.prop.read_ty), opt_ref(mut g, t, p.prop.write_ty)]))
+    }
+    array(move rows)
+}
+
+priv fn encode_indexer(mut g: Encoder, t: luau.analysis.TypeStore, indexer: Option<luau.analysis.TableIndexer>) -> std.json.Value {
+    let .Some(i) = indexer else { return .Null }
+    array([ref_node(mut g, t, .Type(i.index_type)), ref_node(mut g, t, .Type(i.index_result_type)), flag(i.is_read_only)])
+}
+
+priv fn describe_pack(mut g: Encoder, t: luau.analysis.TypeStore, tp: luau.analysis.TypePackId) -> std.json.Value {
+    match t.get_pack(tp) {
+        .Pack(id) => {
+            let p = t.packs[id.raw]
+            let head = encode_types(mut g, t, p.head)
+            let tail: std.json.Value = if p.tail is .Some(value) { ref_node(mut g, t, .Pack(value)) } else { .Null }
+            array([.Str("pack"), move head, move tail])
+        }
+        .Variadic(v) => array([.Str("variadic"), ref_node(mut g, t, .Type(v.ty)), flag(v.hidden)])
+        .Generic(id) => {
+            let p = t.generic_packs[id.raw]
+            array([.Str("genericPack"), graph_name(t, if p.explicit_name { .Some(p.name) } else { .None })])
+        }
+        .Free(_) => .Str("freePack")
+        .Error(_) => .Str("errorPack")
+        _ => array([.Str("opaque"), .Str(std.text.from_utf8_lossy(t.pack_to_string(tp) ?? b""))])
+    }
+}
+
+priv fn describe_type(mut g: Encoder, t: luau.analysis.TypeStore, ty: luau.analysis.TypeId) -> std.json.Value {
+    match t.get(ty) {
+        .Union(id) => array([.Str("union"), encode_types(mut g, t, t.unions[id.raw].options)])
+        .Intersection(id) => array([.Str("intersection"), encode_types(mut g, t, t.intersections[id.raw].parts)])
+        .Negation(inner) => array([.Str("not"), ref_node(mut g, t, .Type(inner))])
+        .Function(id) => {
+            let f = t.functions[id.raw]
+            let names: Vec<std.json.Value> = []
+            for arg in f.arg_names {
+                if arg is .Some(a) { names.push(.Str(t.names.text(a.name))) } else { names.push(.Null) }
+            }
+            array([.Str("fn"), encode_types(mut g, t, f.generics), encode_packs(mut g, t, f.generic_packs),
+                ref_node(mut g, t, .Pack(f.arg_types)), ref_node(mut g, t, .Pack(f.ret_types)), flag(f.has_self), array(move names), flag(f.is_checked_function)])
+        }
+        .Table(id) => {
+            let p = t.tables[id.raw]
+            let state: u64 = match p.state { .Sealed => 0, .Unsealed => 1, .Free => 2, .Generic => 3 }
+            array([.Str("table"), num(state), encode_props(mut g, t, p.props), encode_indexer(mut g, t, p.indexer),
+                graph_name(t, p.name), graph_name(t, p.synthetic_name), encode_types(mut g, t, p.instantiated_type_params),
+                encode_packs(mut g, t, p.instantiated_type_pack_params)])
+        }
+        .Metatable(m) => array([.Str("meta"), ref_node(mut g, t, .Type(m.table)), ref_node(mut g, t, .Type(m.metatable)), graph_name(t, m.synthetic_name)])
+        .Extern(id) => {
+            let e = t.externs[id.raw]
+            array([.Str("extern"), .Str(t.names.text(e.name)), opt_ref(mut g, t, e.parent), encode_props(mut g, t, e.props),
+                opt_ref(mut g, t, e.metatable), encode_indexer(mut g, t, e.indexer)])
+        }
+        .Free(id) => {
+            let f = t.frees[id.raw]
+            array([.Str("free"), ref_node(mut g, t, .Type(f.lower_bound)), ref_node(mut g, t, .Type(f.upper_bound)), num(f.polarity.bits.to_u64())])
+        }
+        .Generic(id) => {
+            let p = t.generics[id.raw]
+            array([.Str("generic"), graph_name(t, if p.explicit_name { .Some(p.name) } else { .None })])
+        }
+        .TypeFunctionInstance(id) => {
+            let f = t.instances[id.raw]
+            array([.Str("apply"), .Str(f.function.name()), encode_types(mut g, t, f.type_arguments), encode_packs(mut g, t, f.pack_arguments)])
+        }
+        .Blocked(_) => .Str("blocked")
+        .Error(_) => .Str("error")
+        .Primitive(_) | .Any | .Never | .Unknown | .Singleton(_) => printed(t, ty)
+        _ => array([.Str("opaque"), printed(t, ty)])
+    }
+}

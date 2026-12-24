@@ -1,0 +1,408 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// The auxiliary library for native functions (upstream `laux.cpp`). `luaL_name(L, ...)` is `vm.name(...)`.
+///
+/// Error functions return the error to raise: `fail vm.arg_error(1, "...")`.
+///
+/// Upstream's string buffers (`luaL_Strbuf`) are plain `Vec<u8>` values that `push_string_from` turns into a string.
+namespace luau.vm
+
+// Errors
+
+/// The name of the running native function: `currfuncname`.
+fn Vm.current_function_name(vm: Vm) -> StrId {
+    if vm.cur.ci == 0 { return NO_STR }
+    let c = vm.heap.closures[vm.current_function().raw]
+    if !c.is_c || c.debugname.is_none() { return NO_STR }
+    if std.bytes.eq(vm.str_bytes(c.debugname), b"__namecall") { vm.cur.namecall } else { c.debugname }
+}
+
+/// "invalid argument #1 to 'name'" and the like.
+fn Vm.argument_prefix(vm: Vm, kind: str, narg: i32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(kind)
+    out.push_i64(narg.to_i64())
+    let name = vm.current_function_name()
+    if !name.is_none() {
+        out.push_str(" to '")
+        push_cstr(mut out, vm.str_bytes(name))
+        out.push('\'')
+    }
+    out
+}
+
+/// `luaL_argerror`
+@cold
+pub fn Vm.arg_error(mut vm: Vm, narg: i32, extramsg: [u8]) -> LuaError needs { Host } {
+    let msg = vm.argument_prefix("invalid argument #", narg)
+    msg.push_str(" (")
+    push_cstr(mut msg, extramsg)
+    msg.push(')')
+    vm.error(msg)
+}
+
+/// `luaL_typeerror`
+@cold
+pub fn Vm.type_error(mut vm: Vm, narg: i32, tname: [u8]) -> LuaError needs { Host } {
+    if vm.arg(narg) is .Some(v) {
+        let msg = vm.argument_prefix("invalid argument #", narg)
+        msg.push_str(" (")
+        push_cstr(mut msg, tname)
+        msg.push_str(" expected, got ")
+        push_cstr(mut msg, vm.type_name_bytes(v))
+        msg.push(')')
+        vm.error(msg)
+    } else {
+        let msg = vm.argument_prefix("missing argument #", narg)
+        msg.push_str(" (")
+        push_cstr(mut msg, tname)
+        msg.push_str(" expected)")
+        vm.error(msg)
+    }
+}
+
+/// An error because an argument doesn't have the type `tag`.
+@cold
+pub fn Vm.tag_error(mut vm: Vm, narg: i32, tag: u32) -> LuaError needs { Host } { vm.type_error(narg, type_name(tag.to_i32())) }
+
+/// The position "chunk:line: " of the function active at a level, or nothing: `luaL_where`.
+pub fn Vm.where(vm: Vm, level: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if level < vm.cur.ci {
+        let ci = vm.cur.base_ci[vm.cur.ci - level]
+        if ci.is_lua() {
+            let line = vm.current_line(ci)
+            if line > 0 {
+                push_cstr(mut out, chunk_id(vm.str_bytes(vm.heap.protos[ci.p.raw].source), LUA_IDSIZE))
+                out.push(':')
+                out.push_i64(line.to_i64())
+                out.push_str(": ")
+            }
+        }
+    }
+    out
+}
+
+/// An error with a message that is prefixed with the position of the caller: `luaL_error`.
+@cold
+pub fn Vm.error(mut vm: Vm, msg: [u8]) -> LuaError needs { Host } {
+    let out = vm.where(1)
+    let from = out.len()
+    push_cstr(mut out, msg)
+    // the message is formatted in a buffer of limited size
+    if out.len() - from >= LUA_BUFFERSIZE { out.truncate(from + LUA_BUFFERSIZE - 1) }
+    try {
+        vm.raw_check_stack(1)?
+        vm.push_string_from(move out)?
+        LuaError { status: LUA_ERRRUN }
+    } catch { LuaError { status } => LuaError { status } }
+}
+
+// Arguments
+
+/// The index of a string argument in a list, or the default for a missing argument: `luaL_checkoption`.
+pub fn Vm.check_option(mut vm: Vm, narg: i32, def: Option<str>, options: [str]) -> u64 needs { Host } fails { LuaError } {
+    let name: Vec<u8> = []
+    if def is .Some(d) && vm.is_none_or_nil(narg) { name.push_str(d) } else { name = vm.str_bytes(vm.check_string(narg)?).to_vec() }
+    for i in 0..options.len() { if std.bytes.eq(options[i], cstr(name)) { return i } }
+    fail vm.arg_error(narg, cut_message(cat3("invalid option '", name, "'")))
+}
+
+/// Pushes the metatable registered under a name, creating it the first time: `luaL_newmetatable`.
+pub fn Vm.new_metatable(mut vm: Vm, tname: [u8]) -> bool needs { Host } fails { LuaError } {
+    // name already in use? leave previous value on top
+    if vm.get_field(LUA_REGISTRYINDEX, tname)? != 0 { return false }
+    vm.pop(1)
+    vm.new_table()? // create metatable
+    vm.push_value(-1)?
+    vm.set_field(LUA_REGISTRYINDEX, tname)? // registry.name = metatable
+    true
+}
+
+/// A userdata argument with the metatable registered under a name: `luaL_checkudata`.
+pub fn Vm.check_userdata(mut vm: Vm, narg: i32, tname: [u8]) -> UdataId needs { Host } fails { LuaError } {
+    if vm.to_userdata(narg) is .Some(u) {
+        // does it have the correct metatable?
+        if vm.get_metatable(narg)? {
+            vm.get_field(LUA_REGISTRYINDEX, tname)?
+            if vm.raw_equal(-1, -2) {
+                vm.pop(2) // remove both metatables
+                return u
+            }
+        }
+    }
+    fail vm.type_error(narg, tname)
+}
+
+/// A userdata argument with a tag: `luaL_checkudatatagged`.
+pub fn Vm.check_userdata_tagged(mut vm: Vm, narg: i32, tag: u32) -> UdataId needs { Host } fails { LuaError } {
+    if vm.to_userdata_tagged(narg, tag) is .Some(u) { return u }
+    let name = vm.str_bytes(vm.userdata_name(tag)).to_vec()
+    fail vm.type_error(narg, name)
+}
+
+/// `luaL_checkbuffer`
+pub fn Vm.check_buffer(mut vm: Vm, narg: i32) -> BufferId needs { Host } fails { LuaError } {
+    let .Some(b) = vm.to_buffer(narg) else { fail vm.tag_error(narg, LUA_TBUFFER) }
+    b
+}
+
+/// `luaL_checkstack`
+@inline(always)
+pub fn Vm.need_stack(mut vm: Vm, space: i32, what: str) needs { Host } fails { LuaError } {
+    // every native function starts with room for a few values
+    if space >= 0 && vm.cur.top + space.to_u64() <= vm.cur.base_ci[vm.cur.ci].top.to_u64() && vm.get_top() + space <= LUAI_MAXCSTACK.to_i32() { return }
+    if !vm.check_stack(space) { fail vm.error("stack overflow ($what)") }
+}
+
+/// `luaL_checktype`
+pub fn Vm.check_type(mut vm: Vm, narg: i32, tag: u32) needs { Host } fails { LuaError } {
+    if vm.type_at(narg) != tag.to_i32() { fail vm.tag_error(narg, tag) }
+}
+
+/// `luaL_checkany`
+pub fn Vm.check_any(mut vm: Vm, narg: i32) needs { Host } fails { LuaError } {
+    if vm.is_none(narg) { fail vm.error("missing argument #$narg") }
+}
+
+/// A table argument.
+pub fn Vm.check_table(mut vm: Vm, narg: i32) -> TableId needs { Host } fails { LuaError } {
+    vm.check_type(narg, LUA_TTABLE)?
+    vm.table_at(narg)
+}
+
+/// `luaL_checklstring`. `str_bytes` has the contents.
+@inline(always)
+pub fn Vm.check_string(mut vm: Vm, narg: i32) -> StrId needs { Host } fails { LuaError } {
+    let v = vm.at(narg)
+    if v.is_str() { v.as_str() } else { vm.convert_string_argument(narg)? }
+}
+
+fn Vm.convert_string_argument(mut vm: Vm, narg: i32) -> StrId needs { Host } fails { LuaError } {
+    let .Some(s) = vm.to_string(narg) else { fail vm.tag_error(narg, LUA_TSTRING) }
+    s
+}
+
+/// A string argument, `.None` if it is missing or nil: `luaL_optlstring`.
+pub fn Vm.opt_string(mut vm: Vm, narg: i32) -> Option<StrId> needs { Host } fails { LuaError } {
+    if vm.is_none_or_nil(narg) { .None } else { .Some(vm.check_string(narg)?) }
+}
+
+/// `luaL_checknumber`
+@inline(always)
+pub fn Vm.check_number(mut vm: Vm, narg: i32) -> f64 needs { Host } fails { LuaError } {
+    let .Some(n) = vm.to_number(narg) else { fail vm.tag_error(narg, LUA_TNUMBER) }
+    n
+}
+
+/// `luaL_optnumber`
+pub fn Vm.opt_number(mut vm: Vm, narg: i32, def: f64) -> f64 needs { Host } fails { LuaError } {
+    if vm.is_none_or_nil(narg) { def } else { vm.check_number(narg)? }
+}
+
+/// A boolean argument, not just any value: `luaL_checkboolean`.
+pub fn Vm.check_boolean(mut vm: Vm, narg: i32) -> bool needs { Host } fails { LuaError } {
+    if !vm.is_boolean(narg) { fail vm.tag_error(narg, LUA_TBOOLEAN) }
+    vm.to_boolean(narg)
+}
+
+/// `luaL_optboolean`
+pub fn Vm.opt_boolean(mut vm: Vm, narg: i32, def: bool) -> bool needs { Host } fails { LuaError } {
+    if vm.is_none_or_nil(narg) { def } else { vm.check_boolean(narg)? }
+}
+
+/// `luaL_checkinteger`
+@inline(always)
+pub fn Vm.check_integer(mut vm: Vm, narg: i32) -> i32 needs { Host } fails { LuaError } { num_to_int(vm.check_number(narg)?) }
+
+/// `luaL_optinteger`
+@inline(always)
+pub fn Vm.opt_integer(mut vm: Vm, narg: i32, def: i32) -> i32 needs { Host } fails { LuaError } {
+    if vm.at(narg).is_nil() { def } else { vm.check_integer(narg)? }
+}
+
+/// `luaL_checkunsigned`
+@inline(always)
+pub fn Vm.check_unsigned(mut vm: Vm, narg: i32) -> u32 needs { Host } fails { LuaError } { num_to_unsigned(vm.check_number(narg)?) }
+
+/// `luaL_optunsigned`
+pub fn Vm.opt_unsigned(mut vm: Vm, narg: i32, def: u32) -> u32 needs { Host } fails { LuaError } {
+    if vm.is_none_or_nil(narg) { def } else { vm.check_unsigned(narg)? }
+}
+
+/// A vector argument, whose components are `vec_x`, `vec_y` and `vec_z`: `luaL_checkvector`.
+pub fn Vm.check_vector(mut vm: Vm, narg: i32) -> Value needs { Host } fails { LuaError } {
+    let v = vm.at(narg)
+    if v.tag != LUA_TVECTOR { fail vm.tag_error(narg, LUA_TVECTOR) }
+    v
+}
+
+/// `luaL_optvector`
+pub fn Vm.opt_vector(mut vm: Vm, narg: i32) -> Option<Value> needs { Host } fails { LuaError } {
+    if vm.is_none_or_nil(narg) { .None } else { .Some(vm.check_vector(narg)?) }
+}
+
+/// `luaL_argcheck`
+pub fn Vm.arg_check(mut vm: Vm, ok: bool, narg: i32, extramsg: str) needs { Host } fails { LuaError } { if !ok { fail vm.arg_error(narg, extramsg) } }
+
+/// `luaL_argexpected`
+pub fn Vm.arg_expected(mut vm: Vm, ok: bool, narg: i32, tname: str) needs { Host } fails { LuaError } { if !ok { fail vm.type_error(narg, tname) } }
+
+// Metatables and libraries
+
+/// Pushes a field of a value's metatable, or nothing if it is absent: `luaL_getmetafield`.
+pub fn Vm.get_metafield(mut vm: Vm, idx: i32, event: [u8]) -> bool needs { Host } fails { LuaError } {
+    if !vm.get_metatable(idx)? { return false }
+    vm.push_string(event)?
+    if vm.raw_get(-2) == 0 {
+        vm.pop(2) // remove metatable and metafield
+        return false
+    }
+    vm.remove(-2) // remove only metatable
+    true
+}
+
+/// Calls a metamethod with the value and pushes its result, or nothing if it is absent: `luaL_callmeta`.
+pub fn Vm.call_meta(mut vm: Vm, idx: i32, event: [u8]) -> bool needs { Host } fails { LuaError } {
+    let i = vm.abs_index(idx)
+    if !vm.get_metafield(i, event)? { return false }
+    vm.push_value(i)?
+    vm.call(1, 1)?
+    true
+}
+
+/// A function of a library: its name and id.
+pub struct LibFn { pub name: str, pub f: u32 }
+
+/// Register a host function as a global, using the same name for diagnostics.
+pub fn Vm.register_function(mut vm: Vm, name: str, id: u32) needs { Host } fails { LuaError } {
+    vm.push_cfunction(id, name)?
+    vm.set_global(name)?
+}
+
+/// Pushes the table of a library and fills it with functions: `luaL_register`. An empty name stands for the table on
+/// top of the stack.
+pub fn Vm.register(mut vm: Vm, libname: str, functions: [LibFn]) needs { Host } fails { LuaError } {
+    if libname.len() > 0 {
+        // check whether lib already exists
+        vm.find_table(LUA_REGISTRYINDEX, "_LOADED", 1)?
+        vm.get_field(-1, libname)? // get _LOADED[libname]
+        if !vm.is_table(-1) {
+            // not found?
+            vm.pop(1) // remove previous result
+            // try global variable (and create one if it does not exist)
+            if !vm.find_table(LUA_GLOBALSINDEX, libname, functions.len())? { fail vm.error("name conflict for module '$libname'") }
+            vm.push_value(-1)?
+            vm.set_field(-3, libname)? // _LOADED[libname] = new table
+        }
+        vm.remove(-2) // remove _LOADED table
+    }
+    for l in functions {
+        vm.push_cfunction(l.f, l.name)?
+        vm.set_field(-2, l.name)?
+    }
+}
+
+/// Pushes the table at a dotted path, creating tables on the way: `luaL_findtable`. Pushes nothing and returns false
+/// if a field on the way isn't a table.
+pub fn Vm.find_table(mut vm: Vm, idx: i32, fname: str, szhint: u64) -> bool needs { Host } fails { LuaError } {
+    vm.push_value(idx)?
+    let parts = fname.split(".")
+    for i in 0..parts.len() {
+        vm.push_string(parts[i])?
+        if vm.raw_get(-2) == 0 {
+            // no such field?
+            vm.pop(1) // remove this nil
+            vm.create_table(0, if i + 1 < parts.len() { 1 } else { szhint })? // new table for field
+            vm.push_string(parts[i])?
+            vm.push_value(-2)?
+            vm.set_table(-4)? // set new table into field
+        } else if !vm.is_table(-1) {
+            // field has a non-table value?
+            vm.pop(2) // remove table and value
+            return false
+        }
+        vm.remove(-2) // remove previous table
+    }
+    true
+}
+
+/// The name of the type of the value at an index: `luaL_typename`.
+pub fn Vm.type_name_at(vm: Vm, idx: i32) -> [u8] { if vm.arg(idx) is .Some(v) { vm.type_name_bytes(v) } else { "no value" } }
+
+/// The calls of the current thread from a level on, one per line, after an optional message: `luaL_traceback`.
+pub fn Vm.traceback(mut vm: Vm, msg: Option<[u8]>, level: i32) -> Vec<u8> needs { Host } fails { LuaError } {
+    let buf: Vec<u8> = []
+    if msg is .Some(m) {
+        push_cstr(mut buf, m)
+        buf.push('\n')
+    }
+    let i = level
+    while vm.get_info(i, "sln")? is .Some(ar) {
+        i += 1
+        if ar.what == "C" { continue }
+        push_cstr(mut buf, ar.short_src)
+        if ar.currentline > 0 {
+            buf.push(':')
+            buf.push_i64(ar.currentline.to_i64())
+        }
+        if ar.name is .Some(name) {
+            buf.push_str(" function ")
+            buf.append_copy(name)
+        }
+        buf.push('\n')
+    }
+    buf
+}
+
+// String conversion
+
+/// Appends the text of a value to a buffer: `luaL_addvalueany`.
+pub fn Vm.add_value(mut vm: Vm, mut out: Vec<u8>, idx: i32) needs { Host } fails { LuaError } {
+    let v = vm.at(idx)
+    match v.tag {
+        LUA_TNIL => out.push_str("nil"),
+        LUA_TBOOLEAN => out.push_str(if v.as_bool() { "true" } else { "false" }),
+        LUA_TNUMBER => push_num(mut out, v.as_num()),
+        LUA_TSTRING => out.push_bytes(vm.str_bytes(v.as_str())),
+        _ => {
+            let s = vm.to_display_string(idx)?
+            out.push_bytes(vm.str_bytes(s))
+            vm.pop(1)
+        },
+    }
+}
+
+/// Pushes the text that `tostring` gives for a value: `luaL_tolstring`.
+pub fn Vm.to_display_string(mut vm: Vm, idx: i32) -> StrId needs { Host } fails { LuaError } {
+    // is there a metafield?
+    if vm.call_meta(idx, "__tostring")? {
+        let .Some(s) = vm.to_string(-1) else { fail vm.error("'__tostring' must return a string") }
+        return s
+    }
+    let v = vm.at(idx)
+    let out: Vec<u8> = []
+    match v.tag {
+        LUA_TNIL => out.push_str("nil"),
+        LUA_TBOOLEAN => out.push_str(if v.as_bool() { "true" } else { "false" }),
+        LUA_TNUMBER => push_num(mut out, v.as_num()),
+        LUA_TVECTOR => {
+            push_num(mut out, v.vec_x().to_f64())
+            out.push_str(", ")
+            push_num(mut out, v.vec_y().to_f64())
+            out.push_str(", ")
+            push_num(mut out, v.vec_z().to_f64())
+        },
+        LUA_TSTRING => {
+            vm.push_value(idx)?
+            return v.as_str()
+        },
+        _ => {
+            push_cstr(mut out, vm.type_name_bytes(v))
+            out.push_str(": 0x")
+            out.push_hex(vm.encode_pointer(v.address()), 16, .Lower)
+            if out.len() >= LUA_BUFFERSIZE { out.truncate(LUA_BUFFERSIZE - 1) }
+        },
+    }
+    vm.push_string_from(move out)?
+    vm.cur.stack[vm.cur.top - 1].as_str()
+}

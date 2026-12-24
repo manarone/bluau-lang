@@ -1,0 +1,1182 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.compiler
+
+// The parser omits upstream's debug-only class syntax. Build those AST
+// nodes in the fixture instead. A declaration followed by a do block
+// supplies the binding, optional base, and method bodies from the parser.
+priv fn private_name(a: luau.ast.Ast, name: luau.ast.Name) -> bool {
+    let s = a.names.bytes(name)
+    s.len() > 0 && s[0] == '_' && (s.len() == 1 || s[1] != '_')
+}
+
+priv fn class_fixture(mut a: luau.ast.Ast, decl: luau.ast.StatId, block: luau.ast.StatId) -> Option<luau.ast.Stat> {
+    let .Block { body, .. } = a.stat_kind(block) else { return .None }
+    let local_name: Option<luau.ast.LocalId> = .None
+    let expr_name: Option<luau.ast.ExprId> = .None
+    let decl_modifier: luau.ast.DeclModifier = .None
+    let value = match a.stat_kind(decl) {
+        .Assign { vars, values } if vars.len() == 1 && values.len() == 1 => {
+            let values = a.list(values)
+            let vars = a.list(vars)
+            expr_name = .Some(vars[0])
+            values[0]
+        }
+        .Local { vars, values, is_const, .. } if vars.len() == 1 && values.len() == 1 => {
+            let values = a.list(values)
+            let vars = a.list(vars)
+            local_name = .Some(vars[0])
+            decl_modifier = if is_const { .Const } else { .Local }
+            values[0]
+        }
+        _ => return .None
+    }
+    let .Call { func, args, .. } = a.expr_kind(value) else { return .None }
+    let args = a.list(args)
+    let marker = a.get_identifier(func)
+    if marker == luau.ast.NO_NAME { return .None }
+    let kind = a.names.text(marker)
+    if kind == "ExportClass" { decl_modifier = .Export }
+    else if kind != "OpenClass" && kind != "Class" { return .None }
+    let super: Option<luau.ast.ExprId> = if args.is_empty() { .None } else { .Some(args[0]) }
+    let members: Vec<luau.ast.ClassMember> = []
+    for stat in a.list(body) {
+        let loc = a.stat(stat).loc
+        match a.stat_kind(stat) {
+            .Expr(x) => {
+                let .Call { args: names, .. } = a.expr_kind(x) else { return .None }
+                let names = a.list(names)
+                let name = a.get_identifier(names[0])
+                members.push(.Property {
+                    qualifier_location: loc, name, name_location: loc
+                    type_colon_location: .None, ty: .None
+                    access: if private_name(a, name) { .Private } else { .Public }
+                })
+            }
+            .Function { name, func: method } => {
+                let function_name = a.get_identifier(name)
+                members.push(.Method {
+                    qualifier_location: .None, keyword_location: loc, function_name, name_location: loc, function: method
+                    access: if private_name(a, function_name) { .Private } else { .Public }
+                })
+            }
+            _ => return .None
+        }
+    }
+    .Some(.Class { expr_name, local_name, super, members: a.add_list(members), decl_modifier, open: kind == "OpenClass" })
+}
+
+priv fn class_nodes(mut a: luau.ast.Ast) {
+    let ranges: Vec<luau.ast.Location> = []
+    for i in 0..a.stats.len() {
+        let .Block { body, has_end } = a.stats[i].kind else { continue }
+        let ids = a.list(body).to_vec()
+        let next: Vec<luau.ast.StatId> = []
+        for id in ids {
+            if !next.is_empty() {
+                let decl = next[next.len() - 1]
+                if class_fixture(mut a, decl, id) is .Some(node) {
+                    let loc = a.stat(id).loc
+                    ranges.push(loc)
+                    a.stats[decl.raw].kind = move node
+                    a.stats[decl.raw].loc.end = loc.end
+                    continue
+                }
+            }
+            next.push(id)
+        }
+        a.stats[i].kind = .Block { body: a.add_list(next), has_end }
+    }
+    for i in 0..a.exprs.len() {
+        let .IndexName { expr, index, index_position, op_position, op, .. } = a.exprs[i].kind else { continue }
+        if !private_name(a, index) { continue }
+        for range in ranges {
+            if range.encloses(a.exprs[i].loc) {
+                a.exprs[i].kind = .IndexName { expr, index, index_position, op_position, op, private_access: true }
+                break
+            }
+        }
+    }
+}
+
+priv fn class_builder(source: str, level: u32 = 1, constants: bool = false) -> luau.bytecode.BytecodeBuilder fails { CompileError } {
+    let parsed = luau.ast.parse(source, luau.ast.ParseOptions {})
+    assert parsed.errors.is_empty()
+    class_nodes(mut parsed.ast)
+    let b = luau.bytecode.BytecodeBuilder.new()
+    b.set_dump_flags(luau.bytecode.DUMP_CODE | (if constants { luau.bytecode.DUMP_CONSTANTS } else { 0 }))
+    compile_or_throw(mut b, parsed, CompileOptions { optimization_level: level, user_defined_classes: true })?
+    b
+}
+
+priv fn class_dump(source: str, id: u32, level: u32, constants: bool = false) -> str fails { CompileError, std.Malformed } {
+    let b = class_builder(source, level, constants)?
+    std.bytes.to_str(b.dump_function(id))?
+}
+
+test "Compiler.TryCatchIsNotSupportedYet" {
+    assert compile("try f() catch e then end", CompileOptions {})[0] == 0
+    let parsed = luau.ast.parse("local x = 1\ndo f() end; do local e; g(e) end", luau.ast.ParseOptions {})
+    let .Some(root) = parsed.root else { fail std.NotFound {} }
+    let .Block { body, .. } = parsed.ast.stat_kind(root) else { fail std.NotFound {} }
+    let body = parsed.ast.list(body)
+    let loc = luau.ast.Location { begin: luau.ast.Position { line: 1, column: 0 }, end: luau.ast.Position { line: 1, column: 29 } }
+    let stmt = parsed.ast.add_stat(loc, .TryCatch { try_body: body[1], catch_var: luau.ast.LocalId { raw: 1 }, catch_body: body[2] })
+    parsed.ast.stats[root.raw].kind = .Block { body: parsed.ast.add_list([stmt]), has_end: false }
+    let b = luau.bytecode.BytecodeBuilder.new()
+    let .Some(e) = (try compile_or_throw(mut b, parsed, CompileOptions {})).err() else { fail std.NotFound {} }
+    assert e.loc == loc && e.message == "try/catch is not supported yet"
+}
+
+test "Compiler.DumpConstantClass" {
+    assert class_dump("\nlocal Animal = OpenClass(); do\n    property(species)\n\n    function live(self)\n        return \"I am alive\"\n    end\nend\n\nlocal Cat = Class(Animal); do\n    property(breed)\n\n    function describe(self)\n        return self.breed\n    end\nend\n\nprint(Cat)\n    ", 2, 1, true)? == """
+        K0: 'Animal'
+        K1: 'species'
+        K2: function live
+        K3: 'live'
+        K4: '__init'
+        K5: class Animal (public fields: 1, public methods: 2, private fields: 0, private methods: 0)
+          props:
+            K1 ['species']
+          methods:
+            K3 ['live']
+            K4 ['__init']
+        K6: 'Cat'
+        K7: 'breed'
+        K8: function describe
+        K9: 'describe'
+        K10: class Cat (public fields: 1, public methods: 2, private fields: 0, private methods: 0)
+          props:
+            K7 ['breed']
+          methods:
+            K9 ['describe']
+            K4 ['__init']
+        K11: 'print'
+        K12: print
+        NEWCLASS R0 no_base K5 1 [class Animal (public fields: 1, public methods: 2, private fields: 0, private methods: 0)]
+        DUPCLOSURE R1 K2 ['live']
+        NEWCLASSMEMBER R0 R1 [public] ['live']
+        NEWCLASS R1 R0 K10 0 [class Cat (public fields: 1, public methods: 2, private fields: 0, private methods: 0)]
+        DUPCLOSURE R2 K8 ['describe']
+        NEWCLASSMEMBER R1 R2 [public] ['describe']
+        GETIMPORT R2 12 [print]
+        MOVE R3 R1
+        CALL R2 1 0
+        RETURN R0 0
+
+        """
+}
+
+test "Compiler.ClassDeclBasic" {
+    let source: str = "\n        local Point = Class(); do\n            property(x)\n            property(y)\n        end\n        print(Point)\n    "
+    assert class_dump(source, 0, 0)? == """
+        NEWCLASS R0 no_base K4 0 [class Point (public fields: 2, public methods: 1, private fields: 0, private methods: 0)]
+        GETGLOBAL R1 K5 ['print']
+        MOVE R2 R0
+        CALL R1 1 0
+        RETURN R0 0
+
+        """
+}
+
+test "Compiler.ClassDeclWithMethod" {
+    let source: str = "\n        local Point = Class(); do\n            property(x)\n            property(y)\n            function magnitude(self)\n                return self.x * self.x + self.y * self.y\n            end\n        end\n        print(Point)\n    "
+    assert class_dump(source, 0, 0)? == """
+        GETTABLEKS R3 R0 K0 ['x']
+        GETTABLEKS R4 R0 K0 ['x']
+        MUL R2 R3 R4
+        GETTABLEKS R4 R0 K1 ['y']
+        GETTABLEKS R5 R0 K1 ['y']
+        MUL R3 R4 R5
+        ADD R1 R2 R3
+        RETURN R1 1
+
+        """
+    assert class_dump(source, 1, 0)? == """
+        NEWCLASS R0 no_base K5 0 [class Point (public fields: 2, public methods: 2, private fields: 0, private methods: 0)]
+        NEWCLOSURE R1 P0
+        NEWCLASSMEMBER R0 R1 [public] ['magnitude']
+        GETGLOBAL R1 K6 ['print']
+        MOVE R2 R0
+        CALL R1 1 0
+        RETURN R0 0
+
+        """
+}
+
+test "Compiler.ClassDeclWithAmbiguousGlobal" {
+    let source: str = "\n        local Point = Class(); do\n            property(x)\n            property(y)\n            function print(self)\n                print(`Point(x = {self.x}, y = {self.y})`)\n            end\n        end\n        return { Point = Point }\n    "
+    assert class_dump(source, 0, 0)? == """
+        GETGLOBAL R1 K0 ['print']
+        LOADK R2 K1 ['Point(x = %*, y = %*)']
+        GETTABLEKS R4 R0 K2 ['x']
+        GETTABLEKS R5 R0 K3 ['y']
+        NAMECALL R2 R2 K4 ['format']
+        CALL R2 3 1
+        CALLFB R1 1 0 [0]
+        RETURN R0 0
+
+        """
+    assert class_dump(source, 1, 0)? == """
+        NEWCLASS R0 no_base K5 0 [class Point (public fields: 2, public methods: 2, private fields: 0, private methods: 0)]
+        NEWCLOSURE R1 P0
+        NEWCLASSMEMBER R0 R1 [public] ['print']
+        DUPTABLE R1 6
+        LOADK R2 K0 ['Point']
+        SETTABLE R0 R1 R2
+        RETURN R1 1
+
+        """
+}
+
+test "Compiler.ClassDeclWithExplicitCtor" {
+    let source: str = "\n        local Point = Class(); do\n            property(x)\n            property(y)\n            function __init(self, x, y)\n                self.x = x\n                self.y = y\n            end\n        end\n        return { Point = Point }\n    "
+    assert class_dump(source, 0, 0)? == "SETTABLEKS R1 R0 K0 ['x']\nSETTABLEKS R2 R0 K1 ['y']\nRETURN R0 0\n"
+    assert class_dump(source, 1, 0)? == """
+        NEWCLASS R0 no_base K4 0 [class Point (public fields: 2, public methods: 1, private fields: 0, private methods: 0)]
+        NEWCLOSURE R1 P0
+        NEWCLASSMEMBER R0 R1 [public] ['__init']
+        DUPTABLE R1 5
+        LOADK R2 K0 ['Point']
+        SETTABLE R0 R1 R2
+        RETURN R1 1
+
+        """
+}
+
+test "Compiler.ClassPrivateFieldRead" {
+    let builder = class_builder("\n        Point = Class(); do\n            property(_x)\n            property(_y)\n            function getX(self)\n                return self._x\n            end\n            function getY(self)\n                return self._y\n            end\n        end\n    ", 0)?
+    assert builder.dump_function(0).eq("GETPRIVATEFIELD R1 R0 U0 0 [instance]\nRETURN R1 1\n")
+    assert builder.dump_function(1).eq("GETPRIVATEFIELD R1 R0 U0 1 [instance]\nRETURN R1 1\n")
+    assert builder.dump_function(2).eq("""
+        NEWCLASS R0 no_base K4 0 [class Point (public fields: 0, public methods: 3, private fields: 2, private methods: 0)]
+        NEWCLOSURE R1 P0
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R0 R1 [public] ['getX']
+        NEWCLOSURE R1 P1
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R0 R1 [public] ['getY']
+        SETGLOBAL R0 K0 ['Point']
+        RETURN R0 0
+
+        """)
+}
+
+test "Compiler.ClassPrivateFieldReadInExpression" {
+    let builder = class_builder("\n        Point = Class(); do\n            property(_x)\n            property(_y)\n            function magnitude(self)\n                return self._x * self._x + self._y * self._y\n            end\n        end\n        print(Point)\n    ", 0)?
+    assert builder.dump_function(0).eq("""
+        GETPRIVATEFIELD R3 R0 U0 0 [instance]
+        GETPRIVATEFIELD R4 R0 U0 0 [instance]
+        MUL R2 R3 R4
+        GETPRIVATEFIELD R4 R0 U0 1 [instance]
+        GETPRIVATEFIELD R5 R0 U0 1 [instance]
+        MUL R3 R4 R5
+        ADD R1 R2 R3
+        RETURN R1 1
+
+        """)
+    assert builder.dump_function(1).eq("""
+        NEWCLASS R0 no_base K3 0 [class Point (public fields: 0, public methods: 2, private fields: 2, private methods: 0)]
+        NEWCLOSURE R1 P0
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R0 R1 [public] ['magnitude']
+        SETGLOBAL R0 K0 ['Point']
+        GETGLOBAL R0 K4 ['print']
+        GETGLOBAL R1 K0 ['Point']
+        CALL R0 1 0
+        RETURN R0 0
+
+        """)
+}
+
+test "Compiler.ClassPrivateFieldSlotsDontCountPublicFields" {
+    let builder = class_builder("\n        Account = Class(); do\n            property(owner)\n            property(_balance)\n            property(id)\n            property(_pin)\n            function peek(self)\n                return self.owner, self._balance, self.id, self._pin\n            end\n        end\n    ", 0)?
+    assert builder.dump_function(0).eq("""
+        GETTABLEKS R1 R0 K0 ['owner']
+        GETPRIVATEFIELD R2 R0 U0 0 [instance]
+        GETTABLEKS R3 R0 K1 ['id']
+        GETPRIVATEFIELD R4 R0 U0 1 [instance]
+        RETURN R1 4
+
+        """)
+    assert builder.dump_function(1).eq("""
+        NEWCLASS R0 no_base K5 0 [class Account (public fields: 2, public methods: 2, private fields: 2, private methods: 0)]
+        NEWCLOSURE R1 P0
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R0 R1 [public] ['peek']
+        SETGLOBAL R0 K0 ['Account']
+        RETURN R0 0
+
+        """)
+}
+
+test "Compiler.ClassPrivateMethodAsValue" {
+    let builder = class_builder("\n        C = Class(); do\n            function _first(self)\n                return 0\n            end\n            function _second(self)\n                return 1\n            end\n            function pick(self)\n                return self._first, self._second\n            end\n        end\n    ", 0)?
+    assert builder.dump_function(2).eq("""
+        GETPRIVATEFIELD R1 R0 U0 0 [static]
+        GETPRIVATEFIELD R2 R0 U0 1 [static]
+        RETURN R1 2
+
+        """)
+    assert builder.dump_function(3).eq("""
+        NEWCLASS R0 no_base K3 0 [class C (public fields: 0, public methods: 2, private fields: 0, private methods: 2)]
+        NEWCLOSURE R1 P0
+        NEWCLASSMEMBER R0 R1 0 [private]
+        NEWCLOSURE R1 P1
+        NEWCLASSMEMBER R0 R1 1 [private]
+        NEWCLOSURE R1 P2
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R0 R1 [public] ['pick']
+        SETGLOBAL R0 K0 ['C']
+        RETURN R0 0
+
+        """)
+}
+
+test "Compiler.ClassPrivateMethodCallDoesNotUseNamecall" {
+    let builder = class_builder("\n        C = Class(); do\n            property(_x)\n            function _helper(self)\n                return self._x\n            end\n            function get(self)\n                return self:_helper()\n            end\n        end\n    ", 0)?
+    assert builder.dump_function(1).eq("""
+        GETPRIVATEFIELD R1 R0 U0 0 [static] [namecall]
+        CALL R1 1 -1
+        RETURN R1 -1
+
+        """)
+    assert builder.dump_function(2).eq("""
+        NEWCLASS R0 no_base K3 0 [class C (public fields: 0, public methods: 2, private fields: 1, private methods: 1)]
+        NEWCLOSURE R1 P0
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R0 R1 0 [private]
+        NEWCLOSURE R1 P1
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R0 R1 [public] ['get']
+        SETGLOBAL R0 K0 ['C']
+        RETURN R0 0
+
+        """)
+}
+
+test "Compiler.ClassMetamethodNamesAreNotPrivate" {
+    let builder = class_builder("\n        Point = Class(); do\n            property(_x)\n            function describe(self)\n                return self.__tostring, self._x\n            end\n        end\n    ", 0)?
+    assert builder.dump_function(0).eq("""
+        GETTABLEKS R1 R0 K0 ['__tostring']
+        GETPRIVATEFIELD R2 R0 U0 0 [instance]
+        RETURN R1 2
+
+        """)
+    assert builder.dump_function(1).eq("""
+        NEWCLASS R0 no_base K3 0 [class Point (public fields: 0, public methods: 2, private fields: 1, private methods: 0)]
+        NEWCLOSURE R1 P0
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R0 R1 [public] ['describe']
+        SETGLOBAL R0 K0 ['Point']
+        RETURN R0 0
+
+        """)
+}
+
+test "Compiler.ClassPrivateFieldInNestedClosure" {
+    let builder = class_builder("\n        Point = Class(); do\n            property(_x)\n            function makeGetter(self)\n                return function()\n                    return self._x\n                end\n            end\n        end\n    ", 0)?
+    assert builder.dump_function(0).eq("GETUPVAL R0 U1\nGETPRIVATEFIELD R0 R0 U0 0 [instance]\nRETURN R0 1\n")
+    assert builder.dump_function(1).eq("NEWCLOSURE R1 P0\nCAPTURE UPVAL U0\nCAPTURE VAL R0\nRETURN R1 1\n")
+    assert builder.dump_function(2).eq("""
+        NEWCLASS R0 no_base K3 0 [class Point (public fields: 0, public methods: 2, private fields: 1, private methods: 0)]
+        NEWCLOSURE R1 P0
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R0 R1 [public] ['makeGetter']
+        SETGLOBAL R0 K0 ['Point']
+        RETURN R0 0
+
+        """)
+}
+
+test "Compiler.ClassPrivateFieldOutsideClassBodyIsPlainIndex" {
+    let builder = class_builder("\n        Point = Class(); do\n            property(_x)\n        end\n        local function peek(p)\n            return p._x\n        end\n    ", 0)?
+    assert builder.dump_function(0).eq("GETTABLEKS R1 R0 K0 ['_x']\nRETURN R1 1\n")
+    assert builder.dump_function(1).eq("""
+        NEWCLASS R0 no_base K2 0 [class Point (public fields: 0, public methods: 1, private fields: 1, private methods: 0)]
+        SETGLOBAL R0 K0 ['Point']
+        NEWCLOSURE R0 P0
+        RETURN R0 0
+
+        """)
+}
+
+test "Compiler.ClassUndeclaredPrivateFieldProducesError" {
+    let .Some(err0) = (try class_builder("\n        Point = Class(); do\n            property(_x)\n            function get(self)\n                return self._y\n            end\n        end\n    ", 0)).err() else { fail std.NotFound {} }
+    assert err0.message == "Attempt to access undefined private field"
+}
+
+test "Compiler.ClassUndeclaredPrivateFieldNotInlined" {
+    let .Some(err0) = (try class_builder("\n        Point = Class(); do\n            property(_x)\n            function get(self)\n                local t = { _f = function() return 42 end }\n                return t._f()\n            end\n        end\n    ", 2)).err() else { fail std.NotFound {} }
+    assert err0.message == "Attempt to access undefined private field"
+}
+
+test "Compiler.ClassPrivateFieldDeclaredAfterUseProducesError" {
+    let builder = class_builder("\n        Point = Class(); do\n            function get(self)\n                return self._x\n            end\n            property(_x)\n        end\n    ", 0)?
+    assert builder.dump_function(0).eq("GETPRIVATEFIELD R1 R0 U0 0 [instance]\nRETURN R1 1\n")
+}
+
+test "Compiler.ClassPrivateFieldAssignment" {
+    let builder = class_builder("\n        Point = Class(); do\n            property(_x)\n            property(_y)\n            function __init(self, x, y)\n                self._x = x\n                self._y = y\n            end\n        end\n\n        local p = Point(3, 4)\n    ", 0)?
+    assert builder.dump_function(0).eq("SETPRIVATEFIELD R1 R0 U0 0\nSETPRIVATEFIELD R2 R0 U0 1\nRETURN R0 0\n")
+    assert builder.dump_function(1).eq("""
+        NEWCLASS R0 no_base K2 0 [class Point (public fields: 0, public methods: 1, private fields: 2, private methods: 0)]
+        NEWCLOSURE R1 P0
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R0 R1 [public] ['__init']
+        SETGLOBAL R0 K0 ['Point']
+        GETGLOBAL R0 K0 ['Point']
+        LOADK R1 K3 [3]
+        LOADK R2 K4 [4]
+        CALL R0 2 1
+        RETURN R0 0
+
+        """)
+}
+
+test "Compiler.ClassPrivateFieldAssignmentFromPrivateField" {
+    assert class_dump("\n        Point = Class(); do\n            property(_x)\n            property(_y)\n            function mirror(self)\n                self._y = self._x\n            end\n        end\n    ", 0, 1)? == """
+        GETPRIVATEFIELD R1 R0 U0 0 [instance]
+        SETPRIVATEFIELD R1 R0 U0 1
+        RETURN R0 0
+
+        """
+}
+
+test "Compiler.ClassPrivateFieldCompoundAssignment" {
+    assert class_dump("\n        Counter = Class(); do\n            property(_n)\n            function bump(self)\n                self._n += 1\n            end\n        end\n    ", 0, 1)? == """
+        GETPRIVATEFIELD R1 R0 U0 0 [instance]
+        ADDK R1 R1 K0 [1]
+        SETPRIVATEFIELD R1 R0 U0 0
+        RETURN R0 0
+
+        """
+}
+
+test "Compiler.ClassPrivateFieldMultipleAssignment" {
+    assert class_dump("\n        Point = Class(); do\n            property(_x)\n            property(_y)\n            function reset(self)\n                self._x, self._y = 0, 0\n            end\n        end\n    ", 0, 1)? == """
+        LOADN R1 0
+        LOADN R2 0
+        SETPRIVATEFIELD R1 R0 U0 0
+        SETPRIVATEFIELD R2 R0 U0 1
+        RETURN R0 0
+
+        """
+}
+
+test "Compiler.ClassPrivateFieldMultipleAssignmentConflict" {
+    assert class_dump("\n        Point = Class(); do\n            property(_x)\n            function reassign(self, other)\n                other, other._x = self, 1\n            end\n        end\n    ", 0, 1)? == """
+        MOVE R2 R0
+        LOADN R3 1
+        SETPRIVATEFIELD R3 R1 U0 0
+        MOVE R1 R2
+        RETURN R0 0
+
+        """
+}
+
+test "Compiler.ClassPrivateFieldAssignmentInNestedClosure" {
+    let builder = class_builder("\n        Point = Class(); do\n            property(_x)\n            function makeSetter(self)\n                return function(v)\n                    self._x = v\n                end\n            end\n        end\n    ", 1)?
+    assert builder.dump_function(0).eq("GETUPVAL R1 U1\nSETPRIVATEFIELD R0 R1 U0 0\nRETURN R0 0\n")
+    assert builder.dump_function(1).eq("NEWCLOSURE R1 P0\nCAPTURE UPVAL U0\nCAPTURE VAL R0\nRETURN R1 1\n")
+    assert builder.dump_function(2).eq("""
+        NEWCLASS R0 no_base K3 0 [class Point (public fields: 0, public methods: 2, private fields: 1, private methods: 0)]
+        NEWCLOSURE R1 P0
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R0 R1 [public] ['makeSetter']
+        SETGLOBAL R0 K0 ['Point']
+        RETURN R0 0
+
+        """)
+}
+
+test "Compiler.ClassPrivateFieldAssignmentOnOtherInstance" {
+    assert class_dump("\n        Point = Class(); do\n            property(_x)\n            function copyTo(self, other)\n                other._x = self._x\n            end\n        end\n    ", 0, 1)? == """
+        GETPRIVATEFIELD R2 R0 U0 0 [instance]
+        SETPRIVATEFIELD R2 R1 U0 0
+        RETURN R0 0
+
+        """
+}
+
+test "Compiler.ClassPrivateFieldAssignmentDeclaredAfterUse" {
+    assert class_dump("\n        Point = Class(); do\n            function set(self, x)\n                self._x = x\n            end\n            property(_x)\n        end\n    ", 0, 1)? == "SETPRIVATEFIELD R1 R0 U0 0\nRETURN R0 0\n"
+}
+
+test "Compiler.ClassPrivateFieldAssignmentOutsideClassBodyIsPlainIndex" {
+    assert class_dump("\n        Point = Class(); do\n            property(_x)\n        end\n        local function poke(p)\n            p._x = 1\n        end\n    ", 0, 1)? == "LOADN R1 1\nSETTABLEKS R1 R0 K0 ['_x']\nRETURN R0 0\n"
+}
+
+test "Compiler.ClassMetamethodNameAssignmentIsNotPrivate" {
+    assert class_dump("\n        Point = Class(); do\n            property(_x)\n            function rig(self, f)\n                self.__tostring = f\n            end\n        end\n    ", 0, 1)? == "SETTABLEKS R1 R0 K0 ['__tostring']\nRETURN R0 0\n"
+}
+
+test "Compiler.ClassPrivateMethodAssignmentProducesError" {
+    let .Some(err0) = (try class_builder("\n        Point = Class(); do\n            function _helper(self)\n            end\n            function rig(self, f)\n                self._helper = f\n            end\n        end\n    ", 0)).err() else { fail std.NotFound {} }
+    assert err0.message == "Attempt to assign static field of a class"
+}
+
+test "Compiler.ClassUndeclaredPrivateFieldAssignmentProducesError" {
+    let .Some(err0) = (try class_builder("\n        Point = Class(); do\n            property(_x)\n            function set(self, y)\n                self._y = y\n            end\n        end\n    ", 0)).err() else { fail std.NotFound {} }
+    assert err0.message == "Attempt to access undefined private field"
+}
+
+test "Compiler.ClassPrivateFieldAssignmentWithNoPrivateMembersProducesError" {
+    let .Some(err0) = (try class_builder("\n        Point = Class(); do\n            property(x)\n            function set(self, y)\n                self._y = y\n            end\n        end\n    ", 0)).err() else { fail std.NotFound {} }
+    assert err0.message == "Attempt to access undefined private field"
+}
+
+test "Compiler.ClassPrivateFieldIndexGlobal" {
+    let .Some(err0) = (try class_builder("\n        C = Class(); do\n            property(_x)\n            function f(self)\n                return string._x\n            end\n        end\n    ", 1)).err() else { fail std.NotFound {} }
+    assert err0.message == "Attempt to access private field of a global"
+    let .Some(err1) = (try class_builder("\n        C = Class(); do\n            property(_x)\n            function f(self)\n                return string._x.y\n            end\n        end\n    ", 1)).err() else { fail std.NotFound {} }
+    assert err1.message == "Attempt to access private field of a global"
+}
+
+test "Compiler.ClassConstructedInsidePrivateMethod" {
+    let builder = class_builder("\n        Vec = Class(); do\n            property(_x)\n            property(_y)\n\n            function _scaled(self, k)\n                return Vec(self._x * k, self._y * k)\n            end\n\n            function __init(self, x, y)\n                self._x = x\n                self._y = y\n            end\n\n            function double(self)\n                return self:_scaled(2)\n            end\n        end\n    ", 1)?
+    assert builder.dump_function(0).eq("""
+        GETGLOBAL R2 K0 ['Vec']
+        GETPRIVATEFIELD R4 R0 U0 0 [instance]
+        MUL R3 R4 R1
+        GETPRIVATEFIELD R5 R0 U0 1 [instance]
+        MUL R4 R5 R1
+        CALL R2 2 -1
+        RETURN R2 -1
+
+        """)
+    assert builder.dump_function(1).eq("SETPRIVATEFIELD R1 R0 U0 0\nSETPRIVATEFIELD R2 R0 U0 1\nRETURN R0 0\n")
+    assert builder.dump_function(2).eq("""
+        LOADN R3 2
+        GETPRIVATEFIELD R1 R0 U0 0 [static] [namecall]
+        CALL R1 2 -1
+        RETURN R1 -1
+
+        """)
+    assert builder.dump_function(3).eq("""
+        NEWCLASS R0 no_base K3 0 [class Vec (public fields: 0, public methods: 2, private fields: 2, private methods: 1)]
+        NEWCLOSURE R1 P0
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R0 R1 0 [private]
+        NEWCLOSURE R1 P1
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R0 R1 [public] ['__init']
+        NEWCLOSURE R1 P2
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R0 R1 [public] ['double']
+        SETGLOBAL R0 K0 ['Vec']
+        RETURN R0 0
+
+        """)
+}
+
+test "Compiler.ClassPrivateStaticMethodNamecallOnClassObject" {
+    let builder = class_builder("\n        StaticNamecall = Class(); do\n            property(_x)\n\n            function _receiver(receiver)\n                return receiver\n            end\n\n            function __init(self, x)\n                self._x = x\n            end\n\n            function staticReceiver(self)\n                return StaticNamecall:_receiver()\n            end\n        end\n    ", 1)?
+    assert builder.dump_function(0).eq("RETURN R0 1\n")
+    assert builder.dump_function(1).eq("SETPRIVATEFIELD R1 R0 U0 0\nRETURN R0 0\n")
+    assert builder.dump_function(2).eq("""
+        GETGLOBAL R1 K0 ['StaticNamecall']
+        GETPRIVATEFIELD R1 R1 U0 0 [static] [namecall]
+        CALL R1 1 -1
+        RETURN R1 -1
+
+        """)
+    assert builder.dump_function(3).eq("""
+        NEWCLASS R0 no_base K4 0 [class StaticNamecall (public fields: 0, public methods: 2, private fields: 1, private methods: 1)]
+        DUPCLOSURE R1 K1 ['_receiver']
+        NEWCLASSMEMBER R0 R1 0 [private]
+        NEWCLOSURE R1 P1
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R0 R1 [public] ['__init']
+        NEWCLOSURE R1 P2
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R0 R1 [public] ['staticReceiver']
+        SETGLOBAL R0 K0 ['StaticNamecall']
+        RETURN R0 0
+
+        """)
+}
+
+test "Compiler.ExportClass" {
+    assert class_dump("""
+
+        const Point = ExportClass(); do
+            property(x)
+            property(y)
+        end
+
+        """, 0, 1)? == """
+        NEWTABLE R1 0 0
+        NEWCLASS R0 no_base K4 0 [class Point (public fields: 2, public methods: 1, private fields: 0, private methods: 0)]
+        SETTABLEKS R0 R1 K0 ['Point']
+        GETIMPORT R2 7 [table.freeze]
+        MOVE R3 R1
+        CALL R2 1 1
+        RETURN R2 1
+
+        """
+    assert class_dump("""
+
+        const Point = ExportClass(); do
+            property(x)
+            property(y)
+
+            function getX(self)
+                return self.x
+            end
+
+            function getY(self)
+                return self.y
+            end
+        end
+
+        """, 2, 1)? == """
+        NEWTABLE R1 0 0
+        NEWCLASS R0 no_base K8 0 [class Point (public fields: 2, public methods: 3, private fields: 0, private methods: 0)]
+        DUPCLOSURE R2 K3 ['getX']
+        NEWCLASSMEMBER R0 R2 [public] ['getX']
+        DUPCLOSURE R2 K5 ['getY']
+        NEWCLASSMEMBER R0 R2 [public] ['getY']
+        SETTABLEKS R0 R1 K0 ['Point']
+        GETIMPORT R2 11 [table.freeze]
+        MOVE R3 R1
+        CALL R2 1 1
+        RETURN R2 1
+
+        """
+    assert class_dump("""
+
+        const Point = ExportClass(); do
+            property(x)
+            property(y)
+        end
+
+        local p = Point {x = 1, y = 2}
+
+        """, 0, 2)? == """
+        NEWTABLE R1 0 0
+        NEWCLASS R0 no_base K4 0 [class Point (public fields: 2, public methods: 1, private fields: 0, private methods: 0)]
+        MOVE R2 R0
+        CONSTRUCT R3 R2 slot 0
+        FINCONSTRUCT R3 L0
+        CALL R2 1 1
+        L0: SETTABLEKS R0 R1 K0 ['Point']
+        GETIMPORT R3 10 [table.freeze]
+        MOVE R4 R1
+        CALL R3 1 1
+        RETURN R3 1
+
+        """
+}
+
+test "Compiler.ClassInheritanceBasic" {
+    let source: str = "\nlocal Animal = OpenClass(); do\n    property(species)\nend\n\nlocal Cat = Class(Animal); do\n    property(breed)\nend\n\nprint(Cat)\n    "
+    assert class_dump(source, 0, 0)? == """
+        NEWCLASS R0 no_base K3 1 [class Animal (public fields: 1, public methods: 1, private fields: 0, private methods: 0)]
+        NEWCLASS R1 R0 K6 0 [class Cat (public fields: 1, public methods: 1, private fields: 0, private methods: 0)]
+        GETGLOBAL R2 K7 ['print']
+        MOVE R3 R1
+        CALL R2 1 0
+        RETURN R0 0
+
+        """
+}
+
+test "Compiler.ClassInheritanceWithMethods" {
+    let source: str = "\nlocal Animal = OpenClass(); do\n    property(species)\n\n    function live(self)\n        return \"I am alive\"\n    end\nend\n\nlocal Cat = Class(Animal); do\n    property(breed)\n\n    function describe(self)\n        return self.breed\n    end\nend\n\nprint(Cat)\n    "
+    assert class_dump(source, 0, 0)? == "LOADK R1 K0 ['I am alive']\nRETURN R1 1\n"
+    assert class_dump(source, 1, 0)? == "GETTABLEKS R1 R0 K0 ['breed']\nRETURN R1 1\n"
+    assert class_dump(source, 2, 0)? == """
+        NEWCLASS R0 no_base K4 1 [class Animal (public fields: 1, public methods: 2, private fields: 0, private methods: 0)]
+        NEWCLOSURE R1 P0
+        NEWCLASSMEMBER R0 R1 [public] ['live']
+        NEWCLASS R1 R0 K8 0 [class Cat (public fields: 1, public methods: 2, private fields: 0, private methods: 0)]
+        NEWCLOSURE R2 P1
+        NEWCLASSMEMBER R1 R2 [public] ['describe']
+        GETGLOBAL R2 K9 ['print']
+        MOVE R3 R1
+        CALL R2 1 0
+        RETURN R0 0
+
+        """
+}
+
+test "Compiler.ClassInheritanceMultiLevel" {
+    let source: str = "\nlocal A = OpenClass(); do\n    property(x)\nend\n\nlocal B = OpenClass(A); do\n    property(y)\nend\n\nlocal C = Class(B); do\n    property(z)\nend\n\nprint(C)\n    "
+    assert class_dump(source, 0, 0)? == """
+        NEWCLASS R0 no_base K3 1 [class A (public fields: 1, public methods: 1, private fields: 0, private methods: 0)]
+        NEWCLASS R1 R0 K6 1 [class B (public fields: 1, public methods: 1, private fields: 0, private methods: 0)]
+        NEWCLASS R2 R1 K9 0 [class C (public fields: 1, public methods: 1, private fields: 0, private methods: 0)]
+        GETGLOBAL R3 K10 ['print']
+        MOVE R4 R2
+        CALL R3 1 0
+        RETURN R0 0
+
+        """
+}
+
+test "Compiler.ExportClassInheritance" {
+    assert class_dump("""
+
+        local Animal = OpenClass(); do
+            property(species)
+        end
+
+        const Cat = ExportClass(Animal); do
+            property(breed)
+        end
+
+        """, 0, 1)? == """
+        NEWCLASS R0 no_base K3 1 [class Animal (public fields: 1, public methods: 1, private fields: 0, private methods: 0)]
+        NEWTABLE R2 0 0
+        NEWCLASS R1 R0 K6 0 [class Cat (public fields: 1, public methods: 1, private fields: 0, private methods: 0)]
+        SETTABLEKS R1 R2 K4 ['Cat']
+        GETIMPORT R3 9 [table.freeze]
+        MOVE R4 R2
+        CALL R3 1 1
+        RETURN R3 1
+
+        """
+}
+
+test "Compiler.ExtendShadowedClass" {
+    assert class_dump("\nlocal _ = Class(); do end\nlocal _\nlocal l0 = Class(_); do\nend\n", 0, 1)? == """
+        NEWCLASS R0 no_base K2 0 [class _ (public fields: 0, public methods: 1, private fields: 0, private methods: 0)]
+        LOADNIL R2
+        NEWCLASS R1 R2 K4 0 [class l0 (public fields: 0, public methods: 1, private fields: 0, private methods: 0)]
+        RETURN R0 0
+
+        """
+}
+
+test "Compiler.CyclicInheritanceDoesntWork" {
+    assert class_dump("\nlocal B\nA = OpenClass(B); do\nend\n\nB = OpenClass(A); do\nend\n", 0, 1)? == """
+        LOADNIL R0
+        NEWCLASS R1 R0 K2 1 [class A (public fields: 0, public methods: 1, private fields: 0, private methods: 0)]
+        SETGLOBAL R1 K0 ['A']
+        GETGLOBAL R1 K0 ['A']
+        NEWCLASS R0 R1 K4 1 [class B (public fields: 0, public methods: 1, private fields: 0, private methods: 0)]
+        RETURN R0 0
+
+        """
+}
+
+test "Compiler.ConstClass" {
+    let builder = class_builder("""
+
+        const Point = Class(); do
+            property(x)
+            function origin()
+                return Point { x = 0 }
+            end
+        end
+        local function getPoint()
+            return Point
+        end
+        return Point, getPoint
+
+        """, 1)?
+    assert builder.dump_function(0).eq("""
+        GETUPVAL R0 U0
+        CONSTRUCT R1 R0 slot 0
+        FINCONSTRUCT R1 L0
+        CALL R0 1 -1
+        L0: RETURN R0 -1
+
+        """)
+    assert builder.dump_function(1).eq("GETUPVAL R0 U0\nRETURN R0 1\n")
+    assert builder.dump_function(2).eq("""
+        NEWCLASS R0 no_base K5 0 [class Point (public fields: 1, public methods: 2, private fields: 0, private methods: 0)]
+        DUPCLOSURE R1 K2 ['origin']
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R0 R1 [public] ['origin']
+        DUPCLOSURE R1 K6 ['getPoint']
+        CAPTURE VAL R0
+        RETURN R0 2
+
+        """)
+}
+
+test "Compiler.GlobalClassReferencedInMethod" {
+    let builder = class_builder("""
+
+        Point = Class(); do
+            property(x)
+            function origin()
+                return Point { x = 0 }
+            end
+        end
+        return Point
+
+        """, 1)?
+    assert builder.dump_function(0).eq("""
+        GETGLOBAL R0 K0 ['Point']
+        CONSTRUCT R1 R0 slot 0
+        FINCONSTRUCT R1 L0
+        CALL R0 1 -1
+        L0: RETURN R0 -1
+
+        """)
+    assert builder.dump_function(1).eq("""
+        NEWCLASS R0 no_base K5 0 [class Point (public fields: 1, public methods: 2, private fields: 0, private methods: 0)]
+        DUPCLOSURE R1 K2 ['origin']
+        NEWCLASSMEMBER R0 R1 [public] ['origin']
+        SETGLOBAL R0 K0 ['Point']
+        GETGLOBAL R0 K0 ['Point']
+        RETURN R0 1
+
+        """)
+}
+
+test "Compiler.ClassAssignsToUpvalue" {
+    assert class_dump("""
+
+        local Point
+        local function define()
+            Point = Class(); do
+            end
+        end
+        define()
+        return Point
+
+        """, 0, 1)? == """
+        NEWCLASS R0 no_base K2 0 [class Point (public fields: 0, public methods: 1, private fields: 0, private methods: 0)]
+        SETUPVAL R0 U0
+        RETURN R0 0
+
+        """
+}
+
+test "Compiler.ClassOverwritesLocal" {
+    assert class_dump("\nlocal Point = 1\nPoint = Class(); do\nend\nreturn Point\n", 0, 2)? == """
+        LOADN R0 1
+        NEWCLASS R0 no_base K2 0 [class Point (public fields: 0, public methods: 1, private fields: 0, private methods: 0)]
+        RETURN R0 1
+
+        """
+}
+
+test "Compiler.ClassAssignsToLocalInNestedBlock" {
+    assert class_dump("""
+
+        local Point
+        if ... then
+            Point = Class(); do
+            end
+        end
+        return Point
+
+        """, 0, 1)? == """
+        LOADNIL R0
+        GETVARARGS R1 1
+        JUMPIFNOT R1 L0
+        NEWCLASS R0 no_base K2 0 [class Point (public fields: 0, public methods: 1, private fields: 0, private methods: 0)]
+        L0: RETURN R0 1
+
+        """
+}
+
+test "Compiler.ClassOverwritesLocalItExtends" {
+    assert class_dump("\nlocal Foo = ...\nFoo = Class(Foo); do\nend\nreturn Foo\n", 0, 1)? == """
+        GETVARARGS R0 1
+        NEWCLASS R1 R0 K2 0 [class Foo (public fields: 0, public methods: 1, private fields: 0, private methods: 0)]
+        MOVE R0 R1
+        RETURN R0 1
+
+        """
+}
+
+test "Compiler.ClassLocalDeclaredAfterContinueUsedInUntil" {
+    let .Some(err0) = (try class_builder("""
+
+        repeat
+            if ... then continue end
+
+            local Foo = Class(); do end
+        until Foo
+
+        """, 1)).err() else { fail std.NotFound {} }
+    assert err0.message == "Local Foo used in the repeat..until condition is undefined because continue statement on line 3 jumps over it"
+    assert err0.loc.begin.line == 5
+}
+
+test "Compiler.ClassPrivateFieldClosureInUntilAfterContinue" {
+    let _ = class_builder("""
+
+        local C = Class(); do
+            property(_x)
+
+            function f(self, c)
+                repeat
+                    if c then continue end
+                until (function() return self._x end)()
+            end
+        end
+        return C
+
+        """, 1)?
+}
+
+test "Compiler.LocalClassInFunction" {
+    let builder = class_builder("""
+
+        local function make(n)
+            local Counter = Class(); do
+                property(count)
+                function reset(self)
+                    self.count = n
+                end
+            end
+            return Counter
+        end
+        return make
+
+        """, 1)?
+    assert builder.dump_function(0).eq("GETUPVAL R1 U0\nSETTABLEKS R1 R0 K0 ['count']\nRETURN R0 0\n")
+    assert builder.dump_function(1).eq("""
+        NEWCLASS R1 no_base K4 0 [class Counter (public fields: 1, public methods: 2, private fields: 0, private methods: 0)]
+        NEWCLOSURE R2 P0
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R1 R2 [public] ['reset']
+        RETURN R1 1
+
+        """)
+}
+
+test "Compiler.LocalClassShadowedInDoBlock" {
+    assert class_dump("""
+
+        local Point = Class(); do
+        end
+        do
+            local Point = Class(); do
+            end
+            print(Point)
+        end
+        print(Point)
+
+        """, 0, 1)? == """
+        NEWCLASS R0 no_base K2 0 [class Point (public fields: 0, public methods: 1, private fields: 0, private methods: 0)]
+        NEWCLASS R1 no_base K3 0 [class Point (public fields: 0, public methods: 1, private fields: 0, private methods: 0)]
+        GETIMPORT R2 5 [print]
+        MOVE R3 R1
+        CALL R2 1 0
+        GETIMPORT R1 5 [print]
+        MOVE R2 R0
+        CALL R1 1 0
+        RETURN R0 0
+
+        """
+}
+
+test "Compiler.LocalClassInLoop" {
+    let builder = class_builder("""
+
+        local classes = {}
+        for i = 1, 3 do
+            local Point = Class(); do
+                function index()
+                    return i
+                end
+            end
+            classes[i] = Point
+        end
+        return classes
+
+        """, 1)?
+    assert builder.dump_function(0).eq("GETUPVAL R0 U0\nRETURN R0 1\n")
+    assert builder.dump_function(1).eq("""
+        NEWTABLE R0 0 3
+        LOADN R3 1
+        LOADN R1 3
+        LOADN R2 1
+        FORNPREP R1 L1
+        L0: NEWCLASS R4 no_base K3 0 [class Point (public fields: 0, public methods: 2, private fields: 0, private methods: 0)]
+        NEWCLOSURE R5 P0
+        CAPTURE VAL R3
+        NEWCLASSMEMBER R4 R5 [public] ['index']
+        SETTABLE R4 R0 R3
+        FORNLOOP R1 L0
+        L1: RETURN R0 1
+
+        """)
+}
+
+test "Compiler.NestedClassShadowsPrivate" {
+    let builder = class_builder("""
+
+        local Outer = Class(); do
+            function oMeth()
+                local Inner = Class(); do
+                    property(_x)
+                    function iMeth(self)
+                        return self._x
+                    end
+                end
+            end
+        end
+
+        """, 1)?
+    assert builder.dump_function(0).eq("GETPRIVATEFIELD R1 R0 U1 0 [instance]\nRETURN R1 1\n")
+    assert builder.dump_function(1).eq("""
+        NEWCLASS R0 no_base K3 0 [class Inner (public fields: 0, public methods: 2, private fields: 1, private methods: 0)]
+        NEWCLOSURE R1 P0
+        CAPTURE UPVAL U0
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R0 R1 [public] ['iMeth']
+        RETURN R0 0
+
+        """)
+    assert builder.dump_function(2).eq("""
+        NEWCLASS R0 no_base K3 0 [class Outer (public fields: 0, public methods: 2, private fields: 0, private methods: 0)]
+        NEWCLOSURE R1 P0
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R0 R1 [public] ['oMeth']
+        RETURN R0 0
+
+        """)
+}
+
+test "Compiler.NestedClassPrivateFieldAccessOnInstanceUpvalue" {
+    let builder = class_builder("""
+
+        local Outer = Class(); do
+            property(_x)
+
+            function classMaker(inst)
+                local Inner = Class(); do
+                    property(_y)
+
+                    function doStuff(self)
+                        return self._y + inst._x
+                    end
+                end
+                return Inner
+            end
+        end
+
+        """, 1)?
+    assert builder.dump_function(0).eq("""
+        GETPRIVATEFIELD R2 R0 U1 0 [instance]
+        GETUPVAL R3 U2
+        GETPRIVATEFIELD R3 R3 U0 0 [instance]
+        ADD R1 R2 R3
+        RETURN R1 1
+
+        """)
+    assert builder.dump_function(1).eq("""
+        NEWCLASS R1 no_base K3 0 [class Inner (public fields: 0, public methods: 2, private fields: 1, private methods: 0)]
+        NEWCLOSURE R2 P0
+        CAPTURE UPVAL U0
+        CAPTURE VAL R1
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R1 R2 [public] ['doStuff']
+        RETURN R1 1
+
+        """)
+    assert builder.dump_function(2).eq("""
+        NEWCLASS R0 no_base K3 0 [class Outer (public fields: 0, public methods: 2, private fields: 1, private methods: 0)]
+        NEWCLOSURE R1 P0
+        CAPTURE VAL R0
+        NEWCLASSMEMBER R0 R1 [public] ['classMaker']
+        RETURN R0 0
+
+        """)
+}
+
+test "Compiler.ClassNestingDepthLimit" {
+    let source = std.text.repeat("local C = Class(); do function f() ", 257)
+    source.push(std.text.repeat("end end ", 257))
+    let .Some(e) = (try class_builder(source)).err() else { fail std.NotFound {} }
+    assert e.message == "Class nest exceeded the maximum depth of 256"
+}
+
+test "Compiler.ClassNestingWithinUpvalueLimit" {
+    let source = std.text.repeat("local C = Class(); do function f(self) ", 198)
+    source.push("local C = Class(); do property(_x) function f(self) return self._x end end ")
+    source.push(std.text.repeat("end end ", 198))
+    let _ = class_builder(source)?
+}
+
+test "Compiler.ClassNestingExceedsUpvalueLimit" {
+    let source = std.text.repeat("local C = Class(); do function f(self) ", 199)
+    source.push("local C = Class(); do property(_x) function f(self) return self._x end end ")
+    source.push(std.text.repeat("end end ", 199))
+    let .Some(e) = (try class_builder(source)).err() else { fail std.NotFound {} }
+    assert e.message.contains("exceeded limit 200")
+}
+
+test "Compiler.ClassConstruction" {
+    assert class_dump("""
+
+        local x, y = ...
+        local Point = Class(); do
+            property(x)
+            property(y)
+        end
+
+        local a = Point{x = 1}
+        local b = Point{x = 2, y = 3}
+        local c = Point{x = 3, y = x}
+        local d = Point{x = x * y, y = x - y}
+        return a, b, c, d
+
+        """, 0, 1, true)? == """
+        K0: 'Point'
+        K1: 'x'
+        K2: 'y'
+        K3: '__init'
+        K4: class Point (public fields: 2, public methods: 1, private fields: 0, private methods: 0)
+          props:
+            K1 ['x']
+            K2 ['y']
+          methods:
+            K3 ['__init']
+        K5: 1
+        K6: {['x'] = 1 #0} sizenode=1
+        K7: 2
+        K8: 3
+        K9: {['x'] = 2 #1, ['y'] = 3 #0} sizenode=2
+        K10: {['x'] = 3 #1, ['y'] #0} sizenode=2
+        K11: {['x'] #1, ['y'] #0} sizenode=2
+        slot 0: shape K6
+        slot 1: shape K9
+        slot 2: shape K10
+        slot 3: shape K11
+        GETVARARGS R0 2
+        NEWCLASS R2 no_base K4 0 [class Point (public fields: 2, public methods: 1, private fields: 0, private methods: 0)]
+        MOVE R3 R2
+        CONSTRUCT R4 R3 slot 0
+        FINCONSTRUCT R4 L0
+        CALL R3 1 1
+        L0: MOVE R4 R2
+        CONSTRUCT R5 R4 slot 1
+        FINCONSTRUCT R5 L1
+        CALL R4 1 1
+        L1: MOVE R5 R2
+        CONSTRUCT R6 R5 slot 2
+        SETTABLEKS R0 R6 K2 ['y']
+        FINCONSTRUCT R6 L2
+        CALL R5 1 1
+        L2: MOVE R6 R2
+        CONSTRUCT R7 R6 slot 3
+        MUL R8 R0 R1
+        SETTABLEKS R8 R7 K1 ['x']
+        SUB R8 R0 R1
+        SETTABLEKS R8 R7 K2 ['y']
+        FINCONSTRUCT R7 L3
+        CALL R6 1 1
+        L3: RETURN R3 4
+
+        """
+}
+
+test "Compiler.NoFastcallConstruction" {
+    assert class_dump("\npcall{}\n", 0, 1)? == """
+        NEWTABLE R1 0 0
+        FASTPCALL pcall L0
+        GETIMPORT R0 1 [pcall]
+        CALL R0 1 0
+        L0: RETURN R0 0
+
+        """
+}

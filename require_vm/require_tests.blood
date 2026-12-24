@@ -1,0 +1,174 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.require_vm
+
+// The only module lives next to @folder/main. No filesystem or compiler is involved.
+@derive(Copy, Eq)
+priv enum Location { Script, Directory, Module }
+
+priv layer Folder(cursor: std.cell.Cell<Location>): luau.require.Navigation {
+    fn reset(requirer: str) -> luau.require.NavigateResult {
+        cursor.set(.Script)
+        if requirer == "@folder/main" { .Success } else { .NotFound }
+    }
+    fn jump_to_alias(path: str) -> luau.require.NavigateResult { .NotFound }
+    fn to_parent() -> luau.require.NavigateResult {
+        if cursor.get() == .Directory { return .NotFound }
+        cursor.set(.Directory)
+        .Success
+    }
+    fn to_child(name: str) -> luau.require.NavigateResult {
+        if cursor.get() != .Directory || name != "answer" { return .NotFound }
+        cursor.set(.Module)
+        .Success
+    }
+    fn is_module_present() -> bool { cursor.get() == .Module }
+    fn get_chunkname() -> Option<str> { .Some("@folder/answer") }
+    fn get_loadname() -> Option<str> { .Some("answer") }
+    fn get_cache_key() -> Option<str> { .Some("key") }
+}
+
+@derive(Copy)
+priv enum Mode { Value, Cycle, Yield, BadYield, Multiple }
+
+priv layer Memory(mode: Mode, loads: std.cell.Cell<u32>): luau.vm.Host {
+    fn call(mut vm: luau.vm.Vm, id: u32) -> i32 fails { luau.vm.LuaError } {
+        provide { Memory(mode, loads), Folder(std.cell.Cell.new(Location.Script)), NoConfig } {
+            luau.require_vm.call(mut vm, id) { mut state, path, module =>
+                assert path == "./answer" && module.cache_key == "key"
+                assert module.loadname == "answer" && module.chunkname == "@folder/answer"
+                assert state.get_top() == 4
+                loads.set(loads.get() + 1)
+                match mode {
+                    .Yield => -1
+                    .BadYield => { state.push_nil()?; -1 }
+                    .Multiple => { state.push_nil()?; state.push_nil()?; 2 }
+                    .Value => { state.push_number(loads.get().to_f64())?; 1 }
+                    .Cycle => {
+                        create_placeholder(mut state)?
+                        proxy(mut state, "./answer")?
+                        assert state.get_readonly(-1)
+                        state.set_global("early")?
+                        state.new_table()?
+                        state.push_integer(42)?
+                        state.set_field(-2, "value")?
+                        state.new_table()?
+                        state.set_metatable(-2)?
+                        1
+                    }
+                }
+            }?
+        }
+    }
+
+    fn resume_call(mut vm: luau.vm.Vm, id: u32, status: i32) -> i32 fails { luau.vm.LuaError } {
+        assert id == CONT_REQUIRE && status == luau.vm.LUA_OK.to_i32()
+        provide { Memory(mode, loads) } { require_cont(mut vm)? }
+    }
+}
+
+priv fn proxy(mut vm: luau.vm.Vm, path: str) needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    push_proxy_require(mut vm)?
+    vm.push_string(path)?
+    vm.push_string("@folder/main")?
+    vm.call(2, 1)?
+}
+
+test "registered aliases survive cache eviction and proxy imports resolve from the supplied chunk" {
+    check_cache(std.cell.Cell.new(0u32))?
+}
+
+priv fn check_cache(loads: std.cell.Cell<u32>) fails { luau.vm.LuaError } {
+    provide { Memory(Mode.Value, loads) } {
+        let vm = luau.vm.Vm.new()
+        defer luau.vm.Vm.close(move vm)
+        open_require(mut vm)?
+        assert vm.get_top() == 0
+        vm.get_global("require")?
+        assert vm.to_cfunction(-1) == .Some(FN_REQUIRE)
+        vm.pop(1)
+        vm.push_string("@EXAMPLE/module")?
+        vm.push_boolean(false)?
+        register_module(mut vm)?
+        assert vm.get_top() == 0
+        proxy(mut vm, "./answer")?
+        proxy(mut vm, "./answer")?
+        assert vm.to_number(-1) == .Some(1.0) && loads.get() == 1
+        vm.pop(2)
+        vm.push_string("key")?
+        clear_cache_entry(mut vm)?
+        vm.pop(1)
+        proxy(mut vm, "./answer")?
+        assert vm.to_number(-1) == .Some(2.0)
+        clear_cache(mut vm)?
+        proxy(mut vm, "./answer")?
+        assert vm.to_number(-1) == .Some(3.0)
+        proxy(mut vm, "@example/MODULE")?
+        assert vm.is_boolean(-1) && !vm.to_boolean(-1) && loads.get() == 3
+    }
+}
+
+test "a cycle shares the placeholder, its fields, metatable and readonly state" {
+    check_cycle(std.cell.Cell.new(0u32))?
+}
+
+priv fn check_cycle(loads: std.cell.Cell<u32>) fails { luau.vm.LuaError } {
+    provide { Memory(Mode.Cycle, loads) } {
+        let vm = luau.vm.Vm.new()
+        defer luau.vm.Vm.close(move vm)
+        proxy(mut vm, "./answer")?
+        vm.get_global("early")?
+        proxy(mut vm, "./answer")?
+        assert loads.get() == 1
+        assert vm.raw_equal(-1, -2) && vm.raw_equal(-1, -3)
+        assert vm.get_readonly(-1) && vm.get_metatable(-1)?
+        vm.get_field(-1, "__index")?
+        assert vm.at(-1).is_nil()
+        vm.get_field(-3, "value")?
+        assert vm.to_number(-1) == .Some(42.0)
+    }
+}
+
+test "a yielded loader caches the value supplied on resume" {
+    check_resume(std.cell.Cell.new(0u32))?
+}
+
+priv fn check_resume(loads: std.cell.Cell<u32>) fails { luau.vm.LuaError } {
+    provide { Memory(Mode.Yield, loads) } {
+        let vm = luau.vm.Vm.new()
+        defer luau.vm.Vm.close(move vm)
+        let co = vm.new_thread()?
+        let main = vm.enter_thread(co)
+        push_proxy_require(mut vm)?
+        vm.push_string("./answer")?
+        vm.push_string("@folder/main")?
+        vm.enter_thread(main)
+        assert vm.resume(co, false, 2) == luau.vm.LUA_YIELD
+        vm.enter_thread(co)
+        assert vm.get_top() == 0
+        vm.push_integer(42)?
+        vm.enter_thread(main)
+        assert vm.resume(co, false, 1) == luau.vm.LUA_OK
+        vm.move_from(co, 1)?
+        proxy(mut vm, "./answer")?
+        assert vm.to_number(-1) == .Some(42.0) && vm.raw_equal(-1, -2) && loads.get() == 1
+    }
+}
+
+test "require rejects a modified yield stack and multiple results" {
+    check_error(std.cell.Cell.new(0u32))?
+}
+
+priv fn check_error(loads: std.cell.Cell<u32>) fails { luau.vm.LuaError } {
+    for mode in [Mode.BadYield, Mode.Multiple] {
+        provide { Memory(mode, loads) } {
+            let vm = luau.vm.Vm.new()
+            defer luau.vm.Vm.close(move vm)
+            push_proxy_require(mut vm)?
+            vm.push_string("./answer")?
+            vm.push_string("@folder/main")?
+            assert vm.pcall(2, 1, 0)? == luau.vm.LUA_ERRRUN
+            let message = if mode is .BadYield { "stack cannot be modified when require yields" } else { "module must return a single value" }
+            assert vm.to_string(-1) is .Some(s) && vm.str_bytes(s).eq(message)
+        }
+    }
+}

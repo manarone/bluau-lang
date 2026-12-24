@@ -1,0 +1,358 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+priv fn try_find_local_name(proto: Proto, reg: i32, pcpos: i32) -> Option<[u8]> from { proto } {
+    for local in proto.locvars {
+        if reg == local.reg.to_i32() && pcpos >= local.startpc.to_i32() && pcpos < local.endpc.to_i32() {
+            return if local.name.is_empty() { .None } else { .Some(local.name) }
+        }
+    }
+    .None
+}
+
+priv fn log_function_header(mut out: std.bytes.Bytes, proto: Proto) {
+    if proto.debugname.is_empty() { out.push_str("; function(") }
+    else {
+        out.push_str("; function ")
+        out.push_bytes(c_string(proto.debugname))
+        out.push_str("(")
+    }
+    for i in 0..proto.numparams.to_i32() {
+        if i != 0 { out.push_str(", ") }
+        if try_find_local_name(proto, i, 0) is .Some(name) { out.push_bytes(c_string(name)) }
+        else { out.push_str("$$arg$i") }
+    }
+    out.push_str(if proto.numparams != 0 && proto.is_vararg { ", ...)" } else { ")" })
+    out.push_str(if proto.linedefined >= 0 { " line ${proto.linedefined}\n" } else { "\n" })
+}
+
+/// Names are printed up to a zero byte.
+priv fn c_string(s: [u8]) -> [u8] from { s } {
+    for i in 0..s.len() { if s[i] == 0 { return s[..i] } }
+    s
+}
+
+priv fn log_function_types(mut out: std.bytes.Bytes, f: IrFunction, userdata_types: [str]) {
+    for i in 0..f.bc_type_info.argument_types.len() {
+        let ty = f.bc_type_info.argument_types[i]
+        if ty == LBC_TYPE_ANY { continue }
+        out.push_str("; R$i: ")
+        push_bytecode_type(mut out, ty, userdata_types)
+        if try_find_local_name(f.proto, i.to_i32(), 0) is .Some(name) {
+            out.push_str(" [argument '")
+            out.push_bytes(c_string(name))
+            out.push_str("']\n")
+        } else {
+            out.push_str(" [argument]\n")
+        }
+    }
+    for i in 0..f.bc_type_info.upvalue_types.len() {
+        let ty = f.bc_type_info.upvalue_types[i]
+        if ty == LBC_TYPE_ANY { continue }
+        out.push_str("; U$i: ")
+        push_bytecode_type(mut out, ty, userdata_types)
+        if i < f.proto.upvalue_names.len() && !f.proto.upvalue_names[i].is_empty() {
+            out.push_str(" ['")
+            out.push_bytes(c_string(f.proto.upvalue_names[i]))
+            out.push_str("']")
+        }
+        out.push_str("\n")
+    }
+    for el in f.bc_type_info.reg_types {
+        out.push_str("; R${el.reg}: ")
+        push_bytecode_type(mut out, el.ty, userdata_types)
+        out.push_str(" from ${el.startpc} to ${el.endpc}")
+
+        // Using last active position as the PC because 'startpc' for type info is before local is initialized
+        if try_find_local_name(f.proto, el.reg.to_i32(), el.endpc - 1) is .Some(name) {
+            out.push_str(" [local '")
+            out.push_bytes(c_string(name))
+            out.push_str("']")
+        }
+        out.push_str("\n")
+    }
+}
+
+/// How many instructions there are in bytecode, where some take more than one word.
+fn count_bytecode_instructions(code: [u32]) -> u32 {
+    let count: u32 = 0
+    let i: u64 = 0
+    while i < code.len() {
+        count += 1
+        i += get_op_length(luau.bytecode.insn_op(code[i])).to_u64()
+    }
+    count
+}
+
+/// How often each opcode occurs.
+pub fn summarize_bytecode(code: [u32]) -> Vec<u32> {
+    let counts: Vec<u32> = Vec.filled(luau.bytecode.LOP__COUNT.to_u64(), 0)
+    let i: u64 = 0
+    while i < code.len() {
+        let op = luau.bytecode.insn_op(code[i])
+        counts[op] += 1
+        i += get_op_length(op).to_u64()
+    }
+    counts
+}
+
+/// The assembler for one architecture, which holds the code of a module while its functions are added.
+trait CodeTarget {
+    fn with_logger(mut b: Self, f: |mut LogBuilder| -> ()) -> ()
+    /// Emits the code that all functions share.
+    fn assemble_helpers(mut b: Self, mut helpers: ModuleHelpers, layout: VmLayout) -> ()
+    /// Emits one function, which `prepare_function` has optimized. Returns false if it can't be lowered.
+    fn lower_ir(
+        mut b: Self,
+        mut helpers: ModuleHelpers,
+        move f: IrFunction,
+        sorted_blocks: [u32],
+        options: AssemblyOptions,
+        mut stats: LoweringStats,
+        annotations: [std.bytes.Bytes]
+    ) -> bool
+    fn size_in_bytes(b: Self) -> u32
+    fn instruction_count(b: Self) -> u32
+    /// Resolves references to labels. Returns false if one is too far.
+    fn finish(mut b: Self) -> bool
+    /// Takes the code and the data it refers to.
+    fn take_binary(mut b: Self) -> Vec<u8>
+}
+
+impl CodeTarget for AssemblyBuilderX64 {
+    fn with_logger(mut b: AssemblyBuilderX64, f: |mut LogBuilder| -> ()) { f(mut b.logger) }
+    fn assemble_helpers(mut b: AssemblyBuilderX64, mut helpers: ModuleHelpers, layout: VmLayout) {
+        if layout == .Bluau { assemble_bluau_helpers_x64(mut b, mut helpers) } else { assemble_helpers_x64(mut b, mut helpers) }
+    }
+    fn lower_ir(
+        mut b: AssemblyBuilderX64,
+        mut helpers: ModuleHelpers,
+        move f: IrFunction,
+        sorted_blocks: [u32],
+        options: AssemblyOptions,
+        mut stats: LoweringStats,
+        annotations: [std.bytes.Bytes]
+    ) -> bool {
+        optimize_memory_operands_x64(mut f)
+        let l = IrLoweringX64.new(std.mem.replace(mut b, AssemblyBuilderX64 {}), helpers, move f, options.layout)
+        let lowered = lower_impl(mut l, sorted_blocks, options, annotations)
+        b = std.mem.replace(mut l.build, AssemblyBuilderX64 {})
+        helpers = l.helpers
+        stats.add(std.mem.replace(mut l.stats, LoweringStats {}))
+        lowered
+    }
+    fn size_in_bytes(b: AssemblyBuilderX64) -> u32 { b.get_code_size() }
+    fn instruction_count(b: AssemblyBuilderX64) -> u32 { b.get_instruction_count() }
+    fn finish(mut b: AssemblyBuilderX64) -> bool { b.finalize() }
+    fn take_binary(mut b: AssemblyBuilderX64) -> Vec<u8> {
+        let out = std.mem.take(mut b.code)
+        out.append_copy(b.data.bytes)
+        out
+    }
+}
+
+impl CodeTarget for AssemblyBuilderA64 {
+    fn with_logger(mut b: AssemblyBuilderA64, f: |mut LogBuilder| -> ()) { f(mut b.logger) }
+    fn assemble_helpers(mut b: AssemblyBuilderA64, mut helpers: ModuleHelpers, layout: VmLayout) {
+        assert layout == .Upstream // machine code for this port's VM only exists for x64
+        assemble_helpers_a64(mut b, mut helpers)
+    }
+    fn lower_ir(
+        mut b: AssemblyBuilderA64,
+        mut helpers: ModuleHelpers,
+        move f: IrFunction,
+        sorted_blocks: [u32],
+        options: AssemblyOptions,
+        mut stats: LoweringStats,
+        annotations: [std.bytes.Bytes]
+    ) -> bool {
+        let l = IrLoweringA64.new(std.mem.replace(mut b, AssemblyBuilderA64 {}), helpers, move f)
+        let lowered = lower_impl(mut l, sorted_blocks, options, annotations)
+        b = std.mem.replace(mut l.build, AssemblyBuilderA64 {})
+        helpers = l.helpers
+        stats.add(std.mem.replace(mut l.stats, LoweringStats {}))
+        lowered
+    }
+    fn size_in_bytes(b: AssemblyBuilderA64) -> u32 { b.get_code_size() * 4 }
+    fn instruction_count(b: AssemblyBuilderA64) -> u32 { b.get_instruction_count() }
+    fn finish(mut b: AssemblyBuilderA64) -> bool { b.finalize() }
+    fn take_binary(mut b: AssemblyBuilderA64) -> Vec<u8> {
+        let out: Vec<u8> = Vec.with_capacity(b.code.len() * 4 + b.data.bytes.len())
+        for word in b.code { out.push_u32_le(word) }
+        out.append_copy(b.data.bytes)
+        out
+    }
+}
+
+/// Emits the helpers, whose text is replaced by a note unless the options ask for all code.
+priv fn start_module<B: CodeTarget>(mut build: B, options: AssemblyOptions) -> ModuleHelpers {
+    let helpers = ModuleHelpers {}
+    build.with_logger { mut log =>
+        log.include_ir_prefix = options.include_ir_prefix
+        log.include_assembly = options.include_assembly
+        log.include_reg_spills = options.include_reg_spills
+    }
+    build.assemble_helpers(mut helpers, options.layout)
+    if !options.include_outlined_code && options.include_assembly {
+        let size = build.size_in_bytes()
+        build.with_logger { mut log =>
+            log.text.clear()
+            log.text.push_str("; skipping $size bytes of outlined helpers\n")
+        }
+    }
+    helpers
+}
+
+@derive(Copy)
+priv struct AddedFunction {
+    lowered: bool
+    /// How many instructions the optimizer left
+    ir_count: u32
+}
+
+/// Optimizes and emits one function, or notes that it can't be compiled.
+priv fn add_function<B: CodeTarget>(
+    mut build: B,
+    mut helpers: ModuleHelpers,
+    move ir: IrBuilder,
+    options: AssemblyOptions,
+    mut stats: LoweringStats,
+    annotations: [std.bytes.Bytes]
+) -> AddedFunction {
+    let lowered = false
+    let sorted_blocks = prepare_function(mut ir, options, mut stats)
+    let ir_count = ir.function.instructions.len().to_u32()
+    if sorted_blocks is .Some(sorted_blocks) {
+        let f = std.mem.replace(mut ir.function, IrFunction {})
+        lowered = build.lower_ir(mut helpers, move f, sorted_blocks, options, mut stats, annotations)
+    }
+    if !lowered && options.include_assembly { build.with_logger { mut log => log.text.push_str("; skipping (can't lower)\n") } }
+    AddedFunction { lowered, ir_count }
+}
+
+/// The text or the machine code of a finished module.
+priv fn finish_module<B: CodeTarget>(mut build: B, options: AssemblyOptions) -> std.bytes.Bytes {
+    if !build.finish() { return std.bytes.Bytes.new() }
+    if options.output_binary { return std.bytes.Bytes.from_vec(build.take_binary()) }
+    let text = std.bytes.Bytes.new()
+    build.with_logger { mut log => text = std.mem.replace(mut log.text, std.bytes.Bytes.new()) }
+    text
+}
+
+priv fn get_assembly_impl<B: CodeTarget>(
+    mut build: B,
+    module: luau.bytecode.Module,
+    options: AssemblyOptions,
+    mut stats: LoweringStats,
+    annotate: |mut std.bytes.Bytes, u32, u32| -> ()
+) -> std.bytes.Bytes needs { HostIrHooks } {
+    let compilation: view CompilationOptions = options.compilation_options
+    if compilation.flags & CODEGEN_ONLY_NATIVE_MODULES != 0 && module.functions[module.main].flags & luau.bytecode.LPF_NATIVE_MODULE == 0 {
+        return std.bytes.Bytes.new()
+    }
+    let ids = gather_functions(module, compilation.flags)
+    stats.total_functions += ids.len().to_u32()
+    if ids.is_empty() { return std.bytes.Bytes.new() }
+    let helpers = start_module(mut build, options)
+    for id in ids {
+        let ir = IrBuilder.new(VmEnvironmentInfo {})
+        ir.function.record_counters = compilation.record_counters
+        ir.function.record_feedback = compilation.runtime_feedback
+        ir.build_function_ir(load_proto(module, id, compilation))
+        let asm_size = build.size_in_bytes()
+        let asm_count = build.instruction_count()
+        if options.include_assembly || options.include_ir {
+            build.with_logger { mut log => log_function_header(mut log.text, ir.function.proto) }
+        }
+        if options.include_ir_types {
+            build.with_logger { mut log => log_function_types(mut log.text, ir.function, compilation.userdata_types) }
+        }
+
+        // What `annotate` says about each instruction, by position
+        let annotations: Vec<std.bytes.Bytes> = []
+        if options.annotate {
+            for pc in 0..ir.function.bc_mapping.len() {
+                let line = std.bytes.Bytes.new()
+                if ir.function.bc_mapping[pc].ir_location != std.u32.MAX { annotate(mut line, id, pc.to_u32()) }
+                annotations.push(line)
+            }
+        }
+        let added = add_function(mut build, mut helpers, move ir, options, mut stats, annotations)
+        if !added.lowered { stats.skipped_functions += 1 }
+        if stats.function_stats_flags & FUNCTION_STATS_ENABLE != 0 {
+            let f = load_proto(module, id, compilation)
+
+            // function name is empty for anonymous and pseudo top-level functions
+            // properly name pseudo top-level function because it will be compiled natively if it has loops
+            let name = std.bytes.Bytes.new()
+            if f.debugname.is_empty() { name.push_str(if id == module.main { "[top level]" } else { "[anonymous]" }) }
+            else { name.push_bytes(f.debugname) }
+            stats.functions.push(FunctionStats {
+                name: std.bytes.Bytes.into_vec(move name)
+                line: f.linedefined
+                bcode_count: count_bytecode_instructions(f.code)
+                ir_count: added.ir_count
+                asm_size: if added.lowered { build.size_in_bytes() - asm_size } else { 0 }
+                asm_count: if added.lowered { build.instruction_count() - asm_count } else { 0 }
+                bytecode_summary: if stats.function_stats_flags & FUNCTION_STATS_BYTECODE_SUMMARY != 0 { [summarize_bytecode(f.code)] } else { [] }
+            })
+        }
+        if options.include_assembly { build.with_logger { mut log => log.text.push_str("\n") } }
+    }
+    finish_module(mut build, options)
+}
+
+priv fn targets_a64(target: AssemblyTarget) -> bool {
+    target is .A64 | .A64NoFeatures | .Host(.Aarch64)
+}
+
+priv fn builder_a64(options: AssemblyOptions) -> AssemblyBuilderA64 {
+    // Only Apple hosts enable the optional instructions in getCpuFeaturesA64.
+    let features = if options.target is .Host(.Aarch64) && std.os.target() is .MacOs { FEATURE_A64_JSCVT | FEATURE_A64_ADV_SIMD }
+        else if options.target == .A64 { FEATURE_A64_JSCVT }
+        else { 0 }
+    AssemblyBuilderA64.new(options.include_assembly, features)
+}
+
+priv fn builder_x64(options: AssemblyOptions) -> AssemblyBuilderX64 {
+    // Blood's x86-64-v3 baseline includes both features tested by getCpuFeaturesX64.
+    let features = if options.target is .Host(.X86_64) { FEATURE_X64_FMA3 | FEATURE_X64_AVX } else { 0 }
+    AssemblyBuilderX64.new(options.include_assembly, if options.target == .X64Windows { .Windows } else { .SystemV }, features)
+}
+
+/// The IR and native code of the functions in a module as text, or its machine code.
+///
+/// If the options ask for it, `annotate` appends a line about a bytecode instruction, given its function and position, in
+/// front of the code for it. `BytecodeBuilder.annotate_instruction` is made for that.
+pub fn get_assembly(
+    module: luau.bytecode.Module,
+    options: AssemblyOptions,
+    mut stats: LoweringStats,
+    annotate: |mut std.bytes.Bytes, u32, u32| -> ()
+) -> std.bytes.Bytes needs { HostIrHooks } {
+    if targets_a64(options.target) {
+        let build = builder_a64(options)
+        get_assembly_impl(mut build, module, options, mut stats, annotate)
+    } else {
+        let build = builder_x64(options)
+        get_assembly_impl(mut build, module, options, mut stats, annotate)
+    }
+}
+
+priv fn get_assembly_from_ir_impl<B: CodeTarget>(mut build: B, move ir: IrBuilder, options: AssemblyOptions, mut stats: LoweringStats) -> std.bytes.Bytes {
+    let helpers = start_module(mut build, options)
+    let _ = add_function(mut build, mut helpers, move ir, options, mut stats, [])
+    if options.include_assembly { build.with_logger { mut log => log.text.push_str("\n") } }
+    finish_module(mut build, options)
+}
+
+/// `get_assembly` for a function whose IR didn't come from bytecode.
+pub fn get_assembly_from_ir(move ir: IrBuilder, options: AssemblyOptions, mut stats: LoweringStats) -> std.bytes.Bytes {
+    if targets_a64(options.target) {
+        let build = builder_a64(options)
+        get_assembly_from_ir_impl(mut build, move ir, options, mut stats)
+    } else {
+        let build = builder_x64(options)
+        get_assembly_from_ir_impl(mut build, move ir, options, mut stats)
+    }
+}

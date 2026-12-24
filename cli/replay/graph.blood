@@ -1,0 +1,223 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.cli.replay
+
+/// Detached graphs may contain recursive references, so allocate every
+/// identity before filling in edges. A node index always has a single kind.
+priv struct Graph {
+    types: Vec<luau.analysis.TypeId> = []
+    packs: Vec<luau.analysis.TypePackId> = []
+    left: u64
+    right: Option<u64>
+}
+
+priv fn type_ref(g: Graph, a: std.json.Value, index: u64) -> Option<luau.analysis.TypeId> {
+    let id = g.types.get_cloned(a.at_view(index)?.as_u64()?)?
+    if id == luau.analysis.NO_TYPE { .None } else { .Some(id) }
+}
+
+priv fn pack_ref(g: Graph, a: std.json.Value, index: u64) -> Option<luau.analysis.TypePackId> {
+    let id = g.packs.get_cloned(a.at_view(index)?.as_u64()?)?
+    if id == luau.analysis.NO_TYPE_PACK { .None } else { .Some(id) }
+}
+
+priv fn type_refs(g: Graph, a: std.json.Value) -> Vec<luau.analysis.TypeId> {
+    let result: Vec<luau.analysis.TypeId> = []
+    for i in 0..a.len() { if type_ref(g, a, i) is .Some(id) { result.push(id) } }
+    result
+}
+
+priv fn pack_refs(g: Graph, a: std.json.Value) -> Vec<luau.analysis.TypePackId> {
+    let result: Vec<luau.analysis.TypePackId> = []
+    for i in 0..a.len() { if pack_ref(g, a, i) is .Some(id) { result.push(id) } }
+    result
+}
+
+priv fn maybe_name(mut t: luau.analysis.TypeStore, a: std.json.Value, index: u64) -> Option<luau.analysis.Name> {
+    let s = a.at_view(index)?.as_str_view()?
+    .Some(t.names.intern(s))
+}
+
+priv fn graph_props(mut t: luau.analysis.TypeStore, g: Graph, a: std.json.Value) -> luau.analysis.Props {
+    let props = luau.analysis.Props {}
+    for i in 0..a.len() {
+        let row = item(a, i)
+        let key = t.names.intern(string(row, 0))
+        let replacement = maybe_name(mut t, row, 3)
+        if replacement.is_some() { t.note_deprecated_property(key) }
+        props.insert(t.names, key, luau.analysis.Property {
+            read_ty: type_ref(g, row, 1), write_ty: type_ref(g, row, 2),
+            deprecated: replacement.is_some(), deprecated_suggestion: replacement ?? luau.analysis.EMPTY_NAME
+        })
+    }
+    props
+}
+
+priv fn graph_indexer(g: Graph, a: std.json.Value) -> Option<luau.analysis.TableIndexer> {
+    .Some(luau.analysis.TableIndexer { index_type: type_ref(g, a, 0)?, index_result_type: type_ref(g, a, 1)?, is_read_only: bit(a, 2) })
+}
+
+priv fn type_function(name: str) -> Option<luau.analysis.TypeFunction> {
+    let functions: Vec<luau.analysis.TypeFunction> = [.User, .Not, .Len, .Unm, .Add, .Sub, .Mul, .Div, .Idiv, .Pow, .Mod, .Concat, .And, .Or,
+        .Lt, .Le, .Eq, .Refine, .Singleton, .Union, .Intersect, .Keyof, .Rawkeyof, .Index, .Rawget, .Setmetatable, .Getmetatable, .Objectof, .Weakoptional]
+    for f in functions { if name == f.name() { return .Some(f) } }
+    .None
+}
+
+priv fn graph_type(mut t: luau.analysis.TypeStore, g: Graph, row: std.json.Value, scope: luau.analysis.ScopeId) -> Option<luau.analysis.Type> {
+    let result: luau.analysis.Type = match string(row, 0) {
+        "bound" => .Bound(type_ref(g, row, 1)?)
+        "union" => t.make_union(type_refs(g, item(row, 1)))
+        "intersection" => t.make_intersection(type_refs(g, item(row, 1)))
+        "not" => .Negation(type_ref(g, row, 1)?)
+        "fn" => {
+            let names = item(row, 6)
+            let args: Vec<Option<luau.analysis.FunctionArgument>> = []
+            for i in 0..names.len() {
+                if maybe_name(mut t, names, i) is .Some(name) { args.push(.Some(luau.analysis.FunctionArgument { name })) }
+                else { args.push(.None) }
+            }
+            t.make_function(luau.analysis.FunctionType { generics: type_refs(g, item(row, 1)), generic_packs: pack_refs(g, item(row, 2)),
+                arg_types: pack_ref(g, row, 3)?, ret_types: pack_ref(g, row, 4)?, has_self: bit(row, 5), arg_names: move args,
+                is_checked_function: bit(row, 7) })
+        }
+        "table" => {
+            let state: luau.analysis.TableState = match integer(row, 1) { 0 => .Sealed, 1 => .Unsealed, 2 => .Free, _ => .Generic }
+            let table = luau.analysis.TableType { state, scope: .Some(scope), props: graph_props(mut t, g, item(row, 2)), indexer: graph_indexer(g, item(row, 3)),
+                name: maybe_name(mut t, row, 4), synthetic_name: maybe_name(mut t, row, 5),
+                instantiated_type_params: type_refs(g, item(row, 6)), instantiated_type_pack_params: pack_refs(g, item(row, 7)) }
+            t.make_table(move table)
+        }
+        "meta" => .Metatable(luau.analysis.MetatableType { table: type_ref(g, row, 1)?, metatable: type_ref(g, row, 2)?, synthetic_name: maybe_name(mut t, row, 3) })
+        "extern" => {
+            let cls = luau.analysis.ExternType { name: t.names.intern(string(row, 1)), parent: type_ref(g, row, 2), props: graph_props(mut t, g, item(row, 3)),
+                metatable: type_ref(g, row, 4), indexer: graph_indexer(g, item(row, 5)) }
+            t.make_extern(move cls)
+        }
+        "free" => {
+            // An outer variable is shared with the parent and must survive
+            // generalization of the current scope.
+            let owner = if string(row, 4) == "outer" { scope.parent(t)? } else { scope }
+            t.make_free(.Some(owner), type_ref(g, row, 1) ?? luau.analysis.NEVER_TYPE,
+                type_ref(g, row, 2) ?? luau.analysis.UNKNOWN_TYPE, luau.analysis.Polarity { bits: integer(row, 3).to_u8() })
+        }
+        "generic" => if maybe_name(mut t, row, 1) is .Some(name) { t.make_named_generic(.Some(scope), name, luau.analysis.Polarity.UNKNOWN) }
+            else { t.make_synthetic_generic(luau.analysis.TypeLevel {}) }
+        "opaque" => {
+            // The simplifier only needs a pending expansion's identity.
+            // A description carries its index but no alias or arguments.
+            let label = string(row, 1)
+            let prefix = "*pending-expansion-"
+            if !label.starts_with(prefix) || !label.ends_with("*") { return .None }
+            let id = std.num.parse_u64(label[prefix.len()..label.len()-1]) ?? return .None
+            if id > std.u32.MAX { return .None }
+            let ty = t.make_pending_expansion(luau.analysis.PendingExpansionType { name: luau.analysis.EMPTY_NAME })
+            let .PendingExpansion(p) = ty else { return .None }
+            t.pending_expansions[p.raw].index = id.to_u32()
+            ty
+        }
+        "apply" => t.make_instance(luau.analysis.TypeFunctionInstanceType { function: type_function(string(row, 1))?,
+            type_arguments: type_refs(g, item(row, 2)), pack_arguments: pack_refs(g, item(row, 3)),
+            user_func_name: maybe_name(mut t, row, 4) })
+        _ => return .None
+    }
+    .Some(result)
+}
+
+priv fn primitive_node(mut t: luau.analysis.TypeStore, arena: luau.analysis.ArenaId, text: str) -> Option<luau.analysis.TypeId> {
+    let result = match text {
+        "number" => luau.analysis.NUMBER_TYPE
+        "nil" => luau.analysis.NIL_TYPE
+        "string" => luau.analysis.STRING_TYPE
+        "boolean" => luau.analysis.BOOLEAN_TYPE
+        "thread" => luau.analysis.THREAD_TYPE
+        "buffer" => luau.analysis.BUFFER_TYPE
+        "function" => luau.analysis.FUNCTION_TYPE
+        "table" => luau.analysis.TABLE_TYPE
+        "unknown" => luau.analysis.UNKNOWN_TYPE
+        "never" => luau.analysis.NEVER_TYPE
+        "any" => luau.analysis.ANY_TYPE
+        "true" => luau.analysis.TRUE_TYPE
+        "false" => luau.analysis.FALSE_TYPE
+        "error" => luau.analysis.ERROR_TYPE
+        "blocked" => t.add_type(arena, t.make_blocked())
+        _ => {
+            let s = std.json.decode<str>(text) ?? return .None
+            t.add_type(arena, t.make_string_singleton(s))
+        }
+    }
+    .Some(result)
+}
+
+// Several algorithms recognize these compound builtins by identity. Restore
+// them before filling in edges, even when a parent precedes them in the dump.
+priv fn restore_builtins(mut g: Graph, nodes: std.json.Value) {
+    for i in 0..nodes.len() {
+        let .Some(row) = nodes.at_view(i) else { continue }
+        if !row.is_array() { continue }
+        if string(row, 0) == "extern" && string(row, 1) == "userdata" && item(row, 2).is_null() && item(row, 3).len() == 0 {
+            g.types[i] = luau.analysis.EXTERN_TYPE
+        } else if string(row, 0) == "union" {
+            let options = item(row, 1)
+            if options.len() == 2 && type_ref(g, options, 0) == .Some(luau.analysis.FALSE_TYPE) &&
+                type_ref(g, options, 1) == .Some(luau.analysis.NIL_TYPE) { g.types[i] = luau.analysis.FALSY_TYPE }
+        }
+    }
+    for i in 0..nodes.len() {
+        let .Some(row) = nodes.at_view(i) else { continue }
+        if row.is_array() && string(row, 0) == "not" && type_ref(g, row, 1) == .Some(luau.analysis.FALSY_TYPE) {
+            g.types[i] = luau.analysis.TRUTHY_TYPE
+        }
+    }
+}
+
+priv fn decode_graph(mut t: luau.analysis.TypeStore, arena: luau.analysis.ArenaId, scope: luau.analysis.ScopeId, input: std.json.Value) -> Option<Graph> {
+    let nodes = input.at_view(2)?
+    let g = Graph { left: integer(input, 0), right: item(input, 1).as_u64() }
+    if g.left >= nodes.len() { return .None }
+    for i in 0..nodes.len() {
+        let node = nodes.at_view(i)?
+        let ty = luau.analysis.NO_TYPE
+        let tp = luau.analysis.NO_TYPE_PACK
+        if node.as_str_view() is .Some(text) {
+            if text == "freePack" { tp = t.fresh_type_pack(arena, .Some(scope), luau.analysis.Polarity.UNKNOWN) }
+            else if text == "errorPack" { tp = luau.analysis.ERROR_TYPE_PACK }
+            else { ty = primitive_node(mut t, arena, text)? }
+        } else {
+            match string(node, 0) {
+                "pack" | "variadic" | "genericPack" | "boundPack" => tp = t.add_pack(arena, t.make_blocked_pack())
+                _ => ty = t.add_type(arena, .Any)
+            }
+        }
+        g.types.push(ty)
+        g.packs.push(tp)
+    }
+    restore_builtins(mut g, nodes)
+    for i in 0..nodes.len() {
+        let node = nodes.at_view(i)?
+        if node.is_str() { continue }
+        if g.types[i] != luau.analysis.NO_TYPE {
+            if t.arena_of(g.types[i]) != arena { continue }
+            let ty = graph_type(mut t, g, node, scope)?
+            t.set(g.types[i], ty)
+            if ty is .Table && node.len() > 8 {
+                t.nodes[g.types[i].raw].bound_to = type_ref(g, node, 8)?
+            }
+        } else {
+            let pack: luau.analysis.TypePackVar = match string(node, 0) {
+                "boundPack" => .Bound(pack_ref(g, node, 1)?)
+                "pack" => t.make_pack(type_refs(g, item(node, 1)), pack_ref(g, node, 2))
+                "variadic" => .Variadic(luau.analysis.VariadicTypePack { ty: type_ref(g, node, 1)?, hidden: bit(node, 2) })
+                "genericPack" => if maybe_name(mut t, node, 1) is .Some(n) { t.make_named_generic_pack(.Some(scope), n, luau.analysis.Polarity.UNKNOWN) }
+                    else { t.make_synthetic_generic_pack(luau.analysis.TypeLevel {}, luau.analysis.Polarity.UNKNOWN) }
+                _ => return .None
+            }
+            t.set_pack(g.packs[i], pack)
+        }
+    }
+    .Some(move g)
+}
+
+priv fn graph_root(g: Graph, index: u64) -> Option<luau.analysis.TypeOrPack> {
+    let id = g.types.get_cloned(index)?
+    if id == luau.analysis.NO_TYPE { .Some(.Pack(g.packs[index])) } else { .Some(.Type(id)) }
+}

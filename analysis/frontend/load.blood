@@ -1,0 +1,70 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+// Reading ahead on several threads. Which modules there are shows only as their requires are found, so the workers share a
+// list of names that grows while they read. The walk through the graph comes later and does what it always does, but finds
+// the modules read, parsed and traced. So the order of modules, of configuration files and of their errors stays the same.
+
+priv struct LoadBoard {
+    names: Vec<str> = []
+    seen: Set<str> = Set.new()
+    /// Names that are waiting or being read.
+    left: u64 = 0
+    loaded: Map<str, LoadedSource> = Map.new()
+}
+
+priv fn needs_loading(f: Frontend, name: str) -> bool { if f.node(name) is .Some(node) { node.dirty_source } else { true } }
+
+/// Adds the names that nobody has seen yet, and answers how many.
+priv fn add_names(f: Frontend, mut b: LoadBoard, names: [str]) -> u64 {
+    let added: u64 = 0
+    for name in names {
+        if b.seen.contains(name) || !needs_loading(f, name) { continue }
+        let _ = b.seen.insert(name.clone())
+        b.names.push(name.clone())
+        added += 1
+    }
+    b.left += added
+    added
+}
+
+priv fn load_worker(f: Frontend, board: Mutex<LoadBoard>, work: std.sync.Semaphore, workers: u64) needs { SourceReader } {
+    loop {
+        work.acquire(1)
+        let taken: Option<str> = board.with { b => b.names.try_pop() }
+        // Every name comes with a permit, so there is none only when all are done. The permit is for the next worker.
+        let .Some(name) = taken else { work.release(1); return }
+        let loaded = provide { FromReader } { load_early(name) }
+        let found: Vec<str> = []
+        if loaded.trace is .Some(trace) { for edge in trace.require_list { found.push(edge.0.clone()) } }
+        let permits = board.with { b =>
+            let permits = add_names(f, mut b, found)
+            b.loaded.insert(name.clone(), move loaded)
+            b.left -= 1
+            if b.left == 0 { workers } else { permits }
+        }
+        work.release(permits)
+    }
+}
+
+priv fn load_early(name: str) -> LoadedSource needs { FileResolver, SourceReader } {
+    let loaded = read_module(name)
+    parse_loaded(mut loaded, name, luau.ast.ParseOptions {})
+    if loaded.source is .Some(source) && source.parsed.root is .Some(root) {
+        loaded.trace = trace_requires_early(source.parsed.ast, root, name)
+    }
+    loaded
+}
+
+/// Reads the modules and everything they require.
+priv fn load_sources(mut f: Frontend, names: [str], workers: u64) needs { SourceReader, std.tasks.Tasks } {
+    if workers < 2 { return }
+    let start = LoadBoard {}
+    let ready = add_names(f, mut start, names)
+    if ready == 0 { return }
+    let board = Mutex.new(move start)
+    let work = std.sync.Semaphore.new(ready)
+    std.tasks.parallel_for(workers) { i => load_worker(f, board, work, workers) }
+    let done = Mutex.into_inner(move board)
+    f.loaded = std.mem.replace(mut done.loaded, Map.new())
+}

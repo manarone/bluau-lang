@@ -1,0 +1,561 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.bytecode
+
+// Braun et al., Simple and Efficient Construction of Static Single Assignment Form.
+// Defer operands of incomplete loop phis until all predecessor blocks have been emitted.
+priv struct Producers {
+    own: Map<u32, BcOp> = Map.new()
+    cached: Map<u32, BcOp> = Map.new()
+    multi: BcOp = .None
+    start: u32 = INVALID_REG
+    invalid_after: i32 = 255
+    sealed: bool = false
+    pending: u32 = 0
+    incomplete: Vec<(u32, BcOp)> = []
+}
+
+priv struct GraphParser {
+    f: BcFunction
+    blocks: Map<u32, BcOp> = Map.new()
+    producers: Vec<Producers> = []
+    current: BcOp = .None
+    node: BcOp = .None
+    removed: Map<BcOp, BcOp> = Map.new()
+}
+
+priv fn GraphParser.make_block(mut p: GraphParser, pc: u32) -> BcOp {
+    let id = p.f.add_block()
+    p.blocks.insert(pc, id)
+    p.f.blocks[id.index()].sortkey = pc
+    id
+}
+
+priv fn trampoline(code: [u32], pc: u32) -> bool {
+    insn_op(code[pc]) == LOP_JUMP && pc + 2 < code.len() && insn_op(code[pc + 1]) == LOP_JUMPX &&
+        get_jump_target(code[pc + 2], pc + 2).to_u32() == pc + 1
+}
+
+priv fn resolve_target(code: [u32], pc: u32) -> u32 {
+    let target = get_jump_target(code[pc], pc).to_u32()
+    if target < code.len() && insn_op(code[target]) == LOP_JUMPX {
+        return get_jump_target(code[target], target).to_u32()
+    }
+    target
+}
+
+priv fn GraphParser.rebuild_blocks(mut p: GraphParser, code: [u32]) -> bool {
+    let entry = p.make_block(0)
+    let exit = p.make_block(BLOCK_NO_START_PC)
+    p.f.entry_block = entry
+    p.f.exit_block = exit
+    let block = entry
+    let pc: u32 = 0
+    while pc < code.len() {
+        if trampoline(code, pc) {
+            pc += 2
+            if p.blocks.lookup(pc) is .Some(next) {
+                p.f.add_edge(block, next, .Fallthrough)
+                block = next
+            }
+            continue
+        }
+        let word = code[pc]
+        let op = insn_op(word)
+        let target = resolve_target(code, pc)
+        let branch = target != std.u32.MAX && !is_fast_call(op) && op != LOP_JUMPX
+        if branch {
+            if target >= code.len() { return false }
+            if !p.blocks.contains(target) {
+                let dst = p.make_block(target)
+                if target < pc {
+                    // A backwards branch split an earlier block. Move its outgoing edges.
+                    let start = target - 1
+                    while !p.blocks.contains(start) { start -= 1 }
+                    let prev = p.blocks.lookup(start) ?? .None
+                    let edges = std.mem.replace(mut p.f.blocks[prev.index()].successors, [])
+                    p.f.add_edge(prev, dst, .Fallthrough)
+                    for edge in edges {
+                        for pred in mut p.f.blocks[edge.target.index()].predecessors {
+                            if pred.target == prev { pred.target = dst }
+                        }
+                    }
+                    p.f.blocks[dst.index()].successors = move edges
+                }
+            }
+            let dest = p.blocks.lookup(target) ?? .None
+            p.f.add_edge(block, dest, if is_loop_jump(op) { .Loop } else { .Branch })
+        }
+        if op == LOP_RETURN { p.f.add_edge(block, exit, .Fallthrough) }
+        pc += get_op_length(op)
+        if (branch || (op == LOP_RETURN && pc < code.len())) && !p.blocks.contains(pc) {
+            let _ = p.make_block(pc)
+        }
+        if p.blocks.lookup(pc) is .Some(next) {
+            if is_fallthrough(op, insn_c(word)) { p.f.add_edge(block, next, .Fallthrough) }
+            block = next
+        }
+    }
+    pc == code.len() && p.blocks.len() <= 1000
+}
+
+priv fn GraphParser.resolve(mut p: GraphParser, value: BcOp) -> BcOp {
+    let v = value
+    while v is .Phi(_) {
+        let .Some(next) = p.removed.lookup(v) else { break }
+        v = next
+    }
+    v
+}
+
+priv fn GraphParser.remove_trivial_phi(mut p: GraphParser, phi: BcOp) -> BcOp {
+    if p.removed.contains(phi) { return p.resolve(phi) }
+    let idx = phi.index()
+    let value: BcOp = .None
+    for v in p.f.phis[idx].ops {
+        if v == phi || v == value { continue }
+        if value != .None { return phi }
+        value = v
+    }
+    let reg = p.f.regs.lookup(phi) ?? INVALID_REG
+    if value == .None { value = .VmReg(reg) }
+    p.removed.insert(phi, value)
+    let users = std.mem.replace(mut p.f.phis[idx].uses, [])
+    for user in users {
+        if user != phi { p.f.replace_operand(user, phi, value) }
+    }
+    let block = p.f.phis[idx].block.index()
+    remove_value(mut p.f.blocks[block].phis, phi)
+    if p.producers[block].cached.lookup(reg) == .Some(phi) {
+        p.producers[block].cached.insert(reg, value)
+    }
+    for user in users {
+        if user is .Phi(_) && user != phi { let _ = p.remove_trivial_phi(user) }
+    }
+    value
+}
+
+priv fn GraphParser.fill_phi(mut p: GraphParser, block: BcOp, reg: u32, phi: BcOp) -> BcOp {
+    let idx = block.index()
+    for i in 0..p.f.blocks[idx].predecessors.len() {
+        let pred = p.f.blocks[idx].predecessors[i].target
+        let v = p.read_variable(pred, reg)
+        if v != .None {
+            let resolved = p.resolve(v)
+            p.f.add_use(phi, resolved)
+        }
+    }
+    p.remove_trivial_phi(phi)
+}
+
+priv fn GraphParser.read_variable(mut p: GraphParser, block: BcOp, reg: u32) -> BcOp {
+    let i = block.index()
+    if reg.to_i32() > p.producers[i].invalid_after { return .None }
+    if p.producers[i].own.lookup(reg) is .Some(v) { return v }
+    if p.producers[i].cached.lookup(reg) is .Some(v) { return v }
+    if p.producers[i].multi != .None && reg >= p.producers[i].start {
+        // Repeated reads must share projection identity for trivial phi removal.
+        let proj = p.f.add_proj(p.producers[i].multi, reg - p.producers[i].start)
+        p.producers[i].cached.insert(reg, proj)
+        return proj
+    }
+    if !p.producers[i].sealed {
+        let phi = p.f.add_phi(block, [], reg)
+        p.producers[i].incomplete.push((reg, phi))
+        p.producers[i].cached.insert(reg, phi)
+        return phi
+    }
+    let count = p.f.blocks[i].predecessors.len()
+    if count == 0 { return .VmReg(reg) }
+    if count == 1 {
+        // Seed the cache to terminate even in an unreachable single-predecessor cycle.
+        p.producers[i].cached.insert(reg, .VmReg(reg))
+        let pred = p.f.blocks[i].predecessors[0].target
+        let v = p.read_variable(pred, reg)
+        if v == .None { v = .VmReg(reg) }
+        p.producers[i].cached.insert(reg, v)
+        return v
+    }
+    let phi = p.f.add_phi(block, [], reg)
+    p.producers[i].cached.insert(reg, phi)
+    let v = p.fill_phi(block, reg, phi)
+    p.producers[i].cached.insert(reg, v)
+    v
+}
+
+priv fn GraphParser.seal(mut p: GraphParser, block: BcOp) {
+    let i = block.index()
+    if p.producers[i].sealed { return }
+    p.producers[i].sealed = true
+    let pending = std.mem.replace(mut p.producers[i].incomplete, [])
+    for pair in pending {
+        let value = p.fill_phi(block, pair.0, pair.1)
+        if p.producers[i].cached.lookup(pair.0) == .Some(pair.1) {
+            p.producers[i].cached.insert(pair.0, value)
+        }
+    }
+}
+
+priv fn GraphParser.finish_block(mut p: GraphParser) {
+    let idx = p.current.index()
+    for i in 0..p.f.blocks[idx].successors.len() {
+        let succ = p.f.blocks[idx].successors[i].target
+        if p.producers[succ.index()].pending > 0 {
+            p.producers[succ.index()].pending -= 1
+            if p.producers[succ.index()].pending == 0 { p.seal(succ) }
+        }
+    }
+}
+
+priv fn GraphParser.produce(mut p: GraphParser, reg: u32, value: BcOp) {
+    let i = p.current.index()
+    p.producers[i].own.insert(reg, value)
+    p.f.regs.insert(value, reg)
+    p.producers[i].invalid_after = std.num.max(reg.to_i32(), p.producers[i].invalid_after)
+}
+
+priv fn GraphParser.project(mut p: GraphParser, reg: u32, start: u32, end: u32) {
+    p.f.regs.insert(p.node, reg)
+    for i in start..end {
+        let v = p.f.add_proj(p.node, i)
+        p.produce(reg + i, v)
+    }
+}
+
+priv fn GraphParser.input(mut p: GraphParser, op: BcOp) { p.f.add_use(p.node, op) }
+
+priv fn GraphParser.reg(mut p: GraphParser, reg: u32) {
+    let block = p.current
+    let v = p.read_variable(block, reg)
+    let source = if v == .None { BcOp.VmReg(reg) } else { p.resolve(v) }
+    p.input(source)
+}
+
+priv fn GraphParser.int(mut p: GraphParser, n: i32) {
+    let v = p.f.add_imm_int(n)
+    p.input(v)
+}
+
+priv fn GraphParser.boolean(mut p: GraphParser, value: bool) {
+    let v = p.f.add_imm_bool(value)
+    p.input(v)
+}
+
+priv fn GraphParser.raw(mut p: GraphParser, n: u32) {
+    let v = p.f.add_imm(.Import(n))
+    p.input(v)
+}
+
+priv fn GraphParser.inputs(mut p: GraphParser, first: u32, count: i32) {
+    let i = p.current.index()
+    let end = if count < 0 { p.producers[i].start } else { first + count.to_u32() }
+    for reg in first..end { p.reg(reg) }
+    if count < 0 {
+        let multi = p.producers[i].multi
+        p.input(multi)
+        p.producers[i].multi = .None
+        p.producers[i].start = INVALID_REG
+    }
+}
+
+priv fn apply_call(mut bp: Producers, reg: u32, n: i32) {
+    bp.own.retain { r, _ => r < reg }
+    bp.cached.retain { r, _ => r < reg }
+    bp.invalid_after = reg.to_i32() - 1 + n
+}
+
+priv fn GraphParser.outputs(mut p: GraphParser, reg: u32, n: i32) {
+    let idx = p.current.index()
+    if n < 0 {
+        p.producers[idx].multi = p.node
+        p.producers[idx].start = reg
+        p.producers[idx].invalid_after = 255
+    }
+    p.project(reg, 0, std.num.max(n, 0).to_u32())
+}
+
+priv fn GraphParser.decode(mut p: GraphParser, word: u32, aux: u32, target: u32) {
+    let op = insn_op(word)
+    let a = insn_a(word)
+    let b = insn_b(word)
+    let c = insn_c(word)
+    let d = insn_d(word)
+    let node = p.node
+    let jump = p.blocks.lookup(target) ?? .None
+    let output = false
+    match op {
+        LOP_LOADNIL => output = true
+        LOP_LOADB => {
+            p.boolean(b != 0)
+            if c != 0 { p.input(jump) }
+            output = true
+        }
+        LOP_LOADN => {
+            p.int(d)
+            output = true
+        }
+        LOP_LOADK | LOP_DUPCLOSURE | LOP_DUPTABLE | LOP_LOADKX => {
+            p.input(.VmConst(if op == LOP_LOADKX { aux } else { d.to_u32() }))
+            output = true
+        }
+        LOP_MOVE | LOP_NOT | LOP_MINUS | LOP_LENGTH => {
+            p.reg(b)
+            output = true
+        }
+        LOP_GETGLOBAL | LOP_SETGLOBAL => {
+            if op == LOP_SETGLOBAL { p.reg(a) }
+            p.int(c.to_i32())
+            p.input(.VmConst(aux))
+            output = op == LOP_GETGLOBAL
+        }
+        LOP_GETUPVAL | LOP_SETUPVAL => {
+            if op == LOP_SETUPVAL { p.reg(a) }
+            p.input(.VmUpvalue(b))
+            output = op == LOP_GETUPVAL
+        }
+        LOP_CLOSEUPVALS => p.input(.VmReg(a))
+        LOP_GETIMPORT => {
+            p.input(.VmConst(d.to_u32()))
+            p.int((aux >> 30).to_i32())
+            for id in BytecodeBuilder.decompose_import_id(aux) { p.input(.VmConst(id)) }
+            output = true
+        }
+        LOP_GETTABLE | LOP_SETTABLE | LOP_ADD | LOP_SUB | LOP_MUL | LOP_DIV | LOP_IDIV |
+        LOP_MOD | LOP_POW | LOP_AND | LOP_OR => {
+            if op == LOP_SETTABLE { p.reg(a) }
+            p.reg(b)
+            p.reg(c)
+            output = op != LOP_SETTABLE
+        }
+        LOP_GETUDATAKS | LOP_GETTABLEKS | LOP_SETUDATAKS | LOP_SETTABLEKS | LOP_NAMECALLUDATA | LOP_NAMECALL => {
+            let store = op is LOP_SETUDATAKS | LOP_SETTABLEKS
+            if store { p.reg(a) }
+            p.reg(b)
+            p.int(c.to_i32())
+            if op is LOP_GETUDATAKS | LOP_SETUDATAKS | LOP_NAMECALLUDATA {
+                p.input(.VmConst(insn_aux_kv16(aux)))
+                p.int(insn_aux_slot(aux).to_i32())
+            } else { p.input(.VmConst(aux)) }
+            if op is LOP_NAMECALL | LOP_NAMECALLUDATA { p.project(a, 0, 2) }
+            else { output = !store }
+        }
+        LOP_GETTABLEN | LOP_SETTABLEN => {
+            if op == LOP_SETTABLEN { p.reg(a) }
+            p.reg(b)
+            p.int(c.to_i32() + 1)
+            output = op == LOP_GETTABLEN
+        }
+        LOP_NEWCLOSURE => {
+            p.input(.VmProto(d.to_u32()))
+            output = true
+        }
+        LOP_CALL | LOP_CALLFB => {
+            let n = c.to_i32() - 1
+            p.int(b.to_i32() - 1)
+            p.int(n)
+            if op == LOP_CALLFB { p.int(aux.to_i32()) }
+            p.reg(a)
+            p.inputs(a + 1, b.to_i32() - 1)
+            apply_call(mut p.producers[p.current.index()], a, n)
+            p.outputs(a, n)
+        }
+        LOP_RETURN => {
+            p.int(b.to_i32() - 1)
+            p.inputs(a, b.to_i32() - 1)
+            if b == 1 { p.input(.VmReg(a)) }
+        }
+        LOP_JUMP | LOP_JUMPBACK | LOP_JUMPX => p.input(jump)
+        LOP_JUMPXEQKNIL | LOP_JUMPXEQKB | LOP_JUMPXEQKN | LOP_JUMPXEQKS => {
+            p.reg(a)
+            p.boolean(insn_aux_not(aux) != 0)
+            p.input(jump)
+            if op == LOP_JUMPXEQKB { p.boolean(aux & 1 != 0) }
+            if op is LOP_JUMPXEQKN | LOP_JUMPXEQKS { p.input(.VmConst(insn_aux_kv(aux))) }
+        }
+        LOP_JUMPIF | LOP_JUMPIFNOT | LOP_JUMPIFEQ | LOP_JUMPIFLE | LOP_JUMPIFLT |
+        LOP_JUMPIFNOTEQ | LOP_JUMPIFNOTLE | LOP_JUMPIFNOTLT | LOP_CMPPROTO => {
+            p.reg(a)
+            if op == LOP_CMPPROTO { p.int(aux.to_i32()) }
+            else if get_op_length(op) == 2 { p.reg(aux) }
+            p.input(jump)
+        }
+        LOP_FORNPREP | LOP_FORGPREP | LOP_FORGPREP_NEXT | LOP_FORGPREP_INEXT | LOP_FORNLOOP | LOP_FORGLOOP => {
+            p.inputs(a, 3)
+            let vars = aux & 255
+            if op == LOP_FORGLOOP {
+                p.boolean(insn_aux_not(aux) != 0)
+                p.int(vars.to_i32())
+            }
+            p.input(jump)
+            if op == LOP_FORGLOOP { p.project(a, 2, 3 + std.num.max(vars, 2)) }
+            else if op == LOP_FORNLOOP { p.project(a, 2, 3) }
+            else { p.project(a, 0, 3) }
+        }
+        LOP_ADDK | LOP_SUBK | LOP_MULK | LOP_DIVK | LOP_IDIVK | LOP_MODK | LOP_POWK | LOP_ANDK | LOP_ORK => {
+            p.reg(b)
+            p.input(.VmConst(c))
+            output = true
+        }
+        LOP_SUBRK | LOP_DIVRK => {
+            p.input(.VmConst(b))
+            p.reg(c)
+            output = true
+        }
+        LOP_CONCAT => {
+            for i in b..=c { p.reg(i) }
+            output = true
+        }
+        LOP_NEWTABLE => {
+            p.int(b.to_i32())
+            p.int(aux.to_i32())
+            output = true
+        }
+        LOP_SETLIST => {
+            p.int(aux.to_i32())
+            p.int(c.to_i32() - 1)
+            p.reg(a)
+            p.inputs(b, c.to_i32() - 1)
+        }
+        LOP_FASTCALL | LOP_FASTCALL1 | LOP_FASTCALL2 | LOP_FASTCALL2K | LOP_FASTCALL3 | LOP_FASTPCALL => {
+            p.int(a.to_i32())
+            if op == LOP_FASTPCALL { p.int(b.to_i32()) }
+            else if op != LOP_FASTCALL { p.reg(b) }
+            if op is LOP_FASTCALL2 | LOP_FASTCALL3 { p.reg(insn_aux_a(aux)) }
+            if op == LOP_FASTCALL3 { p.reg(insn_aux_b(aux)) }
+            if op == LOP_FASTCALL2K { p.input(.VmConst(aux)) }
+            p.int(c.to_i32())
+        }
+        LOP_GETVARARGS => {
+            p.input(.VmReg(a))
+            p.int(b.to_i32() - 1)
+            p.outputs(a, b.to_i32() - 1)
+        }
+        LOP_PREPVARARGS => p.int(a.to_i32())
+        LOP_COVERAGE => p.int(insn_e(word))
+        LOP_CAPTURE => {
+            p.int(a.to_i32())
+            if a == LCT_UPVAL { p.input(.VmUpvalue(b)) } else { p.reg(b) }
+            p.int(c.to_i32())
+        }
+        LOP_NEWCLASSMEMBER => {
+            p.reg(a)
+            p.int(b.to_i32())
+            p.reg(c)
+            if b & 1 != 0 { p.raw(aux) } else { p.input(.VmConst(aux)) }
+        }
+        LOP_NEWCLASS => {
+            if b == INVALID_REG { p.input(.None) } else { p.reg(b) }
+            p.raw(c)
+            p.input(.VmConst(aux))
+            output = true
+        }
+        LOP_CONSTRUCT => {
+            p.reg(b)
+            p.int(aux.to_i32())
+            output = true
+        }
+        LOP_FINCONSTRUCT => {
+            p.reg(a)
+            p.int(c.to_i32())
+        }
+        LOP_GETPRIVATEFIELD | LOP_SETPRIVATEFIELD => {
+            if op == LOP_SETPRIVATEFIELD { p.reg(a) }
+            p.reg(b)
+            p.input(.VmUpvalue(c))
+            p.raw(aux)
+            if op == LOP_GETPRIVATEFIELD {
+                if insn_aux_namecall(aux) != 0 { p.project(a, 0, 2) } else { output = true }
+            }
+        }
+        _ => ()
+    }
+    if output { p.produce(a, node) }
+}
+
+priv fn remap_graph_locals(mut locals: Vec<Local>, pcs: [u32], end: u32) {
+    for l in mut locals {
+        l.startpc = if l.startpc < pcs.len() { pcs[l.startpc] } else { end }
+        l.endpc = if l.endpc < pcs.len() { pcs[l.endpc] } else { end }
+    }
+}
+
+// BcFunction owns the strings that survive into the graph. Most modules
+// have many prototypes, each referencing a small fraction of the table.
+priv fn local_string(mut ids: Map<u32, u32>, mut local: Vec<Vec<u8>>, strings: [Vec<u8>], id: u32) -> Option<u32> {
+    if id == 0 || id > strings.len() { return .None }
+    if ids.lookup(id) is .Some(n) { return .Some(n) }
+    local.push(strings[id - 1].clone())
+    let n = local.len().to_u32()
+    ids.insert(id, n)
+    .Some(n)
+}
+
+priv fn graph_strings(mut body: FunctionBody, strings: [Vec<u8>]) -> Option<Vec<Vec<u8>>> {
+    let ids: Map<u32, u32> = Map.new()
+    let local: Vec<Vec<u8>> = []
+    if body.debugname != 0 {
+        body.debugname = local_string(mut ids, mut local, strings, body.debugname)?
+    }
+    for l in mut body.debug_locals { l.name = local_string(mut ids, mut local, strings, l.name)? }
+    for id in mut body.debug_upvals { id = local_string(mut ids, mut local, strings, id)? }
+    for k in mut body.constants {
+        if k is .String(id) { k = .String(local_string(mut ids, mut local, strings, id)?) }
+    }
+    .Some(move local)
+}
+
+pub fn rebuild_graph(move body: FunctionBody, strings: [Vec<u8>]) -> Option<BcFunction> {
+    let code = std.mem.replace(mut body.insns, [])
+    let lines = std.mem.replace(mut body.lines, [])
+    let local = graph_strings(mut body, strings)?
+    let p = GraphParser { f: BcFunction { meta: move body, strings: move local } }
+    if !p.rebuild_blocks(code) { return .None }
+    for block in p.f.blocks {
+        let n = block.predecessors.len().to_u32()
+        p.producers.push(Producers { pending: n, sealed: n == 0 })
+    }
+    p.current = p.f.entry_block
+    for i in 0..p.f.meta.numparams { p.produce(i, .VmReg(i)) }
+    let pcs = Vec.filled<u32>(code.len(), 0)
+    let pc: u32 = 0
+    while pc < code.len() {
+        if trampoline(code, pc) {
+            pc += 2
+            if p.blocks.lookup(pc) is .Some(next) {
+                p.finish_block()
+                p.current = next
+            }
+        }
+        let word = code[pc]
+        let op = insn_op(word)
+        let node = p.f.add_inst(op, p.current, [], INVALID_REG)
+        p.node = node
+        if pc < lines.len() { p.f.instructions[node.index()].line = lines[pc] }
+        pcs[pc] = node.index()
+        let len = get_op_length(op)
+        let aux: u32 = if len == 2 { code[pc + 1] } else { 0 }
+        p.decode(word, aux, resolve_target(code, pc))
+        pc += len
+        if p.blocks.lookup(pc) is .Some(next) {
+            p.finish_block()
+            p.current = next
+        }
+    }
+    p.finish_block()
+    for i in 0..p.f.blocks.len() { p.seal(.Block(i.to_u32())) }
+    for slot in mut p.f.meta.fb_slots {
+        if slot is .CallTarget(at) {
+            if at == INVALID_INST_IDX { continue }
+            if at >= pcs.len() { return .None }
+            slot = .CallTarget(pcs[at])
+        }
+    }
+    remap_graph_locals(mut p.f.meta.typed_locals, pcs, pc)
+    remap_graph_locals(mut p.f.meta.debug_locals, pcs, pc)
+    assert no_operand_references_removed_phi(p.f)
+    .Some(move p.f)
+}
+
+pub fn from_function_bytecode(data: [u8], strings: [Vec<u8>]) -> Option<BcFunction> {
+    let body = read_function(data) ?? return .None
+    rebuild_graph(move body, strings)
+}

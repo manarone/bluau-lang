@@ -1,0 +1,436 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn module_index(modules: [SolverModule], name: Name) -> Option<u64> {
+    for i in 0..modules.len() { if modules[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn fill_in_discriminant_types(mut s: ConstraintSolver, mut types: TypeStore, discriminant_types: [Option<TypeId>]) {
+    for discriminant in discriminant_types {
+        let .Some(ty) = discriminant else { continue }
+        // We bind any unused discriminants to the `*no-refine*` type indicating that it can be safely ignored.
+        if s.is_blocked(types, ty) { types.bind(types.follow(ty), NO_REFINE_TYPE) }
+        // We also need to unconditionally unblock these types, otherwise
+        // you end up with funky looking "Blocked on *no-refine*."
+        s.unblock(types, ty)
+    }
+}
+
+/// The one type that all of these are, if they are.
+priv fn collapse(types: TypeStore, list: [TypeId]) -> Option<TypeId> {
+    if list.is_empty() { return .None }
+    let first = types.follow(list[0])
+    for ty in list { if types.follow(ty) != first { return .None } }
+    .Some(first)
+}
+
+priv fn dispatch_function_call<R: TypeFunctionSolver + TypeFunctionReducer, E: SolverEnvironment>(
+    mut s: ConstraintSolver, mut types: TypeStore, mut r: R, mut modules: [SolverModule], env: E, at: Dispatch, c: FunctionCallConstraint
+) -> bool fails { InternalCompilerError } {
+    let fn_type = types.follow(c.fn_type)
+    let args_pack = types.follow_pack(c.args_pack)
+    let result = types.follow_pack(c.result)
+    if s.is_blocked(types, fn_type) { return s.block(types, at, c.fn_type) }
+
+    // if we're calling an error type, the result is an error type, and that's that.
+    let trivial: Option<TypePackId> = match types.get(fn_type) {
+        .Any => .Some(ANY_TYPE_PACK)
+        .Error(_) => .Some(ERROR_TYPE_PACK)
+        .Never => .Some(NEVER_TYPE_PACK)
+        _ => .None
+    }
+    if trivial is .Some(tp) {
+        s.bind_type_pack(mut types, at, c.result, tp)
+        fill_in_discriminant_types(mut s, mut types, c.discriminant_types)
+        return true
+    }
+
+    let (args_head, args_tail) = types.flatten(args_pack)
+    let blocked = false
+    for ty in args_head {
+        if s.is_blocked(types, ty) {
+            let _ = s.block(types, at, ty)
+            blocked = true
+        }
+    }
+    if args_tail is .Some(tail) && s.is_pack_blocked(types, tail) {
+        let _ = s.block_on_pack(types, at, tail)
+        blocked = true
+    }
+    if blocked { return false }
+
+    // Sometimes the `fn` type is a union/intersection, but whose constituents are all the same pointer.
+    match types.get(fn_type) {
+        .Union(u) => fn_type = collapse(types, types.union_options(u)) ?? fn_type
+        .Intersection(i) => fn_type = collapse(types, types.intersection_parts(i)) ?? fn_type
+        _ => ()
+    }
+
+    let used_magic = false
+    if types.get(fn_type) is .Function(f) && types.functions[f.raw].magic is .Some(magic) && c.call_site is .Some(call_site) {
+        used_magic = infer_magic(mut s, mut types, modules, env, magic, MagicFunctionCallContext {
+            arena: s.arena, constraint: at.id, scope: at.scope, module_name: at.module_name, call_site, arguments: c.args_pack, result
+        })?
+        if magic is .IsA { refine_instance_receiver(mut types, env.tree(at.module_name), at.scope, call_site, c.discriminant_types) }
+    }
+
+    if !c.type_arguments.is_empty() || !c.type_pack_arguments.is_empty() {
+        fn_type = instantiate_function_type(s, mut types, c.fn_type, c.type_arguments, c.type_pack_arguments, at.scope)
+    }
+    fill_in_discriminant_types(mut s, mut types, c.discriminant_types)
+
+    // If the function we have is already a function type, then there's no
+    // point in trying to do overload selection: we're just wasting CPU.
+    let overload = fn_type
+    if !(types.get(fn_type) is .Function(_)) {
+        let fn_location = if c.call_site is .Some(site) && env.tree(at.module_name).expr_kind(site) is .Call { func, .. } {
+            env.tree(at.module_name).expr(func).loc
+        } else { luau.ast.Location {} }
+        let resolver = OverloadResolver.new(s.arena, at.scope, s.limits, at.location)
+        let resolution = resolver.resolve_overload(mut types, mut s.normalizer, mut r, fn_type, args_pack, fn_location)?
+        // For now we never retry as it's prohibitively expensive.
+        let .Some(selected) = resolution.get_unambiguous_overload().overload else {
+            // If we fail to select an unambiguous overload then unify the
+            // result with error and move on.
+            s.bind_type_pack(mut types, at, c.result, ERROR_TYPE_PACK)
+            return true
+        }
+        // NOTE: We may need to enqueue constraints here.
+        overload = selected
+        if resolution.metamethods.contains_raw(overload) { args_pack = types.add_type_pack(s.arena, [fn_type], .Some(args_pack)) }
+    }
+
+    let ret_pack = types.fresh_type_pack(s.arena, .Some(at.scope), Polarity.POSITIVE)
+    types.track_interior_free_type_pack(.Some(at.scope), ret_pack)
+    let inferred = types.add_function(s.arena, FunctionType { arg_types: args_pack, ret_types: ret_pack })
+
+    // TODO: This should probably use ConstraintSolver.unify
+    let u = Unifier2.new(s.arena, at.scope)
+    let unified = u.unify(mut types, overload, inferred)?
+    for ty in u.new_fresh_types { types.track_interior_free_type(.Some(at.scope), ty) }
+    for tp in u.new_fresh_type_packs { types.track_interior_free_type_pack(.Some(at.scope), tp) }
+
+    if !u.generics.replacements.is_empty() || !u.generics.replacement_packs.is_empty() {
+        let generics = std.mem.replace(mut u.generics, Replacer {})
+        if types.get(overload) is .Function(_) && has_nontrivial_substitution(types, generics) {
+            // We want to clone persistent types here, for example if we try to instantiate
+            // `table.insert`
+            let state = CloneState {}
+            let cloned = types.shallow_clone(s.arena, mut state, overload, true)
+            if types.get(cloned) is .Function(f) {
+                types.functions[f.raw].generics.clear()
+                types.functions[f.raw].generic_packs.clear()
+            }
+            if types.instantiate2(mut generics, mut s.normalizer, mut s.subtyping, mut r, at.scope, cloned)? is .Some(ty) {
+                overload = ty
+                if types.get(ty) is .Function(f) { ret_pack = types.follow_pack(types.functions[f.raw].ret_types) }
+            } else {
+                s.report(.CodeTooComplex, at.location, at.module_name)
+                result = ERROR_TYPE_PACK
+            }
+        } else {
+            let approximate = types.get_approximate_return_type_for_function_call(overload) ?? ERROR_TYPE_PACK
+            if types.instantiate2_pack(mut generics, mut s.normalizer, mut s.subtyping, mut r, at.scope, approximate)? is .Some(tp) {
+                ret_pack = tp
+            } else {
+                s.report(.CodeTooComplex, at.location, at.module_name)
+            }
+        }
+    }
+
+    if !used_magic { s.bind_type_pack(mut types, at, c.result, ret_pack) }
+    s.record_upper_bounds(at, u)
+
+    match unified {
+        .Ok => {
+            if c.call_site is .Some(site) && module_index(modules, at.module_name) is .Some(m) {
+                // FIXME CLI-192090
+                // For now, due to how bidirectional inference of function
+                // arguments is implemented, magic functions rely on getting
+                // the "inferred" type here.
+                modules[m].types.ast_overload_resolved_types.insert(site, if used_magic { inferred } else { overload })
+            }
+        }
+        .TooComplex => s.report(.UnificationTooComplex, at.location, at.module_name)
+        .OccursCheckFailed => s.report(.OccursCheckFailed, at.location, at.module_name)
+    }
+    s.queue_instantiations(types, at, [.Type(overload), .Pack(args_pack), .Pack(result)])
+    true
+}
+
+/// FIXME CLI-191965: Consider:
+///
+///  local tbl = {}
+///  for _ in 0..3 do
+///      table.insert(tbl, i)
+///  end
+///  return table.unpack(tbl)
+///
+/// When we resolve the constraints for table.unpack, whose
+/// type is `<T>( { T } ) -> ...T`, we may not end up with any
+/// bounds for `T`. We will create an indexer on `tbl` but not
+/// unify it with anything. This is incorrect, and causes
+/// us to store a resolved overloaded type of
+/// `( { unknown } ) -> ...unknown`, which errors in type checking.
+///
+/// Our solution for now is, if there are no bounds on any
+/// generics, we do not store the resolved overload.
+priv fn has_nontrivial_substitution(types: TypeStore, generics: Replacer) -> bool {
+    for ty in generics.replacements.values_view() {
+        let .Free(f) = types.get(ty) else { continue }
+        if !(types.followed(types.frees[f.raw].lower_bound) is .Never) || !(types.followed(types.frees[f.raw].upper_bound) is .Unknown) { return true }
+    }
+    false
+}
+
+/// Replaces the generics of a function by the given types, and by free types where there are none.
+priv fn instantiate_function_type(s: ConstraintSolver, mut types: TypeStore, start: TypeId, type_arguments: [TypeId], type_pack_arguments: [TypePackId], scope: ScopeId) -> TypeId {
+    let fn_type = types.follow(start)
+    // no work to be done if we're not instantiating with anything
+    if type_arguments.is_empty() && type_pack_arguments.is_empty() { return fn_type }
+    let .Function(f) = types.get(fn_type) else { return fn_type }
+
+    let r = Replacer {}
+    for i in 0..types.functions[f.raw].generics.len() {
+        let to = if i < type_arguments.len() { type_arguments[i] } else { types.fresh_type(s.arena, .Some(scope), Polarity.MIXED) }
+        r.replacements.insert(types.functions[f.raw].generics[i], to)
+    }
+    let pack_count = types.functions[f.raw].generic_packs.len()
+    for i in 0..std.num.min(pack_count, type_pack_arguments.len()) {
+        r.replacement_packs.insert(types.functions[f.raw].generic_packs[i], type_pack_arguments[i])
+    }
+
+    // We clone persistent types here to enable instantiation for generic
+    // builtins like `table.find`; otherwise, the lines after would
+    // immediately corrupt the definitions of the original function.
+    let state = CloneState {}
+    let cloned = types.shallow_clone(s.arena, mut state, fn_type, true)
+    if types.get(cloned) is .Function(copy) {
+        // We instantiate all generics, replacing any with free types.
+        types.functions[copy.raw].generics.clear()
+        // However, we only instantiate as many type pack arguments as are given.
+        types.functions[copy.raw].generic_packs = if type_pack_arguments.len() < pack_count {
+            types.functions[copy.raw].generic_packs.slice(type_pack_arguments.len(), pack_count)
+        } else { [] }
+    }
+    let substitution = Substitution.new(NO_LOG, s.arena)
+    substitution.substitute(mut types, mut r, cloned) ?? ERROR_TYPE
+}
+
+// Magic functions
+
+/// MagicInstanceIsA::refine binds the receiver's discriminant before
+/// fill_in_discriminant_types unblocks every argument of the call.
+priv fn refine_instance_receiver(mut types: TypeStore, tree: luau.ast.Ast, scope: ScopeId, call: luau.ast.ExprId, discriminants: [Option<TypeId>]) {
+    let .Call { args, func, .. } = tree.expr_kind(call) else { return }
+    let args = tree.list(args)
+    if args.len() != 1 || discriminants.is_empty() || !(tree.expr_kind(func) is .IndexName { .. }) { return }
+    let .ConstantString { value, .. } = tree.expr_kind(args[0]) else { return }
+    let .Some(ty) = discriminants[0] else { return }
+    let .Some(name) = types.names.find(tree.bytes(value)) else { return }
+    let .Some(target) = scope.lookup_type(types, name) else { return }
+    if types.get(ty) is .Blocked(_) { types.bind(ty, target.ty) }
+}
+
+priv fn infer_magic<E: SolverEnvironment>(mut s: ConstraintSolver, mut types: TypeStore, modules: [SolverModule], env: E, magic: MagicFunction, context: MagicFunctionCallContext) -> bool fails { InternalCompilerError } {
+    if magic is .Require {
+        s.required_info = env.resolve_module_info(types, context.module_name, context.call_site)
+        s.required_module = if s.required_info is .Some(info) { env.get_module(info.name) } else { .None }
+        s.required_name = if s.required_info is .Some(info) && s.required_module.is_none() && !env.module_exists(info.name) {
+            .Some(env.human_readable_module_name(info.name))
+        } else { .None }
+    }
+    // Upstream looks into the graph of the first module, which knows nothing of the others.
+    if !modules.is_empty() && modules[0].name == context.module_name {
+        magic.infer(mut s, mut types, env.tree(context.module_name), modules[0].dfg, context)?
+    } else {
+        magic.infer(mut s, mut types, env.tree(context.module_name), DataFlowGraph {}, context)?
+    }
+}
+
+impl MagicCallSolver for ConstraintSolver {
+    fn unify_argument(mut solver: Self, mut types: TypeStore, constraint: ConstraintId, actual: TypeId, expected: TypeId) fails { InternalCompilerError } {
+        let _ = solver.unify_types(mut types, solver.dispatch_of(constraint), actual, expected)?
+    }
+
+    fn report_error(mut solver: Self, move error: TypeError) { solver.report(error.data, error.location, error.module_name) }
+
+    fn resolve_module(mut solver: Self, mut types: TypeStore, tree: luau.ast.Ast, context: MagicFunctionCallContext) -> Option<TypeId> fails { InternalCompilerError } {
+        if solver.required_info.is_none() { return .None }
+        .Some(resolve_required_module(mut solver, types, tree.expr(context.call_site).loc, context.module_name))
+    }
+
+    fn suppress_errors(mut solver: Self, mut types: TypeStore, ty: TypeId) -> bool fails { InternalCompilerError } {
+        solver.normalizer.should_suppress_errors(mut types, ty)? == .Suppress
+    }
+}
+
+/// `resolveModule`, for the module that `infer_magic` found: the
+/// module-level return type of the module, or the error type if one cannot
+/// be found. Reports errors to the solver if the module cannot be found or
+/// the require is illegal.
+priv fn resolve_required_module(mut s: ConstraintSolver, types: TypeStore, location: luau.ast.Location, module_name: Name) -> TypeId {
+    let info = std.mem.replace(mut s.required_info, .None) ?? ModuleInfo {}
+    if info.name.is_empty() {
+        s.report(.UnknownRequire([]), location, module_name)
+        return ERROR_TYPE
+    }
+    for cycle in s.require_cycles {
+        if !cycle.path.is_empty() && types.names.bytes(cycle.path[0]).eq(info.name) { return ANY_TYPE }
+    }
+    let .Some(module) = std.mem.replace(mut s.required_module, .None) else {
+        if s.required_name is .Some(name) && !info.optional { s.report(.UnknownRequire(std.bytes.of_str(name)), location, module_name) }
+        return ERROR_TYPE
+    }
+    let reason = "Module is not a ModuleScript. It cannot be required."
+    if module.kind is .Module {
+        let return_type = module.return_type ?? ERROR_TYPE_PACK
+        if types.get_pack(return_type) is .Error(_) { return ERROR_TYPE }
+        if types.first_of_pack(return_type, true) is .Some(ty) { return ty }
+        reason = "Module does not return exactly 1 value. It cannot be required."
+    }
+    let name = std.bytes.of_str(module.human_readable_name)
+    s.report(.IllegalRequire { module_name: name, reason: std.bytes.of_str(reason) }, location, module_name)
+    ERROR_TYPE
+}
+
+// Bidirectional inference
+
+impl TypePushSolver for ConstraintSolver {
+    fn bind_type(mut solver: Self, mut types: TypeStore, constraint: ConstraintId, target: TypeId, value: TypeId) fails { InternalCompilerError } {
+        solver.bind(mut types, solver.dispatch_of(constraint), target, value)
+    }
+
+    fn bind_pack(mut solver: Self, mut types: TypeStore, constraint: ConstraintId, target: TypePackId, value: TypePackId) fails { InternalCompilerError } {
+        solver.bind_type_pack(mut types, solver.dispatch_of(constraint), target, value)
+    }
+
+    fn unify(mut solver: Self, mut types: TypeStore, index: TypeId, value: TypeId) fails { InternalCompilerError } {
+        let _ = solver.pusher.unify(mut types, index, value)?
+    }
+}
+
+priv fn push_incomplete_types(mut s: ConstraintSolver, at: Dispatch, incomplete: [IncompleteInference]) {
+    for i in incomplete {
+        let c = PushTypeConstraint { expected_type: i.expected_type, target_type: i.target_type, expr: i.expr }
+        let addition = s.push_constraint(at.scope, at.location, .PushType(c), at.module_name)
+        s.graph.inherit_blocks(at.id, addition)
+    }
+}
+
+priv fn dispatch_function_check<E: SolverEnvironment>(mut s: ConstraintSolver, mut types: TypeStore, mut modules: [SolverModule], env: E, at: Dispatch, c: FunctionCheckConstraint) -> bool fails { InternalCompilerError } {
+    let fn_type = types.follow(c.fn_type)
+    let args_pack = types.follow_pack(c.args_pack)
+    if s.is_blocked(types, fn_type) { return s.block(types, at, fn_type) }
+    if s.is_pack_blocked(types, args_pack) { return true }
+
+    // We know the type of the function and the arguments it expects to receive.
+    // We also know the TypeIds of the actual arguments that will be passed.
+    //
+    // Bidirectional type checking: Force those TypeIds to be the expected
+    // arguments. If something is incoherent, we'll spot it in type checking.
+    //
+    // Most important detail: If a function argument is a lambda, we also want
+    // to force unannotated argument types of that lambda to be the expected
+    // types.
+
+    // FIXME: Bidirectional type checking of overloaded functions is not yet supported.
+    let .Function(f) = types.get(fn_type) else { return true }
+    let .Some(call_site) = c.call_site else { return true }
+    let .Some(m) = module_index(modules, at.module_name) else { return true }
+
+    let generics: Set<TypeOrPack> = Set.new()
+    // We may see non-generic types here, for example when evaluating a
+    // recursive function call.
+    for g in types.functions[f.raw].generics { if types.followed(g) is .Generic(_) { let _ = generics.insert(.Type(g)) } }
+    for g in types.functions[f.raw].generic_packs { let _ = generics.insert(.Pack(g)) }
+
+    let tree = env.tree(at.module_name)
+    let .Call { args, r#self: is_method, .. } = tree.expr_kind(call_site) else { return true }
+    let args = tree.list(args)
+    // If this is a self call, the types will have more elements than the AST call.
+    // We don't attempt to perform bidirectional inference on the self type.
+    let type_offset: u64 = if is_method { 1 } else { 0 }
+    let expected_args = types.extend_type_pack(s.arena, types.functions[f.raw].arg_types, args.len() + type_offset).head
+    let (arg_head, _) = types.flatten(args_pack)
+
+    let arena = s.arena
+    s.pusher = Unifier2.new(arena, at.scope)
+    for i in 0..args.len() {
+        if i + type_offset >= expected_args.len() || i + type_offset >= arg_head.len() { break }
+        let expected = types.follow(expected_args[i + type_offset])
+        let expr = unwrap_group(tree, args[i])
+        let pushed = push_type_into(mut s, mut types, arena, mut modules[m].types, tree, at.id, generics, expected, expr)?
+        // Consider:
+        //
+        //  local Direction = { Left = 1, Right = 2 }
+        //  type Direction = keyof<Direction>
+        //
+        //  local function move(dirs: { Direction }) --[[...]] end
+        //
+        //  move({ "Left", "Right", "Left", "Right" })
+        //
+        // We need `keyof<Direction>` to reduce prior to inferring that the
+        // arguments to `move` must generalize to their lower bounds. This
+        // is how we ensure that ordering.
+        push_incomplete_types(mut s, at, pushed.incomplete_types)
+    }
+    // The same goes for what the unifier couldn't do yet.
+    let u = std.mem.replace(mut s.pusher, Unifier2.new(s.arena, at.scope))
+    s.push_incomplete_subtypes(at, mut u)
+    true
+}
+
+priv fn dispatch_push_type<E: SolverEnvironment>(mut s: ConstraintSolver, mut types: TypeStore, mut modules: [SolverModule], env: E, at: Dispatch, c: PushTypeConstraint) -> bool fails { InternalCompilerError } {
+    // NOTE: If we don't do this check up front, we almost immediately start
+    // spawning tons of push type constraints. It's pretty important.
+    if s.is_blocked(types, c.expected_type) { return s.block(types, at, c.expected_type) }
+    let .Some(m) = module_index(modules, at.module_name) else { return true }
+    let arena = s.arena
+    s.pusher = begin_unifier(mut s, at.scope)
+    let pushed = push_type_into(mut s, mut types, arena, mut modules[m].types, env.tree(at.module_name), at.id, Set.new(), c.expected_type, c.expr)?
+    let u = std.mem.replace(mut s.pusher, Unifier2.new(s.arena, at.scope))
+    end_unifier(mut s, mut u)
+    // Upstream drops what the unifier couldn't do yet.
+    push_incomplete_types(mut s, at, pushed.incomplete_types)
+    true
+}
+
+priv fn dispatch_push_function_type<E: SolverEnvironment>(mut s: ConstraintSolver, mut types: TypeStore, env: E, at: Dispatch, c: PushFunctionTypeConstraint) -> bool {
+    // NOTE: This logic could probably be combined with that of
+    // `FunctionCheckConstraint`, but that constraint currently does a few
+    // different things.
+
+    // If either the expected type or given type aren't functions, then bail.
+    if !(types.followed(c.expected_function_type) is .Function(_)) { return true }
+    let .Function(f) = types.followed(c.function_type) else { return true }
+    // If instantiate fails, just bail.
+    let .Some(instantiated) = types.instantiate(s.arena, s.limits, at.scope, c.expected_function_type) else { return true }
+    let .Function(expected) = types.get(instantiated) else { return true }
+
+    let expected_params = types.iterate_pack(types.functions[expected.raw].arg_types)
+    let params = types.iterate_pack(types.functions[f.raw].arg_types)
+    if c.is_self && expected_params.peek(types) is .Some(expected_ty) && params.peek(types) is .Some(ty) {
+        if types.followed(ty) is .Free(_) { s.bind(mut types, at, ty, expected_ty) }
+        let _ = expected_params.next(types)
+        let _ = params.next(types)
+    } else if expected_params.at_end() || params.at_end() { return true }
+
+    let tree = env.tree(at.module_name)
+    let .Function(id) = tree.expr_kind(c.expr) else { return true }
+    // The arguments of the attached function expression don't include `self`.
+    for arg in tree.list(tree.function(id).args) {
+        let .Some(expected_ty) = expected_params.next(types) else { break }
+        let .Some(ty) = params.next(types) else { break }
+        // Annotations should be respected above all else, if we see one bail.
+        // A non-free-type is unexpected, so also bail.
+        if tree.local(arg).annotation.is_none() && types.get(ty) is .Free(_) { s.bind(mut types, at, ty, expected_ty) }
+    }
+
+    let ret_types = types.functions[f.raw].ret_types
+    if tree.function(id).return_annotation.is_none() && types.get_pack(ret_types) is .Free(_) {
+        s.bind_type_pack(mut types, at, ret_types, types.functions[expected.raw].ret_types)
+    }
+    true
+}

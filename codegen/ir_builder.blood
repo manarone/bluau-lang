@@ -1,0 +1,615 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+const NO_ASSOCIATED_BLOCK_INDEX: u32 = std.u32.MAX
+
+@derive(Copy)
+pub struct LoopInfo {
+    pub step: IrOp
+    pub startpc: i32
+}
+
+/// Similar to BytecodeBuilder, duplicate constants are removed used the same method
+@derive(Copy, Eq, Hash)
+priv struct ConstantKey {
+    kind: u8
+    /// The bits of the value, so that zeros of different sign and NaNs are told apart
+    value: u64
+}
+
+pub struct IrBuilder {
+    pub in_terminated_block: bool = false
+    pub interrupt_requested: bool = false
+    pub active_fastcall_fallback: bool = false
+    pub fastcall_fallback_return: IrOp = IrOp {}
+    /// Force builder to skip source commands
+    pub cmd_skip_target: i32 = -1
+    pub function: IrFunction = IrFunction {}
+    pub active_block_idx: u32 = std.u32.MAX
+    /// Block index at the bytecode instruction
+    pub inst_index_to_block: Vec<u32> = []
+    pub numeric_loop_stack: Vec<LoopInfo> = []
+    priv constant_map: Map<ConstantKey, u32> = Map.new()
+    /// The clone of each instruction that `clone_blocks` made last
+    priv clones: Vec<u32> = []
+}
+
+pub fn IrBuilder.new(env_info: VmEnvironmentInfo) -> IrBuilder { IrBuilder { function: IrFunction { env_info } } }
+
+/// The bytecode word at `pos`, and its fields.
+@inline pub fn IrBuilder.insn(b: IrBuilder, pos: i32) -> u32 { b.function.insn(pos) }
+@inline pub fn IrBuilder.insn_op(b: IrBuilder, pos: i32) -> u32 { b.function.insn_op(pos) }
+@inline pub fn IrBuilder.insn_a(b: IrBuilder, pos: i32) -> u32 { b.function.insn_a(pos) }
+@inline pub fn IrBuilder.insn_b(b: IrBuilder, pos: i32) -> u32 { b.function.insn_b(pos) }
+@inline pub fn IrBuilder.insn_c(b: IrBuilder, pos: i32) -> u32 { b.function.insn_c(pos) }
+@inline pub fn IrBuilder.insn_d(b: IrBuilder, pos: i32) -> i32 { b.function.insn_d(pos) }
+
+priv fn has_typed_parameters(type_info: BytecodeTypeInfo) -> bool {
+    for el in type_info.argument_types { if el != LBC_TYPE_ANY { return true } }
+    false
+}
+
+priv fn build_argument_type_checks(mut build: IrBuilder, entry: IrOp) {
+    let types = build.function.bc_original_type_info.argument_types.clone()
+    build.function.blocks[entry.index].flags |= BLOCK_FLAG_ENTRY_ARG_CHECK
+    for i in 0..types.len() {
+        let ty = types[i] & ~LBC_TYPE_OPTIONAL_BIT
+        let optional = types[i] & LBC_TYPE_OPTIONAL_BIT != 0
+        if ty == LBC_TYPE_ANY { continue }
+        let load = build.inst(.LOAD_TAG, build.vm_reg(i.to_i32()))
+        let next_check = IrOp {}
+        if optional {
+            next_check = build.block(.Internal)
+            let fallback_check = build.block(.Internal)
+            build.emit(.JUMP_EQ_TAG, load, build.const_tag(LUA_TNIL), next_check, fallback_check)
+            build.begin_block(fallback_check)
+            build.function.blocks[fallback_check.index].flags |= BLOCK_FLAG_ENTRY_ARG_CHECK
+        }
+        if try_get_luau_tag_for_bc_type(ty, false) is .Some(tag) {
+            build.emit(.CHECK_TAG, load, build.const_tag(tag), build.vm_exit(VM_EXIT_ENTRY_GUARD_PC))
+        } else {
+            assert false // unknown argument type tag
+        }
+        if optional {
+            build.emit(.JUMP, next_check)
+            build.begin_block(next_check)
+            build.function.blocks[next_check.index].flags |= BLOCK_FLAG_ENTRY_ARG_CHECK
+        }
+    }
+
+    // If the last argument is optional, we can skip creating a new internal block since one will already have been created.
+    if types[types.len() - 1] & LBC_TYPE_OPTIONAL_BIT == 0 {
+        let next = build.block(.Internal)
+        build.emit(.JUMP, next)
+        build.begin_block(next)
+    }
+}
+
+pub fn IrBuilder.build_function_ir(mut b: IrBuilder, move proto: Proto) needs { HostIrHooks } {
+    let sizecode = proto.sizecode()
+    b.function.variadic = proto.is_vararg
+    b.function.proto = move proto
+    b.function.has_proto = true
+    load_bytecode_type_info(mut b.function)
+    // Reserve entry block
+    let generate_type_checks = has_typed_parameters(b.function.bc_type_info)
+    let entry: IrOp = if generate_type_checks { b.block(.Internal) } else { IrOp {} }
+    // Rebuild original control flow blocks
+    b.rebuild_bytecode_basic_blocks()
+    // Infer register tags in bytecode
+    analyze_bytecode_types(mut b.function)
+    b.function.bc_mapping = Vec.filled(sizecode.to_u64(), BytecodeMapping { ir_location: std.u32.MAX, asm_location: std.u32.MAX })
+    if generate_type_checks {
+        b.begin_block(entry)
+        build_argument_type_checks(mut b, entry)
+        b.emit(.JUMP, b.block_at_inst(0))
+    } else {
+        entry = b.block_at_inst(0)
+    }
+    b.function.entry_block = entry.index
+    // Translate all instructions to IR inside blocks
+    let i: i32 = 0
+    while i < sizecode {
+        let op = b.insn_op(i)
+        let nexti = i + get_op_length(op)
+        assert nexti <= sizecode
+        b.function.bc_mapping[i.to_u32()] = BytecodeMapping { ir_location: b.function.instructions.len().to_u32(), asm_location: std.u32.MAX }
+        // Begin new block at this instruction if it was in the bytecode or requested during translation
+        if b.inst_index_to_block[i.to_u32()] != NO_ASSOCIATED_BLOCK_INDEX {
+            let block = b.block_at_inst(i.to_u32())
+            b.begin_block(block)
+            b.function.blocks[block.index].startpc = i.to_u32()
+        }
+        // Numeric for loops require additional processing to maintain loop stack
+        // Notably, this must be performed even when the block is dead so that we maintain the pairing FORNPREP-FORNLOOP
+        if op == luau.bytecode.LOP_FORNPREP { before_inst_for_n_prep(mut b, i) }
+        // We skip dead bytecode instructions when they appear after block was already terminated
+        if !b.in_terminated_block {
+            if b.interrupt_requested {
+                b.interrupt_requested = false
+                b.emit(.INTERRUPT, b.const_uint(i.to_u32()))
+            }
+            b.translate_inst(op, i)
+            if b.cmd_skip_target != -1 {
+                nexti = b.cmd_skip_target
+                b.cmd_skip_target = -1
+            }
+        }
+        // See above for FORNPREP..FORNLOOP processing
+        if op == luau.bytecode.LOP_FORNLOOP { after_inst_for_n_loop(mut b) }
+        i = nexti
+        assert i <= sizecode
+        // If we are going into a new block at the next instruction and it's a fallthrough, jump has to be placed to mark block termination
+        if i < b.inst_index_to_block.len().to_i32() && b.inst_index_to_block[i.to_u32()] != NO_ASSOCIATED_BLOCK_INDEX {
+            if !is_block_terminator(b.function.instructions[b.function.instructions.len() - 1].cmd) {
+                b.emit(.JUMP, b.block_at_inst(i.to_u32()))
+            }
+        }
+    }
+}
+
+pub fn IrBuilder.rebuild_bytecode_basic_blocks(mut b: IrBuilder) {
+    let sizecode = b.function.proto.sizecode()
+    b.inst_index_to_block = Vec.filled(sizecode.to_u64(), NO_ASSOCIATED_BLOCK_INDEX)
+    // Mark jump targets
+    let jump_targets = Vec.filled(sizecode.to_u64(), false)
+    let i: i32 = 0
+    while i < sizecode {
+        let op = b.insn_op(i)
+        let target = luau.bytecode.get_jump_target(b.insn(i), i.to_u32())
+        if target >= 0 && !luau.bytecode.is_fast_call(op) { jump_targets[target.to_u32()] = true }
+        i += get_op_length(op)
+        assert i <= sizecode
+    }
+    // Bytecode blocks are created at bytecode jump targets and the start of a function
+    jump_targets[0] = true
+    for i in 0..sizecode {
+        if jump_targets[i.to_u32()] {
+            let block = b.block(.Bytecode)
+            b.inst_index_to_block[i.to_u32()] = block.index
+        }
+    }
+    build_bytecode_blocks(mut b.function, jump_targets)
+}
+
+priv fn is_direct_compare(build: IrBuilder, i: i32) -> bool {
+    // Matching the compiler sequence for generating 0 or 1 based on a comparison between values:
+    // LOP_JUMP** Lx
+    // [aux]
+    // LOADB Rx, 0 +1
+    // Lx: LOADB Rx, 1
+    if i + 3 < build.function.proto.sizecode() && build.insn_d(i) == 2 {
+        let load_true = build.insn(i + 2)
+        let load_false = build.insn(i + 3)
+        if luau.bytecode.insn_op(load_true) == luau.bytecode.LOP_LOADB && luau.bytecode.insn_op(load_false) == luau.bytecode.LOP_LOADB {
+            let same_target = luau.bytecode.insn_a(load_true) == luau.bytecode.insn_a(load_false)
+            let zero_and_one = luau.bytecode.insn_b(load_true) == 0 && luau.bytecode.insn_b(load_false) == 1
+            let correct_jumps = luau.bytecode.insn_c(load_true) == 1 && luau.bytecode.insn_c(load_false) == 0
+            return same_target && zero_and_one && correct_jumps
+        }
+    }
+    false
+}
+
+pub fn IrBuilder.translate_inst(mut b: IrBuilder, op: u32, i: i32) needs { HostIrHooks } {
+    match op {
+        luau.bytecode.LOP_NOP => {}
+        luau.bytecode.LOP_LOADNIL => translate_inst_load_nil(mut b, i)
+        luau.bytecode.LOP_LOADB => translate_inst_load_b(mut b, i)
+        luau.bytecode.LOP_LOADN => translate_inst_load_n(mut b, i)
+        luau.bytecode.LOP_LOADK => translate_inst_load_k(mut b, i)
+        luau.bytecode.LOP_LOADKX => translate_inst_load_kx(mut b, i)
+        luau.bytecode.LOP_MOVE => translate_inst_move(mut b, i)
+        luau.bytecode.LOP_GETGLOBAL => translate_inst_get_global(mut b, i)
+        luau.bytecode.LOP_SETGLOBAL => translate_inst_set_global(mut b, i)
+        luau.bytecode.LOP_CALL | luau.bytecode.LOP_CALLFB => {
+            b.emit(.INTERRUPT, b.const_uint(i.to_u32()))
+            b.emit(.SET_SAVEDPC, b.const_uint((i + get_op_length(op)).to_u32()))
+            b.emit(.CALL, b.vm_reg(b.insn_a(i).to_i32()), b.const_int(b.insn_b(i).to_i32() - 1), b.const_int(b.insn_c(i).to_i32() - 1))
+            if b.active_fastcall_fallback {
+                b.emit(.JUMP, b.fastcall_fallback_return)
+                b.begin_block(b.fastcall_fallback_return)
+                b.active_fastcall_fallback = false
+            }
+        }
+        luau.bytecode.LOP_RETURN => {
+            b.emit(.INTERRUPT, b.const_uint(i.to_u32()))
+            b.emit(.RETURN, b.vm_reg(b.insn_a(i).to_i32()), b.const_int(b.insn_b(i).to_i32() - 1))
+        }
+        luau.bytecode.LOP_GETTABLE => translate_inst_get_table(mut b, i)
+        luau.bytecode.LOP_SETTABLE => translate_inst_set_table(mut b, i)
+        luau.bytecode.LOP_GETTABLEKS | luau.bytecode.LOP_GETUDATAKS => translate_inst_get_table_ks(mut b, i)
+        luau.bytecode.LOP_SETTABLEKS | luau.bytecode.LOP_SETUDATAKS => translate_inst_set_table_ks(mut b, i)
+        luau.bytecode.LOP_GETTABLEN => translate_inst_get_table_n(mut b, i)
+        luau.bytecode.LOP_SETTABLEN => translate_inst_set_table_n(mut b, i)
+        luau.bytecode.LOP_JUMP => translate_inst_jump(mut b, i)
+        luau.bytecode.LOP_JUMPBACK => translate_inst_jump_back(mut b, i)
+        luau.bytecode.LOP_JUMPIF => translate_inst_jump_if(mut b, i, false)
+        luau.bytecode.LOP_JUMPIFNOT => translate_inst_jump_if(mut b, i, true)
+        luau.bytecode.LOP_JUMPIFEQ => {
+            if is_direct_compare(b, i) {
+                translate_inst_jump_if_eq_shortcut(mut b, i, false)
+                // We complete the current instruction and the first LOADB, but we do not skip the second LOADB
+                // This is because the second LOADB was a jump target so there is a block prepared to handle it
+                b.cmd_skip_target = i + 3
+            } else {
+                translate_inst_jump_if_eq(mut b, i, false)
+            }
+        }
+        luau.bytecode.LOP_JUMPIFLE => translate_inst_jump_if_cond(mut b, i, .LessEqual)
+        luau.bytecode.LOP_JUMPIFLT => translate_inst_jump_if_cond(mut b, i, .Less)
+        luau.bytecode.LOP_JUMPIFNOTEQ => {
+            if is_direct_compare(b, i) {
+                translate_inst_jump_if_eq_shortcut(mut b, i, true)
+                // We complete the current instruction and the first LOADB, but we do not skip the second LOADB
+                // This is because the second LOADB was a jump target so there is a block prepared to handle it
+                b.cmd_skip_target = i + 3
+            } else {
+                translate_inst_jump_if_eq(mut b, i, true)
+            }
+        }
+        luau.bytecode.LOP_JUMPIFNOTLE => translate_inst_jump_if_cond(mut b, i, .NotLessEqual)
+        luau.bytecode.LOP_JUMPIFNOTLT => translate_inst_jump_if_cond(mut b, i, .NotLess)
+        luau.bytecode.LOP_JUMPX => translate_inst_jump_x(mut b, i)
+        luau.bytecode.LOP_JUMPXEQKNIL => {
+            if is_direct_compare(b, i) {
+                translate_inst_jumpx_eq_nil_shortcut(mut b, i)
+                // We complete the current instruction and the first LOADB, but we do not skip the second LOADB
+                // This is because the second LOADB was a jump target so there is a block prepared to handle it
+                b.cmd_skip_target = i + 3
+            } else {
+                translate_inst_jumpx_eq_nil(mut b, i)
+            }
+        }
+        luau.bytecode.LOP_JUMPXEQKB => {
+            if is_direct_compare(b, i) {
+                translate_inst_jumpx_eq_b_shortcut(mut b, i)
+                // We complete the current instruction and the first LOADB, but we do not skip the second LOADB
+                // This is because the second LOADB was a jump target so there is a block prepared to handle it
+                b.cmd_skip_target = i + 3
+            } else {
+                translate_inst_jumpx_eq_b(mut b, i)
+            }
+        }
+        luau.bytecode.LOP_JUMPXEQKN => {
+            if is_direct_compare(b, i) {
+                translate_inst_jumpx_eq_n_shortcut(mut b, i)
+                // We complete the current instruction and the first LOADB, but we do not skip the second LOADB
+                // This is because the second LOADB was a jump target so there is a block prepared to handle it
+                b.cmd_skip_target = i + 3
+            } else {
+                translate_inst_jumpx_eq_n(mut b, i)
+            }
+        }
+        luau.bytecode.LOP_JUMPXEQKS => {
+            if is_direct_compare(b, i) {
+                translate_inst_jumpx_eq_s_shortcut(mut b, i)
+                // We complete the current instruction and the first LOADB, but we do not skip the second LOADB
+                // This is because the second LOADB was a jump target so there is a block prepared to handle it
+                b.cmd_skip_target = i + 3
+            } else {
+                translate_inst_jumpx_eq_s(mut b, i)
+            }
+        }
+        luau.bytecode.LOP_ADD => translate_inst_binary(mut b, i, TM_ADD)
+        luau.bytecode.LOP_SUB => translate_inst_binary(mut b, i, TM_SUB)
+        luau.bytecode.LOP_MUL => translate_inst_binary(mut b, i, TM_MUL)
+        luau.bytecode.LOP_DIV => translate_inst_binary(mut b, i, TM_DIV)
+        luau.bytecode.LOP_IDIV => translate_inst_binary(mut b, i, TM_IDIV)
+        luau.bytecode.LOP_MOD => translate_inst_binary(mut b, i, TM_MOD)
+        luau.bytecode.LOP_POW => translate_inst_binary(mut b, i, TM_POW)
+        luau.bytecode.LOP_ADDK => translate_inst_binary_k(mut b, i, TM_ADD)
+        luau.bytecode.LOP_SUBK => translate_inst_binary_k(mut b, i, TM_SUB)
+        luau.bytecode.LOP_MULK => translate_inst_binary_k(mut b, i, TM_MUL)
+        luau.bytecode.LOP_DIVK => translate_inst_binary_k(mut b, i, TM_DIV)
+        luau.bytecode.LOP_IDIVK => translate_inst_binary_k(mut b, i, TM_IDIV)
+        luau.bytecode.LOP_MODK => translate_inst_binary_k(mut b, i, TM_MOD)
+        luau.bytecode.LOP_POWK => translate_inst_binary_k(mut b, i, TM_POW)
+        luau.bytecode.LOP_SUBRK => translate_inst_binary_rk(mut b, i, TM_SUB)
+        luau.bytecode.LOP_DIVRK => translate_inst_binary_rk(mut b, i, TM_DIV)
+        luau.bytecode.LOP_NOT => translate_inst_not(mut b, i)
+        luau.bytecode.LOP_MINUS => translate_inst_minus(mut b, i)
+        luau.bytecode.LOP_LENGTH => translate_inst_length(mut b, i)
+        luau.bytecode.LOP_NEWTABLE => translate_inst_new_table(mut b, i)
+        luau.bytecode.LOP_DUPTABLE => translate_inst_dup_table(mut b, i)
+        luau.bytecode.LOP_SETLIST => {
+            b.emit(.SETLIST, b.const_uint(i.to_u32()), b.vm_reg(b.insn_a(i).to_i32()), b.vm_reg(b.insn_b(i).to_i32()), b.const_int(b.insn_c(i).to_i32() - 1), b.const_uint(b.insn(i + 1)), b.undef())
+        }
+        luau.bytecode.LOP_GETUPVAL => translate_inst_get_upval(mut b, i)
+        luau.bytecode.LOP_SETUPVAL => translate_inst_set_upval(mut b, i)
+        luau.bytecode.LOP_CLOSEUPVALS => translate_inst_close_upvals(mut b, i)
+        luau.bytecode.LOP_FASTCALL => {
+            b.handle_fastcall_fallback(translate_fast_call_n(mut b, i, false, 0, IrOp {}, IrOp {}), i)
+        }
+        luau.bytecode.LOP_FASTCALL1 => {
+            b.handle_fastcall_fallback(translate_fast_call_n(mut b, i, true, 1, b.undef(), b.undef()), i)
+        }
+        luau.bytecode.LOP_FASTCALL2 => {
+            b.handle_fastcall_fallback(translate_fast_call_n(mut b, i, true, 2, b.vm_reg(b.insn(i + 1).to_i32() & 255), b.undef()), i)
+        }
+        luau.bytecode.LOP_FASTCALL2K => {
+            b.handle_fastcall_fallback(translate_fast_call_n(mut b, i, true, 2, b.vm_const(b.insn(i + 1)), b.undef()), i)
+        }
+        luau.bytecode.LOP_FASTCALL3 => {
+            b.handle_fastcall_fallback(translate_fast_call_n(mut b, i, true, 3, b.vm_reg((b.insn(i + 1) & 0xff).to_i32()), b.vm_reg(((b.insn(i + 1) >> 8) & 0xff).to_i32())), i)
+        }
+        luau.bytecode.LOP_FORNPREP => translate_inst_for_n_prep(mut b, i)
+        luau.bytecode.LOP_FORNLOOP => translate_inst_for_n_loop(mut b, i)
+        luau.bytecode.LOP_FORGLOOP => {
+            let aux = b.insn(i + 1).to_i32()
+            // We have a translation for ipairs-style traversal, general loop iteration is still too complex
+            if aux < 0 { translate_inst_for_g_loop_ipairs(mut b, i) }
+            else {
+                let ra = b.insn_a(i).to_i32()
+                let loop_repeat = b.block_at_inst((i + 1 + b.insn_d(i)).to_u32())
+                let loop_exit = b.block_at_inst((i + get_op_length(luau.bytecode.LOP_FORGLOOP)).to_u32())
+                let fallback = b.fallback_block(i.to_u32())
+                b.emit(.INTERRUPT, b.const_uint(i.to_u32()))
+                b.emit(.CHECK_GC)
+                b.load_and_check_tag(b.vm_reg(ra), LUA_TNIL, fallback)
+                b.emit(.FORGLOOP, b.vm_reg(ra), b.const_int(aux), loop_repeat, loop_exit)
+                b.begin_block(fallback)
+                b.emit(.SET_SAVEDPC, b.const_uint((i + 1).to_u32()))
+                b.emit(.FORGLOOP_FALLBACK, b.vm_reg(ra), b.const_int(aux), loop_repeat, loop_exit)
+                b.begin_block(loop_exit)
+            }
+        }
+        luau.bytecode.LOP_FORGPREP_NEXT => translate_inst_for_g_prep_next(mut b, i)
+        luau.bytecode.LOP_FORGPREP_INEXT => translate_inst_for_g_prep_inext(mut b, i)
+        luau.bytecode.LOP_AND => translate_inst_and_x(mut b, i, b.vm_reg(b.insn_c(i).to_i32()))
+        luau.bytecode.LOP_ANDK => translate_inst_and_x(mut b, i, b.vm_const(b.insn_c(i)))
+        luau.bytecode.LOP_OR => translate_inst_or_x(mut b, i, b.vm_reg(b.insn_c(i).to_i32()))
+        luau.bytecode.LOP_ORK => translate_inst_or_x(mut b, i, b.vm_const(b.insn_c(i)))
+        luau.bytecode.LOP_COVERAGE => b.emit(.COVERAGE, b.const_uint(i.to_u32()))
+        luau.bytecode.LOP_GETIMPORT => translate_inst_get_import(mut b, i)
+        luau.bytecode.LOP_CONCAT => translate_inst_concat(mut b, i)
+        luau.bytecode.LOP_CAPTURE => translate_inst_capture(mut b, i)
+        luau.bytecode.LOP_NAMECALL | luau.bytecode.LOP_NAMECALLUDATA => {
+            if translate_inst_namecall(mut b, i) {
+                let namecall = get_op_length(luau.bytecode.LOP_NAMECALL)
+                let call_op = b.insn_op(i + namecall).to_i32()
+                assert call_op == luau.bytecode.LOP_CALL.to_i32() || call_op == luau.bytecode.LOP_CALLFB.to_i32()
+                let call = get_op_length(call_op.to_u32())
+                b.cmd_skip_target = i + namecall + call
+            }
+        }
+        luau.bytecode.LOP_PREPVARARGS => {
+            b.emit(.FALLBACK_PREPVARARGS, b.const_uint(i.to_u32()), b.const_int(b.insn_a(i).to_i32()))
+        }
+        luau.bytecode.LOP_GETVARARGS => {
+            b.emit(.FALLBACK_GETVARARGS, b.const_uint(i.to_u32()), b.vm_reg(b.insn_a(i).to_i32()), b.const_int(b.insn_b(i).to_i32() - 1))
+        }
+        luau.bytecode.LOP_NEWCLOSURE => translate_inst_new_closure(mut b, i)
+        luau.bytecode.LOP_DUPCLOSURE => {
+            b.emit(.FALLBACK_DUPCLOSURE, b.const_uint(i.to_u32()), b.vm_reg(b.insn_a(i).to_i32()), b.vm_const(b.insn_d(i).to_u32()))
+        }
+        luau.bytecode.LOP_FORGPREP => {
+            let loop_start = b.block_at_inst((i + 1 + b.insn_d(i)).to_u32())
+            b.emit(.FALLBACK_FORGPREP, b.const_uint(i.to_u32()), b.vm_reg(b.insn_a(i).to_i32()), loop_start)
+        }
+        luau.bytecode.LOP_NEWCLASS => {
+            b.emit(.FALLBACK_NEWCLASS, b.const_uint(i.to_u32()), b.vm_reg(b.insn_a(i).to_i32()), if b.insn_b(i) == 0xff { b.undef() } else { b.vm_reg(b.insn_b(i).to_i32()) })
+        }
+        luau.bytecode.LOP_NEWCLASSMEMBER => {
+            b.emit(.FALLBACK_NEWCLASSMEMBER, b.const_uint(i.to_u32()), b.vm_reg(b.insn_a(i).to_i32()), b.vm_reg(b.insn_c(i).to_i32()))
+        }
+        luau.bytecode.LOP_GETPRIVATEFIELD => {
+            b.emit(.FALLBACK_GETPRIVATEFIELD, b.const_uint(i.to_u32()), b.vm_reg(b.insn_a(i).to_i32()), b.vm_reg(b.insn_b(i).to_i32()), b.const_uint(luau.bytecode.insn_aux_namecall(b.insn(i + 1))))
+        }
+        luau.bytecode.LOP_SETPRIVATEFIELD => {
+            b.emit(.FALLBACK_SETPRIVATEFIELD, b.const_uint(i.to_u32()), b.vm_reg(b.insn_a(i).to_i32()), b.vm_reg(b.insn_b(i).to_i32()))
+        }
+        luau.bytecode.LOP_CMPPROTO => translate_inst_cmp_proto(mut b, i)
+        luau.bytecode.LOP_FASTPCALL => {
+            if translate_fast_pcall(mut b, i) is .Some(block) { b.handle_fastcall_fallback(block, i) }
+            else {
+                let next = b.block_at_inst((i + get_op_length(op)).to_u32())
+                b.emit(.JUMP, next)
+                b.begin_block(next)
+            }
+        }
+        luau.bytecode.LOP_CONSTRUCT => translate_inst_construct(mut b, i)
+        luau.bytecode.LOP_FINCONSTRUCT => b.handle_fastcall_fallback(translate_fin_construct(mut b, i), i)
+        _ => {
+            assert false // Unknown instruction
+        }
+    }
+}
+
+pub fn IrBuilder.handle_fastcall_fallback(mut b: IrBuilder, fallback_or_undef: IrOp, i: i32) {
+    let skip = b.insn_c(i).to_i32()
+    if fallback_or_undef.kind != .Undef {
+        let next = b.block_at_inst((i + skip + 2).to_u32())
+        b.emit(.JUMP, next)
+        b.begin_block(fallback_or_undef)
+        b.active_fastcall_fallback = true
+        b.fastcall_fallback_return = next
+    } else {
+        b.cmd_skip_target = i + skip + 2
+    }
+}
+
+pub fn IrBuilder.is_internal_block(b: IrBuilder, block: IrOp) -> bool { b.function.blocks[block.index].kind == .Internal }
+
+pub fn IrBuilder.begin_block(mut b: IrBuilder, block: IrOp) {
+    let start = b.function.instructions.len().to_u32()
+    b.active_block_idx = block.index
+    assert b.function.blocks[block.index].start == std.u32.MAX || b.function.blocks[block.index].start == start
+    b.function.blocks[block.index].start = start
+    b.function.blocks[block.index].sortkey = start
+    b.in_terminated_block = false
+    let counter_set = b.function.blocks[block.index].counter_set
+    if counter_set != std.u32.MAX && !b.function.counter_sets[counter_set].counters.is_empty() {
+        b.emit(.UPDATE_COUNTERS, b.const_uint(counter_set))
+    }
+}
+
+/// The index of the counters of `block`, created if there are none yet.
+pub fn IrBuilder.get_block_counter_set(mut b: IrBuilder, block: IrOp) -> u32 {
+    assert b.function.blocks[block.index].start == std.u32.MAX // block counters should only be reserved before building the block
+    if b.function.blocks[block.index].counter_set == std.u32.MAX {
+        b.function.blocks[block.index].counter_set = b.function.counter_sets.len().to_u32()
+        b.function.counter_sets.push(IrCounterSet {})
+    }
+    b.function.blocks[block.index].counter_set
+}
+
+pub fn IrBuilder.load_and_check_tag(mut b: IrBuilder, loc: IrOp, tag: u8, fallback: IrOp) {
+    b.emit(.CHECK_TAG, b.inst(.LOAD_TAG, loc), b.const_tag(tag), fallback)
+}
+
+pub fn IrBuilder.check_safe_env(mut b: IrBuilder, pcpos: i32) {
+    let active_idx = b.active_block_idx
+    // If the block start is associated with a bytecode position, we can perform an early safeenv check
+    if b.function.blocks[active_idx].startpc != BLOCK_NO_START_PC {
+        // If the block hasn't cleared the safeenv flag yet, we can still set it at block entry
+        if (b.function.blocks[active_idx].flags & BLOCK_FLAG_SAFE_ENV_CLEAR) == 0 {
+            b.function.blocks[active_idx].flags |= BLOCK_FLAG_SAFE_ENV_CHECK
+        }
+    }
+    b.emit(.CHECK_SAFE_ENV, b.vm_exit(pcpos.to_u32()))
+}
+
+/// The index of a new set of counters that the current block updates.
+pub fn IrBuilder.add_update_counters(mut b: IrBuilder) -> u32 {
+    let index = b.function.counter_sets.len().to_u32()
+    b.function.counter_sets.push(IrCounterSet {})
+    b.emit(.UPDATE_COUNTERS, b.const_uint(index))
+    index
+}
+
+/// Clones all instructions into the current block
+/// Source block that is cloned cannot use values coming in from a predecessor
+pub fn IrBuilder.clone_blocks(mut b: IrBuilder, source_idxs: [u32], remove_current_terminator: bool) {
+    // Older clones have smaller numbers than these get
+    let first_clone = b.function.instructions.len().to_u32()
+    if b.clones.len() < first_clone { b.clones = Vec.filled(first_clone.to_u64() + first_clone.to_u64() / 4, 0) }
+    for source_idx in source_idxs {
+        let source = b.function.blocks[source_idx]
+        if remove_current_terminator && b.in_terminated_block {
+            kill_inst(mut b.function, b.function.blocks[b.active_block_idx].finish)
+            b.in_terminated_block = false
+        }
+
+        // Implicit safe environment checks become materialized as real ones
+        if source.flags & BLOCK_FLAG_SAFE_ENV_CHECK != 0 {
+            assert source.startpc != BLOCK_NO_START_PC
+            b.emit(.CHECK_SAFE_ENV, b.vm_exit(source.startpc))
+        }
+        for index in source.start..=source.finish {
+            let inst = b.function.instructions[index]
+            // Skip pseudo instructions to make clone more compact, but validate that they have no users
+            // Also keep instructions marking register liveness
+            if is_pseudo(inst.cmd) && inst.cmd != .MARK_DEAD && inst.cmd != .MARK_USED {
+                assert inst.use_count == 0
+                continue
+            }
+            for i in 0..inst.op_count {
+                let op = inst.ops[i]
+                if op.kind != .Inst { continue }
+                let new_index = b.clones[op.index]
+                assert new_index >= first_clone // Values can only be used if they are defined in the same block
+                inst.ops[i].index = new_index
+            }
+            // Instructions that referenced the original will have to be adjusted to use the clone
+            b.clones[index] = b.function.instructions.len().to_u32()
+
+            // Reconstruct the fresh clone
+            let _ = b.push_inst(IrInst { last_use: 0, use_count: 0, ..inst })
+        }
+    }
+}
+
+pub fn IrBuilder.undef(_: IrBuilder) -> IrOp { IrOp { kind: .Undef } }
+
+priv fn IrBuilder.const_any(mut b: IrBuilder, constant: IrConst, key: ConstantKey) -> IrOp {
+    if b.constant_map.lookup(key) is .Some(index) { return IrOp { kind: .Constant, index } }
+    let index = b.function.constants.len().to_u32()
+    b.function.constants.push(constant)
+    b.constant_map.insert(key, index)
+    IrOp { kind: .Constant, index }
+}
+
+pub fn IrBuilder.const_int(mut b: IrBuilder, value: i32) -> IrOp { b.const_any(.Int(value), ConstantKey { kind: 0, value: value.to_u64() }) }
+pub fn IrBuilder.const_int64(mut b: IrBuilder, value: i64) -> IrOp { b.const_any(.Int64(value), ConstantKey { kind: 1, value: value.to_u64() }) }
+pub fn IrBuilder.const_uint(mut b: IrBuilder, value: u32) -> IrOp { b.const_any(.Uint(value), ConstantKey { kind: 2, value: value.to_u64() }) }
+pub fn IrBuilder.const_double(mut b: IrBuilder, value: f64) -> IrOp { b.const_any(.Double(value), ConstantKey { kind: 3, value: value.to_bits() }) }
+pub fn IrBuilder.const_tag(mut b: IrBuilder, value: u8) -> IrOp { b.const_any(.Tag(value), ConstantKey { kind: 4, value: value.to_u64() }) }
+pub fn IrBuilder.const_import(mut b: IrBuilder, value: u32) -> IrOp { b.const_any(.Import(value), ConstantKey { kind: 5, value: value.to_u64() }) }
+
+pub fn IrBuilder.cond(_: IrBuilder, cond: IrCondition) -> IrOp { IrOp { kind: .Condition, index: cond.index().to_u32() } }
+
+@inline(always)
+pub fn IrInst.new(cmd: IrCmd, ops: [IrOp]) -> IrInst {
+    let inst = IrInst { cmd }
+    for i in 0..ops.len() { if ops[i].kind != .None { inst.set_op(i, ops[i]) } }
+    inst
+}
+
+/// Adds an instruction to the current block and counts its uses of others.
+fn IrBuilder.push_inst(mut b: IrBuilder, inst: IrInst) -> IrOp {
+    let index = b.function.instructions.len().to_u32()
+    for i in 0..inst.op_count { add_use(mut b.function, inst.ops[i]) }
+    b.function.instructions.push(inst)
+    assert !b.in_terminated_block
+    if is_block_terminator(inst.cmd) {
+        b.function.blocks[b.active_block_idx].finish = index
+        b.in_terminated_block = true
+    }
+
+    // Mark that block has instruction with this flag
+    if can_invalidate_safe_env(inst.cmd) { b.function.blocks[b.active_block_idx].flags |= BLOCK_FLAG_SAFE_ENV_CLEAR }
+    IrOp { kind: .Inst, index }
+}
+
+/// Adds an instruction and answers its result as an operand.
+pub fn IrBuilder.inst(mut build: IrBuilder, cmd: IrCmd, a: IrOp = IrOp {}, b: IrOp = IrOp {}, c: IrOp = IrOp {}, d: IrOp = IrOp {}, e: IrOp = IrOp {}, f: IrOp = IrOp {}, g: IrOp = IrOp {}) -> IrOp {
+    build.push_inst(IrInst { cmd, op_count: count_ops(a, b, c, d, e, f, g), ops: [a, b, c, d, e, f, g] })
+}
+
+/// The number of operands up to the last one that is there.
+@inline priv fn count_ops(a: IrOp, b: IrOp, c: IrOp, d: IrOp, e: IrOp, f: IrOp, g: IrOp) -> u8 {
+    if g.kind != .None { 7 }
+    else if f.kind != .None { 6 }
+    else if e.kind != .None { 5 }
+    else if d.kind != .None { 4 }
+    else if c.kind != .None { 3 }
+    else if b.kind != .None { 2 }
+    else if a.kind != .None { 1 }
+    else { 0 }
+}
+
+/// `inst` for an instruction without a result.
+pub fn IrBuilder.emit(mut build: IrBuilder, cmd: IrCmd, a: IrOp = IrOp {}, b: IrOp = IrOp {}, c: IrOp = IrOp {}, d: IrOp = IrOp {}, e: IrOp = IrOp {}, f: IrOp = IrOp {}, g: IrOp = IrOp {}) {
+    let _ = build.push_inst(IrInst { cmd, op_count: count_ops(a, b, c, d, e, f, g), ops: [a, b, c, d, e, f, g] })
+}
+
+/// Requested kind can be ignored if we are in an outlined sequence
+pub fn IrBuilder.block(mut b: IrBuilder, kind: IrBlockKind) -> IrOp {
+    assert kind != .Fallback // fallbackBlock must be used for fallback block creation
+    let index = b.function.blocks.len().to_u32()
+    b.function.blocks.push(IrBlock { kind: if kind == .Internal && b.active_fastcall_fallback { .Fallback } else { kind } })
+    IrOp { kind: .Block, index }
+}
+
+pub fn IrBuilder.block_at_inst(mut b: IrBuilder, index: u32) -> IrOp {
+    let block_index = b.inst_index_to_block[index]
+    if block_index != NO_ASSOCIATED_BLOCK_INDEX { return IrOp { kind: .Block, index: block_index } }
+    let result = b.block(.Internal)
+    b.function.blocks[result.index].startpc = index
+    result
+}
+
+pub fn IrBuilder.fallback_block(mut b: IrBuilder, pcpos: u32) -> IrOp {
+    let index = b.function.blocks.len().to_u32()
+    b.function.blocks.push(IrBlock { kind: .Fallback, startpc: pcpos })
+    assert index != 0 // IR cannot start with a fallback block
+    IrOp { kind: .Block, index }
+}
+
+/// Registers are bytes and wrap: a fast call that uses the last ones can name an unused argument past them.
+pub fn IrBuilder.vm_reg(_: IrBuilder, index: i32) -> IrOp { IrOp { kind: .VmReg, index: index.to_u8().to_u32() } }
+
+pub fn IrBuilder.vm_const(_: IrBuilder, index: u32) -> IrOp { IrOp { kind: .VmConst, index } }
+pub fn IrBuilder.vm_upvalue(_: IrBuilder, index: i32) -> IrOp { IrOp { kind: .VmUpvalue, index: index.to_u32() } }
+pub fn IrBuilder.vm_exit(_: IrBuilder, pcpos: u32) -> IrOp { IrOp { kind: .VmExit, index: pcpos } }

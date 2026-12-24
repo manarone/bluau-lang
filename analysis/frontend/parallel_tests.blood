@@ -1,0 +1,219 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// Modules that hand every kind of type to each other, with errors that mention them.
+priv fn many_modules() -> Map<str, str> {
+    let files: Map<str, str> = Map.new()
+    files.insert("game/Types", """
+        --!strict
+        export type Id = number | string
+        export type Node<T> = { value: T, next: Node<T>?, tag: "leaf" | "branch" }
+        export type Callback<T, U...> = (T, U...) -> (boolean, U...)
+        export type Both = { read a: number } & { [string]: number }
+        export type function maybe(t) return types.optional(t) end
+        export type function pick(t) return types.unionof(t, types.singleton("none")) end
+        local M = {}
+        function M.wrap<T>(value: T): Node<T> return { value = value, tag = "leaf" } end
+        function M.pack(...: number) return { ... } end
+        @deprecated function M.old() return 1 end
+        function M.guess(x, y) return { x = x, y = y, both = { x, y } } end
+        return M
+        """)
+    files.insert("game/Shape", """
+        --!strict
+        local Types = require(game.Types)
+        local Shape = {}
+        Shape.__index = Shape
+        export type Shape = typeof(setmetatable({} :: { size: number, id: Types.Id }, Shape))
+        function Shape.new(size: number, id: Types.Id): Shape return setmetatable({ size = size, id = id }, Shape) end
+        function Shape.grow(self: Shape, by: number): Shape self.size += by return self end
+        return Shape
+        """)
+    files.insert("game/User", """
+        --!strict
+        local Types = require(game.Types)
+        local Shape = require(game.Shape)
+        local shape = Shape.new(1, "a"):grow("two")
+        local node: Types.Node<string> = Types.wrap(3)
+        local none: Types.pick<number> = true
+        local some: Types.maybe<Types.Id> = {}
+        local both: Types.Both = { a = "x" }
+        local call: Types.Callback<number, string> = function(a, b) return a, b end
+        print(Types.old())
+        print(shape.colour, node.nxt, none, some, both, call, Types.guess(1, "a").z)
+        return { shape = shape, node = node, wrap = Types.wrap }
+        """)
+    files.insert("game/Again", """
+        --!strict
+        local User = require(game.User)
+        local Shape = require(game.Shape)
+        local Types = require(game.Types)
+        local s: Shape.Shape = User.shape
+        local n: Types.Node<number> = User.node
+        local w: Types.Node<boolean> = User.wrap("x")
+        local missing = require(game.Nowhere)
+        return { s = s, n = n, w = w, missing = missing }
+        """)
+    files.insert("game/A", "local b = require(game.B) return { hello = b.hello, a = 1 :: string }")
+    files.insert("game/B", "local a = require(game.A) return { hello = a.hello, b = 1 :: string }")
+    files.insert("game/X", "--!strict\nlocal y = require(game.Y)\nexport local x_val: number = \"x\"\nexport type X = { y: y.Y? }")
+    files.insert("game/Y", "--!strict\nlocal x = require(game.X)\nexport local y_val = 2\nexport type Y = { x: x.X? }\nlocal bad: x.X = 1")
+    files.insert("game/Cyc", "--!strict\nlocal x = require(game.X)\nlocal a = require(game.A)\nlocal v: x.X = { y = 1 }\nreturn { v = v, a = a, n = x.x_val }")
+    files.insert("game/Broken", "local x = = 1\nreturn { x = x }")
+    files.insert("game/After", "--!strict\nlocal b = require(game.Broken)\nlocal n: number = b.x\nreturn b")
+    files.insert("game/Loose", "--!nonstrict\nlocal t = require(game.Types)\nlocal unused = 1\nmath.floor(\"x\", {})\nreturn t.guess")
+    files.insert("game/Off", "--!nocheck\nlocal t = require(game.Types)\nreturn t.wrap(1) + 1")
+    files
+}
+
+priv layer FilesAhead(files: Map<str, str>): SourceReader {
+    fn read_source(name: str) -> Option<SourceCode> { provide { FrontendFiles(files) } { FileResolver.read_source(name) } }
+    fn resolve_module(context: Option<ModuleInfo>, tree: luau.ast.Ast, expr: luau.ast.ExprId) -> Option<ModuleInfo> {
+        provide { FrontendFiles(files) } { FileResolver.resolve_module(context, tree, expr) }
+    }
+    // Some modules have to wait, to have both kinds.
+    fn resolves_quietly(name: str, tree: luau.ast.Ast, expr: luau.ast.ExprId) -> bool { name != "game/User" }
+}
+
+/// Everything about the results that shows: errors, warnings and the types of the modules.
+priv fn describe_results(f: Frontend, names: [str]) -> str fails { InternalCompilerError } {
+    let out = ""
+    for name in names {
+        out.push("== $name\n")
+        let .Some(result) = f.get_check_result(name) else { out.push("no result\n"); continue }
+        for e in result.errors {
+            out.push("${e.location.begin.line},${e.location.begin.column}-${e.location.end.line},${e.location.end.column} ${f.types.names.text(e.module_name)}: ")
+            out.push(std.text.from_utf8_lossy(f.types.error_to_string(e)?))
+            out.push("\n")
+        }
+        for w in result.lint_result.warnings { out.push("lint ${w.location.begin.line}: ${w.text}\n") }
+        let .Some(m) = f.get_module(name, false) else { continue }
+        if m.return_type is .Some(tp) { out.push("returns ${std.text.from_utf8_lossy(f.types.pack_to_string(tp)?)}\n") }
+        for i in 0..m.exported_type_bindings.len() {
+            let key = m.exported_type_bindings.keys_view()[i]
+            let fun = m.exported_type_bindings.values_view()[i]
+            out.push("exports ${f.types.names.text(key)}<${fun.type_params.len()}, ${fun.type_pack_params.len()}> = ")
+            out.push(std.text.from_utf8_lossy(f.types.to_string(fun.ty)?))
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn module_frontend(solver: SolverMode) -> Frontend fails { InternalCompilerError } {
+    let f = Frontend.new(solver, FrontendOptions { run_lint_checks: true })
+    register_builtin_globals(mut f.types, f.globals, solver)?
+    let name = f.types.names.intern("game")
+    f.globals.global_scope.add_global_binding(mut f.types, name, ANY_TYPE, "@test")
+    f.types.freeze(f.globals.arena)
+    f
+}
+
+test "reading ahead finds the modules that a queue leads to" {
+    let files = many_modules()
+    provide { std.tasks.PoolTasks } {
+        for workers in 1..4 {
+            let f = module_frontend(.New)?
+            // Everything but the modules that nobody requires.
+            let names = check_all(mut f, files, ["game/Cyc", "game/Again", "game/Missing"], workers)?
+            let one = module_frontend(.New)?
+            assert check_all(mut one, files, ["game/Cyc", "game/Again", "game/Missing"], 0)? == names
+            assert describe_results(f, names)? == describe_results(one, names)? && f.loaded.is_empty()
+        }
+    }
+}
+
+/// 0 workers: one module after the other in the frontend's own store.
+priv fn check_all(mut f: Frontend, files: Map<str, str>, names: [str], workers: u64) -> Vec<str> needs { std.tasks.Tasks } fails { InternalCompilerError } {
+    for name in names { f.queue_module_check(name) }
+    provide { FrontendFiles(files), FilesAhead(files), ConfigResolver.Default, FrontendCallbacks.Default } {
+        if workers == 0 { f.check_queued_modules(.None)? } else { f.check_queued_modules_on(.None, workers)? }
+    }
+}
+
+priv fn compare_workers(solver: SolverMode) needs { std.tasks.Tasks } fails { InternalCompilerError } {
+    let files = many_modules()
+    let one = module_frontend(solver)?
+    let names = check_all(mut one, files, files.keys_view(), 0)?
+    assert names.len() == files.len()
+    let expected = describe_results(one, names)?
+    assert expected.contains("deprecated")
+    for workers in 1..5 {
+        let f = module_frontend(solver)?
+        assert check_all(mut f, files, files.keys_view(), workers)? == names
+        assert describe_results(f, names)? == expected
+        assert f.stats.files == one.stats.files && f.stats.files_strict == one.stats.files_strict && f.stats.lines == one.stats.lines
+    }
+}
+
+test "several workers find what one finds, new solver" { provide { std.tasks.PoolTasks } { compare_workers(.New)? } }
+test "several workers find what one finds, old solver" { provide { std.tasks.PoolTasks } { compare_workers(.Old)? } }
+
+test "checking again on workers uses the results that are still good" { provide { std.tasks.PoolTasks } { check_again()? } }
+
+priv fn check_again() needs { std.tasks.Tasks } fails { InternalCompilerError } {
+    let files = many_modules()
+    let f = module_frontend(.New)?
+    let names = check_all(mut f, files, files.keys_view(), 3)?
+    let before = describe_results(f, names)?
+    assert check_all(mut f, files, files.keys_view(), 3)?.is_empty()
+    // Everything that requires this one is checked again, against the old results of the others.
+    let _ = f.mark_dirty("game/Shape")
+    assert check_all(mut f, files, files.keys_view(), 3)?.len() == 3
+    assert describe_results(f, names)? == before
+    files.insert("game/Shape", "return { new = 1 }")
+    let _ = f.mark_dirty("game/Shape")
+    let _ = check_all(mut f, files, files.keys_view(), 2)?
+    let fresh = module_frontend(.New)?
+    let _ = check_all(mut fresh, files, files.keys_view(), 0)?
+    assert describe_results(f, names)? == describe_results(fresh, names)?
+}
+
+test "a store goes back to its mark" { provide { std.tasks.PoolTasks } { check_rewind()? } }
+
+priv fn check_rewind() needs { std.tasks.Tasks } fails { InternalCompilerError } {
+    let f = module_frontend(.New)?
+    let mark = f.types.mark()
+    let before = f.types.nodes.len()
+    let files = many_modules()
+    let _ = check_all(mut f, files, files.keys_view(), 0)?
+    assert f.types.nodes.len() > before && f.types.mark().counters.at[INDEX] > mark.counters.at[INDEX]
+    f.types.rewind(mark)
+    let after = f.types.mark()
+    assert after.ids.at == mark.ids.at && after.counters.at == mark.counters.at && after.tables == mark.tables && after.functions == mark.functions && after.scopes == mark.scopes &&
+        after.arenas == mark.arenas && after.packs == mark.packs && after.tag_lists == mark.tag_lists
+    // A check leaves nothing in the scopes that all modules share.
+    let fresh = module_frontend(.New)?
+    for i in 0..mark.scopes {
+        let a = f.types.scopes[i]
+        let b = fresh.types.scopes[i]
+        assert a.bindings.len() == b.bindings.len() && a.exported_type_bindings.len() == b.exported_type_bindings.len() && a.children.len() == b.children.len()
+        assert a.lvalue_types.len() == b.lvalue_types.len() && a.rvalue_refinements.len() == b.rvalue_refinements.len() && a.refinements.len() == b.refinements.len()
+        assert a.private_type_bindings.len() == b.private_type_bindings.len() && a.globals_to_warn.len() == b.globals_to_warn.len()
+    }
+}
+
+priv layer StopAfter(calls: Mutex<u64>): FrontendCallbacks {
+    fn progress(done: u64, total: u64) -> bool { calls.with { left => if left == 0 { false } else { left -= 1; true } } }
+}
+
+priv fn check_until(mut f: Frontend, files: Map<str, str>, calls: Mutex<u64>, workers: u64) -> Vec<str> needs { std.tasks.Tasks } fails { InternalCompilerError } {
+    provide { FrontendFiles(files), FilesAhead(files), ConfigResolver.Default, StopAfter(calls) } { f.check_queued_modules_on(.None, workers)? }
+}
+
+test "a stopped check has no results to report" { provide { std.tasks.PoolTasks } { check_stopped()? } }
+
+priv fn check_stopped() needs { std.tasks.Tasks } fails { InternalCompilerError } {
+    let files = many_modules()
+    for workers in 1..4 {
+        let f = module_frontend(.New)?
+        for name in files.keys_view() { f.queue_module_check(name) }
+        let calls = Mutex.new<u64>(2)
+        let outcome = try check_until(mut f, files, calls, workers)
+        let _ = Mutex.into_inner(move calls)
+        assert outcome is .Ok(names) && names.is_empty()
+        // The sources are back, so that the next check can go on.
+        assert check_all(mut f, files, files.keys_view(), workers)?.len() > 0
+        for name in files.keys_view() { assert f.get_check_result(name) is .Some(_) }
+    }
+}

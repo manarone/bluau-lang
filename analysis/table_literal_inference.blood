@@ -1,0 +1,172 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// Narrow a union to a single table using overlapping readable properties.
+/// Extra properties in the expression are immaterial to structural subtyping.
+pub fn TypeStore.extract_matching_table_type(mut types: TypeStore, arena: ArenaId, expected: UnionId, expr_type: TypeId) -> Option<TypeId> {
+    let .Table(expr) = types.followed(expr_type) else { return .None }
+    let candidates = TypeIds {}
+    let options = types.union_options(expected)
+    for option in options {
+        let ty = if types.get(option) is .Intersection(i) {
+            let parts = TypeIds.of(types, types.intersection_parts(i))
+            types.simplify_intersection_of(arena, parts).result
+        } else { option }
+        let .Table(t) = types.get(ty) else { continue }
+        let disjoint = for p in types.tables[t.raw].props.entries {
+            let .Some(read) = p.prop.read_ty else { continue }
+            let .Some(other) = types.tables[expr.raw].props.get(types.names, p.name) else { continue }
+            let .Some(value) = other.read_ty else { continue }
+            let left = types.follow(read)
+            let right = types.follow(value)
+            if types.relate(left, right) is .Disjoint ||
+                (types.get(right) is .Free(f) && types.relate(types.frees[f.raw].lower_bound, left) is .Disjoint) {
+                break true
+            }
+        } else { false }
+        if !disjoint { candidates.insert(types, ty) }
+    }
+    if candidates.len() == 1 { .Some(candidates.front()) } else { .None }
+}
+
+@derive(Copy) pub struct IncompleteInference { pub expected_type: TypeId, pub target_type: TypeId, pub expr: luau.ast.ExprId }
+pub struct PushTypeResult { pub incomplete_types: Vec<IncompleteInference> = [] }
+
+/// ConstraintSolver supplies its bind operations (including wakeups) and
+/// delegates the indexer check to the Unifier2 used for this dispatch.
+pub trait TypePushSolver {
+    fn bind_type(mut solver: Self, mut types: TypeStore, constraint: ConstraintId, target: TypeId, value: TypeId) fails { InternalCompilerError }
+    fn bind_pack(mut solver: Self, mut types: TypeStore, constraint: ConstraintId, target: TypePackId, value: TypePackId) fails { InternalCompilerError }
+    fn unify(mut solver: Self, mut types: TypeStore, index: TypeId, value: TypeId) fails { InternalCompilerError }
+}
+
+@derive(Copy)
+priv struct FindFunctionTypeIn {
+    parameters: u64
+    candidate: Option<FunctionId> = .None
+    distance: u64 = 0
+    ambiguous: bool = false
+}
+
+impl TypeVisitor for FindFunctionTypeIn {
+    fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit {
+        if types.get(ty) is .Union(_) | .Intersection(_) { return .Children }
+        if types.get(ty) is .Function(f) {
+            let n = types.pack_size(types.functions[f.raw].arg_types)
+            let d = if n > v.parameters { n - v.parameters } else { v.parameters - n }
+            if v.candidate.is_none() || d < v.distance {
+                v.candidate = .Some(f)
+                v.distance = d
+                v.ambiguous = false
+            } else if d == v.distance { v.ambiguous = true }
+        }
+        .Skip
+    }
+}
+
+priv struct BidirectionalTypePusher {
+    arena: ArenaId
+    constraint: ConstraintId
+    result: PushTypeResult = PushTypeResult {}
+    seen: Set<(TypeId, luau.ast.ExprId)> = Set.new()
+}
+
+pub fn push_type_into<S: TypePushSolver>(mut solver: S, mut types: TypeStore, arena: ArenaId, mut module: ModuleTypes,
+    tree: luau.ast.Ast, constraint: ConstraintId, generics: Set<TypeOrPack>, expected_type: TypeId, expr: luau.ast.ExprId) -> PushTypeResult fails { InternalCompilerError } {
+    let p = BidirectionalTypePusher { arena, constraint }
+    push_expected(mut p, mut solver, mut types, mut module, tree, generics, expected_type, expr)?
+    move p.result
+}
+
+priv fn push_expected<S: TypePushSolver>(mut p: BidirectionalTypePusher, mut solver: S, mut types: TypeStore, mut module: ModuleTypes,
+    tree: luau.ast.Ast, generics: Set<TypeOrPack>, expected_type: TypeId, expr: luau.ast.ExprId) fails { InternalCompilerError } {
+    module.ast_expected_types.insert(expr, expected_type)
+    let .Some(raw) = module.ast_types.lookup(expr) else { return }
+    if !p.seen.insert((expected_type, expr)) { return }
+    if !is_literal(tree, expr) && !(tree.expr_kind(expr) is .Group(_) | .IfElse { .. }) && !match_set_metatable(tree, expr) { return }
+    let expected = types.follow(expected_type)
+    let target = types.follow(raw)
+    // Blocking on a free type here would introduce cycles for recursive calls.
+    if types.get(expected) is .Blocked(_) | .PendingExpansion(_) ||
+        (types.get(expected) is .TypeFunctionInstance(i) && types.instances[i.raw].state is .Unsolved) {
+        p.result.incomplete_types.push(IncompleteInference { expected_type: expected, target_type: target, expr })
+        return
+    }
+    if types.get(expected) is .Any | .Unknown { return }
+    match tree.expr_kind(expr) {
+        .Group(inner) => push_expected(mut p, mut solver, mut types, mut module, tree, generics, expected, inner)?
+        .IfElse { true_expr, false_expr, .. } => {
+            push_expected(mut p, mut solver, mut types, mut module, tree, generics, expected, true_expr)?
+            push_expected(mut p, mut solver, mut types, mut module, tree, generics, expected, false_expr)?
+        }
+        .Call { args, .. } => {
+            let args = tree.list(args)
+            if types.get(expected) is .Metatable(m) {
+                push_expected(mut p, mut solver, mut types, mut module, tree, generics, m.table, args[0])?
+                push_expected(mut p, mut solver, mut types, mut module, tree, generics, m.metatable, args[1])?
+            }
+        }
+        .ConstantNil | .ConstantBool(_) | .ConstantNumber { .. } | .ConstantString { .. } => {
+            let .Free(f) = types.get(target) else { return }
+            let lower = types.frees[f.raw].lower_bound
+            let upper = types.frees[f.raw].upper_bound
+            if types.maybe_singleton(expected) && types.maybe_singleton(lower) {
+                solver.bind_type(mut types, p.constraint, target, lower)?
+            } else if types.relate(upper, expected) is .Subset | .Coincident || types.relate(lower, expected) is .Subset | .Coincident {
+                solver.bind_type(mut types, p.constraint, target, expected)?
+            }
+        }
+        .Function(id) => {
+            let .Function(actual) = types.get(target) else { return }
+            let func = tree.function(id)
+            let finder = FindFunctionTypeIn { parameters: func.args.len() }
+            let walk = TypeWalk.once("FindFunctionTypeIn", true)
+            types.run_visitor(mut walk, mut finder, .Type(expected))
+            let .Some(candidate) = finder.candidate else { return }
+            let (args, _) = types.flatten(types.functions[actual.raw].arg_types)
+            let wanted = types.extend_type_pack(p.arena, types.functions[candidate.raw].arg_types, func.args.len())
+            let limit = std.num.min(func.args.len(), std.num.min(args.len(), wanted.head.len()))
+            for i in 0..limit {
+                if tree.local(tree.list(func.args)[i]).annotation.is_none() && types.followed(args[i]) is .Free(_) &&
+                    !types.contains_generic(.Type(wanted.head[i]), generics) {
+                    solver.bind_type(mut types, p.constraint, args[i], wanted.head[i])?
+                }
+            }
+            // For equally good candidates, infer the returns from the body.
+            let result = types.functions[actual.raw].ret_types
+            let ret = types.functions[candidate.raw].ret_types
+            if !finder.ambiguous && func.return_annotation.is_none() && types.followed_pack(result) is .Free(_) &&
+                !types.contains_generic(.Pack(ret), generics) {
+                solver.bind_pack(mut types, p.constraint, result, ret)?
+            }
+        }
+        .Table(items) => {
+            let .Table(t) = types.get(expected) else {
+                if types.get(expected) is .Union(u) && types.extract_matching_table_type(p.arena, u, target) is .Some(ty) {
+                    push_expected(mut p, mut solver, mut types, mut module, tree, generics, ty, expr)?
+                } else if types.get(expected) is .Intersection(i) {
+                    let parts = types.intersection_parts(i)
+                    for part in parts { push_expected(mut p, mut solver, mut types, mut module, tree, generics, part, expr)? }
+                    module.ast_expected_types.insert(expr, expected)
+                }
+                return
+            }
+            for item in tree.list(items) {
+                let indexer = types.tables[t.raw].indexer
+                if is_record(tree, item) && item.key is .Some(k) && tree.expr_kind(k) is .ConstantString { value, .. } {
+                    let name = types.names.intern(tree.bytes(value))
+                    if types.tables[t.raw].props.get(types.names, name) is .Some(prop) {
+                        if prop.read_ty is .Some(read) { push_expected(mut p, mut solver, mut types, mut module, tree, generics, read, item.value)? }
+                    } else if indexer is .Some(idx) {
+                        push_expected(mut p, mut solver, mut types, mut module, tree, generics, idx.index_result_type, item.value)?
+                    }
+                } else if indexer is .Some(idx) {
+                    if item.kind is .List { solver.unify(mut types, idx.index_type, NUMBER_TYPE)? }
+                    else if item.key is .Some(k) { push_expected(mut p, mut solver, mut types, mut module, tree, generics, idx.index_type, k)? }
+                    push_expected(mut p, mut solver, mut types, mut module, tree, generics, idx.index_result_type, item.value)?
+                }
+            }
+        }
+        _ => {}
+    }
+}

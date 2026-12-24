@@ -1,0 +1,297 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// Exact decimal digits of a double, for the `%e`, `%f` and `%g` conversions of `string.format`. Upstream leaves
+/// these to `printf`; this gives the digits glibc's gives: the exact value rounded to nearest, ties to even.
+///
+/// Almost every call needs few enough digits to compute them in 128 or 192 bits (`fixed_digits`, `scaled_digits`),
+/// and the rest fall back to arbitrary precision (`long_digits`).
+namespace luau.vm.kernel
+
+/// Digits in ASCII, held in `buf[from..to]`. The first one stands for `10^exp`. For `%e` and `%g` there are as
+/// many as were asked for and the first is not zero, unless the value is zero.
+@derive(Copy) priv struct DigitSpan { from: u64, to: u64, exp: i64 }
+
+/// Room for the longest digits: 309 before the point, 99 after it, and what `long_digits` makes too many.
+priv const DIGIT_ROOM: u64 = 448
+
+/// Digits that fit in 64 bits: enough for `fixed_digits` and `scaled_digits`.
+priv const SHORT_DIGIT_ROOM: u64 = 48
+
+/// `10^0` to `10^19`
+priv const POW10_U64: [u64; 20] = [
+    1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000,
+    1000000000000, 10000000000000, 100000000000000, 1000000000000000, 10000000000000000, 100000000000000000,
+    1000000000000000000, 10000000000000000000,
+]
+
+/// A nonzero finite double as `m * 2^e`, with the exponent of its highest bit.
+@derive(Copy) priv struct Binary { m: u64, e: i64, top: i64 }
+
+@overflow(wrap)
+priv fn binary_of(x: f64) -> Binary {
+    let bits: u64 = x.to_bits()
+    let exponent: i64 = ((bits >> 52) & 2047).to_i64()
+    let m: u64 = bits & ((1 << 52) - 1)
+    if exponent != 0 { return Binary { m: m | 1 << 52, e: exponent - 1075, top: exponent - 1023 } }
+    Binary { m, e: -1074, top: 63 - m.leading_zeros().to_i64() - 1074 }
+}
+
+/// Writes `value` so that it ends at `end`, with zeros in front to make `width` digits.
+@inline
+@overflow(wrap)
+priv fn print_padded(mut buf: [u8], end: u64, value: u64, width: u64) {
+    let at: u64 = print_unsigned_rev(mut buf, end, value)
+    while at > end - width {
+        at -= 1
+        buf[at] = '0'
+    }
+}
+
+/// `m * 10^p / 2^k` rounded to nearest, ties to even. The product has to fit in 127 bits and the result in 64.
+@inline
+@overflow(wrap)
+priv fn scale_down(m: u64, p: u64, k: u64) -> u64 {
+    let lo: u64 = m * POW10_U64[p]
+    let hi: u64 = std.u64.mul_hi(m, POW10_U64[p])
+    if k == 0 { return lo }
+    if k > 127 { return 0 } // less than a half
+    let q: u64 = 0
+    let up: bool = false
+    if k < 64 {
+        q = lo >> k | hi << (64 - k)
+        let rest: u64 = lo & ((1 << k) - 1)
+        let half: u64 = 1 << (k - 1)
+        up = rest > half || (rest == half && q & 1 == 1)
+    } else if k == 64 {
+        q = hi
+        up = lo > 1 << 63 || (lo == 1 << 63 && q & 1 == 1)
+    } else {
+        q = hi >> (k - 64)
+        let rest: u64 = hi & ((1 << (k - 64)) - 1)
+        let half: u64 = 1 << (k - 65)
+        up = rest > half || (rest == half && (lo != 0 || q & 1 == 1))
+    }
+    q + bit(up)
+}
+
+/// The digits of `x >= 0` with `p` decimals, as `%.{p}f` needs them: all of them, with no zero in front of the
+/// integer part. `buf` has at least `SHORT_DIGIT_ROOM` bytes. Returns `.None` if they don't fit in 64 bits before
+/// or after the point.
+@overflow(wrap)
+priv fn fixed_digits(mut buf: [u8], x: f64, p: u64) -> Option<DigitSpan> {
+    if p > 19 || x >= 18446744073709551616.0 { return .None }
+    let whole: u64 = x.to_u64()
+    let part: u64 = 0
+    let bits: u64 = x.to_bits()
+    let k: u64 = 1075 - std.num.max(bits >> 52, 1)
+    if x < 4503599627370496.0 {
+        // the bits below the point, over 2^k
+        let m: u64 = (bits & ((1 << 52) - 1)) | (if bits >> 52 == 0 { 0 } else { 1 << 52 })
+        let below: u64 = if k > 63 { m } else { m & ((1 << k) - 1) }
+        if p == 0 {
+            // a tie looks at the last digit before the point
+            let half: u64 = if k > 53 { std.u64.MAX } else { 1 << (k - 1) }
+            whole += bit(below > half || (below == half && whole & 1 == 1))
+        } else {
+            part = scale_down(below, p, k)
+            if part == POW10_U64[p] {
+                part = 0
+                whole += 1
+            }
+        }
+    }
+    let end: u64 = 20 + p
+    if p > 0 { print_padded(mut buf, end, part, p) }
+    let from: u64 = print_unsigned_rev(mut buf, 20, whole)
+    .Some(DigitSpan { from, to: end, exp: (20 - from).to_i64() - 1 })
+}
+
+/// The first `n` digits of `x > 0`, as `%.{n-1}e` needs them. `buf` has at least `SHORT_DIGIT_ROOM` bytes. Returns
+/// `.None` when `n > 17`, or when 192 bits don't tell which way to round.
+@overflow(wrap)
+priv fn scaled_digits(mut buf: [u8], x: f64, n: u64) -> Option<DigitSpan> {
+    if n > 17 { return .None }
+    let b = binary_of(x)
+    // floor(log10(2^top)), which is the exponent of the first digit or one less
+    let exp: i64 = (b.top * 1262611) >> 22
+    let value: u64 = scale_to(b, n.to_i64() - 1 - exp)?
+    if value >= POW10_U64[n] {
+        exp += 1
+        // when rounding made it 10^n there is nothing to round again
+        value = if value == POW10_U64[n] { POW10_U64[n - 1] } else { scale_to(b, n.to_i64() - 1 - exp)? }
+        if value == POW10_U64[n] {
+            exp += 1
+            value = POW10_U64[n - 1]
+        }
+    }
+    print_padded(mut buf, n, value, n)
+    .Some(DigitSpan { from: 0, to: n, exp })
+}
+
+/// `x * 10^s` rounded to nearest, when that is under `10^18`.
+@inline
+@overflow(wrap)
+priv fn scale_to(b: Binary, s: i64) -> Option<u64> {
+    if s >= 0 && s <= 19 && b.e <= 0 {
+        // exact, also for ties
+        return .Some(scale_down(b.m, s.to_u64(), (0 - b.e).to_u64()))
+    }
+    if s < POW10_TABLE_MIN || s > 324 { return .None }
+    // g overestimates 10^s by less than one unit in its last place, so the 192-bit product t = m * g
+    // overestimates by less than 2^64
+    let g = pow10_fraction(s)
+    let m: u64 = b.m << b.m.leading_zeros()
+    let z: u64 = m * g.hi
+    let hi: u64 = std.u64.mul_hi(m, g.hi)
+    let mid: u64 = z + std.u64.mul_hi(m, g.lo)
+    if mid < z { hi += 1 }
+    // x * 10^s == t * 2^(top - 63 + floor(log2(10^s)) - 127); drop what is below the point
+    let shift: u64 = (62 - b.top - ((s * 1741647) >> 19)).to_u64()
+    if shift > 63 || shift == 0 { return .None }
+    let q: u64 = hi >> shift
+    let rest: u64 = hi & ((1 << shift) - 1)
+    let half: u64 = 1 << (shift - 1)
+    if rest == half && mid == 0 { return .None }
+    .Some(q + bit(rest >= half))
+}
+
+/// The digits of `x > 0` in arbitrary precision: with `fixed`, all of them up to `p` decimals, and otherwise the
+/// first `p` ones. `buf` has `DIGIT_ROOM` bytes.
+@cold
+@overflow(wrap)
+priv fn long_digits(mut buf: [u8; 448], x: f64, p: u64, fixed: bool) -> DigitSpan {
+    let b = binary_of(x)
+    // buf[0] is left free for a carry
+    let whole_end: u64 = 1
+    // the bits below the point, highest first
+    let below: [u32; 36] = [0; 36]
+    let words: u64 = 0
+    if b.e >= 0 {
+        whole_end = push_whole(mut buf, b)
+    } else {
+        let k: u64 = (0 - b.e).to_u64()
+        if k <= 52 {
+            whole_end = print_front(mut buf, 1, b.m >> k)
+        }
+        let m: u64 = if k <= 52 { b.m & ((1 << k) - 1) } else { b.m }
+        // m / 2^k as 32-bit words after the point
+        words = (k + 31) / 32
+        let low: u64 = words * 32 - k
+        let w0: u64 = m << low
+        let carry: u64 = if low == 0 { 0 } else { m >> (64 - low) }
+        below[words - 1] = w0.to_u32()
+        if words > 1 { below[words - 2] = (w0 >> 32).to_u32() }
+        if words > 2 { below[words - 3] = carry.to_u32() }
+    }
+
+    let from: u64 = 1
+    let to: u64 = whole_end
+    // exponent of the digit at `from`
+    let exp: i64 = whole_end.to_i64() - 2
+    // the first word that is not zero
+    let first: u64 = 0
+    while first < words && below[first] == 0 { first += 1 }
+    let need: u64 = if fixed { whole_end + p } else { from + p }
+    while to <= need {
+        // the next 9 digits: multiply what is left by 10^9 and take what crosses the point
+        let carry: u64 = 0
+        let i: u64 = words
+        while i > first {
+            i -= 1
+            let v: u64 = below[i].to_u64() * 1000000000 + carry
+            below[i] = v.to_u32()
+            carry = v >> 32
+        }
+        let chunk: u64 = 0
+        if first == 0 {
+            chunk = carry
+        } else if carry != 0 {
+            first -= 1
+            below[first] = carry.to_u32()
+        }
+        while words > first && below[words - 1] == 0 { words -= 1 }
+        print_padded(mut buf, to + 9, chunk, 9)
+        to += 9
+        if !fixed && whole_end == 1 && from == to - 9 {
+            // no digit yet: skip the zeros in front
+            if chunk == 0 {
+                to = from
+                exp -= 9
+            } else {
+                let zeros: u64 = 0
+                while buf[from + zeros] == '0' { zeros += 1 }
+                for j in 0..9 - zeros { buf[from + j] = buf[from + zeros + j] }
+                to -= zeros
+                exp -= zeros.to_i64()
+            }
+        }
+    }
+
+    // round to nearest, ties to even
+    let up: bool = buf[need] > '5'
+    if buf[need] == '5' {
+        let rest: bool = words > first
+        for j in need + 1..to { rest = rest || buf[j] != '0' }
+        up = rest || (need > from && buf[need - 1] & 1 == 1)
+    }
+    if up {
+        let i: u64 = need
+        loop {
+            i -= 1
+            if i == 0 {
+                buf[0] = '1'
+                from = 0
+                exp += 1
+                break
+            }
+            if buf[i] != '9' {
+                buf[i] += 1
+                break
+            }
+            buf[i] = '0'
+        }
+    }
+    DigitSpan { from, to: if fixed { need } else { from + p }, exp }
+}
+
+/// Writes `value` from `at` on and returns where it ends. Zero writes nothing.
+@overflow(wrap)
+priv fn print_front(mut buf: [u8; 448], at: u64, value: u64) -> u64 {
+    let len: u64 = 0
+    while len < 20 && value >= POW10_U64[std.num.min(len, 19)] { len += 1 }
+    let _ = print_unsigned_rev(mut buf, at + len, value)
+    at + len
+}
+
+/// Writes the integer `m * 2^e` with `e >= 0` from `buf[1]` on and returns where it ends.
+@overflow(wrap)
+priv fn push_whole(mut buf: [u8; 448], b: Binary) -> u64 {
+    // 32-bit words, lowest first
+    let words: [u32; 34] = [0; 34]
+    let at: u64 = b.e.to_u64() / 32
+    let low: u64 = b.e.to_u64() % 32
+    let w: u64 = b.m << low
+    words[at] = w.to_u32()
+    words[at + 1] = (w >> 32).to_u32()
+    words[at + 2] = if low == 0 { 0 } else { (b.m >> (64 - low)).to_u32() }
+    let len: u64 = at + 3
+    // divide by 10^9 until nothing is left; each remainder gives 9 digits, last ones first
+    let end: u64 = DIGIT_ROOM
+    let from: u64 = end
+    loop {
+        while len > 0 && words[len - 1] == 0 { len -= 1 }
+        if len == 0 { break }
+        let rest: u64 = 0
+        let i: u64 = len
+        while i > 0 {
+            i -= 1
+            let v: u64 = rest << 32 | words[i].to_u64()
+            words[i] = (v / 1000000000).to_u32()
+            rest = v % 1000000000
+        }
+        print_padded(mut buf, from, rest, 9)
+        from -= 9
+    }
+    while buf[from] == '0' { from += 1 }
+    for i in 0..end - from { buf[1 + i] = buf[from + i] }
+    1 + end - from
+}

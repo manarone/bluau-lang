@@ -1,0 +1,654 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// Loading bytecode (upstream `lvmload.cpp`).
+///
+/// Bytecode is trusted, as it is upstream: it has to come from the compiler. Malformed bytecode traps.
+namespace luau.vm
+
+const USERDATA_TYPE_LIMIT: u64 = 32
+/// The bytes upstream allocates for a lazily loaded chunk besides its offsets.
+const SIZEOF_LAZYCHUNK: u64 = 128
+
+fn read_u32(data: [u8], mut at: u64) -> u32 {
+    let v = std.bytes.load_u32_le(data, at)
+    at += 4
+    v
+}
+
+fn read_u64(data: [u8], mut at: u64) -> u64 {
+    let v = std.bytes.load_u64_le(data, at)
+    at += 8
+    v
+}
+
+fn read_byte(data: [u8], mut at: u64) -> u8 {
+    let v = data[at]
+    at += 1
+    v
+}
+
+@overflow(wrap)
+fn read_varint64(data: [u8], mut at: u64) -> u64 {
+    let result: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let b = read_byte(data, mut at)
+        result |= (b & 127).to_u64() << shift
+        shift += 7
+        if b & 128 == 0 { return result }
+    }
+}
+
+fn read_varint(data: [u8], mut at: u64) -> u32 { read_varint64(data, mut at).to_u32() }
+
+/// Resolves an import path of up to three constants: `luaV_getimport`.
+pub fn Vm.get_import(mut vm: Vm, env: TableId, path: [Value; 3], count: u32, propagatenil: bool) -> Value needs { Host } fails { LuaError } {
+    // global lookup for id0
+    let res = vm.val_get(Value.table(env), path[0])?
+    // table lookups for id1 and id2
+    for i in 1..count { if !propagatenil || !res.is_nil() { res = vm.val_get(res, path[i])? } }
+    res
+}
+
+/// The constants an import id refers to, and how many.
+fn import_path(k: [Value], id: u32) -> ([Value; 3], u32) {
+    let count = id >> 30
+    let path: [Value; 3] = [k[(id >> 20) & 1023], NIL, NIL]
+    if count >= 2 { path[1] = k[(id >> 10) & 1023] }
+    if count >= 3 { path[2] = k[id & 1023] }
+    (path, count)
+}
+
+/// Resolves an import while loading; an error or a missing value gives nil.
+fn Vm.resolve_import_safe(mut vm: Vm, env: TableId, path: [Value; 3], count: u32) -> Value needs { Host } {
+    if !vm.heap.tables[env.raw].safeenv { return NIL }
+    // if any calls during import resolution fail, the thread state is restored back
+    let saved = vm.save_point()
+    let oldtop = vm.cur.top
+    // note: we call get_import with nil propagation which means that accesses to table chains like A.B.C will resolve in nil
+    // this is technically not necessary but it reduces the number of exceptions when loading scripts that rely on
+    // getfenv/setfenv for global injection
+    let res = NIL
+    let status = try {
+        res = vm.get_import(env, path, count, true)?
+        LUA_OK
+    } catch { LuaError { status: s } => s }
+    if status != LUA_OK {
+        vm.recover(saved, status, oldtop, 0)
+        vm.cur.top = oldtop
+    }
+    res
+}
+
+fn remap_type(t: u8, remapping: Vec<u8>) -> u8 {
+    let tag = (t & 127).to_u32()
+    if tag >= luau.bytecode.LBC_TYPE_TAGGED_USERDATA_BASE && tag < luau.bytecode.LBC_TYPE_TAGGED_USERDATA_END {
+        remapping[tag - luau.bytecode.LBC_TYPE_TAGGED_USERDATA_BASE] | (t & 128)
+    } else {
+        t
+    }
+}
+
+/// Replaces the indexes of the bytecode's userdata types by the embedder's: `remapUserdataTypes`.
+fn remap_types(mut data: Vec<u8>, remapping: Vec<u8>) {
+    let at: u64 = 0
+    let typesize = read_varint(data, mut at).to_u64()
+    let upvals = read_varint(data, mut at).to_u64()
+    let locals = read_varint(data, mut at).to_u64()
+    // Skip two bytes of function type introduction
+    for i in 2..typesize { data[at + i] = remap_type(data[at + i], remapping) }
+    at += typesize
+    for i in 0..upvals { data[at + i] = remap_type(data[at + i], remapping) }
+    at += upvals
+    for _ in 0..locals {
+        data[at] = remap_type(data[at], remapping)
+        at += 2
+        read_varint(data, mut at)
+        read_varint(data, mut at)
+    }
+}
+
+/// What the functions of a chunk are loaded with.
+struct Loader {
+    version: u8,
+    typesversion: u8,
+    remapping: Vec<u8>,
+    strings: Vec<StrId>,
+    protos: Vec<ProtoId>,
+    envt: TableId,
+    importenv: TableId,
+    /// Set by `load_lazy`: every string is created when a function that uses it is built, and functions inside another
+    /// one start as stubs.
+    chunk: u32,
+    /// The function being loaded, for its stubs.
+    source: StrId,
+    userdata: u64,
+    /// Stubs of the closure constants of the function being loaded.
+    closures: Map<u32, ProtoId>,
+}
+
+/// The string with an id, `NO_STR` for 0: `readString`.
+fn Vm.load_string(mut vm: Vm, ld: Loader, data: [u8], mut at: u64) -> StrId {
+    let id = read_varint(data, mut at)
+    if id == 0 { return NO_STR }
+    if ld.chunk == NONE { return ld.strings[id - 1] }
+    let offset = vm.heap.lazychunks[ld.chunk].string_offsets[id - 1].to_u64()
+    let len = read_varint(vm.heap.lazychunks[ld.chunk].data, mut offset).to_u64()
+    let s: Vec<u8> = Vec.with_capacity_u8(len)
+    s.push_bytes(vm.heap.lazychunks[ld.chunk].data.view_of()[offset..offset + len])
+    vm.intern_from(move s)
+}
+
+fn Vm.next_proto_id(mut vm: Vm) -> u32 {
+    let id = vm.lastprotoid
+    if id != 0 { vm.lastprotoid = id.wrapping_add(1) }
+    id
+}
+
+/// Creates a stub, a function with just the header fields and one NATIVECALL instruction as its code: `newLazyStub`.
+///
+/// Every call enters a function at its first instruction, so the first call reaches NATIVECALL, which builds the function and
+/// continues as if it had just been entered. The children of a built function are stubs again, so a function that never runs
+/// costs a stub, or nothing if its parent never ran.
+fn Vm.new_lazy_stub(mut vm: Vm, ld: Loader, fid: u32) -> ProtoId {
+    let id = vm.new_proto()
+    let funid = vm.next_proto_id()
+    let header = vm.heap.lazychunks[ld.chunk].proto_offsets[fid].to_u64()
+    let p = id.raw
+    vm.heap.protos[p].source = ld.source
+    vm.heap.protos[p].userdata = ld.userdata
+    vm.heap.protos[p].bytecodeid = fid.to_i32()
+    vm.heap.protos[p].funid = funid
+    vm.heap.protos[p].maxstacksize = vm.heap.lazychunks[ld.chunk].data[header]
+    vm.heap.protos[p].numparams = vm.heap.lazychunks[ld.chunk].data[header + 1]
+    vm.heap.protos[p].nups = vm.heap.lazychunks[ld.chunk].data[header + 2]
+    vm.heap.protos[p].is_vararg = vm.heap.lazychunks[ld.chunk].data[header + 3] != 0
+    if ld.version >= 4 { vm.heap.protos[p].flags = vm.heap.lazychunks[ld.chunk].data[header + 4] }
+    vm.heap.protos[p].code = [luau.bytecode.LOP_NATIVECALL]
+    vm.heap.protos[p].lazychunk = ld.chunk
+    vm.heap.lazychunks[ld.chunk].refs += 1
+    id
+}
+
+/// The function a closure constant refers to.
+fn Vm.load_closure_proto(mut vm: Vm, mut ld: Loader, fid: u32) -> ProtoId {
+    if ld.chunk == NONE { return ld.protos[fid] }
+    if ld.closures.lookup(fid) is .Some(p) { return p }
+    let p = vm.new_lazy_stub(ld, fid)
+    ld.closures.insert(fid, p)
+    p
+}
+
+/// The function inside another one that an index refers to.
+fn Vm.load_child_proto(mut vm: Vm, ld: Loader, fid: u32) -> ProtoId {
+    if ld.chunk == NONE { return ld.protos[fid] }
+    if ld.closures.lookup(fid) is .Some(p) { return p }
+    vm.new_lazy_stub(ld, fid)
+}
+
+/// Whether an instruction is followed by an AUX word.
+fn has_aux(op: u32) -> bool {
+    if op >= OP_SPECIAL && op != OP_RESUME { return fast_call_form(PLAIN[op - OP_SPECIAL] & 0xff) >= 2 }
+    match op {
+        luau.bytecode.LOP_GETGLOBAL | luau.bytecode.LOP_SETGLOBAL | luau.bytecode.LOP_GETIMPORT | luau.bytecode.LOP_GETTABLEKS
+            | luau.bytecode.LOP_SETTABLEKS | luau.bytecode.LOP_NAMECALL | luau.bytecode.LOP_JUMPIFEQ | luau.bytecode.LOP_JUMPIFLE
+            | luau.bytecode.LOP_JUMPIFLT | luau.bytecode.LOP_JUMPIFNOTEQ | luau.bytecode.LOP_JUMPIFNOTLE | luau.bytecode.LOP_JUMPIFNOTLT
+            | luau.bytecode.LOP_NEWTABLE | luau.bytecode.LOP_SETLIST | luau.bytecode.LOP_FORGLOOP | luau.bytecode.LOP_LOADKX
+            | luau.bytecode.LOP_FASTCALL2 | luau.bytecode.LOP_FASTCALL2K | luau.bytecode.LOP_FASTCALL3 | luau.bytecode.LOP_JUMPXEQKNIL
+            | luau.bytecode.LOP_JUMPXEQKB | luau.bytecode.LOP_JUMPXEQKN | luau.bytecode.LOP_JUMPXEQKS | luau.bytecode.LOP_GETUDATAKS
+            | luau.bytecode.LOP_SETUDATAKS | luau.bytecode.LOP_NAMECALLUDATA | luau.bytecode.LOP_NEWCLASSMEMBER | luau.bytecode.LOP_CALLFB
+            | luau.bytecode.LOP_CMPPROTO | luau.bytecode.LOP_NEWCLASS | luau.bytecode.LOP_CONSTRUCT | luau.bytecode.LOP_GETPRIVATEFIELD
+            | luau.bytecode.LOP_SETPRIVATEFIELD => true,
+        _ => false,
+    }
+}
+
+/// Reads one function's type information, turning version 1 into version 2.
+fn load_types(data: [u8], mut at: u64, ld: Loader) -> Vec<u8> {
+    let size = read_varint(data, mut at).to_u64()
+    let out: Vec<u8> = []
+    if size == 0 { return out }
+    if ld.typesversion == 1 {
+        out.push((size & 127).to_u8() | (if size > 127 { 128u8 } else { 0u8 }))
+        if size > 127 { out.push((size >> 7).to_u8()) }
+        out.push(0)
+        out.push(0)
+    }
+    out.push_bytes(data[at..at + size])
+    at += size
+    if ld.typesversion == 3 { remap_types(mut out, ld.remapping) }
+    out
+}
+
+/// Reads the shape of a class and creates it.
+fn Vm.load_class(mut vm: Vm, ld: Loader, k: Vec<Value>, data: [u8], mut at: u64) -> Value needs { Host } fails { LuaError } {
+    let name = k[read_varint(data, mut at)].as_str()
+    let privfields = read_byte(data, mut at).to_u32()
+    let privmethods = read_byte(data, mut at).to_u32()
+    let numproperties = read_varint(data, mut at)
+    let nummethods = read_varint(data, mut at)
+    let named = numproperties + nummethods - privmethods
+    let names: Vec<StrId> = Vec.filled(named.to_u64(), NO_STR)
+    let offsets = vm.table_new(0, (named - privfields).to_u64())?
+    // Set public field and method names
+    for idx in 0..named {
+        if idx >= numproperties - privfields && idx < numproperties { continue }
+        let member = k[read_varint(data, mut at)]
+        names[idx] = member.as_str()
+        vm.table_set(offsets, member, Value.num(idx.to_f64()))?
+    }
+    vm.heap.tables[offsets.raw].readonly = 1
+    Value.class(vm.new_class(name, offsets, move names, numproperties, nummethods, privfields, privmethods, ld.envt)?)
+}
+
+/// Reads one function into `id`, starting from its maxstacksize byte: `loadProto`.
+fn Vm.load_proto(mut vm: Vm, mut ld: Loader, id: ProtoId, data: [u8], mut at: u64) needs { Host } fails { LuaError } {
+    // the function is read into a local value, because loading its constants can use the VM
+    let p = Proto.vacant()
+    p.marked = vm.heap.protos[id.raw].marked
+    p.memcat = vm.heap.protos[id.raw].memcat
+    p.source = vm.heap.protos[id.raw].source
+    p.bytecodeid = vm.heap.protos[id.raw].bytecodeid
+    p.funid = vm.heap.protos[id.raw].funid
+    p.userdata = vm.heap.protos[id.raw].userdata
+    p.maxstacksize = read_byte(data, mut at)
+    p.numparams = read_byte(data, mut at)
+    p.nups = read_byte(data, mut at)
+    p.is_vararg = read_byte(data, mut at) != 0
+    if ld.version >= 4 {
+        p.flags = read_byte(data, mut at)
+        if ld.typesversion >= 1 && ld.typesversion <= 3 { p.typeinfo = load_types(data, mut at, ld) }
+    }
+
+    let sizecode = read_varint(data, mut at).to_u64()
+    vm.check_alloc(sizecode * 4)?
+    p.code = Vec.with_capacity<u32>(sizecode)
+    for _ in 0..sizecode { p.code.push(read_u32(data, mut at)) }
+
+    let sizek = read_varint(data, mut at).to_u64()
+    vm.check_alloc(sizek * 16)?
+    p.k = Vec.filled(sizek, NIL)
+    for j in 0..sizek {
+        match read_byte(data, mut at).to_u32() {
+            luau.bytecode.LBC_CONSTANT_NIL => {},
+            luau.bytecode.LBC_CONSTANT_BOOLEAN => { p.k[j] = Value.boolean(read_byte(data, mut at) != 0) },
+            luau.bytecode.LBC_CONSTANT_NUMBER => { p.k[j] = Value.num(std.f64.from_bits(read_u64(data, mut at))) },
+            luau.bytecode.LBC_CONSTANT_VECTOR => {
+                let x = std.f32.from_bits(read_u32(data, mut at))
+                let y = std.f32.from_bits(read_u32(data, mut at))
+                let z = std.f32.from_bits(read_u32(data, mut at))
+                read_u32(data, mut at)
+                p.k[j] = Value.vector(x, y, z)
+            },
+            luau.bytecode.LBC_CONSTANT_VECTORD => {
+                let x = std.f64.from_bits(read_u64(data, mut at)).to_f32()
+                let y = std.f64.from_bits(read_u64(data, mut at)).to_f32()
+                let z = std.f64.from_bits(read_u64(data, mut at)).to_f32()
+                read_u64(data, mut at)
+                p.k[j] = Value.vector(x, y, z)
+            },
+            luau.bytecode.LBC_CONSTANT_STRING => { p.k[j] = Value.str(vm.load_string(ld, data, mut at)) },
+            luau.bytecode.LBC_CONSTANT_IMPORT => {
+                let (path, count) = import_path(p.k, read_u32(data, mut at))
+                p.k[j] = vm.resolve_import_safe(ld.importenv, path, count)
+            },
+            luau.bytecode.LBC_CONSTANT_TABLE => {
+                let keys = read_varint(data, mut at).to_u64()
+                let h = vm.table_new(0, keys)?
+                for _ in 0..keys { vm.table_set(h, p.k[read_varint(data, mut at)], Value.num(0.0))? }
+                p.k[j] = Value.table(h)
+            },
+            luau.bytecode.LBC_CONSTANT_TABLE_WITH_CONSTANTS => {
+                let keys = read_varint(data, mut at).to_u64()
+                let h = vm.table_new(0, keys)?
+                let nilkeys: Vec<u32> = []
+                for _ in 0..keys {
+                    let key = read_varint(data, mut at)
+                    let idx = read_u32(data, mut at).to_i32()
+                    let v = Value.num(0.0)
+                    if idx >= 0 { if p.k[idx.to_u32()].is_nil() { nilkeys.push(key) } else { v = p.k[idx.to_u32()] } }
+                    vm.table_set(h, p.k[key], v)?
+                }
+                for key in nilkeys { vm.table_set(h, p.k[key], NIL)? }
+                p.k[j] = Value.table(h)
+            },
+            luau.bytecode.LBC_CONSTANT_CLOSURE => {
+                let fid = read_varint(data, mut at)
+                let cp = vm.load_closure_proto(mut ld, fid)
+                let nups = vm.heap.protos[cp.raw].nups
+                let cl = vm.new_lclosure(nups, ld.envt, cp)
+                vm.heap.closures[cl.raw].preload = nups > 0
+                p.k[j] = Value.closure(cl)
+            },
+            luau.bytecode.LBC_CONSTANT_CLASS_SHAPE => { p.k[j] = vm.load_class(ld, p.k, data, mut at)? },
+            _ => assert false, // unexpected constant kind
+        }
+    }
+
+    // strings with an atom get instructions that can access userdata directly
+    let i: u64 = 0
+    while i < sizecode {
+        let op = p.code[i] & 0xff
+        let target: u32 = match op {
+            luau.bytecode.LOP_GETTABLEKS => luau.bytecode.LOP_GETUDATAKS,
+            luau.bytecode.LOP_SETTABLEKS => luau.bytecode.LOP_SETUDATAKS,
+            luau.bytecode.LOP_NAMECALL => luau.bytecode.LOP_NAMECALLUDATA,
+            _ => 0,
+        }
+        // We take over the upper 16 bits of AUX - so no constants with big indices.
+        if target != 0 && p.code[i + 1] < 0x10000 && vm.atom_of(p.k[p.code[i + 1]].as_str()) >= 0 { p.code[i] = (p.code[i] & 0xffffff00) | target }
+        specialize_at(mut p.code, p.k, i)
+        i += if has_aux(op) { 2 } else { 1 }
+    }
+
+    let sizep = read_varint(data, mut at)
+    for _ in 0..sizep { p.p.push(vm.load_child_proto(ld, read_varint(data, mut at))) }
+
+    p.linedefined = read_varint(data, mut at).to_i32()
+    p.debugname = vm.load_string(ld, data, mut at)
+
+    if read_byte(data, mut at) != 0 {
+        p.linegaplog2 = read_byte(data, mut at).to_u32()
+        let intervals = ((sizecode - 1) >> p.linegaplog2) + 1
+        p.sizelineinfo = ((sizecode + 3) & ~3u64) + intervals * 4
+        let lastoffset: u8 = 0
+        p.lineinfo = Vec.with_capacity_u8(sizecode)
+        for _ in 0..sizecode {
+            lastoffset = lastoffset.wrapping_add(read_byte(data, mut at))
+            p.lineinfo.push(lastoffset)
+        }
+        let lastline: i32 = 0
+        for _ in 0..intervals {
+            lastline = lastline.wrapping_add(read_u32(data, mut at).to_i32())
+            p.abslineinfo.push(lastline)
+        }
+    }
+
+    if read_byte(data, mut at) != 0 {
+        let sizelocvars = read_varint(data, mut at)
+        for _ in 0..sizelocvars {
+            let varname = vm.load_string(ld, data, mut at)
+            let startpc = read_varint(data, mut at)
+            let endpc = read_varint(data, mut at)
+            p.locvars.push(LocVar { varname, startpc, endpc, reg: read_byte(data, mut at) })
+        }
+        let sizeupvalues = read_varint(data, mut at)
+        for _ in 0..sizeupvalues { p.upvalues.push(vm.load_string(ld, data, mut at)) }
+    }
+
+    if ld.version >= 11 {
+        let size = read_varint(data, mut at)
+        for _ in 0..size {
+            // LFT_CALLTARGET is 0, LFT_CONSTRUCT is 1
+            if read_byte(data, mut at) == 0 {
+                p.feedbackvec.push(.CallTarget { pc: read_varint(data, mut at), proto: 0, hits: 0 })
+            } else {
+                p.feedbackvec.push(.Construct { shape: read_varint(data, mut at), classid: 0, matched: .Mismatch })
+            }
+        }
+    }
+    if ld.version >= 12 && p.flags.to_u32() & luau.bytecode.LPF_INLINABLE != 0 { p.cost = read_varint64(data, mut at) }
+
+    vm.heap.charge(p.array_bytes(), p.memcat)
+    vm.heap.protos[id.raw] = move p
+}
+
+/// Reads the format versions, or gives the message why the bytecode can't be loaded: `loadHeader`.
+fn load_header(chunkname: [u8], data: [u8], mut at: u64) -> Result<(u8, u8), Vec<u8>> {
+    let version = read_byte(data, mut at)
+    let msg = chunk_id(chunkname, LUA_IDSIZE)
+    // 0 means the rest of the bytecode is the error message
+    if version == 0 {
+        push_cstr(mut msg, data[at..])
+        return .Err(move msg)
+    }
+    if (version.to_u32() < luau.bytecode.LBC_VERSION_MIN || version.to_u32() > luau.bytecode.LBC_VERSION_MAX) && version.to_u32() != luau.bytecode.LBC_VERSION_CLASSES {
+        msg.push_str(": bytecode version mismatch (expected [${luau.bytecode.LBC_VERSION_MIN}..${luau.bytecode.LBC_VERSION_MAX}], got $version)")
+        return .Err(move msg)
+    }
+    let typesversion: u8 = 0
+    if version >= 4 {
+        typesversion = read_byte(data, mut at)
+        if typesversion.to_u32() < luau.bytecode.LBC_TYPE_VERSION_MIN || typesversion.to_u32() > luau.bytecode.LBC_TYPE_VERSION_MAX {
+            msg.push_str(": bytecode type version mismatch (expected [${luau.bytecode.LBC_TYPE_VERSION_MIN}..${luau.bytecode.LBC_TYPE_VERSION_MAX}], got $typesversion)")
+            return .Err(move msg)
+        }
+    }
+    .Ok((version, typesversion))
+}
+
+/// Reads the names of the bytecode's userdata types and asks the embedder for their indexes.
+fn Vm.load_remapping(mut vm: Vm, mut ld: Loader, data: [u8], mut at: u64) needs { Host } {
+    if ld.typesversion != 3 { return }
+    // for unknown userdata types, the entry will remap to common 'userdata' type
+    ld.remapping = Vec.filled(USERDATA_TYPE_LIMIT, luau.bytecode.LBC_TYPE_USERDATA.to_u8())
+    loop {
+        let index = read_byte(data, mut at).to_u64()
+        if index == 0 { break }
+        let name = vm.load_string(ld, data, mut at)
+        if index - 1 < USERDATA_TYPE_LIMIT && vm.hooks.userdatatypes { ld.remapping[index - 1] = Host.userdata_type(vm.str_bytes(name)) }
+    }
+}
+
+fn Vm.new_loader(vm: Vm, version: u8, typesversion: u8, env: i32, source: StrId, chunk: u32) -> Loader {
+    // env is 0 for current environment and a stack index otherwise
+    let envt = if env == 0 { vm.cur.gt } else { vm.table_at(env) }
+    Loader {
+        version, typesversion, remapping: [], strings: [], protos: [], envt, importenv: vm.cur.gt, chunk, source, userdata: 0, closures: Map.new(),
+    }
+}
+
+/// Pushes the message of a failed load, which upstream formats in a buffer of limited size.
+fn Vm.push_load_error(mut vm: Vm, msg: [u8]) -> bool needs { Host } fails { LuaError } {
+    vm.push_message(msg)?
+    false
+}
+
+/// Pushes the main function of a chunk with the environment at the index `env` (0 for the global table), or an error message.
+/// Returns whether it worked: `luau_load`.
+pub fn Vm.load(mut vm: Vm, chunkname: [u8], data: [u8], env: i32) -> bool needs { Host } fails { LuaError } {
+    let loaded = vm.load_unprotected(chunkname, data, env) catch { _ => return vm.push_load_error(LUA_MEMERRMSG)? }
+    loaded
+}
+
+/// Loading can only fail for lack of memory, any other errors are handled inside.
+fn Vm.load_unprotected(mut vm: Vm, chunkname: [u8], data: [u8], env: i32) -> bool needs { Host } fails { LuaError } {
+    // we will allocate a fair amount of memory so check GC before we do
+    vm.check_gc()
+    let at: u64 = 0
+    let header = load_header(chunkname, data, mut at)
+    if header is .Err(msg) { return vm.push_load_error(msg)? }
+    let .Ok(versions) = header else { return false }
+    // pause GC for the duration of deserialization - some objects we're creating aren't rooted
+    let disabled = vm.heap.gcdisabled
+    vm.heap.gcdisabled = 1
+    defer vm.set_gc_disabled(disabled)
+
+    let source = vm.intern(cstr(chunkname))
+    let ld = vm.new_loader(versions.0, versions.1, env, source, NONE)
+    // string table
+    let stringcount = read_varint(data, mut at)
+    for _ in 0..stringcount {
+        let len = read_varint(data, mut at).to_u64()
+        ld.strings.push(vm.intern(data[at..at + len]))
+        at += len
+    }
+    // userdata type remapping table
+    vm.load_remapping(mut ld, data, mut at)
+    // proto table
+    let protocount = read_varint(data, mut at)
+    for i in 0..protocount {
+        let size: u64 = if ld.version >= 12 { read_varint(data, mut at).to_u64() } else { 0 }
+        let start = at
+        let p = vm.new_proto()
+        vm.heap.protos[p.raw].source = source
+        vm.heap.protos[p.raw].bytecodeid = i.to_i32()
+        vm.heap.protos[p.raw].funid = vm.next_proto_id()
+        vm.load_proto(mut ld, p, data, mut at)?
+        // Potentially skipping unknown data at the end of Proto.
+        if ld.version >= 12 { at = start + size }
+        ld.protos.push(p)
+    }
+    // "main" proto is pushed to the stack
+    let main = ld.protos[read_varint(data, mut at)]
+    let cl = vm.new_lclosure(0, ld.envt, main)
+    vm.reserve_stack(1)?
+    vm.thread_barrier()
+    vm.push_unchecked(Value.closure(cl))
+    true
+}
+
+fn Vm.set_gc_disabled(mut vm: Vm, n: u32) { vm.heap.gcdisabled = n }
+
+/// The bytes upstream allocates for a lazily loaded chunk.
+pub fn Heap.lazy_chunk_bytes(h: Heap, i: u64) -> u64 {
+    if h.lazychunks[i].refs == 0 { 0 } else { SIZEOF_LAZYCHUNK + (h.lazychunks[i].string_offsets.len() + h.lazychunks[i].proto_offsets.len()) * 4 }
+}
+
+/// Drops a reference to a lazily loaded chunk: `luaV_releaselazychunk`.
+pub fn Heap.release_lazy_chunk(mut h: Heap, i: u32) needs { Host } {
+    if h.lazychunks[i].refs == 1 { h.discharge(h.lazy_chunk_bytes(i.to_u64()), h.lazychunks[i].memcat) }
+    h.lazychunks[i].refs -= 1
+    if h.lazychunks[i].refs == 0 {
+        if h.lazychunks[i].owner is .Some(owner) { Host.release_bytecode(owner) }
+        h.lazychunks[i].owner = .None
+        h.lazychunks[i].data = []
+        h.lazychunks[i].string_offsets = []
+        h.lazychunks[i].proto_offsets = []
+    }
+}
+
+/// Same result as `load`, but every function other than the main one is built on its first access, so functions that never run
+/// save memory: `luau_loadlazy`. The state owns the bytecode until no unbuilt function of the chunk is left.
+/// An optional token tells `Host.release_bytecode` which chunk was released, including on load failure.
+pub fn Vm.load_lazy(mut vm: Vm, chunkname: [u8], move data: Vec<u8>, env: i32, owner: Option<u64> = .None) -> bool needs { Host } fails { LuaError } {
+    let chunk: Option<u32> = .None
+    let result = try vm.load_lazy_unprotected(chunkname, move data, env, mut chunk)
+    // Drop the load's reference on every exit. Unbuilt functions and reentrant builds hold their own references.
+    if chunk is .Some(id) {
+        vm.heap.lazychunks[id].owner = owner
+        vm.heap.release_lazy_chunk(id)
+    } else if owner is .Some(token) { Host.release_bytecode(token) }
+    match result { .Ok(loaded) => loaded, .Err(_) => vm.push_load_error(LUA_MEMERRMSG)? }
+}
+
+fn Vm.load_lazy_unprotected(mut vm: Vm, chunkname: [u8], move data: Vec<u8>, env: i32, mut loaded_chunk: Option<u32>) -> bool needs { Host } fails { LuaError } {
+    vm.check_gc()
+    let at: u64 = 0
+    let header = load_header(chunkname, data, mut at)
+    if header is .Err(msg) { return vm.push_load_error(msg)? }
+    let .Ok(versions) = header else { return false }
+    // functions are found through the size prefix that version 12 added
+    if versions.0 < 12 { return vm.load(chunkname, data, env)? }
+    let disabled = vm.heap.gcdisabled
+    vm.heap.gcdisabled = 1
+    defer vm.set_gc_disabled(disabled)
+
+    let source = vm.intern(cstr(chunkname))
+    // string table: just the offsets, a string is created when a function that uses it is built
+    let stringcount = read_varint(data, mut at)
+    let string_offsets: Vec<u32> = []
+    for _ in 0..stringcount {
+        string_offsets.push(at.to_u32())
+        let len = read_varint(data, mut at).to_u64()
+        at += len
+    }
+    let memcat = vm.cur.activememcat
+    let chunk = vm.heap.lazychunks.len().to_u32()
+    let ld = vm.new_loader(versions.0, versions.1, env, source, chunk)
+    vm.heap.lazychunks.push(LazyChunk {
+        data: move data, refs: 1, envt: ld.envt, importenv: ld.importenv, memcat, version: ld.version, typesversion: ld.typesversion,
+        userdata_remapping: [], string_offsets: move string_offsets, proto_offsets: [], owner: .None,
+    })
+    loaded_chunk = .Some(chunk)
+    let bytes = vm.heap.lazychunks[chunk].data.clone()
+    vm.load_remapping(mut ld, bytes, mut at)
+    vm.heap.lazychunks[chunk].userdata_remapping = ld.remapping.clone()
+
+    let protocount = read_varint(bytes, mut at)
+    let native = false
+    for _ in 0..protocount {
+        let size = read_varint(bytes, mut at).to_u64()
+        vm.heap.lazychunks[chunk].proto_offsets.push(at.to_u32())
+        // native code generation needs every function of the chunk built
+        if bytes[at + 4].to_u32() & (luau.bytecode.LPF_NATIVE_MODULE | luau.bytecode.LPF_NATIVE_FUNCTION) != 0 { native = true }
+        at += size
+    }
+    vm.heap.charge(vm.heap.lazy_chunk_bytes(chunk.to_u64()), memcat)
+    if native { return vm.load(chunkname, bytes, env)? }
+    let mainid = read_varint(bytes, mut at)
+    let main = vm.new_proto()
+    vm.heap.protos[main.raw].source = source
+    vm.heap.protos[main.raw].bytecodeid = mainid.to_i32()
+    vm.heap.protos[main.raw].funid = vm.next_proto_id()
+    let offset = vm.heap.lazychunks[chunk].proto_offsets[mainid].to_u64()
+    vm.load_proto(mut ld, main, bytes, mut offset)?
+    let cl = vm.new_lclosure(0, ld.envt, main)
+    vm.reserve_stack(1)?
+    vm.thread_barrier()
+    vm.push_unchecked(Value.closure(cl))
+    true
+}
+
+/// Builds the function of a stub, whose children become stubs: `luaV_buildlazyproto`.
+pub fn Vm.build_lazy_proto(mut vm: Vm, id: ProtoId) needs { Host } fails { LuaError } {
+    let p = id.raw
+    let chunk = vm.heap.protos[p].lazychunk
+    // the function is built into a temporary proto, so p stays a valid stub if the build fails or calls p again (import
+    // resolution can run Luau code)
+    // like load, everything the build allocates belongs to the memory category of the chunk's load
+    let activememcat = vm.cur.activememcat
+    vm.cur.activememcat = vm.heap.protos[p].memcat
+    // a call from import resolution can build p and drop p's reference while this build still reads the chunk; if p was the
+    // last stub that would free the chunk under this build, so the build holds a reference of its own
+    vm.heap.lazychunks[chunk].refs += 1
+    // pause GC for the duration of deserialization - some objects we're creating aren't rooted
+    let disabled = vm.heap.gcdisabled
+    vm.heap.gcdisabled = 1
+
+    let built = vm.new_proto()
+    vm.heap.protos[built.raw].source = vm.heap.protos[p].source
+    vm.heap.protos[built.raw].bytecodeid = vm.heap.protos[p].bytecodeid
+    vm.heap.protos[built.raw].userdata = vm.heap.protos[p].userdata
+    let ld = Loader {
+        version: vm.heap.lazychunks[chunk].version, typesversion: vm.heap.lazychunks[chunk].typesversion,
+        remapping: vm.heap.lazychunks[chunk].userdata_remapping.clone(), strings: [], protos: [], envt: vm.heap.lazychunks[chunk].envt,
+        importenv: vm.heap.lazychunks[chunk].importenv, chunk, source: vm.heap.protos[p].source, userdata: vm.heap.protos[p].userdata,
+        closures: Map.new(),
+    }
+    // the function's own bytes; its strings and children are found through the chunk's offsets
+    let fid = vm.heap.protos[p].bytecodeid.to_u64()
+    let from = vm.heap.lazychunks[chunk].proto_offsets[fid].to_u64()
+    let to = if fid + 1 < vm.heap.lazychunks[chunk].proto_offsets.len() { vm.heap.lazychunks[chunk].proto_offsets[fid + 1].to_u64() } else { vm.heap.lazychunks[chunk].data.len() }
+    let bytes = vm.heap.lazychunks[chunk].data.view_of()[from..to].to_vec()
+    let at: u64 = 0
+    let status = try {
+        vm.load_proto(mut ld, built, bytes, mut at)?
+        LUA_OK
+    } catch { LuaError { status: s } => s }
+
+    vm.heap.gcdisabled = disabled
+    vm.cur.activememcat = activememcat
+    if status != LUA_OK {
+        vm.heap.release_lazy_chunk(chunk)
+        fail LuaError { status }
+    }
+    // a call from import resolution may have built p already; this build is garbage then
+    if vm.heap.protos[p].lazychunk != NONE {
+        // move what was read to the stub; the temporary proto is left without allocations
+        let empty = Proto.vacant()
+        empty.marked = vm.heap.protos[built.raw].marked
+        empty.memcat = vm.heap.protos[built.raw].memcat
+        let body = std.mem.replace(mut vm.heap.protos[built.raw], move empty)
+        body.marked = vm.heap.protos[p].marked
+        body.memcat = vm.heap.protos[p].memcat
+        body.funid = vm.heap.protos[p].funid
+        body.flags = vm.heap.protos[p].flags
+        vm.heap.protos[p] = move body
+        // p may already be black in this GC cycle, and everything it references now is new
+        if is_black(vm.heap.protos[p].marked) { vm.heap.barrier_back(LUA_TPROTO, p) }
+        // p's reference
+        vm.heap.release_lazy_chunk(chunk)
+    }
+    // the build's reference
+    vm.heap.release_lazy_chunk(chunk)
+}

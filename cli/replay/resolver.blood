@@ -1,0 +1,118 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.cli.replay
+
+priv struct Resolver {
+    sources: Map<str, str> = Map.new()
+    kinds: Map<str, luau.analysis.SourceCodeType> = Map.new()
+    environments: Map<str, str> = Map.new()
+}
+
+priv fn update_source(mut files: Resolver, r: luau.tests.replay.Request) -> Option<std.json.Value> {
+    let name = string(r.args, 0)
+    let val = item(r.args, 1)
+    match r.op {
+        "source" => {
+            let _ = files.sources.remove(name)
+            if val.as_str() is .Some(s) { files.sources.insert(name.clone(), s.clone()) }
+        }
+        "sourceType" => {
+            let _ = files.kinds.remove(name)
+            if !val.is_null() {
+                let kind: luau.analysis.SourceCodeType = match val.as_u64() ?? 0 { 1 => .Module, 2 => .Script, _ => .None }
+                files.kinds.insert(name.clone(), kind)
+            }
+        }
+        "environment" => {
+            let _ = files.environments.remove(name)
+            if val.as_str() is .Some(s) { files.environments.insert(name.clone(), s.clone()) }
+        }
+        _ => return .None
+    }
+    .Some(.Null)
+}
+
+priv fn test_module(context: Option<luau.analysis.ModuleInfo>, tree: luau.ast.Ast, expr: luau.ast.ExprId) -> Option<luau.analysis.ModuleInfo> {
+    if tree.expr_kind(expr) is .Global(n) {
+        let name = std.text.from_utf8_lossy(tree.names.bytes(n))
+        if name == "script" { return context.clone() }
+        if name == "game" || name == "workspace" { return .Some(luau.analysis.ModuleInfo { name }) }
+        return .None
+    }
+    let .Some(base) = context else { return .None }
+    let optional = base.optional
+    let child = match tree.expr_kind(expr) {
+        .IndexName { index, .. } => {
+            let part = std.text.from_utf8_lossy(tree.names.bytes(index))
+            if part == "Parent" {
+                let slash = base.name.len()
+                while slash > 0 && base.name.byte(slash-1) != '/' { slash -= 1 }
+                if slash == 0 { return .None }
+                return .Some(luau.analysis.ModuleInfo { name: base.name[..slash-1].clone(), optional })
+            }
+            part
+        }
+        .IndexExpr { index, .. } => {
+            let .ConstantString { value, .. } = tree.expr_kind(index) else { return .None }
+            std.text.from_utf8_lossy(tree.bytes(value))
+        }
+        .Call { func, args, r#self: true, .. } if !args.is_empty() && base.name == "game" => {
+            let args = tree.list(args)
+            let .IndexName { index, .. } = tree.expr_kind(func) else { return .None }
+            if !tree.names.bytes(index).eq("GetService") { return .None }
+            let .ConstantString { value, .. } = tree.expr_kind(args[0]) else { return .None }
+            std.text.from_utf8_lossy(tree.bytes(value))
+        }
+        _ => return .None
+    }
+    .Some(luau.analysis.ModuleInfo { name: "${base.name}/$child", optional })
+}
+
+priv layer FixtureFiles(files: Resolver): luau.analysis.FileResolver {
+    fn read_source(name: str) -> Option<luau.analysis.SourceCode> {
+        let s = files.sources.get_view(name)?
+        .Some(luau.analysis.SourceCode { source: std.bytes.of_str(s), kind: files.kinds.lookup(name) ?? .Module })
+    }
+    fn environment_for_module(name: str) -> Option<str> { files.environments.lookup(name) }
+    fn human_readable_module_name(name: str) -> str { name.replace("/", ".") }
+    fn resolve_module(context: Option<luau.analysis.ModuleInfo>, tree: luau.ast.Ast, expr: luau.ast.ExprId) -> Option<luau.analysis.ModuleInfo> { test_module(context, tree, expr) }
+    fn get_node(name: str) -> Option<luau.analysis.RequireNodeId> { source_node(files, name) }
+    fn available_aliases(node: luau.analysis.RequireNodeId) -> Vec<luau.analysis.RequireAlias> {
+        [luau.analysis.RequireAlias { alias: "defaultalias" }]
+    }
+    fn resolve_path_to_node(node: luau.analysis.RequireNodeId, path: str) -> Option<luau.analysis.RequireNodeId> {
+        let resolved = luau.cli.common.resolve_path(path, files.sources.keys_view()[node.raw])?
+        if resolved.starts_with("./") { source_node(files, resolved[2..]) } else { source_node(files, resolved) }
+    }
+    fn get_children(node: luau.analysis.RequireNodeId) -> Vec<luau.analysis.RequireNode> {
+        let base = "${files.sources.keys_view()[node.raw]}/"
+        let children: Vec<luau.analysis.RequireNode> = []
+        for name in files.sources.keys_view() {
+            if !name.starts_with(base) { continue }
+            let part = name[base.len()..].clone()
+            if !part.contains("/") { children.push(luau.analysis.RequireNode { component: part }) }
+        }
+        children
+    }
+}
+
+priv fn source_node(files: Resolver, name: str) -> Option<luau.analysis.RequireNodeId> {
+    for i in 0..files.sources.len() {
+        if files.sources.keys_view()[i] == name { return .Some(luau.analysis.RequireNodeId { raw: i.to_u32() }) }
+    }
+    .None
+}
+
+priv fn require_request(files: Resolver, r: luau.tests.replay.Request) -> Option<std.json.Value> {
+    let input = string(r.args, 0)
+    if r.op == "resolvePath" { return .Some(opt_string(luau.cli.common.resolve_path(input, string(r.args, 1)))) }
+    if r.op == "normalizePath" { return .Some(.Str(luau.cli.common.normalize_path(input))) }
+    if r.op != "traceRequires" { return .None }
+    let p = luau.ast.parse(input, luau.ast.ParseOptions {})
+    let root = p.root?
+    let trace = provide { FixtureFiles(files) } { luau.analysis.trace_requires(p.ast, root, string(r.args, 1)) }
+    let exprs: Vec<std.json.Value> = []
+    trace.exprs.for_each { node, module => exprs.push(array([loc_json(p.ast.location(node)), .Str(module.name.clone()), flag(module.optional)])) }
+    let require_set: Vec<std.json.Value> = []
+    for edge in trace.require_list { require_set.push(array([.Str(edge.0.clone()), loc_json(edge.1)])) }
+    .Some(array([sorted_rows(move exprs), array(move require_set)]))
+}

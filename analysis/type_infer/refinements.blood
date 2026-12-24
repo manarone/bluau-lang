@@ -1,0 +1,240 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn ti_truthy(types: TypeStore, ty: TypeId, sense: bool, empty: TypeId) -> Option<TypeId> {
+    if types.get(ty) is .Any | .Error(_) | .Free(_) { return .Some(ty) }
+    if types.is_prim(ty, .Boolean) { return .Some(if sense { TRUE_TYPE } else { FALSE_TYPE }) }
+    if types.get(ty) is .Singleton(.Bool(value)) { return if value == sense { .Some(ty) } else { .None } }
+    if types.is_nil(ty) { return if sense { .None } else { .Some(ty) } }
+    .Some(if sense { ty } else { empty })
+}
+
+priv fn ti_options(types: TypeStore, ty: TypeId) -> Vec<TypeId> {
+    if types.followed(ty) is .Union(u) { types.union_options(u) } else { [ty] }
+}
+
+priv fn ti_pick(mut types: TypeStore, arena: ArenaId, ty: TypeId, sense: bool, empty: TypeId) -> TypeId {
+    let result: Vec<TypeId> = []
+    for option in ti_options(types, types.follow(ty)) {
+        if ti_truthy(types, option, sense, empty) is .Some(t) { insert_by_age(types, mut result, t) } // a std::set upstream
+    }
+    ti_union(mut types, arena, move result)
+}
+
+@derive(Copy) priv enum OldFilter {
+    Truthy
+    Guard(TypeId)
+    IsA(TypeId)
+    Equal(TypeId)
+}
+
+priv fn ti_undecidable(types: TypeStore, ty: TypeId) -> bool { types.followed(ty) is .Any | .Free(_) | .Error(_) }
+
+priv fn ti_filter_option(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, ty: TypeId, filter: OldFilter, sense: bool, loc: luau.ast.Location) -> Option<TypeId> {
+    match filter {
+        .Truthy => ti_truthy(types, ty, sense, NIL_TYPE)
+        .Equal(target) => {
+            if !sense && types.is_nil(target) {
+                return if ti_undecidable(types, ty) || !types.is_nil(ty) { .Some(ty) } else { .None }
+            }
+            if types.maybe_singleton(target) {
+                let sub = ti_can(mut c, mut types, s, ty, target, loc)
+                let super = ti_can(mut c, mut types, s, target, ty, loc)
+                if sense {
+                    if super { return .Some(types.follow(target)) }
+                    if !sub { return .None }
+                } else if types.get(ty) is .Singleton(_) && sub && super { return .None }
+            }
+            .Some(ty)
+        }
+        .IsA(target) => {
+            let sub = ti_can(mut c, mut types, s, ty, target, loc)
+            let super = ti_can(mut c, mut types, s, target, ty, loc)
+            if sense {
+                if super { return .Some(target) }
+                if sub { return .Some(ty) }
+            } else if !sub || (super && (ti_undecidable(types, ty) ||
+                (types.get(ty) is .Table(t) && types.tables[t.raw].state == .Free))) { return .Some(ty) }
+            .None
+        }
+        .Guard(target) => {
+            let maps_to = if target == TABLE_TYPE || target == FUNCTION_TYPE || target == EXTERN_TYPE { ty } else { target }
+            if sense && types.get(ty) is .Unknown { return .Some(maps_to) }
+            let accepts = if target == NIL_TYPE { types.is_nil(ty) }
+                else if target == BOOLEAN_TYPE { types.is_boolean(ty) }
+                else if target == STRING_TYPE { types.is_string(ty) }
+                else if target == NUMBER_TYPE { types.is_number(ty) }
+                else if target == BUFFER_TYPE { types.is_buffer(ty) }
+                else if target == THREAD_TYPE { types.is_thread(ty) }
+                else if target == FUNCTION_TYPE { types.is_overloaded_function(ty) || types.get(ty) is .Function(_) }
+                else if target == TABLE_TYPE { types.is_table_intersection(ty) || types.get(ty) is .Table(_) | .Metatable(_) }
+                else { types.get(ty) is .Extern(_) }
+            if accepts == sense { return .Some(ty) }
+            if ti_undecidable(types, ty) { .Some(maps_to) } else { .None }
+        }
+    }
+}
+
+priv fn ti_filter(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, ty: TypeId, filter: OldFilter, sense: bool, loc: luau.ast.Location) -> TypeId {
+    let out: Vec<TypeId> = []
+    for option in ti_options(types, types.follow(ty)) {
+        if ti_filter_option(mut c, mut types, s, option, filter, sense, loc) is .Some(value) { insert_by_age(types, mut out, value) } // a std::set upstream
+    }
+    ti_union(mut types, c.arena, move out)
+}
+
+/// An OR computes the two alternatives in separate maps. In the ordinary
+/// case the refinements go straight into the scope, so a later predicate
+/// in an AND can observe the preceding predicate.
+priv struct OldRefinements {
+    pub direct: bool = false
+    pub entries: Map<LValue, TypeId> = Map.new()
+}
+
+priv fn ti_add_refinement(mut types: TypeStore, s: ScopeId, mut result: OldRefinements, place: LValue, ty: TypeId) {
+    if result.direct { types.scopes[s.raw].refinements.insert(place.clone(), ty) }
+    else { result.entries.insert(place.clone(), ty) }
+}
+
+priv fn ti_refinement(types: TypeStore, s: ScopeId, result: OldRefinements, place: LValue) -> Option<TypeId> {
+    if result.direct { types.scopes[s.raw].refinements.lookup(place) } else { result.entries.lookup(place) }
+}
+
+/// The types in the order in which upstream's `std::unordered_set<TypeId>` goes through them after it got them one by one.
+/// It decides which option of a union a diagnostic names first.
+///
+/// libstdc++ has 13 buckets for up to 13 values, then 29, 59 and so on. A value goes to the front of the list of all, or, if
+/// its bucket is in use, in front of the others in there. The hash is the address: the builtin types stand next to each
+/// other, so two of them share a bucket if their numbers are 13 apart. For the others that depends on what was allocated
+/// before, and we take it that they don't.
+priv fn hash_set_order(types: [TypeId]) -> Vec<TypeId> {
+    let out: Vec<TypeId> = []
+    let buckets: u64 = 13
+    let last = OPTIONAL_STRING_TYPE.raw // of the builtin types
+    for ty in types {
+        if out.contains(ty) { continue }
+        if out.len() == buckets {
+            out.reverse() // values move to the new buckets in turn, each to the front
+            buckets = 2 * buckets + 3 // 29, 61: a prime near it upstream
+        }
+        let at: u64 = 0
+        if ty.raw <= last { at = out.find_index { t => t.raw <= last && t.raw.to_u64() % buckets == ty.raw.to_u64() % buckets } ?? 0 }
+        out.insert_copy(at, ty) ?? ()
+    }
+    out
+}
+
+priv fn ti_merge_refinements(mut types: TypeStore, arena: ArenaId, s: ScopeId, mut result: OldRefinements, part: OldRefinements) {
+    for i in 0..part.entries.len() {
+        let place = part.entries.keys_view()[i]
+        let ty = part.entries.values_view()[i]
+        if ti_refinement(types, s, result, place) is .Some(existing) {
+            let options = ti_options(types, existing)
+            options.append_move(ti_options(types, ty))
+            options = hash_set_order(options)
+            ty = ti_union(mut types, arena, move options)
+        }
+        ti_add_refinement(mut types, s, mut result, place, ty)
+    }
+}
+
+priv fn ti_refine_place(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, mut result: OldRefinements, place: LValue, filter: OldFilter, sense: bool, loc: luau.ast.Location) {
+    let .Some(ty) = ti_resolve(mut c, mut types, s, place) else { return }
+    if place.parent() is .Some(base) && ti_resolve(mut c, mut types, s, base) is .Some(parent) && types.followed(parent) is .Union(u) {
+        let key = place.keys[place.keys.len() - 1]
+        let targets: Vec<TypeId> = []
+        let children: Vec<TypeId> = []
+        for option in types.union_options(u) {
+            let .Some(prop) = ti_index(mut c, mut types, s, option, key, luau.ast.Location {}, false) else { return }
+            let narrowed = ti_filter(mut c, mut types, s, prop, filter, sense, loc)
+            if !(types.get(narrowed) is .Never) {
+                targets.push(option)
+                children.push(narrowed)
+            }
+        }
+        targets = hash_set_order(targets)
+        children = hash_set_order(children)
+        if !targets.is_empty() {
+            let value = ti_union(mut types, c.arena, move targets)
+            ti_add_refinement(mut types, s, mut result, base, value)
+        }
+        if !children.is_empty() {
+            let value = ti_union(mut types, c.arena, move children)
+            ti_add_refinement(mut types, s, mut result, place, value)
+        }
+    } else {
+        let narrowed = ti_filter(mut c, mut types, s, ty, filter, sense, loc)
+        ti_add_refinement(mut types, s, mut result, place, narrowed)
+    }
+}
+
+priv fn ti_guard(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, mut result: OldRefinements, place: LValue, name: Name, typeof: bool, sense: bool, loc: luau.ast.Location) {
+    if ti_refinement(types, s, result, place).is_none() && ti_resolve(mut c, mut types, s, place).is_none() { return }
+    let vector = !typeof && types.names.bytes(name).eq("vector")
+    let kind = if vector { types.names.intern("Vector3") } else { name }
+    let target = match types.names.text(kind) {
+        "nil" => NIL_TYPE
+        "boolean" => BOOLEAN_TYPE
+        "number" => NUMBER_TYPE
+        "string" => STRING_TYPE
+        "thread" => THREAD_TYPE
+        "buffer" => BUFFER_TYPE
+        "table" => TABLE_TYPE
+        "function" => FUNCTION_TYPE
+        "userdata" => EXTERN_TYPE
+        _ => NO_TYPE
+    }
+    if sense && target == NIL_TYPE { return ti_add_refinement(mut types, s, mut result, place, NIL_TYPE) }
+    if target != NO_TYPE { return ti_refine_place(mut c, mut types, s, mut result, place, .Guard(target), sense, loc) }
+    if (typeof || vector) && c.global_scope.lookup_type(types, kind) is .Some(tf) && tf.type_params.is_empty() && tf.type_pack_params.is_empty() {
+        let ty = types.follow(tf.ty)
+        if ty != EXTERN_TYPE && types.get(ty) is .Extern(e) &&
+            (types.externs[e.raw].parent == .Some(EXTERN_TYPE) || types.has_tag(ty, TYPEOF_ROOT_TAG)) {
+            return ti_refine_place(mut c, mut types, s, mut result, place, .IsA(ty), sense, loc)
+        }
+    }
+    ti_add_refinement(mut types, s, mut result, place, ERROR_TYPE)
+}
+
+priv fn ti_refine(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, predicates: [Predicate], sense: bool) {
+    let result = OldRefinements { direct: true }
+    ti_predicates(mut c, mut types, s, mut result, predicates, sense, false)
+}
+
+priv fn ti_predicates(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, mut result: OldRefinements, predicates: [Predicate], sense: bool, from_or: bool) {
+    for pred in predicates {
+        match pred {
+            .Not(nested) => ti_predicates(mut c, mut types, s, mut result, nested, !sense, from_or)
+            .And { lhs, rhs } => ti_combine(mut c, mut types, s, mut result, lhs, rhs, sense, sense)
+            .Or { lhs, rhs } => ti_combine(mut c, mut types, s, mut result, lhs, rhs, sense, !sense)
+            .Truthy { lvalue, location } => {
+                if from_or {
+                    if ti_refinement(types, s, result, lvalue).is_none() && ti_resolve(mut c, mut types, s, lvalue) is .Some(ty) {
+                        ti_add_refinement(mut types, s, mut result, lvalue, ty)
+                    }
+                } else { ti_refine_place(mut c, mut types, s, mut result, lvalue, .Truthy, sense, location) }
+            }
+            .IsA { lvalue, location, ty } => ti_refine_place(mut c, mut types, s, mut result, lvalue, .IsA(ty), sense, location)
+            .TypeGuard { lvalue, location, kind, is_typeof } => ti_guard(mut c, mut types, s, mut result, lvalue, kind, is_typeof, sense, location)
+            .Eq { lvalue, ty, location } => {
+                if sense && ti_options(types, ty).any({ t => ti_undecidable(types, t) }) { continue }
+                ti_refine_place(mut c, mut types, s, mut result, lvalue, .Equal(ty), sense, location)
+            }
+        }
+    }
+}
+
+priv fn ti_combine(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, mut result: OldRefinements, lhs: [Predicate], rhs: [Predicate], sense: bool, conjunction: bool) {
+    if conjunction {
+        ti_predicates(mut c, mut types, s, mut result, lhs, sense, false)
+        ti_predicates(mut c, mut types, s, mut result, rhs, sense, false)
+    } else {
+        let a = OldRefinements {}
+        let b = OldRefinements {}
+        ti_predicates(mut c, mut types, s, mut a, lhs, sense, false)
+        ti_predicates(mut c, mut types, s, mut b, lhs, !sense, false)
+        ti_predicates(mut c, mut types, s, mut b, rhs, sense, true)
+        ti_merge_refinements(mut types, c.arena, s, mut result, a)
+        ti_merge_refinements(mut types, c.arena, s, mut result, b)
+    }
+}

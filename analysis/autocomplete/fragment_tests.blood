@@ -1,0 +1,356 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn fragment_visitor_test(code: str, line: u32, column: u32, expected: [str], ancestry: u64, nearest: str) {
+    let p = luau.ast.parse(code, luau.ast.ParseOptions {})
+    let .Some(root) = p.root else { assert false; return }
+    let info = find_ancestry_for_fragment_parse(p.ast, root, luau.ast.Position { line, column }, p.ast, root)
+    assert info.ancestry.len() == ancestry
+    assert info.resume.local_stack.len() == expected.len() && info.resume.local_map.len() == expected.len()
+    for i in 0..expected.len() {
+        let local = info.resume.local_stack[i]
+        let name = p.ast.local(local).name
+        assert info.resume.local_map.lookup(name) == .Some(local) && p.ast.names.text(name) == expected[i]
+    }
+    let .Some(id) = info.fragment_range.nearest_statement else { assert false; return }
+    let stat = p.ast.stat(id)
+    if stat.kind is .Local { vars, .. } {
+        assert vars.len() == 1 && p.ast.names.text(p.ast.local(p.ast.list(vars)[0]).name) == nearest
+    } else { assert fragment_statement_name(stat.kind) == nearest }
+}
+
+test "just_two_locals" {
+    fragment_visitor_test("\nlocal x = 4\nlocal y = 5\n", 2, 11, ["x"], 3, "y")
+}
+
+priv fn check_method_locals(text: str, cursor: luau.ast.Position, expected: str) {
+    let p = luau.ast.parse(text, luau.ast.ParseOptions { user_defined_classes: true })
+    let .Some(root) = p.root else { assert false; return }
+    let info = find_ancestry_for_fragment_parse(p.ast, root, cursor, p.ast, root)
+    assert info.resume.local_stack.len() == 1 && info.resume.local_map.len() == 1
+    let local = info.resume.local_stack[0]
+    let name = p.ast.local(local).name
+    assert p.ast.names.text(name) == expected && info.resume.local_map.lookup(name) == .Some(local)
+}
+
+test "class_method_self_in_local_stack" {
+    check_method_locals("\nclass Bar\n    public value: number\n    function doThing(self)\n    end\nend\n", luau.ast.Position { line: 4, column: 2 }, "self")
+}
+
+test "class_method_args_not_in_scope_outside_class" {
+    check_method_locals("\nclass Bar\n    function method(self)\n    end\nend\nlocal x = 4\n", luau.ast.Position { line: 6, column: 10 }, "x")
+}
+
+test "class_fragment_autocomplete_private_fields_inside_methods" {
+    let prefix = "--!strict\nclass Counter\n    public value: number\n    private _count: number\n    private _label: string\n\n    function inspect(self, other: Counter)\n"
+    let suffix = "    end\nend\n"
+    let files: Map<str, str> = Map.new()
+    files.insert("MainModule", "${prefix}\n\n$suffix")
+    let f = frontend_fixture()?
+    provide { FrontendFiles(files), CheckerClassMode, FrontendCallbacks.Default, FragmentReporter.Default, StringCompletionCallback.Default } {
+        let _ = f.check("MainModule", .None)?
+        let text = "${prefix}        local a = self.;\n        local b = other.;\n$suffix"
+        for pos in [luau.ast.Position { line: 7, column: 23 }, luau.ast.Position { line: 8, column: 24 }] {
+            let result = try_fragment_autocomplete(mut f, "MainModule", pos, .None, text, .None)
+            let .Some(ac) = result.completion else { fail InternalCompilerError { message: "Missing class completion" } }
+            assert ac.context == .Property
+            assert ac.entry_map.contains("value")
+            assert f.types.follow(ac_entry_type(ac, "_count")?) == NUMBER_TYPE
+            assert f.types.follow(ac_entry_type(ac, "_label")?) == STRING_TYPE
+            assert ac.entry_map.get_view("_count") is .Some(entry) && entry.kind == .Property && entry.prop.is_none()
+        }
+    }
+}
+
+test "cursor_within_scope_tracks_locals_from_previous_scope" {
+    fragment_visitor_test("\nlocal x = 4\nlocal y = 5\nif x == 4 then\n    local e = y\nend\n", 4, 15, ["x", "y"], 5, "e")
+}
+
+test "cursor_that_comes_later_shouldnt_capture_locals_in_unavailable_scope" {
+    let code = "\nlocal x = 4\nlocal y = 5\nif x == 4 then\n    local e = y\nend\nlocal z = x + x\nif y == 5 then\n    local q = x + y + z\nend\n"
+    fragment_visitor_test(code, 8, 23, ["x", "y", "z"], 6, "q")
+}
+
+test "nearest_enclosing_statement_can_be_non_local" {
+    fragment_visitor_test("\nlocal x = 4\nlocal y = 5\nif x == 4 then\n", 3, 4, ["x", "y"], 4, "AstStatIf")
+}
+
+test "local_funcs_show_up_in_local_stack" {
+    let code = "\nlocal function foo() return 4 end\nlocal x = foo()\nlocal function bar() return x + foo() end\n"
+    fragment_visitor_test(code, 3, 32, ["foo", "x", "bar"], 8, "AstStatReturn")
+}
+
+priv fn diff_test(stale: str, fresh: str, index: u64) -> Option<luau.ast.Position> {
+    let a = luau.ast.parse(stale, luau.ast.ParseOptions {})
+    let b = luau.ast.parse(fresh, luau.ast.ParseOptions {})
+    let root = b.root?
+    let .Block { body, .. } = b.ast.stat_kind(root) else { return .None }
+    block_diff_start(a.ast, a.root?, b.ast, root, if index < body.len() { b.ast.list(body)[index] } else { root })
+}
+
+test "block_diff_test_both_empty" { assert diff_test("", "", 0).is_none() }
+test "block_diff_added_locals_1" { assert diff_test("", "local x = 4\nlocal y = 3\nlocal z = 3", 2) == .Some(luau.ast.Position {}) }
+test "block_diff_added_locals_2" {
+    assert diff_test("local x = 4", "local x = 4\nlocal y = 3\nlocal z = 3", 1) == .Some(luau.ast.Position { line: 1 })
+}
+test "block_diff_added_locals_3" {
+    assert diff_test("local x = 4\nlocal y = 2 + 1", "local x = 4\nlocal y = 3\nlocal z = 3\nlocal foo = 8", 3) == .Some(luau.ast.Position { line: 1 })
+}
+test "block_diff_added_locals_fake_similarity" {
+    let before = "local x = 4\nlocal y = true\nlocal z = 2 + 1"
+    assert diff_test(before, "local x = 4\nlocal y = \"tr\"\nlocal z = 3\nlocal foo = 8", 2) == .Some(luau.ast.Position { line: 2 })
+}
+
+priv fn test_parsed_edit(before: str, after: str, line: u32, column: u32) -> FragmentParseResult fails { InternalCompilerError } {
+    let old = luau.ast.parse(before, luau.ast.ParseOptions {})
+    let .Some(root) = old.root else { fail InternalCompilerError { message: "Stale parse" } }
+    let .Some(p) = parse_fragment(old.ast, root, after, luau.ast.Position { line, column }, .None) else { fail InternalCompilerError { message: "Fragment parse" } }
+    p
+}
+
+test "statement_in_empty_fragment_is_non_null" {
+    let p = test_parsed_edit("\n", "\n", 1, 0)?
+    assert p.fragment_to_parse.is_empty() && p.ancestry.len() == 1
+    assert p.tree.stat_kind(p.root) is .Block { body, .. } && body.is_empty()
+}
+
+test "empty_program_1" { assert test_parsed_edit("", "", 0, 39)?.fragment_to_parse.is_empty() }
+test "empty_program_2" { assert test_parsed_edit("\n", "\n", 1, 39)?.fragment_to_parse.is_empty() }
+
+test "local_initializer" {
+    let p = test_parsed_edit("local a =", "local a =", 0, 9)?
+    assert std.bytes.eq(p.fragment_to_parse, "local a =") && p.tree.stat(p.root).loc.end.column == 9
+}
+
+test "can_parse_complete_fragments" {
+    let p = test_parsed_edit("\nlocal x = 4\nlocal y = 5\n", "\nlocal x = 4\nlocal y = 5\nlocal z = x + y\n", 3, 15)?
+    assert std.bytes.eq(p.fragment_to_parse, "local z = x + y") && p.ancestry.len() == 4
+    let .Block { body, .. } = p.tree.stat_kind(p.root) else { fail InternalCompilerError { message: "Block" } }
+    let body = p.tree.list(body)
+    assert body.len() == 1
+    let .Local { vars, values, .. } = p.tree.stat_kind(body[0]) else { fail InternalCompilerError { message: "Local" } }
+    let values = p.tree.list(values)
+    let vars = p.tree.list(vars)
+    assert vars.len() == 1 && values.len() == 1 && p.tree.names.text(p.tree.local(vars[0]).name) == "z"
+    assert p.tree.expr_kind(values[0]) is .Binary { op: .Add, left, right } && p.tree.expr_kind(left) is .Local { .. } && p.tree.expr_kind(right) is .Local { .. }
+}
+
+priv fn fragment_base(source: str, mode: SolverMode) -> Frontend fails { InternalCompilerError } {
+    if mode is .New { return checked_for_completion(source)? }
+    let files: Map<str, str> = Map.new()
+    files.insert("MainModule", source.clone())
+    let f = Frontend.new(.Old, FrontendOptions { for_autocomplete: true, retain_full_type_graphs: true })
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } { let _ = f.check("MainModule", .None)? }
+    f
+}
+
+priv fn check_fragment_z(after: str, line: u32, column: u32, mode: SolverMode = .New) fails { InternalCompilerError } {
+    let files: Map<str, str> = Map.new()
+    let f = fragment_base("\nlocal x = 4\nlocal y = 5\n", mode)?
+    let result = provide { FrontendFiles(files), FrontendCallbacks.Default, FragmentReporter.Default } {
+        typecheck_fragment(mut f, "MainModule", luau.ast.Position { line, column }, .None, after, .None)?
+    }
+    let .Some(fragment) = result else { fail InternalCompilerError { message: "No fragment" } }
+    let .Some(name) = f.types.names.find("z") else { fail InternalCompilerError { message: "Missing local" } }
+    assert fragment.fresh_scope.linear_search_for_binding(f.types, name, false) is .Some(pair) && f.types.follow(pair.1.type_id) == NUMBER_TYPE
+    assert f.get_module("MainModule", mode is .Old) is .Some(m) && m.module_scope().linear_search_for_binding(f.types, name, false).is_none()
+}
+
+test "can_typecheck_simple_fragment" { check_fragment_z("\nlocal x = 4\nlocal y = 5\nlocal z = x + y\n", 3, 15)? }
+test "can_typecheck_fragment_inserted_inline" { check_fragment_z("\nlocal x = 4\nlocal z = x\nlocal y = 5\n", 2, 11)? }
+test "mixed_mode_basic_example_append" { check_fragment_z("\nlocal x = 4\nlocal y = 5\nlocal z = x + y\n", 3, 15, .Old)? }
+test "mixed_mode_basic_example_inlined" { check_fragment_z("\nlocal x = 4\nlocal z = x\nlocal y = 5\n", 2, 11, .Old)? }
+
+test "respects_frontend_options" {
+    let f = Frontend.new(.Old, FrontendOptions {})
+    let files: Map<str, str> = Map.new()
+    let code = "\nlocal tbl = { abc = 1234}\nt\n"
+    files.insert("game/A", code.clone())
+    let opts = FrontendOptions { for_autocomplete: true }
+    let pos = luau.ast.Position { line: 2, column: 1 }
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default, FragmentReporter.Default, StringCompletionCallback.Default } {
+        let _ = f.check("game/A", .Some(opts))?
+        assert f.get_module("game/A", true) is .Some(m) && m.has_module_scope() && m.mode == .Strict
+        assert f.get_module("game/A", false).is_none()
+        let result = try_fragment_autocomplete(mut f, "game/A", pos, .Some(opts), code, .None)
+        assert result.checked is .Some(c) && f.types.names.text(c.module.name) == "game/A"
+        assert result.completion is .Some(c) && c.entry_map.contains("tbl")
+        assert f.get_module("game/A", true).is_some() && f.get_module("game/A", false).is_none()
+    }
+}
+
+priv fn check_edited_module(mode: SolverMode) fails { InternalCompilerError } {
+    let f = fragment_base("local module = {}\nf\nreturn module", mode)?
+    let files: Map<str, str> = Map.new()
+    let .Some(name) = f.types.names.find("module") else { fail InternalCompilerError { message: "Expected module" } }
+    let .Some(m) = f.get_module("MainModule", mode is .Old) else { fail InternalCompilerError { message: "Expected cached module" } }
+    let .Some(pair) = m.module_scope().linear_search_for_binding(f.types, name, false) else { fail InternalCompilerError { message: "Missing binding" } }
+    let original = pair.1.type_id
+    let names: Vec<str> = ["a", "ab"]
+    for field in names {
+        let text = "local module = {}\nfunction module.$field\nreturn module"
+        let pos = luau.ast.Position { line: 1, column: 16 + field.len().to_u32() }
+        let result = provide { FrontendFiles(files), FrontendCallbacks.Default, FragmentReporter.Default, StringCompletionCallback.Default } {
+            try_fragment_autocomplete(mut f, "MainModule", pos, .None, text, .None)
+        }
+        let .Some(checked) = result.checked else { fail InternalCompilerError { message: "No completion" } }
+        let .Some(changed) = checked.fresh_scope.linear_search_for_binding(f.types, name, false) else {
+            fail InternalCompilerError { message: "Missing fragment binding" }
+        }
+        assert f.types.arena_of(changed.1.type_id) != f.types.arena_of(original)
+        assert f.types.arena_of(changed.1.type_id) == checked.module.internal_types
+        assert f.types.arenas[checked.module.internal_types.raw].frozen
+        assert f.types.arenas[checked.module.interface_types.raw].frozen
+        assert f.types.followed(original) is .Table(t) && f.types.tables[t.raw].props.is_empty()
+        // The upstream multiple_fragment_autocomplete field checks apply
+        // to the old solver's unsealed table only (CLI-140762).
+        if mode is .Old {
+            assert f.types.followed(changed.1.type_id) is .Table(t) && f.types.tables[t.raw].props.len() == 1 &&
+                f.types.names.find(field) is .Some(key) && f.types.tables[t.raw].props.contains(f.types.names, key)
+        }
+    }
+}
+
+test "fragment_autocomplete_ensures_memory_isolation" { check_edited_module(.New)? }
+test "multiple_fragment_autocomplete" { check_edited_module(.Old)? }
+
+test "can_parse_fragments_in_line" {
+    let p = test_parsed_edit("\nlocal x = 4\nlocal y = 5\n", "\nlocal x = 4\nlocal z = x + y\nlocal y = 5\n", 2, 15)?
+    assert p.ancestry.len() == 4 && std.bytes.eq(p.fragment_to_parse, "local z = x + y")
+    assert p.tree.stat(p.root).loc.begin == (luau.ast.Position { line: 2 }) && p.tree.stat(p.root).loc.end == (luau.ast.Position { line: 2, column: 15 })
+    let .Block { body, .. } = p.tree.stat_kind(p.root) else { fail InternalCompilerError { message: "Missing block" } }
+    let body = p.tree.list(body)
+    assert body.len() == 1
+    let .Local { vars, values, .. } = p.tree.stat_kind(body[0]) else { fail InternalCompilerError { message: "Expected a local" } }
+    let values = p.tree.list(values)
+    let vars = p.tree.list(vars)
+    assert vars.len() == 1 && values.len() == 1 && p.tree.names.text(p.tree.local(vars[0]).name) == "z"
+    let .Binary { left, right, op: .Add } = p.tree.expr_kind(values[0]) else { fail InternalCompilerError { message: "Missing addition" } }
+    assert p.tree.expr_kind(left) is .Local { local, .. } && p.tree.names.text(p.tree.local(local).name) == "x"
+    assert p.tree.expr_kind(right) is .Global(name) && p.tree.names.text(name) == "y"
+}
+
+priv fn parse_range(multiline: bool, complete: bool) fails { InternalCompilerError } {
+    let source = "function abc(foo: string) end"
+    let p = luau.ast.parse(source, luau.ast.ParseOptions {})
+    let .Some(root) = p.root else { fail InternalCompilerError { message: "Missing root" } }
+    let added = if multiline { "abc(\n\"foo\"\n)" } else { "abc(\"foo\")" }
+    let text = "$source\n$added\nabc(\"bar\")\n"
+    let cursor = if multiline { luau.ast.Position { line: 2, column: 5 } } else { luau.ast.Position { line: 1, column: 6 } }
+    let end = if multiline { luau.ast.Position { line: 3, column: 1 } } else { luau.ast.Position { line: 1, column: if complete { 10 } else { 9 } } }
+    let .Some(fragment) = parse_fragment(p.ast, root, text, cursor, .Some(end)) else { fail InternalCompilerError { message: "Missing fragment" } }
+    assert std.bytes.eq(fragment.fragment_to_parse, if complete { added } else { "abc(\"foo\"" })
+    assert fragment.tree.stat_kind(fragment.nearest_statement) is .Expr { .. }
+    let n = fragment.ancestry.len()
+    assert n >= 2
+    let .Expr(e) = fragment.ancestry[n-1] else { fail InternalCompilerError { message: "Missing expression" } }
+    let expr = fragment.tree.expr(e)
+    assert expr.kind is .ConstantString { value, quote_style: .QuotedSimple } && fragment.tree.bytes(value).eq("foo")
+    assert expr.loc.begin.line == cursor.line && expr.loc.begin.column == (if multiline { 0 } else { 4 })
+    assert expr.loc.end.line == cursor.line && expr.loc.end.column == (if multiline { 5 } else { 9 })
+    if complete {
+        let .Expr(call) = fragment.ancestry[n-2] else { fail InternalCompilerError { message: "Missing call" } }
+        let parent = fragment.tree.expr(call)
+        assert parent.kind is .Call { .. } && parent.loc.begin == (luau.ast.Position { line: 1 }) && parent.loc.end == end
+    }
+}
+
+test "can_parse_single_line_fragment_override" { parse_range(false, true)?; parse_range(false, false)? }
+test "can_parse_multi_line_fragment_override" { parse_range(true, true)? }
+
+test "typecheck_fragment_handles_unusable_module" {
+    let files = frontend_chain()
+    let f = check_sources(files, "game/B")?
+    let before = returned_table(f, "game/A")?
+    let _ = f.mark_dirty("game/A")
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default, FragmentReporter.Default } {
+        let _ = f.check("game/A", .None)?
+        assert before != returned_table(f, "game/A")?
+        let bad = typecheck_fragment(mut f, "game/B", luau.ast.Position {}, .None, "return require(game.A)", .None)?
+        let good = typecheck_fragment(mut f, "game/A", luau.ast.Position { line: 3, column: 20 }, .None, "return {hello=5, world=true}", .None)?
+        assert bad.is_none() && good.is_some()
+    }
+}
+
+priv fn inline_scope(inside: bool) fails { InternalCompilerError } {
+    let before = "\ntype Table = { a: number, b: number }\ndo\n    type Table = { x: string, y: string }\n"
+    let f = checked_for_completion("${before}end\n")?
+    let after = if inside { "${before}    local a : T\nend\n" } else { "${before}end\nlocal a : T\n" }
+    let pos = if inside { luau.ast.Position { line: 4, column: 15 } } else { luau.ast.Position { line: 5, column: 11 } }
+    let files: Map<str, str> = Map.new()
+    let result = provide { FrontendFiles(files), FrontendCallbacks.Default, FragmentReporter.Default, StringCompletionCallback.Default } {
+        try_fragment_autocomplete(mut f, "MainModule", pos, .None, after, .None)
+    }
+    let .Some(completion) = result.completion else { fail InternalCompilerError { message: "Missing completion" } }
+    let ty = ac_entry_type(completion, "Table")?
+    let property = if inside { "x" } else { "a" }
+    assert exported_property(f, ty, property)?.read_ty.is_some()
+    if !inside { assert exported_property(f, ty, "b")?.read_ty.is_some() }
+}
+
+test "inline_autocomplete_picks_the_right_scope_1" { inline_scope(true)? }
+test "inline_autocomplete_picks_the_right_scope_2" { inline_scope(false)? }
+
+priv fn fragment_aliases(before: str, after: str, names: [str]) fails { InternalCompilerError } {
+    let f = checked_for_completion(before)?
+    let files: Map<str, str> = Map.new()
+    let pos = luau.ast.Position { line: 2, column: after.split("\n")[2].len().to_u32() }
+    let result = provide { FrontendFiles(files), FrontendCallbacks.Default, FragmentReporter.Default } {
+        typecheck_fragment(mut f, "MainModule", pos, .None, after, .None)?
+    }
+    let .Some(fragment) = result else { fail InternalCompilerError { message: "Missing fragment" } }
+    for name in names {
+        assert f.types.names.find(name) is .Some(key) && f.types.scopes[fragment.fresh_scope.raw].private_type_bindings.contains(key)
+    }
+}
+
+test "duped_alias" { fragment_aliases("\ntype a = typeof({})\n\n", "\ntype a = typeof({})\ntype a = typeof({})\n", ["a"])? }
+test "mutually_recursive_alias" { fragment_aliases("\ntype U = {f : number, g : U}\n\n", "\ntype U = {f : number, g : V}\ntype V = {h : number, i : U?} \n", ["U","V"])? }
+
+test "thrown_parse_error_leads_to_null_root" {
+    let stale = luau.ast.parse("type A =  ", luau.ast.ParseOptions {})
+    let .Some(root) = stale.root else { fail InternalCompilerError { message: "Missing root" } }
+    let source = "type A = <>function<> more garbage here"
+    assert parse_fragment(stale.ast, root, source, luau.ast.Position { column: 39 }, .None, 1).is_none()
+}
+
+priv fn fragment_bad_range(text: str, column: u32) fails { InternalCompilerError } {
+    let modes: Vec<SolverMode> = [.New, .Old]
+    for mode in modes {
+        let f = fragment_base("\nlocal t = 1\n", mode)?
+        let files: Map<str, str> = Map.new()
+        let pos = luau.ast.Position { line: 2, column }
+        let result = provide { FrontendFiles(files), FrontendCallbacks.Default, FragmentReporter.Default, StringCompletionCallback.Default } {
+            try_fragment_autocomplete(mut f, "MainModule", pos, .None, text, .None)
+        }
+        let .Some(checked) = result.checked else { fail InternalCompilerError { message: "No edited fragment" } }
+        assert f.types.names.find("t") is .Some(name) && checked.fresh_scope.linear_search_for_binding(f.types, name, true) is .Some(pair) &&
+            f.types.follow(pair.1.type_id) == NUMBER_TYPE
+    }
+}
+
+test "bad_range_1" { fragment_bad_range("\nt\n", 0)? }
+test "bad_range_2" { fragment_bad_range("\nlocal t = 1\nt\n", 1)? }
+
+test "a fragment can assign to a local that has an annotation" {
+    // the annotation belongs to the stale tree: the fragment's own has no such type
+    let source = "local a: { x: { y: number } } = nil :: any\n\nreturn a"
+    let f = fragment_base(source, .New)?
+    let files: Map<str, str> = Map.new()
+    let result = provide { FrontendFiles(files), FrontendCallbacks.Default, FragmentReporter.Default, StringCompletionCallback.Default } {
+        try_fragment_autocomplete(mut f, "MainModule", luau.ast.Position { line: 1, column: 5 }, .None, "local a: { x: { y: number } } = nil :: any\na = a\nreturn a", .None)
+    }
+    assert result.status is .Success && result.completion is .Some(c) && c.entry_map.contains("a")
+}
+test "a type function that fails while completion compares types keeps its type" {
+    let source = " = { }\ntype function F4(t)\nend\nlocal function v10(a: F4<F4<string>>): string return print"
+    let f = fragment_base(source, .New)?
+    let files: Map<str, str> = Map.new()
+    let result = provide { FrontendFiles(files), FrontendCallbacks.Default, FragmentReporter.Default, StringCompletionCallback.Default } {
+        try_fragment_autocomplete(mut f, "MainModule", luau.ast.Position { line: 3, column: 57 }, .None, source, .None)
+    }
+    let .Some(completion) = result.completion else { assert false; return }
+    let .Some(entry) = completion.entry_map.get_view("a") else { assert false; return }
+    let .Some(ty) = entry.ty else { assert false; return }
+    assert std.text.from_utf8_lossy(f.types.to_string(ty)?) == "F4<F4<string>>"
+}

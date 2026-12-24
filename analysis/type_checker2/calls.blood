@@ -1,0 +1,249 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// The arguments of a call as the checker passes them on: with `self`, and with the parameter's type for each argument
+/// that was compared with its parameter already.
+priv struct CallArguments {
+    head: Vec<TypeId> = []
+    tail: Option<TypePackId> = .None
+    exprs: Vec<luau.ast.ExprId> = []
+}
+
+/// `visit(AstExprCall*)`
+priv fn tc_call(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, id: luau.ast.ExprId) fails { InternalCompilerError } {
+    let .Call { func, args, type_arguments, .. } = tree.expr_kind(id) else { return }
+    let args = tree.list(args)
+    // We want to preserve the existing conditional context if we are in a `typeof` call.
+    if !match_type_of(tree, id) { c.context = .Default }
+    tc_expr(mut c, mut types, tree, func, .RValue)?
+    tc_type_arguments(mut c, mut types, tree, tree.call_types(type_arguments))?
+    let is_assert = match_assert(tree, id)
+    for i in 0..args.len() {
+        let outer = c.context
+        if i == 0 && is_assert { c.context = .Condition }
+        tc_expr(mut c, mut types, tree, args[i], .RValue)?
+        c.context = outer
+    }
+    tc_visit_call(mut c, mut types, tree, id)?
+}
+
+/// `visitCall`
+priv fn tc_visit_call(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, id: luau.ast.ExprId) fails { InternalCompilerError } {
+    let .Call { func, type_arguments, r#self: is_method, .. } = tree.expr_kind(id) else { return }
+    let loc = tree.expr(id).loc
+    let func_loc = tree.expr(func).loc
+    let scope = tc_scope(c)
+    let .Some(original) = c.module.types.ast_original_call_types.get_cloned(func) else { return }
+
+    let function = types.follow(original)
+    if types.get(function) is .Any | .Error(_) | .Never { return }
+    if types.is_optional(function) {
+        tc_report_unless_suppressed(mut c, mut types, func_loc, function, .OptionalValueAccess(function))?
+        return
+    }
+    let type_arguments = tree.call_types(type_arguments)
+    if !type_arguments.is_empty() { tc_type_instantiation(mut c, types, tree, id, function, loc, type_arguments) }
+
+    if c.module.types.ast_overload_resolved_types.get_cloned(id) is .Some(selected) {
+        let r = c.subtyping.is_subtype(mut types, mut c.normalizer, mut c.runtime, original, selected, scope)?
+        if r.is_subtype || r.is_error_suppressing { function = types.follow(selected) }
+        let errors = std.mem.replace(mut r.errors, [])
+        if r.is_error_suppressing { tc_report_all_at(mut c, types, loc, move errors) } else { tc_report_all(mut c, types, move errors) }
+        if r.normalization_too_complex {
+            tc_report(mut c, types, func_loc, .NormalizationTooComplex)
+            return
+        }
+    }
+
+    let a = CallArguments {}
+    if is_method {
+        let .IndexName { expr, .. } = tree.expr_kind(func) else {
+            tc_report(mut c, types, loc, .InternalError(b"method call expression has no 'self'"))
+            return
+        }
+        a.head.push(tc_lookup(mut c, mut types, tree, expr)?)
+        a.exprs.push(expr)
+    }
+    tc_call_arguments(mut c, mut types, tree, id, function, mut a)?
+
+    let arguments = types.add_type_pack(c.arena, a.head.clone(), a.tail)
+    if types.followed(original) is .Function(f) && types.functions[f.raw].magic is .Some(magic) {
+        let arena = c.arena
+        if magic.type_check(mut c, mut types, arena, tree, id, arguments, scope)? { return }
+    }
+    tc_resolve_call(mut c, mut types, tree, id, function, arguments, a.exprs)?
+}
+
+/// Adds the types of the arguments, and checks what can be checked of each argument by itself.
+priv fn tc_call_arguments(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, id: luau.ast.ExprId, function: TypeId, mut a: CallArguments) fails { InternalCompilerError } {
+    let .Call { args, .. } = tree.expr_kind(id) else { return }
+    let args = tree.list(args)
+    let last = args.len()
+    // FIXME: Similar to bidirectional inference prior, this does not support
+    // overloaded functions nor generic types (yet).
+    if !args.is_empty() && types.get(function) is .Function(f) && types.functions[f.raw].generics.is_empty() && types.functions[f.raw].generic_packs.is_empty() {
+        let offset = a.head.len()
+        let params = types.extend_type_pack(c.arena, types.functions[f.raw].arg_types, args.len() + offset).head
+        for i in 0..args.len() {
+            let arg = args[i]
+            a.exprs.push(arg)
+            let param = params.get_cloned(i + offset)
+            if param is .Some(p) && tc_test_set_metatable_call(mut c, mut types, tree, arg, p)?.is_some() {
+                a.head.push(p)
+                continue
+            }
+            // The last argument might be an ordinary value, but it can also be an entire pack.
+            if i + 1 == last && c.module.types.ast_type_packs.get_cloned(arg) is .Some(tp) {
+                let (head, tail) = types.flatten(tp)
+                a.head.append_copy(head)
+                a.tail = tail
+                continue
+            }
+            let ty = tc_lookup(mut c, mut types, tree, arg)?
+            if param is .Some(p) && !tc_suppresses(mut c, mut types, tree.expr(arg).loc, ty)? {
+                let _ = tc_test_literal_or_type(mut c, mut types, tree, arg, p)?
+                ty = p
+            }
+            a.head.push(ty)
+        }
+        return
+    }
+
+    for i in 0..args.len() {
+        a.exprs.push(args[i])
+        if c.module.types.ast_types.get_cloned(args[i]) is .Some(ty) {
+            a.head.push(ty)
+        } else if i + 1 < last {
+            a.head.push(ANY_TYPE)
+        } else if c.module.types.ast_type_packs.get_cloned(args[i]) is .Some(tp) {
+            let (head, tail) = types.flatten(tp)
+            a.head.append_copy(head)
+            a.tail = tail
+        } else {
+            a.tail = .Some(ANY_TYPE_PACK)
+        }
+    }
+}
+
+/// The end of `visitCall`: finds the overload that is called.
+///
+/// If one overload matches, stop.  Nothing to report.
+///
+/// If 2 or more overloads match, report that it is ambiguous.  List the overloads that match.
+///
+/// If 0 overloads match:
+///      If multiple overloads are arity matches, but are nonviable, report MultipleNonviableOverloads and report the overloads that have matching
+/// arities. Note: Error suppressing overloads are ignored in this calculation! If only one overload is an arity match but it is nonviable, report
+/// subtyping errors for just that.
+///
+///      If no overloads are arity matches, list all overloads.
+priv fn tc_resolve_call(
+    mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, id: luau.ast.ExprId, function: TypeId, arguments: TypePackId, exprs: [luau.ast.ExprId]
+) fails { InternalCompilerError } {
+    let .Call { func, .. } = tree.expr_kind(id) else { return }
+    let loc = tree.expr(id).loc
+    let func_loc = tree.expr(func).loc
+    let resolver = OverloadResolver.new(c.arena, tc_scope(c), c.limits, loc)
+    let result = resolver.resolve_overload(mut types, mut c.normalizer, mut c.runtime, function, arguments, func_loc)?
+
+    if !result.potential_overloads.is_empty() {
+        tc_report(mut c, types, loc, .InternalError(b"Internal error: outstanding free or blocked type in function call"))
+    }
+    if !result.ok.is_empty() {
+        if result.ok.len() > 1 { tc_report(mut c, types, loc, .AmbiguousFunctionCall { function, arguments }) }
+        return
+    }
+
+    if result.incompatible_overloads.len() == 1 {
+        let overload = result.incompatible_overloads[0].ty
+        let site = CallSite { fn_location: func_loc, module_name: c.module.name }
+        let reported = arguments
+        // A metamethod is reasoned about with the callee prepended, so reporting
+        // traverses that same pack. Otherwise the lookup misses and the error is lost.
+        if result.metamethods.contains_raw(overload) {
+            reported = types.add_type_pack(c.arena, [function], .Some(arguments))
+            site.arguments.push(func_loc)
+        }
+        for expr in exprs { site.arguments.push(tree.expr(expr).loc) }
+        match result.incompatible_overloads[0].reason {
+            .Reasonings(reasonings) => for i in 0..reasonings.len() {
+                resolver.report_errors(mut types, mut c.normalizer, mut c.module.errors, overload, site, reported, reasonings.at(i))?
+            }
+            .Errors(errors) => tc_report_all(mut c, types, errors.clone())
+        }
+        return
+    }
+
+    // TODO: arity mismatches need expected/actual counts.
+    let actual = types.flatten(arguments).0.len()
+    if result.incompatible_overloads.len() > 1 {
+        let overloads: Vec<TypeId> = []
+        for overload in result.incompatible_overloads { if !tc_suppresses(mut c, mut types, loc, overload.ty)? { overloads.push(overload.ty) } }
+        // If all nonviable overloads are error suppressing, don't report anything.
+        if overloads.is_empty() { return }
+        tc_report(mut c, types, loc, .MultipleNonviableOverloads(actual))
+        tc_available_overloads(mut c, types, loc, overloads)?
+        return
+    }
+
+    if result.arity_mismatches.len() == 1 && types.followed(result.arity_mismatches[0]) is .Function(f) {
+        let arg_types = types.functions[f.raw].arg_types
+        let (expected, maximum) = types.get_parameter_extents(NO_LOG, arg_types, false)
+        tc_report(mut c, types, func_loc, .CountMismatch { expected, maximum, actual, is_variadic: types.is_variadic(arg_types) })
+        return
+    }
+    if !result.arity_mismatches.is_empty() {
+        tc_generic_error(mut c, types, func_loc, "No overload for function accepts $actual arguments.")
+        tc_available_overloads(mut c, types, func_loc, result.arity_mismatches)?
+        return
+    }
+    if result.non_functions.is_empty() { return }
+
+    let norm = c.normalizer.normalize(mut types, function)?
+    let is_too_complex = if norm is .Some(n) { c.normalizer.is_normal_inhabited(mut types, n)? == .HitLimits } else { true }
+    if is_too_complex {
+        tc_report(mut c, types, func_loc, .NormalizationTooComplex)
+    } else if norm is .Some(n) && !c.normalizer.normal(n).should_suppress_errors(types) {
+        tc_report(mut c, types, func_loc, .CannotCallNonFunction(function))
+    }
+    if norm is .Some(n) { c.normalizer.release(n) }
+}
+
+/// `reportAvailableOverloads`
+priv fn tc_available_overloads(mut c: TypeChecker2, types: TypeStore, loc: luau.ast.Location, overloads: [TypeId]) fails { InternalCompilerError } {
+    if overloads.len() <= 1 { return }
+    let message: Vec<u8> = b"Available overloads: "
+    for i in 0..overloads.len() {
+        if i > 0 { message.push_str(if i + 1 == overloads.len() { "; and " } else { "; " }) }
+        message.push_bytes(types.to_string(overloads[i])?)
+    }
+    tc_report(mut c, types, loc, .ExtraInformation(move message))
+}
+
+impl MagicTypeChecker for TypeChecker2 {
+    /// These errors never are about an unknown property, so they need nothing of `tc_report`.
+    fn report_magic_error(mut c: Self, loc: luau.ast.Location, move error: TypeErrorData) {
+        c.module.errors.push(TypeError { location: loc, module_name: c.module.name, data: move error })
+    }
+
+    fn test_magic_subtype(mut c: Self, mut types: TypeStore, actual: TypeOrPack, expected: TypeOrPack, loc: luau.ast.Location) fails { InternalCompilerError } {
+        match (actual, expected) {
+            (.Type(sub), .Type(super)) => { let _ = tc_test_subtype(mut c, mut types, sub, super, loc)? }
+            (.Pack(sub), .Pack(super)) => { let _ = tc_test_pack_subtype(mut c, mut types, sub, super, loc)? }
+            _ => ()
+        }
+    }
+
+    fn suppress_format_errors(mut c: Self, mut types: TypeStore, ty: TypeId) -> bool fails { InternalCompilerError } {
+        c.normalizer.should_suppress_errors(mut types, ty)? == .Suppress
+    }
+
+    fn check_format_argument(mut c: Self, mut types: TypeStore, s: ScopeId, actual: TypeId, expected: TypeId, loc: luau.ast.Location) fails { InternalCompilerError } {
+        let r = c.subtyping.is_subtype(mut types, mut c.normalizer, mut c.runtime, actual, expected, s)?
+        if r.is_subtype || c.normalizer.should_suppress_errors(mut types, actual)? != .DoNotSuppress { return }
+        let reasonings = tc_explain_reasonings(mut c, mut types, .Type(actual), .Type(expected), loc, r)?
+        if reasonings.suppressed { return }
+        let reason = Reasonings.into_text(move reasonings)
+        tc_report(mut c, types, loc, .TypeMismatch { wanted_type: expected, given_type: actual, reason: move reason })
+    }
+}

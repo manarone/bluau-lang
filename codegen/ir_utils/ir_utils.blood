@@ -1,0 +1,797 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+// What passes ask about each command, by its number: they ask it for every instruction.
+const TRAIT_TERMINATOR: u16 = 1 << 0
+const TRAIT_NON_TERMINATING_JUMP: u16 = 1 << 1
+const TRAIT_INVALIDATES_SAFE_ENV: u16 = 1 << 2
+const TRAIT_PSEUDO: u16 = 1 << 3
+const TRAIT_SIDE_EFFECTS: u16 = 1 << 4
+const TRAIT_RESULT: u16 = 1 << 5
+/// `fold_constants` has a case for it
+const TRAIT_FOLDS: u16 = 1 << 6
+/// `visit_vm_reg_defs_uses` has something to say about it
+const TRAIT_VISITS_REGISTERS: u16 = 1 << 7
+/// Removing dead stores has to look at it
+const TRAIT_AFFECTS_STORES: u16 = 1 << 8
+
+const COMMAND_TRAITS: [u16; 256] = command_traits()
+
+priv fn command_traits() -> [u16; 256] {
+    let traits = [0u16; 256]
+    for i in 0..=IrCmd.FALLBACK_SETPRIVATEFIELD.index() {
+        let cmd = IrCmd.of(i)
+        let t: u16 = 0
+        if terminates_block(cmd) { t |= TRAIT_TERMINATOR }
+        if jumps_without_terminating(cmd) { t |= TRAIT_NON_TERMINATING_JUMP }
+        if may_change_environment(cmd) { t |= TRAIT_INVALIDATES_SAFE_ENV }
+        // Instructions that are used for internal needs and are not a part of final lowering
+        let pseudo = cmd == .NOP || cmd == .SUBSTITUTE || cmd == .MARK_USED || cmd == .MARK_DEAD
+        if pseudo { t |= TRAIT_PSEUDO }
+        let result = get_cmd_value_kind(cmd) != .None
+        if result { t |= TRAIT_RESULT }
+        if folds_constants(cmd) { t |= TRAIT_FOLDS }
+        if visits_registers(cmd) { t |= TRAIT_VISITS_REGISTERS }
+        // Guards and jumps can leave to code that reads registers, and the garbage collector reads them as well
+        let special = cmd == .INTERRUPT || cmd == .CHECK_GC || cmd == .NEW_USERDATA || cmd == .NEW_VECTOR || cmd == .MARK_DEAD || cmd == .MARK_USED
+        if visits_registers(cmd) || jumps_without_terminating(cmd) || terminates_block(cmd) || special { t |= TRAIT_AFFECTS_STORES }
+        // The first three return a value but also write VM registers
+        // Instructions that don't produce a result most likely have other side-effects to make them useful
+        // Right now, a full switch would mirror the 'hasResult' function, so we use this simple condition
+        if cmd == .INVOKE_FASTCALL || cmd == .CALL_ATOMIC_GC_GATED || cmd == .CMP_ANY || !(pseudo || result) { t |= TRAIT_SIDE_EFFECTS }
+        traits[i] = t
+    }
+    traits
+}
+
+@inline(always) priv fn has_trait(cmd: IrCmd, t: u16) -> bool { COMMAND_TRAITS[cmd.index()] & t != 0 }
+
+/// Whether an operand can be a block: only instructions that jump have those.
+@inline(always) fn has_block_ops(cmd: IrCmd) -> bool { has_trait(cmd, TRAIT_TERMINATOR | TRAIT_NON_TERMINATING_JUMP) }
+
+@inline(always) fn can_fold(cmd: IrCmd) -> bool { has_trait(cmd, TRAIT_FOLDS) }
+@inline(always) fn can_visit_registers(cmd: IrCmd) -> bool { has_trait(cmd, TRAIT_VISITS_REGISTERS) }
+@inline(always) fn can_affect_stores(cmd: IrCmd) -> bool { has_trait(cmd, TRAIT_AFFECTS_STORES) }
+
+@inline(always) pub fn is_block_terminator(cmd: IrCmd) -> bool { has_trait(cmd, TRAIT_TERMINATOR) }
+@inline(always) pub fn is_non_terminating_jump(cmd: IrCmd) -> bool { has_trait(cmd, TRAIT_NON_TERMINATING_JUMP) }
+@inline(always) pub fn has_result(cmd: IrCmd) -> bool { has_trait(cmd, TRAIT_RESULT) }
+@inline(always) pub fn can_invalidate_safe_env(cmd: IrCmd) -> bool { has_trait(cmd, TRAIT_INVALIDATES_SAFE_ENV) }
+@inline(always) pub fn is_pseudo(cmd: IrCmd) -> bool { has_trait(cmd, TRAIT_PSEUDO) }
+@inline(always) pub fn has_side_effects(cmd: IrCmd) -> bool { has_trait(cmd, TRAIT_SIDE_EFFECTS) }
+
+priv fn terminates_block(cmd: IrCmd) -> bool {
+    match cmd {
+        .JUMP | .JUMP_IF_TRUTHY | .JUMP_IF_FALSY | .JUMP_EQ_TAG | .JUMP_CMP_INT | .JUMP_CMP_INT64 |
+        .JUMP_EQ_POINTER | .JUMP_CMP_NUM | .JUMP_CMP_FLOAT | .JUMP_FORN_LOOP_COND | .JUMP_SLOT_MATCH |
+        .RETURN | .FORGLOOP | .FORGLOOP_FALLBACK | .FORGPREP_XNEXT_FALLBACK | .FALLBACK_FORGPREP |
+        .JUMP_CMP_PROTOID => true
+        _ => false
+    }
+}
+
+priv fn jumps_without_terminating(cmd: IrCmd) -> bool {
+    match cmd {
+        .TRY_NUM_TO_INDEX | .TRY_CALL_FASTGETTM | .CHECK_FASTCALL_RES | .CHECK_TAG | .CHECK_TRUTHY |
+        .CHECK_READONLY | .CHECK_NO_METATABLE | .CHECK_SAFE_ENV | .CHECK_YIELDABLE | .CHECK_ARRAY_SIZE |
+        .CHECK_SLOT_MATCH | .CHECK_NODE_NO_NEXT | .CHECK_NODE_VALUE | .CHECK_BUFFER_LEN |
+        .CHECK_USERDATA_TAG | .CHECK_CMP_NUM | .CHECK_CMP_FLOAT | .CHECK_CMP_INT | .CHECK_CMP_INT64 |
+        .CHECK_DIV_INT64 => true
+        _ => false
+    }
+}
+
+/// The commands for which `visit_vm_reg_defs_uses` calls the visitor
+priv fn visits_registers(cmd: IrCmd) -> bool {
+    match cmd {
+        .LOAD_TAG | .LOAD_POINTER | .LOAD_DOUBLE | .LOAD_INT | .LOAD_FLOAT | .LOAD_TVALUE | .STORE_TAG |
+        .STORE_EXTRA | .STORE_POINTER | .STORE_DOUBLE | .STORE_INT | .STORE_VECTOR | .STORE_TVALUE |
+        .STORE_SPLIT_TVALUE | .CMP_ANY | .CMP_TAG | .JUMP_IF_TRUTHY | .JUMP_IF_FALSY | .JUMP_EQ_TAG | .DO_ARITH |
+        .GET_TABLE | .SET_TABLE | .DO_LEN | .CONSTRUCT | .GET_CACHED_IMPORT | .CONCAT | .UPDATE_COUNTERS |
+        .BARRIER_OBJ | .BARRIER_TABLE_FORWARD | .CAPTURE | .SETLIST | .CALL | .RETURN | .FASTCALL |
+        .INVOKE_FASTCALL | .INVOKE_FASTPCALL | .INVOKE_NAMECALL | .FORGLOOP | .FORGLOOP_FALLBACK |
+        .FORGPREP_XNEXT_FALLBACK | .FALLBACK_GETGLOBAL | .FALLBACK_SETGLOBAL | .FALLBACK_GETTABLEKS |
+        .FALLBACK_SETTABLEKS | .FALLBACK_NAMECALL | .FALLBACK_GETVARARGS | .FALLBACK_DUPCLOSURE |
+        .FALLBACK_FORGPREP | .ADJUST_STACK_TO_REG | .GET_TYPEOF | .FINDUPVAL | .MARK_USED | .CHECK_TAG | .FLOOR_NUM |
+        .CEIL_NUM | .ROUND_NUM | .SQRT_NUM | .ABS_NUM | .CHECK_TRUTHY | .ADD_NUM | .SUB_NUM | .MUL_NUM | .DIV_NUM |
+        .IDIV_NUM | .MOD_NUM | .MIN_NUM | .MAX_NUM | .CHECK_CMP_NUM | .JUMP_CMP_NUM | .CALL_ATOMIC_GC |
+        .CALL_ATOMIC_GC_GATED | .CALL_ATOMIC_NOGC_VEC | .FALLBACK_NEWCLASS | .FALLBACK_NEWCLASSMEMBER |
+        .FALLBACK_SETPRIVATEFIELD | .FALLBACK_GETPRIVATEFIELD => true
+        _ => false
+    }
+}
+
+/// The commands that `fold_constants` handles
+priv fn folds_constants(cmd: IrCmd) -> bool {
+    match cmd {
+        .ADD_INT | .SUB_INT | .SEXTI8_INT | .SEXTI16_INT | .ADD_NUM | .SUB_NUM | .MUL_NUM | .DIV_NUM | .IDIV_NUM |
+        .MOD_NUM | .MIN_NUM | .MAX_NUM | .UNM_NUM | .FLOOR_NUM | .CEIL_NUM | .ROUND_NUM | .SQRT_NUM | .ABS_NUM |
+        .SIGN_NUM | .ADD_FLOAT | .SUB_FLOAT | .MUL_FLOAT | .DIV_FLOAT | .MIN_FLOAT | .MAX_FLOAT | .UNM_FLOAT |
+        .FLOOR_FLOAT | .CEIL_FLOAT | .SQRT_FLOAT | .ABS_FLOAT | .SIGN_FLOAT | .SELECT_NUM | .SELECT_VEC |
+        .SELECT_IF_TRUTHY | .NOT_ANY | .CMP_INT | .CMP_INT64 | .CMP_TAG | .CMP_SPLIT_TVALUE | .JUMP_EQ_TAG |
+        .JUMP_CMP_INT | .JUMP_CMP_INT64 | .JUMP_CMP_NUM | .JUMP_CMP_FLOAT | .TRY_NUM_TO_INDEX | .INT_TO_NUM |
+        .INT64_TO_NUM | .UINT_TO_NUM | .UINT_TO_FLOAT | .NUM_TO_INT | .NUM_TO_UINT | .NUM_TO_INT64 | .FLOAT_TO_NUM |
+        .NUM_TO_FLOAT | .TRUNCATE_UINT | .CHECK_TAG | .CHECK_TRUTHY | .CHECK_CMP_NUM | .CHECK_CMP_FLOAT |
+        .CHECK_CMP_INT | .ADD_INT64 | .SUB_INT64 | .MUL_INT64 | .DIV_INT64 | .IDIV_INT64 | .UDIV_INT64 | .REM_INT64 |
+        .UREM_INT64 | .MOD_INT64 | .CHECK_DIV_INT64 | .CHECK_CMP_INT64 | .BITAND_INT64 | .BITXOR_INT64 |
+        .BITOR_INT64 | .BITNOT_INT64 | .BITLSHIFT_INT64 | .BITRSHIFT_INT64 | .BITARSHIFT_INT64 | .BITLROTATE_INT64 |
+        .BITRROTATE_INT64 | .BITCOUNTLZ_INT64 | .BITCOUNTRZ_INT64 | .BYTESWAP_INT64 | .BITAND_UINT | .BITXOR_UINT |
+        .BITOR_UINT | .BITNOT_UINT | .BITLSHIFT_UINT | .BITRSHIFT_UINT | .BITARSHIFT_UINT | .BITLROTATE_UINT |
+        .BITRROTATE_UINT | .BITCOUNTLZ_UINT | .BITCOUNTRZ_UINT | .CHECK_BUFFER_LEN => true
+        _ => false
+    }
+}
+
+// TODO: if only strings and numbers are concatenated by CONCAT, there will be no user calls
+priv fn may_change_environment(cmd: IrCmd) -> bool {
+    match cmd {
+        .CMP_ANY | .DO_ARITH | .DO_LEN | .GET_TABLE | .SET_TABLE | .CONCAT | .CALL | .FORGLOOP_FALLBACK |
+        .FALLBACK_GETGLOBAL | .FALLBACK_SETGLOBAL | .FALLBACK_GETTABLEKS | .FALLBACK_SETTABLEKS |
+        .FALLBACK_NAMECALL | .FALLBACK_FORGPREP | .INVOKE_FASTPCALL | .INVOKE_NAMECALL => true
+        _ => false
+    }
+}
+
+@inline(always) pub fn produces_dirty_high_register_bits(cmd: IrCmd) -> bool {
+    cmd == .NUM_TO_UINT || cmd == .INVOKE_FASTCALL || cmd == .CMP_ANY
+}
+
+/// Returns a condition that for 'a op b' will result in '!(a op b)'
+pub fn IrCondition.negated(cond: IrCondition) -> IrCondition {
+    match cond {
+        .Equal => .NotEqual
+        .NotEqual => .Equal
+        .Less => .NotLess
+        .NotLess => .Less
+        .LessEqual => .NotLessEqual
+        .NotLessEqual => .LessEqual
+        .Greater => .NotGreater
+        .NotGreater => .Greater
+        .GreaterEqual => .NotGreaterEqual
+        .NotGreaterEqual => .GreaterEqual
+        .UnsignedLess => .UnsignedGreaterEqual
+        .UnsignedLessEqual => .UnsignedGreater
+        .UnsignedGreater => .UnsignedLessEqual
+        .UnsignedGreaterEqual => .UnsignedLess
+        _ => {
+            assert false // Unsupported condition
+            .Count
+        }
+    }
+}
+
+/// The number of words of an instruction.
+@inline priv fn get_op_length(op: u32) -> i32 { luau.bytecode.get_op_length(op).to_i32() }
+
+/// How many operands of `inst` are arguments: pseudo instructions have none.
+@inline(always) pub fn IrInst.arg_count(inst: IrInst) -> u8 { if is_pseudo(inst.cmd) { 0 } else { inst.op_count } }
+
+/// The operands of `inst`, of which unused ones are `.None`. Pseudo instructions have no arguments.
+@inline pub fn IrInst.args(inst: IrInst) -> [IrOp; 7] { if is_pseudo(inst.cmd) { [IrOp {}; 7] } else { inst.ops } }
+
+pub fn get_cmd_value_kind(cmd: IrCmd) -> IrValueKind {
+    match cmd {
+        .NOP => .None
+        .LOAD_TAG => .Tag
+        .LOAD_POINTER => .Pointer
+        .LOAD_DOUBLE => .Double
+        .LOAD_INT => .Int
+        .LOAD_FLOAT => .Float
+        .LOAD_TVALUE => .Tvalue
+        .LOAD_ENV | .GET_ARR_ADDR | .GET_SLOT_NODE_ADDR | .GET_HASH_NODE_ADDR | .GET_CLOSURE_UPVAL_ADDR => {
+            .Pointer
+        }
+        .STORE_TAG | .STORE_EXTRA | .STORE_POINTER | .STORE_DOUBLE | .STORE_INT | .STORE_VECTOR |
+        .STORE_TVALUE | .STORE_SPLIT_TVALUE | .CHECK_DIV_INT64 | .CALL_ATOMIC_GC | .CALL_ATOMIC_NOGC_VEC |
+        .CALL_ATOMIC_NOGC_BOXED => .None
+        .ADD_INT64 | .SUB_INT64 | .MUL_INT64 | .DIV_INT64 | .IDIV_INT64 | .UDIV_INT64 | .REM_INT64 |
+        .UREM_INT64 | .MOD_INT64 | .SELECT_INT64 | .BITAND_INT64 | .BITXOR_INT64 | .BITOR_INT64 |
+        .BITNOT_INT64 | .BITLSHIFT_INT64 | .BITRSHIFT_INT64 | .BITARSHIFT_INT64 | .BITLROTATE_INT64 |
+        .BITRROTATE_INT64 | .BITCOUNTLZ_INT64 | .BITCOUNTRZ_INT64 | .BYTESWAP_INT64 => .Int64
+        .ADD_INT | .SUB_INT | .SEXTI8_INT | .SEXTI16_INT => .Int
+        .ADD_NUM | .SUB_NUM | .MUL_NUM | .DIV_NUM | .IDIV_NUM | .MOD_NUM | .MIN_NUM | .MAX_NUM | .UNM_NUM |
+        .FLOOR_NUM | .CEIL_NUM | .ROUND_NUM | .SQRT_NUM | .ABS_NUM | .SIGN_NUM | .SELECT_NUM | .MULADD_NUM => {
+            .Double
+        }
+        .ADD_FLOAT | .SUB_FLOAT | .MUL_FLOAT | .DIV_FLOAT | .MIN_FLOAT | .MAX_FLOAT | .UNM_FLOAT |
+        .FLOOR_FLOAT | .CEIL_FLOAT | .SQRT_FLOAT | .ABS_FLOAT | .SIGN_FLOAT => .Float
+        .ADD_VEC | .SUB_VEC | .MUL_VEC | .DIV_VEC | .IDIV_VEC | .UNM_VEC | .MIN_VEC | .MAX_VEC | .FLOOR_VEC |
+        .CEIL_VEC | .ABS_VEC | .SELECT_VEC | .SELECT_IF_TRUTHY | .MULADD_VEC => .Tvalue
+        .DOT_VEC | .EXTRACT_VEC => .Float
+        .NOT_ANY | .CMP_ANY | .CMP_INT | .CMP_INT64 | .CMP_TAG | .CMP_SPLIT_TVALUE => .Int
+        .JUMP | .JUMP_IF_TRUTHY | .JUMP_IF_FALSY | .JUMP_EQ_TAG | .JUMP_CMP_INT | .JUMP_CMP_INT64 |
+        .JUMP_EQ_POINTER | .JUMP_CMP_NUM | .JUMP_CMP_FLOAT | .JUMP_FORN_LOOP_COND | .JUMP_SLOT_MATCH => .None
+        .TABLE_LEN => .Int
+        .TABLE_SETNUM => .Pointer
+        .STRING_LEN => .Int
+        .NEW_TABLE | .DUP_TABLE => .Pointer
+        .TRY_NUM_TO_INDEX => .Int
+        .TRY_CALL_FASTGETTM | .NEW_USERDATA | .NEW_VECTOR => .Pointer
+        .INT64_TO_NUM | .INT_TO_NUM | .UINT_TO_NUM => .Double
+        .UINT_TO_FLOAT => .Float
+        .NUM_TO_INT | .NUM_TO_UINT => .Int
+        .NUM_TO_INT64 => .Int64
+        .FLOAT_TO_NUM => .Double
+        .NUM_TO_FLOAT => .Float
+        .FLOAT_TO_VEC | .TAG_VECTOR | .UNTAG_VECTOR => .Tvalue
+        .TRUNCATE_UINT => .Int
+        .ADJUST_STACK_TO_REG | .ADJUST_STACK_TO_TOP => .None
+        .FASTCALL => .None
+        .INVOKE_FASTCALL => .Int
+        .CHECK_FASTCALL_RES | .INVOKE_FASTPCALL | .INVOKE_NAMECALL | .DO_ARITH | .DO_LEN | .CONSTRUCT |
+        .GET_TABLE | .SET_TABLE | .GET_CACHED_IMPORT | .CONCAT => .None
+        .GET_UPVALUE => .Tvalue
+        .SET_UPVALUE | .CHECK_TAG | .CHECK_TRUTHY | .CHECK_READONLY | .CHECK_NO_METATABLE | .CHECK_SAFE_ENV |
+        .CHECK_YIELDABLE | .CHECK_ARRAY_SIZE | .CHECK_SLOT_MATCH | .CHECK_NODE_NO_NEXT | .CHECK_NODE_VALUE |
+        .CHECK_BUFFER_LEN | .CHECK_USERDATA_TAG | .CHECK_CMP_NUM | .CHECK_CMP_FLOAT | .CHECK_CMP_INT |
+        .CHECK_CMP_INT64 | .INTERRUPT | .CHECK_GC | .UPDATE_COUNTERS | .BARRIER_OBJ | .BARRIER_TABLE_BACK |
+        .BARRIER_TABLE_FORWARD | .SET_SAVEDPC | .CLOSE_UPVALS | .CAPTURE | .SETLIST | .CALL | .RETURN |
+        .FORGLOOP | .FORGLOOP_FALLBACK | .FORGPREP_XNEXT_FALLBACK | .COVERAGE | .FALLBACK_GETGLOBAL |
+        .FALLBACK_SETGLOBAL | .FALLBACK_GETTABLEKS | .FALLBACK_SETTABLEKS | .FALLBACK_NAMECALL |
+        .FALLBACK_PREPVARARGS | .FALLBACK_GETVARARGS => .None
+        .NEWCLOSURE => .Pointer
+        .FALLBACK_DUPCLOSURE | .FALLBACK_FORGPREP => .None
+        .SUBSTITUTE => .Unknown
+        .MARK_USED | .MARK_DEAD => .None
+        .BITAND_UINT | .BITXOR_UINT | .BITOR_UINT | .BITNOT_UINT | .BITLSHIFT_UINT | .BITRSHIFT_UINT |
+        .BITARSHIFT_UINT | .BITLROTATE_UINT | .BITRROTATE_UINT | .BITCOUNTLZ_UINT | .BITCOUNTRZ_UINT |
+        .BYTESWAP_UINT | .CALL_ATOMIC_NOGC_INT | .CALL_ATOMIC_GC_GATED => .Int
+        .INVOKE_LIBM | .CALL_ATOMIC_NOGC_NUM => .Double
+        .GET_TYPE | .GET_TYPEOF => .Pointer
+        .FINDUPVAL => .Pointer
+        .BUFFER_READI8 | .BUFFER_READU8 | .BUFFER_READI16 | .BUFFER_READU16 | .BUFFER_READI32 => .Int
+        .BUFFER_READI64 => .Int64
+        .BUFFER_WRITEI8 | .BUFFER_WRITEI16 | .BUFFER_WRITEI32 | .BUFFER_WRITEF32 | .BUFFER_WRITEF64 |
+        .BUFFER_WRITEI64 | .BUFFER_WRITEF32X4 => .None
+        .BUFFER_READF32 => .Float
+        .BUFFER_READF64 => .Double
+        .BUFFER_READVECTOR => .Tvalue
+        .BUFFER_WRITEVECTOR => .None
+        .BUFFER_READF32X4 => .Tvalue
+        .JUMP_CMP_PROTOID => .None
+        .FALLBACK_NEWCLASS | .FALLBACK_NEWCLASSMEMBER | .FALLBACK_GETPRIVATEFIELD | .FALLBACK_SETPRIVATEFIELD => .None
+    }
+}
+
+pub fn get_const_value_kind(constant: IrConst) -> IrValueKind {
+    match constant {
+        .Int(_) => .Int
+        .Int64(_) => .Int64
+        .Uint(_) => .Int
+        .Double(_) => .Double
+        .Tag(_) => .Tag
+        .Import(_) => .Int
+    }
+}
+
+/// Manually add or remove use of an operand
+@inline(always) pub fn add_use(mut f: IrFunction, op: IrOp) {
+    if op.kind == .Inst { f.instructions[op.index].use_count += 1 }
+    else if op.kind == .Block { f.blocks[op.index].use_count += 1 }
+}
+
+/// Removing a use can remove the instruction or block that has no other one, and so on.
+@inline(always) pub fn remove_use(mut f: IrFunction, op: IrOp) { release_op(mut f, op, 0) }
+
+/// How deep a chain of instructions that keep each other alive is followed by calls.
+const MAX_RELEASE_DEPTH: u32 = 100
+
+@inline(always) priv fn release_op(mut f: IrFunction, op: IrOp, depth: u32) {
+    if op.kind == .Inst {
+        let left = f.instructions[op.index].use_count - 1
+        f.instructions[op.index].use_count = left
+        if left == 0 && !has_side_effects(f.instructions[op.index].cmd) { release_inst(mut f, op.index, depth + 1) }
+    } else if op.kind == .Block {
+        let left = f.blocks[op.index].use_count - 1
+        f.blocks[op.index].use_count = left
+        // Entry block is never removed because it has an implicit use
+        if left == 0 && op.index != 0 { kill_iter(mut f, .KillBlock(op.index)) }
+    }
+}
+
+/// Removes an instruction that nothing uses, and then its uses of others in order.
+priv fn release_inst(mut f: IrFunction, idx: u32, depth: u32) {
+    let inst = f.instructions[idx]
+    assert inst.use_count == 0
+    if depth > MAX_RELEASE_DEPTH {
+        kill_iter(mut f, .KillInst(idx))
+        return
+    }
+    f.instructions[idx] = IrInst { last_use: inst.last_use }
+    for i in 0..inst.op_count { release_op(mut f, inst.ops[i], depth) }
+}
+
+/// Remove a single instruction
+@inline(always) pub fn kill_inst(mut f: IrFunction, idx: u32) { release_inst(mut f, idx, 0) }
+
+@derive(Copy)
+priv enum KillAction {
+    RemoveUse(IrOp)
+    KillInst(u32)
+    KillBlock(u32)
+    /// An inclusive range
+    KillRange(u32, u32)
+    FinishBlock(u32)
+}
+
+/// Does the same with an explicit stack, for blocks and for chains that are too long for calls.
+priv fn kill_iter(mut f: IrFunction, initial_action: KillAction) {
+    let actions: Vec<KillAction> = [initial_action]
+    while actions.try_pop() is .Some(action) {
+        match action {
+            .RemoveUse(op) => {
+                if op.kind == .Inst {
+                    let left = f.instructions[op.index].use_count - 1
+                    f.instructions[op.index].use_count = left
+                    if left == 0 && !has_side_effects(f.instructions[op.index].cmd) { actions.push(.KillInst(op.index)) }
+                } else if op.kind == .Block {
+                    let left = f.blocks[op.index].use_count - 1
+                    f.blocks[op.index].use_count = left
+                    // Entry block is never removed because it has an implicit use
+                    if left == 0 && op.index != 0 { actions.push(.KillBlock(op.index)) }
+                }
+            }
+            .KillInst(idx) => {
+                let inst = f.instructions[idx]
+                assert inst.use_count == 0
+                f.instructions[idx] = IrInst { last_use: inst.last_use }
+                let i = inst.op_count
+                while i > 0 {
+                    i -= 1
+                    actions.push(.RemoveUse(inst.ops[i]))
+                }
+            }
+            .KillBlock(idx) => {
+                assert f.blocks[idx].use_count == 0
+                f.blocks[idx].kind = .Dead
+                actions.push(.FinishBlock(idx))
+                actions.push(.KillRange(f.blocks[idx].start, f.blocks[idx].finish))
+            }
+            .KillRange(start, end) => {
+                // Kill instructions in reverse order to avoid killing instructions that are still marked as used
+                if start > end { continue }
+                if end > start { actions.push(.KillRange(start, end - 1)) }
+                // Do not force destruction of instructions that are still in use
+                // When the operands are released, the instruction will be released automatically
+                if f.instructions[end].cmd != .NOP && f.instructions[end].use_count == 0 { actions.push(.KillInst(end)) }
+            }
+            .FinishBlock(idx) => {
+                f.blocks[idx].start = std.u32.MAX
+                f.blocks[idx].finish = std.u32.MAX
+            }
+        }
+    }
+}
+
+/// Remove a range of instructions, `end` included
+pub fn kill_range(mut f: IrFunction, start: u32, end: u32) { kill_iter(mut f, .KillRange(start, end)) }
+
+/// Remove a block, including all instructions inside
+pub fn kill_block(mut f: IrFunction, idx: u32) { kill_iter(mut f, .KillBlock(idx)) }
+
+/// Replace a single operand and update use counts (can cause chain removal of dead code)
+pub fn replace_op(mut f: IrFunction, inst_idx: u32, op: u64, replacement: IrOp) {
+    let original = f.instructions[inst_idx].ops[op]
+    // Add use before removing new one if that's the last one keeping target operand alive
+    add_use(mut f, replacement)
+    remove_use(mut f, original)
+    f.instructions[inst_idx].set_op(op, replacement)
+}
+
+/// Replace a single instruction. Target instruction index instead of reference is used to handle introduction of a new block
+/// terminator.
+pub fn replace_inst(mut f: IrFunction, block_idx: u32, inst_idx: u32, replacement: IrInst) {
+    // Add uses before removing new ones if those are the last ones keeping target operand alive
+    for i in 0..replacement.op_count { add_use(mut f, replacement.ops[i]) }
+
+    // If we introduced an earlier terminating instruction, all following instructions become dead
+    if !is_block_terminator(f.instructions[inst_idx].cmd) && is_block_terminator(replacement.cmd) {
+        // Block has has to be fully constructed before replacement is performed
+        let finish = f.blocks[block_idx].finish
+        assert finish != std.u32.MAX
+        assert inst_idx + 1 <= finish
+        kill_range(mut f, inst_idx + 1, finish)
+
+        // If killing that range killed the current block we have to undo replacement instruction uses and exit
+        if f.blocks[block_idx].kind == .Dead {
+            for i in 0..replacement.op_count { remove_use(mut f, replacement.ops[i]) }
+            return
+        }
+        f.blocks[block_idx].finish = inst_idx
+    }
+
+    // Before we remove old argument uses, we have to place our new instruction
+    let old = f.instructions[inst_idx]
+    // Inherit existing use count (last use is skipped as it will be defined later)
+    f.instructions[inst_idx] = IrInst { use_count: old.use_count, ..replacement }
+    for i in 0..old.op_count { remove_use(mut f, old.ops[i]) }
+}
+
+/// Replace instruction with a different value (using IrCmd::SUBSTITUTE)
+pub fn substitute(mut f: IrFunction, inst_idx: u32, replacement: IrOp) {
+    let old = f.instructions[inst_idx]
+    assert !is_block_terminator(old.cmd)
+    f.instructions[inst_idx].cmd = .SUBSTITUTE
+    add_use(mut f, replacement)
+    for i in 0..old.op_count { remove_use(mut f, old.ops[i]) }
+    f.instructions[inst_idx].ops = [replacement, IrOp {}, IrOp {}, IrOp {}, IrOp {}, IrOp {}, IrOp {}]
+    f.instructions[inst_idx].op_count = 1
+}
+
+/// Replace instruction arguments that point to substitutions with target values
+pub fn apply_substitutions(mut f: IrFunction, inst_idx: u32) {
+    for i in 0..f.instructions[inst_idx].op_count {
+        let op = f.instructions[inst_idx].ops[i]
+        if op.kind != .Inst || f.instructions[op.index].cmd != .SUBSTITUTE { continue }
+        let target = f.instructions[op.index].ops[0]
+        f.instructions[inst_idx].ops[i] = target
+
+        // If we substitute with the result of a different instruction, update the use count
+        if target.kind == .Inst {
+            assert f.instructions[target.index].cmd != .SUBSTITUTE // chained substitutions are not allowed
+            f.instructions[target.index].use_count += 1
+        }
+        let left = f.instructions[op.index].use_count - 1
+        f.instructions[op.index].use_count = left
+        if left == 0 { release_inst(mut f, op.index, 0) }
+    }
+}
+
+pub fn is_gco(tag: u8) -> bool {
+    assert tag < LUA_T_COUNT
+    // mirrors iscollectable(o) from VM/lobject.h
+    tag >= LUA_TSTRING
+}
+
+pub fn is_userdata_bytecode_type(ty: u8) -> bool { ty == LBC_TYPE_USERDATA || is_custom_userdata_bytecode_type(ty) }
+
+pub fn is_custom_userdata_bytecode_type(ty: u8) -> bool {
+    ty >= LBC_TYPE_TAGGED_USERDATA_BASE && ty < LBC_TYPE_TAGGED_USERDATA_END
+}
+
+pub fn is_expected_or_unknown_bytecode_type(ty: u8, expected: u8) -> bool { ty == LBC_TYPE_ANY || ty == expected }
+
+priv fn get_bytecode_type_for_tag(tag: u8) -> u8 {
+    match tag {
+        LUA_TNIL => LBC_TYPE_NIL
+        LUA_TBOOLEAN => LBC_TYPE_BOOLEAN
+        LUA_TLIGHTUSERDATA => LBC_TYPE_ANY // Doesn't have an LBC mapping
+        LUA_TNUMBER => LBC_TYPE_NUMBER
+        LUA_TVECTOR => LBC_TYPE_VECTOR
+        LUA_TSTRING => LBC_TYPE_STRING
+        LUA_TTABLE => LBC_TYPE_TABLE
+        LUA_TFUNCTION => LBC_TYPE_FUNCTION
+        LUA_TUSERDATA => LBC_TYPE_USERDATA
+        LUA_TTHREAD => LBC_TYPE_THREAD
+        LUA_TBUFFER => LBC_TYPE_BUFFER
+        LUA_TCLASS => LBC_TYPE_CLASS
+        LUA_TOBJECT => LBC_TYPE_OBJECT
+        _ => LBC_TYPE_ANY
+    }
+}
+
+/// Tag recorded at runtime on the register at the bytecode instruction
+pub fn get_tag_feedback(f: IrFunction, pcpos: i32, reg: i32) -> u8 {
+    for item in f.feedback.tags {
+        if item.pcpos.to_i32() == pcpos && item.reg.to_i32() == reg { return get_bytecode_type_for_tag(item.tag) }
+    }
+    LBC_TYPE_ANY
+}
+
+/// Userdata recorded at runtime on the register at the bytecode instruction
+pub fn get_userdata_feedback(f: IrFunction, pcpos: i32, reg: i32) -> Option<BytecodeUserdataFeedback> {
+    for item in f.feedback.userdata_types {
+        if item.pcpos.to_i32() == pcpos && item.reg.to_i32() == reg { return .Some(item) }
+    }
+    .None
+}
+
+pub fn tm_to_host_metamethod(tm: i32) -> HostMetamethod {
+    match tm {
+        TM_ADD => .Add
+        TM_SUB => .Sub
+        TM_MUL => .Mul
+        TM_DIV => .Div
+        TM_IDIV => .Idiv
+        TM_MOD => .Mod
+        TM_POW => .Pow
+        TM_UNM => .Minus
+        TM_EQ => .Equal
+        TM_LT => .LessThan
+        TM_LE => .LessEqual
+        TM_LEN => .Length
+        TM_CONCAT => .Concat
+        _ => {
+            assert false // invalid tag method for host
+            .Add
+        }
+    }
+}
+
+// Compare numbers using IR condition value
+
+pub fn compare_num(a: f64, b: f64, cond: IrCondition) -> bool {
+    // Note: redundant bool() casts work around invalid MSVC optimization that merges cases in this switch, violating IEEE754 comparison semantics
+    match cond {
+        .Equal => a == b
+        .NotEqual => a != b
+        .Less => a < b
+        .NotLess => !(a < b)
+        .LessEqual => a <= b
+        .NotLessEqual => !(a <= b)
+        .Greater => a > b
+        .NotGreater => !(a > b)
+        .GreaterEqual => a >= b
+        .NotGreaterEqual => !(a >= b)
+        _ => {
+            assert false // Unsupported condition
+            false
+        }
+    }
+}
+
+pub fn compare_int(a: i32, b: i32, cond: IrCondition) -> bool {
+    match cond {
+        .Equal => a == b
+        .NotEqual => a != b
+        .Less => a < b
+        .NotLess => !(a < b)
+        .LessEqual => a <= b
+        .NotLessEqual => !(a <= b)
+        .Greater => a > b
+        .NotGreater => !(a > b)
+        .GreaterEqual => a >= b
+        .NotGreaterEqual => !(a >= b)
+        .UnsignedLess => a.to_u32() < b.to_u32()
+        .UnsignedLessEqual => a.to_u32() <= b.to_u32()
+        .UnsignedGreater => a.to_u32() > b.to_u32()
+        .UnsignedGreaterEqual => a.to_u32() >= b.to_u32()
+        _ => {
+            assert false // Unsupported condition
+            false
+        }
+    }
+}
+
+pub fn compare_int64(a: i64, b: i64, cond: IrCondition) -> bool {
+    match cond {
+        .Equal => a == b
+        .NotEqual => a != b
+        .Less => a < b
+        .NotLess => !(a < b)
+        .LessEqual => a <= b
+        .NotLessEqual => !(a <= b)
+        .Greater => a > b
+        .NotGreater => !(a > b)
+        .GreaterEqual => a >= b
+        .NotGreaterEqual => !(a >= b)
+        .UnsignedLess => a.to_u64() < b.to_u64()
+        .UnsignedLessEqual => a.to_u64() <= b.to_u64()
+        .UnsignedGreater => a.to_u64() > b.to_u64()
+        .UnsignedGreaterEqual => a.to_u64() >= b.to_u64()
+        _ => {
+            assert false // Unsupported condition
+            false
+        }
+    }
+}
+
+pub fn get_native_context_offset(bfid: u32) -> i32 {
+    match bfid {
+        luau.bytecode.LBF_MATH_ACOS => NATIVE_CONTEXT_LIBM_ACOS
+        luau.bytecode.LBF_MATH_ASIN => NATIVE_CONTEXT_LIBM_ASIN
+        luau.bytecode.LBF_MATH_ATAN2 => NATIVE_CONTEXT_LIBM_ATAN2
+        luau.bytecode.LBF_MATH_ATAN => NATIVE_CONTEXT_LIBM_ATAN
+        luau.bytecode.LBF_MATH_COSH => NATIVE_CONTEXT_LIBM_COSH
+        luau.bytecode.LBF_MATH_COS => NATIVE_CONTEXT_LIBM_COS
+        luau.bytecode.LBF_MATH_EXP => NATIVE_CONTEXT_LIBM_EXP
+        luau.bytecode.LBF_MATH_LOG10 => NATIVE_CONTEXT_LIBM_LOG10
+        luau.bytecode.LBF_MATH_LOG => NATIVE_CONTEXT_LIBM_LOG
+        luau.bytecode.LBF_MATH_SINH => NATIVE_CONTEXT_LIBM_SINH
+        luau.bytecode.LBF_MATH_SIN => NATIVE_CONTEXT_LIBM_SIN
+        luau.bytecode.LBF_MATH_TANH => NATIVE_CONTEXT_LIBM_TANH
+        luau.bytecode.LBF_MATH_TAN => NATIVE_CONTEXT_LIBM_TAN
+        luau.bytecode.LBF_MATH_FMOD => NATIVE_CONTEXT_LIBM_FMOD
+        luau.bytecode.LBF_MATH_POW => NATIVE_CONTEXT_LIBM_POW
+        LBF_IR_MATH_LOG2 => NATIVE_CONTEXT_LIBM_LOG2
+        luau.bytecode.LBF_MATH_LDEXP => NATIVE_CONTEXT_LIBM_LDEXP
+        _ => {
+            assert false // Unsupported bfid
+            0
+        }
+    }
+}
+
+/// Cleans up blocks that were created with no users
+pub fn kill_unused_blocks(mut f: IrFunction) {
+    // Start from 1 as the first block is the entry block
+    for i in 1..f.blocks.len().to_u32() {
+        if f.blocks[i].kind != .Dead && f.blocks[i].use_count == 0 { kill_block(mut f, i) }
+    }
+}
+
+/// Where a block goes in the code: numbers in the order of the blocks.
+@inline priv fn get_block_order(block: IrBlock) -> u64 {
+    // Place fallback blocks at the end followed by exit sync blocks
+    let kind_priority: u64 = match block.kind {
+        .Fallback => 1
+        .ExitSync => 2
+        _ => 0
+    }
+    // Try to order by instruction order
+    // Chains of blocks are merged together by having the same sort key and consecutive chain key
+    kind_priority << 62 | block.sortkey.to_u64() << 30 | block.chainkey.to_u64()
+}
+
+@inline priv fn is_outlined(kind: IrBlockKind) -> bool { kind == .Fallback || kind == .ExitSync }
+
+@derive(Copy)
+priv struct PlacedBlock { order: u64, block_idx: u32 }
+
+/// Get blocks in order that tries to maximize fallthrough between them during lowering
+/// We want to mostly preserve build order with fallbacks outlined
+/// But we also use hints from optimization passes that chain blocks together where there's only one out-in edge between them
+///
+/// Blocks that were removed are left out. No two of the others have the same place, so any sorting algorithm gives this
+/// order. Most blocks are in order already, and runs of those are merged.
+pub fn get_sorted_block_order(f: IrFunction) -> Vec<u32> {
+    let blocks: Vec<PlacedBlock> = Vec.with_capacity(f.blocks.len())
+    // The runs are long when blocks that go to the end aren't among the others
+    for outlined in [false, true] {
+        for i in 0..f.blocks.len() {
+            let kind = f.blocks[i].kind
+            if kind == .Dead || is_outlined(kind) != outlined { continue }
+            assert f.blocks[i].chainkey < 1 << 30
+            blocks.push(PlacedBlock { order: get_block_order(f.blocks[i]), block_idx: i.to_u32() })
+        }
+    }
+    merge_runs(mut blocks)
+    [b.block_idx for b in blocks]
+}
+
+/// The blocks that come after `block_idx`, and removed ones with them: upstream places labels for those as well when it gives
+/// up on a function, in the order that std::sort leaves them in.
+pub fn get_abandoned_blocks(f: IrFunction, block_idx: u32) -> Vec<u32> {
+    let order = std_sort_order(f.blocks.len()) { a, b => get_block_order(f.blocks[a]) < get_block_order(f.blocks[b]) }
+    let position = order.index_of(block_idx) ?? order.len() - 1
+    order.view_of()[position + 1..].to_vec()
+}
+
+/// Sorts by merging the runs that are in order, two at a time.
+priv fn merge_runs(mut blocks: Vec<PlacedBlock>) {
+    let starts: Vec<u64> = [0]
+    for i in 1..blocks.len() { if blocks[i].order < blocks[i - 1].order { starts.push(i) } }
+    while starts.len() > 1 {
+        let merged: Vec<PlacedBlock> = Vec.with_capacity(blocks.len())
+        let merged_starts: Vec<u64> = []
+        let run: u64 = 0
+        while run < starts.len() {
+            let a = starts[run]
+            let b = if run + 1 < starts.len() { starts[run + 1] } else { blocks.len() }
+            let end = if run + 2 < starts.len() { starts[run + 2] } else { blocks.len() }
+            merged_starts.push(a)
+            merge_pair(mut merged, blocks.view_of()[a..b], blocks.view_of()[b..end])
+            run += 2
+        }
+        blocks = move merged
+        starts = move merged_starts
+    }
+}
+
+priv fn merge_pair(mut out: Vec<PlacedBlock>, a: [PlacedBlock], b: [PlacedBlock]) {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if b[j].order < a[i].order {
+            out.push(b[j])
+            j += 1
+        } else {
+            out.push(a[i])
+            i += 1
+        }
+    }
+    for x in a[i..] { out.push(x) }
+    for x in b[j..] { out.push(x) }
+}
+
+/// Returns first non-dead block that comes after block at index 'i' in the sorted blocks array
+pub fn get_next_block(f: IrFunction, sorted_blocks: [u32], i: u64) -> Option<u32> {
+    for j in i + 1..sorted_blocks.len() {
+        if f.blocks[sorted_blocks[j]].kind != .Dead { return .Some(sorted_blocks[j]) }
+    }
+    .None
+}
+
+/// Returns next block in a chain, marked by 'constPropInBlockChains' optimization pass
+pub fn try_get_next_block_in_chain(f: IrFunction, block_idx: u32) -> Option<u32> {
+    let block = f.blocks[block_idx]
+    let term_inst = f.instructions[block.finish]
+    // Follow the strict block chain
+    if term_inst.cmd == .JUMP && term_inst.ops[0].kind == .Block {
+        let target = f.blocks[term_inst.ops[0].index]
+        // Has to have the same sorting key and a consecutive chain key
+        if target.sortkey == block.sortkey && target.chainkey == block.chainkey + 1 { return .Some(term_inst.ops[0].index) }
+    }
+    .None
+}
+
+pub fn is_entry_block(block: IrBlock) -> bool { block.use_count == 0 && block.kind != .Dead }
+
+/// When an operand is an instruction, try to extract the tag which is contained inside that value
+pub fn try_get_operand_tag(f: IrFunction, op: IrOp) -> Option<u8> {
+    if op.kind != .Inst { return .None }
+    let arg = f.instructions[op.index]
+    if arg.cmd == .TAG_VECTOR { return .Some(LUA_TVECTOR) }
+    if arg.cmd == .LOAD_TVALUE && arg.has_op(2) { return .Some(f.tag_op(arg.ops[2])) }
+    .None
+}
+
+/// Propagates register tags from predecessor blocks' exit states into the current block's entry state for live in registers.
+/// `tags` holds the current tag of each register slot (UNKNOWN_TAG if unknown): it is assigned the tag that all predecessors
+/// agree on, or UNKNOWN_TAG if they disagree. Returns how many of the slots, from the first one, may have been assigned.
+pub fn propagate_tags_from_predecessors(f: IrFunction, block_idx: u32, mut tags: [u8; 256]) -> u32 {
+    if block_idx >= f.cfg.predecessors_offsets.len() { return 0 }
+
+    // Entry block has an implicit edge as the function start and it has no tag info at that moment
+    if f.entry_block == block_idx { return 0 }
+    let min_regs_known: u64 = 256
+    let first_predecessor = std.u32.MAX
+    let pred_count: u32 = 0
+    let preds = predecessors(f.cfg, block_idx)
+    for pred_idx in preds {
+        if f.blocks[pred_idx].kind == .Dead { continue }
+        if pred_idx >= f.block_exit_tags.block_count() { return 0 }
+        min_regs_known = std.num.min(min_regs_known, f.block_exit_tags.get(pred_idx).len())
+        if first_predecessor == std.u32.MAX { first_predecessor = pred_idx }
+        pred_count += 1
+    }
+    if first_predecessor == std.u32.MAX || min_regs_known == 0 { return 0 }
+
+    // Only registers that are live in can receive information from the predecessors
+    let live_in = f.cfg.in_regs[block_idx].all_regs()
+    let first_tags = f.block_exit_tags.get(first_predecessor)
+    let known: u32 = 0
+    for word in 0u32..4 {
+        let bits = live_in.words[word]
+        while bits != 0 {
+            let reg = word * 64 + bits.trailing_zeros().to_u32()
+            if reg >= min_regs_known { return known }
+            bits &= bits - 1
+            let tag = first_tags[reg]
+            if pred_count > 1 && tag != UNKNOWN_TAG {
+                for pred_idx in preds {
+                    if f.blocks[pred_idx].kind != .Dead && f.block_exit_tags.get(pred_idx)[reg] != tag { tag = UNKNOWN_TAG }
+                }
+            }
+            tags[reg] = tag
+            known = reg + 1
+        }
+    }
+    known
+}
+
+/// If optional part is not ignored, types like 'number?' will fail to convert
+pub fn try_get_luau_tag_for_bc_type(bc_type: u8, ignore_optional_part: bool) -> Option<u8> {
+    let cur_bc_type = bc_type
+    if ignore_optional_part { cur_bc_type = cur_bc_type & ~LBC_TYPE_OPTIONAL_BIT }
+    match cur_bc_type {
+        LBC_TYPE_NIL => .Some(LUA_TNIL)
+        LBC_TYPE_BOOLEAN => .Some(LUA_TBOOLEAN)
+        LBC_TYPE_NUMBER => .Some(LUA_TNUMBER)
+        LBC_TYPE_STRING => .Some(LUA_TSTRING)
+        LBC_TYPE_TABLE => .Some(LUA_TTABLE)
+        LBC_TYPE_FUNCTION => .Some(LUA_TFUNCTION)
+        LBC_TYPE_THREAD => .Some(LUA_TTHREAD)
+        LBC_TYPE_USERDATA => .Some(LUA_TUSERDATA)
+        LBC_TYPE_VECTOR => .Some(LUA_TVECTOR)
+        LBC_TYPE_BUFFER => .Some(LUA_TBUFFER)
+        LBC_TYPE_CLASS => .Some(LUA_TCLASS)
+        LBC_TYPE_OBJECT => .Some(LUA_TOBJECT)
+        _ => {
+            if cur_bc_type >= LBC_TYPE_TAGGED_USERDATA_BASE && cur_bc_type < LBC_TYPE_TAGGED_USERDATA_END {
+                return .Some(LUA_TUSERDATA)
+            }
+            .None
+        }
+    }
+}

@@ -1,0 +1,272 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.compiler
+
+// The low byte holds baseline cost. Each of the seven higher bytes holds
+// the discount if that argument becomes a constant. All saturate at 127.
+priv fn add_cost(x: u64, y: u64) -> u64 {
+    let r = x + y
+    let s = r & 0x8080808080808080
+    (r ^ s) | (s - (s >> 7))
+}
+
+priv fn mul_cost(x: u64, factor: u64) -> u64 {
+    let b = std.num.min(factor, 127)
+    // Multiply alternate lanes, leaving room for the 14-bit products.
+    let l = b * (x & 0x007f007f007f007f)
+    let h = b * ((x >> 8) & 0x007f007f007f007f)
+    let ls = l + 0x7f807f807f807f80
+    let hs = h + 0x7f807f807f807f80
+    let s = (hs & 0x8000800080008000) | ((ls & 0x8000800080008000) >> 8)
+    let r = ((h & 0x007f007f007f007f) << 8) | (l & 0x007f007f007f007f)
+    r | (s - (s >> 7))
+}
+
+@derive(Copy)
+priv struct Cost { model: u64 = 0, mask: u64 = 0 }
+
+priv const LITERAL: Cost = Cost { model: 0, mask: std.u64.MAX }
+
+priv fn fold_cost(x: Cost, y: Cost) -> Cost {
+    let mask = x.mask & y.mask
+    let extra: u64 = if mask == std.u64.MAX { 0 } else { 1 | (0x0101010101010101 & mask) }
+    Cost { model: add_cost(add_cost(x.model, y.model), extra), mask }
+}
+
+// The mask of a local whose value depends on constant arguments. It counts only for the model that set it, so one table
+// serves the whole module.
+@derive(Copy)
+priv struct CostMask { mask: u64 = 0, model: u32 = 0 }
+
+priv struct CostVisitor {
+    masks: Vec<CostMask>
+    model: u32 = 0
+    models: u32 = 0
+    // Whether the last statement always terminates its block, see always_terminates.
+    ends: bool = false
+}
+
+priv fn new_cost_visitor(a: luau.ast.Ast) -> CostVisitor { CostVisitor { masks: filled(a.locals.len(), CostMask {}) } }
+
+@inline
+priv fn set_mask(mut v: CostVisitor, local: luau.ast.LocalId, mask: u64) {
+    if mask != 0 { v.masks[local.raw] = CostMask { mask, model: v.model } }
+}
+
+priv fn forget_mask(mut v: CostVisitor, local: luau.ast.LocalId) {
+    if v.masks[local.raw].model == v.model { v.masks[local.raw].model = 0 }
+}
+
+priv fn model_expr(mut v: CostVisitor, p: Analysis, a: luau.ast.Ast, x: luau.ast.ExprId) -> Cost {
+    if known(p.constants[x.raw]) { return LITERAL }
+    let model: u64 = match a.expr_kind(x) {
+        .Group(expr) | .TypeAssertion { expr, .. } | .Instantiate { expr, .. } => return model_expr(mut v, p, a, expr)
+        .ConstantNil | .ConstantBool(_) | .ConstantNumber { .. } | .ConstantString { .. } => return LITERAL
+        .Local { local, .. } => {
+            let m = v.masks[local.raw]
+            return Cost { mask: if m.model == v.model { m.mask } else { 0 } }
+        }
+        .Global(_) => 1
+        .Varargs => 3
+        .Call { func, args, .. } => {
+            // FASTCALL1/2/3 do not need to copy constants and locals into the argument list.
+            let builtin = p.builtins[x.raw] != luau.bytecode.LBF_NONE
+            let short = builtin && args.len() <= 3
+            let cost: u64 = if builtin { 2 } else { add_cost(3, model_expr(mut v, p, a, func).model) }
+            for arg in a.list(args) {
+                let m = model_expr(mut v, p, a, arg).model
+                cost = add_cost(cost, if m == 0 && !short { 1 } else { m })
+            }
+            if a.expr_kind(unwrap_expr(a, func)) is .Function(fid) {
+                // Immediately invoked functions are force-inlined.
+                cost = add_cost(cost, model_cost(mut v, p, a, a.function(fid).body, []))
+            }
+            cost
+        }
+        .IndexName { expr, .. } => add_cost(model_expr(mut v, p, a, expr).model, 1)
+        .IndexExpr { expr, index } => {
+            let base = model_expr(mut v, p, a, expr).model
+            add_cost(1, add_cost(base, model_expr(mut v, p, a, index).model))
+        }
+        .Function(_) => 10
+        .Table(items) => {
+            let cost: u64 = 10
+            for item in a.list(items) {
+                if item.key is .Some(k) { cost = add_cost(cost, model_expr(mut v, p, a, k).model) }
+                cost = add_cost(add_cost(cost, model_expr(mut v, p, a, item.value).model), 1)
+            }
+            cost
+        }
+        .Unary { expr, .. } => return fold_cost(model_expr(mut v, p, a, expr), LITERAL)
+        .Binary { left, right, .. } => {
+            let l = model_expr(mut v, p, a, left)
+            return fold_cost(l, model_expr(mut v, p, a, right))
+        }
+        .IfElse { condition, condition_local, true_expr, false_expr, .. } => {
+            let cond = model_expr(mut v, p, a, condition)
+            if condition_local is .Some(local) { set_mask(mut v, local, cond.mask) }
+            let t = model_expr(mut v, p, a, true_expr).model
+            let f = model_expr(mut v, p, a, false_expr).model
+            add_cost(add_cost(cond.model, 2), add_cost(t, f))
+        }
+        .InterpString { expressions, .. } => {
+            let cost: u64 = 3
+            for e in a.list(expressions) { cost = add_cost(cost, model_expr(mut v, p, a, e).model) }
+            cost
+        }
+        .Error { .. } => 0
+    }
+    Cost { model }
+}
+
+// Keep loop and branch temporaries out of the frame for each enclosing block.
+@inline(never)
+priv fn model_block(mut v: CostVisitor, p: Analysis, a: luau.ast.Ast, body: [luau.ast.StatId]) -> u64 {
+    let cost: u64 = 0
+    v.ends = false
+    for child in body {
+        cost = add_cost(cost, model_stat(mut v, p, a, child))
+        if v.ends { break }
+    }
+    cost
+}
+
+priv fn model_stat(mut v: CostVisitor, p: Analysis, a: luau.ast.Ast, s: luau.ast.StatId) -> u64 {
+    let cost: u64 = 0
+    match a.stat_kind(s) {
+        .Block { body, .. } => return model_block(mut v, p, a, a.list(body))
+        .For { r#from, to, step, body, .. } => {
+            cost = model_expr(mut v, p, a, r#from).model
+            cost = add_cost(cost, model_expr(mut v, p, a, to).model)
+            if step is .Some(x) { cost = add_cost(cost, model_expr(mut v, p, a, x).model) }
+            let count = trip_count(p, r#from, to, step)
+            let iter = add_cost(model_stat(mut v, p, a, body), 1)
+            cost = add_cost(cost, mul_cost(iter, if count < 0 { 3 } else { count.to_u64() }))
+        }
+        .ForIn { values, body, .. } => {
+            for x in a.list(values) { cost = add_cost(cost, model_expr(mut v, p, a, x).model) }
+            cost = add_cost(cost, mul_cost(add_cost(model_stat(mut v, p, a, body), 1), 3))
+        }
+        .While { condition, condition_local, body, .. } => {
+            let c = model_expr(mut v, p, a, condition)
+            if condition_local is .Some(local) { set_mask(mut v, local, c.mask) }
+            cost = mul_cost(add_cost(model_stat(mut v, p, a, body), c.model), 3)
+        }
+        .Repeat { condition, body, .. } => {
+            let c = model_expr(mut v, p, a, condition)
+            cost = mul_cost(add_cost(model_stat(mut v, p, a, body), c.model), 3)
+        }
+        .If { condition, condition_local, thenbody, elsebody, .. } => {
+            let c = model_expr(mut v, p, a, condition)
+            if condition_local is .Some(local) { set_mask(mut v, local, c.mask) }
+            if truthful(p.constants[condition.raw]) { return model_stat(mut v, p, a, thenbody) }
+            if falsy(p.constants[condition.raw]) {
+                if elsebody is .Some(e) { return model_stat(mut v, p, a, e) }
+                v.ends = false
+                return 0
+            }
+            cost = add_cost(1, c.model)
+            cost = add_cost(cost, model_stat(mut v, p, a, thenbody))
+            let ends = v.ends && elsebody.is_some()
+            if elsebody is .Some(e) {
+                if !(a.stat_kind(e) is .If { .. }) { cost = add_cost(cost, 1) }
+                cost = add_cost(cost, model_stat(mut v, p, a, e))
+                ends = ends && v.ends
+            }
+            v.ends = ends
+            return cost
+        }
+        _ => return model_simple_stat(mut v, p, a, s)
+    }
+    v.ends = false
+    cost
+}
+
+@inline(never)
+priv fn model_simple_stat(mut v: CostVisitor, p: Analysis, a: luau.ast.Ast, s: luau.ast.StatId) -> u64 {
+    let cost: u64 = 0
+    match a.stat_kind(s) {
+        .Local { vars, values, .. } => {
+            let vars = a.list(vars)
+            let values = a.list(values)
+            for i in 0..values.len() {
+                let c = model_expr(mut v, p, a, values[i])
+                if i < vars.len() { set_mask(mut v, vars[i], c.mask) }
+                cost = add_cost(cost, c.model)
+            }
+        }
+        .Assign { vars, values } => {
+            let values = a.list(values)
+            let vars = a.list(vars)
+            for x in vars {
+                if a.expr_kind(x) is .Local { local, .. } { forget_mask(mut v, local) }
+            }
+            for i in 0..std.num.max(vars.len(), values.len()) {
+                let m: u64 = 0
+                if i < vars.len() { m = model_expr(mut v, p, a, vars[i]).model }
+                if i < values.len() { m = add_cost(m, model_expr(mut v, p, a, values[i]).model) }
+                cost = add_cost(cost, if m == 0 { 1 } else { m })
+            }
+        }
+        .CompoundAssign { var, value, .. } => {
+            if a.expr_kind(var) is .Local { local, .. } {
+                forget_mask(mut v, local)
+                cost = 1
+            } else { cost = 2 }
+            cost = add_cost(cost, model_expr(mut v, p, a, var).model)
+            cost = add_cost(cost, model_expr(mut v, p, a, value).model)
+        }
+        .Break | .Continue => cost = 1
+        .Return(list) => { for x in a.list(list) { cost = add_cost(cost, model_expr(mut v, p, a, x).model) } }
+        .Expr(x) => cost = model_expr(mut v, p, a, x).model
+        _ => {
+            let children: Vec<luau.ast.NodeId> = []
+            a.children(.Stat(s), mut children)
+            for child in children {
+                if child is .Expr(x) { cost = add_cost(cost, model_expr(mut v, p, a, x).model) }
+                if child is .Stat(t) { cost = add_cost(cost, model_stat(mut v, p, a, t)) }
+            }
+        }
+    }
+    v.ends = a.stat_kind(s) is .Return(_) | .Break | .Continue
+    cost
+}
+
+priv fn model_cost(mut v: CostVisitor, p: Analysis, a: luau.ast.Ast, root: luau.ast.StatId, vars: [luau.ast.LocalId]) -> u64 {
+    // An immediately invoked function is modeled in the middle of another.
+    let outer = v.model
+    v.models += 1
+    v.model = v.models
+    for i in 0..std.num.min(vars.len(), 7) { set_mask(mut v, vars[i], 255 << (i * 8 + 8)) }
+    let cost = model_stat(mut v, p, a, root)
+    v.model = outer
+    cost
+}
+
+priv fn compute_cost(model: u64, args: [bool]) -> i32 {
+    let cost = (model & 127).to_i32()
+    if cost == 127 { return cost }
+    for i in 0..std.num.min(args.len(), 7) {
+        if args[i] { cost -= ((model >> (i * 8 + 8)) & 127).to_i32() }
+    }
+    cost
+}
+
+priv fn trip_count(p: Analysis, start: luau.ast.ExprId, to: luau.ast.ExprId, step: Option<luau.ast.ExprId>) -> i32 {
+    let .Number(lo) = p.constants[start.raw] else { return -1 }
+    let .Number(hi) = p.constants[to.raw] else { return -1 }
+    let delta: f64 = 1.0
+    if step is .Some(x) {
+        let .Number(n) = p.constants[x.raw] else { return -1 }
+        delta = n
+    }
+    get_trip_count(lo, hi, delta)
+}
+
+// Repeated addition is exact for small integer bounds.
+priv fn get_trip_count(lo: f64, hi: f64, step: f64) -> i32 {
+    let values: [f64; 3] = [lo, hi, step]
+    for n in values { if n < -32767.0 || n > 32767.0 || n.to_i32().to_f64() != n { return -1 } }
+    if step == 0.0 { return -1 }
+    if (step < 0.0 && hi > lo) || (step > 0.0 && hi < lo) { return 0 }
+    (hi.to_i32() - lo.to_i32()) / step.to_i32() + 1
+}

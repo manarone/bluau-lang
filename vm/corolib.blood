@@ -1,0 +1,251 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// The coroutine library (upstream `lcorolib.cpp`).
+namespace luau.vm
+
+fn status_name(status: u32) -> str {
+    match status {
+        LUA_CORUN => "running",
+        LUA_COSUS => "suspended",
+        LUA_CONOR => "normal",
+        _ => "dead",
+    }
+}
+
+fn Vm.check_thread(mut vm: Vm, narg: i32) -> ThreadId needs { Host } fails { LuaError } {
+    let .Some(co) = vm.to_thread(narg) else { fail vm.type_error(narg, "thread") }
+    co
+}
+
+fn Vm.co_status_fn(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let co = vm.check_thread(1)?
+    vm.push_string(status_name(vm.co_status(co)))?
+    1
+}
+
+fn Vm.interrupt_thread(mut vm: Vm, co: ThreadId) -> i32 needs { Host } fails { LuaError } {
+    // notify the debugger that the thread was suspended
+    if vm.hooks.debuginterrupt { Host.debuginterrupt(mut vm, co)? }
+    vm.break_thread()?
+}
+
+fn Vm.resume_finish_error(mut vm: Vm, wrap: bool) -> i32 needs { Host } fails { LuaError } {
+    if wrap {
+        if vm.is_string(-1) {
+            // error object is a string? add extra info
+            let out = vm.where(1)
+            vm.push_string_from(move out)?
+            vm.insert(-2)
+            vm.concat(2)?
+        }
+        fail vm.raise() // propagate error
+    }
+    vm.push_boolean(false)?
+    vm.insert(-2)
+    2 // return false + error message
+}
+
+@inline
+fn Vm.resume_finish_success(mut vm: Vm, co: ThreadId, wrap: bool) -> i32 needs { Host } fails { LuaError } {
+    let nres = vm.thread(co).top - vm.thread(co).base
+    let count = nres + 1
+    if (count > LUA_MINSTACK || vm.cur.limit_reached(count)) && !vm.check_stack(count.to_i32()) { fail vm.error("too many results to resume") }
+    vm.expand_stack_limit(vm.cur.top + count)
+    vm.thread_barrier()
+    if !wrap { vm.push_unchecked(Value.boolean(true)) }
+    // move yielded values
+    vm.cur.take_top(mut vm.heap.threads[co.raw].state, nres)
+    nres.to_i32() + (if wrap { 0 } else { 1 }) // non-wrap version returns additional status
+}
+
+fn Vm.aux_resume_finish(mut vm: Vm, co: ThreadId, status: u8, wrap: bool) -> i32 needs { Host } fails { LuaError } {
+    if status == LUA_YIELD { return vm.resume_finish_success(co, wrap)? }
+    // we might have reached another breakpoint in the target coroutine
+    if status == LUA_BREAK { return vm.interrupt_thread(co)? }
+    // complete finalizers, but only if it wasn't a failure of the resume itself
+    if status == vm.thread(co).status && !vm.thread(co).finalizers.is_none() {
+        if wrap {
+            vm.heap.threads[co.raw].state.finalizers = NO_TABLE
+            fail vm.error("cannot run finalizers from a wrapped coroutine")
+        }
+        vm.prepare_finalize(co, if status == LUA_OK { FINALLY_FINISHED } else { FINALLY_ERROR })?
+        return vm.run_finalizers(true)?
+    }
+    if status == LUA_OK { return vm.resume_finish_success(co, wrap)? }
+    vm.move_from(co, 1)?
+    vm.resume_finish_error(wrap)?
+}
+
+fn Vm.aux_resume(mut vm: Vm, co: ThreadId, narg: i32, wrap: bool) -> i32 needs { Host } fails { LuaError } {
+    // error handling for edge cases
+    let costatus = vm.co_status(co)
+    if costatus != LUA_COSUS {
+        vm.push_string("cannot resume ${status_name(costatus)} coroutine")?
+        return vm.resume_finish_error(wrap)?
+    }
+    if narg > 0 && vm.heap.threads[co.raw].state.has_room(narg.to_u64()) {
+        vm.move_to(co, narg)?
+    } else if narg > 0 {
+        let old = vm.enter_thread(co)
+        let ok = vm.check_stack(narg)
+        vm.enter_thread(old)
+        if !ok { fail vm.error("too many arguments to resume") }
+        vm.move_to(co, narg)?
+    } else if vm.thread(co).top - vm.thread(co).base > LUAI_MAXCSTACK {
+        // coroutine might be completely full already
+        fail vm.error("too many arguments to resume")
+    }
+    vm.heap.threads[co.raw].state.singlestep = vm.cur.singlestep
+    let status = vm.resume(co, true, narg.to_u64())
+    vm.aux_resume_finish(co, status, wrap)?
+}
+
+/// Resumes a coroutine for a library function. Nearly all of them wait in a call of `coroutine.yield`, which needs fewer steps.
+@inline
+fn Vm.lib_resume(mut vm: Vm, co: ThreadId, narg: u64, wrap: bool) -> i32 needs { Host } fails { LuaError } {
+    if co.raw == vm.cur_id.raw || vm.hooks.preresume || vm.hooks.postresume { return vm.aux_resume(co, narg.to_i32(), wrap)? }
+    let args = vm.cur.top - narg
+    if !vm.heap.threads[co.raw].state.finish_yield(vm.heap.closures, vm.cur.stack.view_of()[args..vm.cur.top], vm.cur.nccalls) {
+        return vm.aux_resume(co, narg.to_i32(), wrap)?
+    }
+    vm.cur.top = args
+    vm.heap.threads[co.raw].state.singlestep = vm.cur.singlestep
+    let old = vm.enter_thread(co)
+    vm.thread_barrier()
+    let oldccalls = vm.cur.nccalls
+    let status = try {
+        vm.resume_continue(0)?
+        LUA_OK
+    } catch { LuaError { status: s } => s }
+    if status == LUA_OK && vm.cur.status == LUA_YIELD {
+        // it yielded again: what `resume_finish` does then
+        vm.cur.nccalls = oldccalls - 1
+        vm.cur.baseccalls = vm.cur.nccalls
+        vm.cur.isactive = false
+        vm.enter_thread(old)
+        return vm.resume_finish_success(co, wrap)?
+    }
+    let result = vm.resume_finish(status, oldccalls)
+    vm.enter_thread(old)
+    vm.aux_resume_finish(co, result, wrap)?
+}
+
+fn Vm.co_resume(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let co = vm.check_thread(1)?
+    vm.lib_resume(co, vm.cur.top - vm.cur.base - 1, false)?
+}
+
+/// Puts `false` below the error object.
+fn Vm.false_and_error(mut vm: Vm) -> i32 fails { LuaError } {
+    vm.push_boolean(false)?
+    vm.insert(-2)
+    2
+}
+
+fn Vm.co_resume_cont(mut vm: Vm, status: i32) -> i32 needs { Host } fails { LuaError } {
+    // finalizer errored, return false status and the error
+    if status != 0 { return vm.false_and_error()? }
+    let co = vm.check_thread(1)?
+    // if we haven't completed aux_resume yet
+    if vm.get_top() == 1 { return vm.aux_resume_finish(co, vm.thread(co).status, false)? }
+    vm.run_finalizers(true)?
+}
+
+/// The coroutine in the first upvalue of a function that `coroutine.wrap` made.
+@inline fn Vm.wrapped_thread(vm: Vm) -> ThreadId { vm.heap.closures[vm.current_function().raw].upvals[0].as_thread() }
+
+fn Vm.co_wrapped(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    vm.lib_resume(vm.wrapped_thread(), vm.cur.top - vm.cur.base, true)?
+}
+
+fn Vm.co_wrapped_cont(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let co = vm.wrapped_thread()
+    vm.aux_resume_finish(co, vm.thread(co).status, true)?
+}
+
+fn Vm.co_create(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    vm.check_type(1, LUA_TFUNCTION)?
+    let co = vm.new_thread()?
+    vm.push_to(co, 1)? // push function on top of the new thread
+    1
+}
+
+fn Vm.co_wrap(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    vm.co_create()?
+    vm.push_cclosure(FN_CO_WRAPPED, "", 1, CONT_CO_WRAPPED)?
+    1
+}
+
+@inline fn Vm.co_yield(mut vm: Vm) -> i32 fails { LuaError } { vm.yield_results(vm.cur.top - vm.cur.base)? }
+
+fn Vm.co_running(mut vm: Vm) -> i32 fails { LuaError } {
+    if vm.push_thread()? { vm.push_nil()? } // main thread is not a coroutine
+    1
+}
+
+fn Vm.co_isyieldable(mut vm: Vm) -> i32 fails { LuaError } {
+    vm.push_boolean(vm.is_yieldable())?
+    1
+}
+
+/// Resets another thread.
+fn Vm.reset_other_thread(mut vm: Vm, co: ThreadId) needs { Host } {
+    let old = vm.enter_thread(co)
+    vm.reset_thread()
+    let _ = vm.enter_thread(old)
+}
+
+fn Vm.co_close(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let co = vm.check_thread(1)?
+    let costatus = vm.co_status(co)
+    if costatus != LUA_COFIN && costatus != LUA_COERR && costatus != LUA_COSUS { fail vm.error("cannot close ${status_name(costatus)} coroutine") }
+    let status = vm.thread(co).status
+    if status == LUA_OK || status == LUA_YIELD {
+        if !vm.thread(co).finalizers.is_none() {
+            vm.set_top(1)?
+            vm.prepare_finalize_state(co, FINALLY_CANCELLED)
+            vm.reset_other_thread(co) // can be reused immediately
+            return vm.run_finalizers(true)?
+        }
+        vm.push_boolean(true)?
+        vm.reset_other_thread(co)
+        return 1
+    }
+    vm.push_boolean(false)?
+    if status == LUA_ERRMEM {
+        vm.push_string(LUA_MEMERRMSG)?
+    } else if status == LUA_ERRERR {
+        vm.push_string(LUA_ERRERRMSG)?
+    } else if vm.thread(co).top > vm.thread(co).base {
+        vm.move_from(co, 1)? // move error message
+    }
+    vm.reset_other_thread(co)
+    2
+}
+
+fn Vm.co_close_cont(mut vm: Vm, status: i32) -> i32 needs { Host } fails { LuaError } {
+    if status != 0 { return vm.false_and_error()? }
+    vm.run_finalizers(true)?
+}
+
+/// coroutine.finally(co, callback)
+fn Vm.co_finally(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let co = vm.check_thread(1)?
+    // callback can be any callable object
+    if vm.is_none_or_nil(2) { fail vm.error("missing argument #2") }
+    vm.add_finalizer(co, 2)?
+    0
+}
+
+fn Vm.open_coroutine(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let functions: [LibFn; 7] = [
+        LibFn { name: "create", f: FN_CO_CREATE }, LibFn { name: "running", f: FN_CO_RUNNING }, LibFn { name: "status", f: FN_CO_STATUS },
+        LibFn { name: "wrap", f: FN_CO_WRAP }, LibFn { name: "yield", f: FN_CO_YIELD }, LibFn { name: "isyieldable", f: FN_CO_ISYIELDABLE },
+        LibFn { name: "finally", f: FN_CO_FINALLY },
+    ]
+    vm.register("coroutine", functions)?
+    vm.push_cclosure(FN_CO_RESUME, "resume", 0, CONT_CO_RESUME)?
+    vm.set_field(-2, "resume")?
+    vm.push_cclosure(FN_CO_CLOSE, "close", 0, CONT_CO_CLOSE)?
+    vm.set_field(-2, "close")?
+    1
+}

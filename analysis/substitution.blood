@@ -1,0 +1,403 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+pub const TARJAN_CHILD_LIMIT: u32 = 10000
+
+/// We provide an implementation of substitution on types,
+/// which recursively replaces types by other types.
+/// Examples include quantification (replacing free types by generics)
+/// and instantiation (replacing generic types by free ones).
+///
+/// To implement a substitution, implement this trait
+/// and provide implementations of is_dirty (which should return true for types that
+/// should be replaced) and clean which replaces any dirty types.
+///
+/// The implementation of substitution tries not to copy types
+/// unnecessarily. It first finds all the types which can reach
+/// a dirty type, and either cleans them (if they are dirty)
+/// or clones them (if they are not). It then updates the children
+/// of the newly created types. When considering reachability,
+/// we do not consider the children of any type where ignore_children(ty) is true.
+///
+/// There is a gotcha for cyclic types, which means we can't just use
+/// a straightforward DFS. For example:
+///
+/// type T = { f : () -> T, g: () -> number, h: X }
+///
+/// If X is dirty, and is being replaced by X' then the result should be:
+///
+/// type T' = { f : () -> T', g: () -> number, h: X' }
+///
+/// that is the type of `f` is replaced, but the type of `g` is not.
+///
+/// For this reason, we first use Tarjan's algorithm to find strongly
+/// connected components. If any type in an SCC can reach a dirty type,
+/// them the whole SCC can. For instance, in the above example,
+/// `T`, and the type of `f` are in the same SCC, which is why `f` gets
+/// replaced.
+///
+/// ```
+/// let s = Substitution.new(NO_LOG, arena)
+/// let any = Anyification {}
+/// let result = s.substitute(mut types, mut any, ty)
+/// ```
+pub trait Substitutor {
+    /// Subclasses should say which vertices are dirty, and what to do with dirty vertices.
+    fn is_dirty(mut v: Self, s: Substitution, types: TypeStore, ty: TypeId) -> bool
+    fn is_pack_dirty(mut v: Self, s: Substitution, types: TypeStore, tp: TypePackId) -> bool
+    fn clean(mut v: Self, mut s: Substitution, mut types: TypeStore, ty: TypeId) -> TypeId
+    fn clean_pack(mut v: Self, mut s: Substitution, mut types: TypeStore, tp: TypePackId) -> TypePackId
+    /// Each substitution can decide to ignore some nodes.
+    fn ignore_children(v: Self, s: Substitution, types: TypeStore, ty: TypeId) -> bool { false }
+    fn ignore_pack_children(v: Self, s: Substitution, types: TypeStore, tp: TypePackId) -> bool { false }
+    /// Some might ignore children visit, but not other actions like replacing the children
+    fn ignore_children_visit(v: Self, s: Substitution, types: TypeStore, ty: TypeId) -> bool { v.ignore_children(s, types, ty) }
+    fn ignore_pack_children_visit(v: Self, s: Substitution, types: TypeStore, tp: TypePackId) -> bool { v.ignore_pack_children(s, types, tp) }
+}
+
+@derive(Copy)
+priv struct TarjanNode {
+    item: TypeOrPack
+    on_stack: bool = false
+    dirty: bool = false
+    /// Tarjan calculates the lowlink for each vertex,
+    /// which is the lowest ancestor index reachable from the vertex.
+    lowlink: u64
+}
+
+/// `edges` says where the edges of the vertex are, and which one comes next, once it was visited.
+@derive(Copy) priv struct TarjanVertex { index: u64, edges: Option<(u64, u64)> = .None }
+
+/// The state of a substitution. What it replaced stays replaced if you substitute again.
+pub struct Substitution {
+    pub arena: ArenaId
+    pub log: LogId
+    pub child_limit: u32 = TARJAN_CHILD_LIMIT
+    /// Every dirty type found, and what stands in for it now.
+    pub new_types: Map<TypeId, TypeId> = Map.new()
+    pub new_packs: Map<TypePackId, TypePackId> = Map.new()
+    priv replaced: Set<TypeOrPack> = Set.new()
+    priv no_traverse: Set<TypeOrPack> = Set.new()
+
+    // Vertices (types and type packs) are indexed, using pre-order traversal.
+    priv indexes: Map<TypeOrPack, u64> = Map.new()
+    priv nodes: Vec<TarjanNode> = []
+    /// Tarjan keeps a stack of vertices where we're still in the process
+    /// of finding their SCC.
+    priv stack: Vec<u64> = []
+    priv edges: Vec<TypeOrPack> = []
+    priv worklist: Vec<TarjanVertex> = []
+}
+
+pub fn Substitution.new(log: LogId, arena: ArenaId) -> Substitution { Substitution { log, arena } }
+
+/// `resetState`: starts over, and keeps the child limit and the memory.
+pub fn Substitution.reset(mut s: Substitution, log: LogId, arena: ArenaId) {
+    s.log = log
+    s.arena = arena
+    s.new_types.clear()
+    s.new_packs.clear()
+    s.replaced.clear()
+    s.no_traverse.clear()
+}
+
+/// By default, Substitution assumes that the types produced by clean() are
+/// freshly allocated types that are safe to mutate.
+///
+/// If your clean() implementation produces a type that is not safe to
+/// mutate, you must call dont_traverse_into on this type (or type pack) to
+/// prevent Substitution from attempting to perform substitutions within the
+/// cleaned type.
+///
+/// See the test weird_cyclic_instantiation for an example.
+pub fn Substitution.dont_traverse_into(mut s: Substitution, item: TypeOrPack) { let _ = s.no_traverse.insert(item) }
+
+/// Answers nothing if the type is too complex.
+pub fn Substitution.substitute<V: Substitutor>(mut s: Substitution, mut types: TypeStore, mut v: V, start: TypeId) -> Option<TypeId> {
+    let ty = s.log.follow(types, start)
+    if !find_dirty(mut s, mut types, mut v, .Type(ty)) { return .None }
+    replace_found(mut s, mut types, v)
+    .Some(s.replace(types, ty))
+}
+
+pub fn Substitution.substitute_pack<V: Substitutor>(mut s: Substitution, mut types: TypeStore, mut v: V, start: TypePackId) -> Option<TypePackId> {
+    let tp = s.log.follow_pack(types, start)
+    if !find_dirty(mut s, mut types, mut v, .Pack(tp)) { return .None }
+    replace_found(mut s, mut types, v)
+    .Some(s.replace_pack(types, tp))
+}
+
+priv fn replace_found<V: Substitutor>(mut s: Substitution, mut types: TypeStore, v: V) {
+    for i in 0..s.new_types.len() {
+        let old = s.new_types.keys_view()[i]
+        let new = s.new_types.values_view()[i]
+        if v.ignore_children(s, types, old) || !s.replaced.insert(.Type(new)) { continue }
+        if s.no_traverse.contains(.Type(new)) || v.ignore_children(s, types, new) || types.arena_of(new) != s.arena { continue }
+        if !(types.get(new) is .Free(_)) { types.map_children(new, mut s) }
+    }
+    for i in 0..s.new_packs.len() {
+        let old = s.new_packs.keys_view()[i]
+        let new = s.new_packs.values_view()[i]
+        if v.ignore_pack_children(s, types, old) || !s.replaced.insert(.Pack(new)) { continue }
+        if s.no_traverse.contains(.Pack(new)) || v.ignore_pack_children(s, types, new) || types.arena_of_pack(new) != s.arena { continue }
+        types.map_pack_children(new, mut s)
+    }
+}
+
+impl TypeMapper for Substitution {
+    fn map_type(mut m: Self, mut types: TypeStore, ty: TypeId) -> TypeId { m.replace(types, ty) }
+    fn map_pack(mut m: Self, mut types: TypeStore, tp: TypePackId) -> TypePackId { m.replace_pack(types, tp) }
+}
+
+/// What stands in for the type, which is the type itself if it wasn't dirty.
+pub fn Substitution.replace(s: Substitution, types: TypeStore, ty: TypeId) -> TypeId {
+    let followed = s.log.follow(types, ty)
+    s.new_types.get_cloned(followed) ?? followed
+}
+
+pub fn Substitution.replace_pack(s: Substitution, types: TypeStore, tp: TypePackId) -> TypePackId {
+    let followed = s.log.follow_pack(types, tp)
+    s.new_packs.get_cloned(followed) ?? followed
+}
+
+/// Copies one type: a helper for `clean`.
+///
+/// This isn't `TypeStore.shallow_clone`. The pointer identities of free and local types is very important.
+/// We decline to copy them.
+pub fn Substitution.clone_type(s: Substitution, mut types: TypeStore, start: TypeId) -> TypeId {
+    let ty = s.log.follow(types, start)
+    let pending = s.log.pending(types, ty)
+    let copy = match s.log.get(types, ty) {
+        .Free(_) | .Primitive(_) | .Any | .NoRefine | .Unknown | .Never => return ty
+        .Error(e) => {
+            if types.nodes[ty.raw].persistent { return ty }
+            types.make_error(e.synthetic)
+        }
+        .PendingExpansion(p) => types.make_pending_expansion(types.pending_expansions[p.raw].clone())
+        .Function(f) => types.make_function(FunctionType { has_no_free_or_generic_types: false, ..types.functions[f.raw].clone() })
+        .Table(t) => types.make_table(TableType { remaining_props: 0, ..types.tables[t.raw].clone() })
+        .Extern(e) => types.make_extern(ExternType { private_prop_locations: Map.new(), ..types.externs[e.raw].clone() })
+        .TypeFunctionInstance(t) => types.make_instance(TypeFunctionInstanceType { state: .Unsolved, ..types.instances[t.raw].clone() })
+        other => types.copy_type(other)
+    }
+    let result = types.add_type(s.arena, copy)
+    let symbol = if pending is .Some(p) { p.documentation_symbol } else { types.nodes[ty.raw].documentation_symbol }
+    types.nodes[result.raw].documentation_symbol = symbol
+    result
+}
+
+pub fn Substitution.clone_pack(s: Substitution, mut types: TypeStore, start: TypePackId) -> TypePackId {
+    let tp = s.log.follow_pack(types, start)
+    let result = types.add_pack(s.arena, types.copy_pack(s.log.get_pack(types, tp)))
+    // Upstream copies the whole node for these.
+    if !(types.get_pack(result) is .Pack(_) | .Variadic(_) | .TypeFunctionInstance(_)) {
+        types.pack_nodes[result.raw].persistent = types.pack_nodes[tp.raw].persistent
+    }
+    result
+}
+
+// Tarjan's algorithm for finding the SCCs in a cyclic structure.
+// https://en.wikipedia.org/wiki/Tarjan%27s_strongly_connected_components_algorithm
+
+/// Find all the dirty vertices reachable from `root`. Answers false if there are too many children.
+priv fn find_dirty<V: Substitutor>(mut s: Substitution, mut types: TypeStore, mut v: V, root: TypeOrPack) -> bool {
+    s.indexes.clear()
+    s.nodes.clear()
+    s.stack.clear()
+    s.edges.clear()
+    s.worklist.clear()
+    let child_count: u32 = 0
+    let first = s.indexify(root).0
+    s.worklist.push(TarjanVertex { index: first })
+
+    while !s.worklist.is_empty() {
+        let vertex = s.worklist[s.worklist.len() - 1]
+        let index = vertex.index
+        let (edge, last_edge) = if vertex.edges is .Some(edges) { edges } else {
+            // First visit
+            child_count += 1
+            if s.child_limit > 0 && s.child_limit <= child_count { return false }
+            s.stack.push(index)
+            s.nodes[index].on_stack = true
+            // Fill in edge list of this vertex
+            let start = s.edges.len()
+            visit_children(mut s, types, v, s.nodes[index].item)
+            (start, s.edges.len())
+        }
+
+        // Visit children
+        let found_fresh = false
+        while edge < last_edge {
+            let (child, fresh) = s.indexify(s.edges[edge])
+            edge += 1
+            if fresh {
+                // Original recursion point, update the parent continuation point and start the new element
+                let top = s.worklist.len() - 1
+                s.worklist[top].edges = .Some((edge, last_edge))
+                s.worklist.push(TarjanVertex { index: child })
+                found_fresh = true
+                break
+            }
+            if s.nodes[child].on_stack { s.nodes[index].lowlink = std.num.min(s.nodes[index].lowlink, child) }
+            if s.nodes[child].dirty { s.nodes[index].dirty = true }
+        }
+        if found_fresh { continue }
+
+        if s.nodes[index].lowlink == index {
+            visit_scc(mut s, mut types, mut v, index)
+            while !s.stack.is_empty() {
+                let popped = s.stack[s.stack.len() - 1]
+                s.stack.truncate(s.stack.len() - 1)
+                s.nodes[popped].on_stack = false
+                if popped == index { break }
+            }
+        }
+
+        s.worklist.truncate(s.worklist.len() - 1)
+
+        // Original return from recursion into a child
+        if !s.worklist.is_empty() {
+            let parent = s.worklist[s.worklist.len() - 1]
+            // No need to keep child edges around
+            if parent.edges is .Some((_, end)) { s.edges.truncate(end) }
+            s.nodes[parent.index].lowlink = std.num.min(s.nodes[parent.index].lowlink, s.nodes[index].lowlink)
+            if s.nodes[index].dirty { s.nodes[parent.index].dirty = true }
+        }
+    }
+    true
+}
+
+/// Find or create the index for a vertex, which was followed.
+/// Return a boolean which is `true` if it's a freshly created index.
+priv fn Substitution.indexify(mut s: Substitution, item: TypeOrPack) -> (u64, bool) {
+    if s.indexes.get_cloned(item) is .Some(index) { return (index, false) }
+    let index = s.nodes.len()
+    s.indexes.insert(item, index)
+    s.nodes.push(TarjanNode { item, lowlink: index })
+    (index, true)
+}
+
+priv fn visit_scc<V: Substitutor>(mut s: Substitution, mut types: TypeStore, mut v: V, index: u64) {
+    let first = s.stack.len()
+    while first > 0 {
+        first -= 1
+        if s.stack[first] == index { break }
+    }
+
+    let dirty = s.nodes[index].dirty
+    let i = s.stack.len()
+    while !dirty && i > first {
+        i -= 1
+        dirty = match s.nodes[s.stack[i]].item {
+            .Type(ty) => v.is_dirty(s, types, ty)
+            .Pack(tp) => v.is_pack_dirty(s, types, tp)
+        }
+    }
+    if !dirty { return }
+
+    i = s.stack.len()
+    while i > first {
+        i -= 1
+        s.nodes[s.stack[i]].dirty = true
+        match s.nodes[s.stack[i]].item {
+            .Type(ty) => found_dirty(mut s, mut types, mut v, ty)
+            .Pack(tp) => found_dirty_pack(mut s, mut types, mut v, tp)
+        }
+    }
+}
+
+priv fn found_dirty<V: Substitutor>(mut s: Substitution, mut types: TypeStore, mut v: V, start: TypeId) {
+    let ty = s.log.follow(types, start)
+    if s.new_types.contains(ty) { return }
+    let new = if v.is_dirty(s, types, ty) { v.clean(mut s, mut types, ty) } else { s.clone_type(mut types, ty) }
+    s.new_types.insert(ty, types.follow(new))
+}
+
+priv fn found_dirty_pack<V: Substitutor>(mut s: Substitution, mut types: TypeStore, mut v: V, start: TypePackId) {
+    let tp = s.log.follow_pack(types, start)
+    if s.new_packs.contains(tp) { return }
+    let new = if v.is_pack_dirty(s, types, tp) { v.clean_pack(mut s, mut types, tp) } else { s.clone_pack(mut types, tp) }
+    s.new_packs.insert(tp, types.follow_pack(new))
+}
+
+priv fn Substitution.edge(mut s: Substitution, types: TypeStore, ty: TypeId) { s.edges.push(.Type(s.log.follow(types, ty))) }
+priv fn Substitution.optional_edge(mut s: Substitution, types: TypeStore, ty: Option<TypeId>) { if ty is .Some(x) { s.edge(types, x) } }
+priv fn Substitution.pack_edge(mut s: Substitution, types: TypeStore, tp: TypePackId) { s.edges.push(.Pack(s.log.follow_pack(types, tp))) }
+
+priv fn Substitution.property_edges(mut s: Substitution, types: TypeStore, props: Props, indexer: Option<TableIndexer>) {
+    for p in props.entries {
+        s.optional_edge(types, p.prop.read_ty)
+        s.optional_edge(types, p.prop.write_ty)
+    }
+    if indexer is .Some(i) {
+        s.edge(types, i.index_type)
+        s.edge(types, i.index_result_type)
+    }
+}
+
+// These aren't the children that type visitors see.
+priv fn visit_children<V: Substitutor>(mut s: Substitution, types: TypeStore, v: V, item: TypeOrPack) {
+    match item {
+        .Type(ty) => { if !v.ignore_children_visit(s, types, ty) { visit_type_children(mut s, types, s.log.get(types, ty)) } }
+        .Pack(tp) => {
+            if v.ignore_pack_children_visit(s, types, tp) { return }
+            match s.log.get_pack(types, tp) {
+                .Pack(p) => {
+                    for ty in types.packs[p.raw].head { s.edge(types, ty) }
+                    if types.packs[p.raw].tail is .Some(tail) { s.pack_edge(types, tail) }
+                }
+                .Variadic(x) => s.edge(types, x.ty)
+                _ => ()
+            }
+        }
+    }
+}
+
+priv fn visit_type_children(mut s: Substitution, types: TypeStore, ty: Type) {
+    match ty {
+        .Function(f) => {
+            for x in types.functions[f.raw].generics { s.edge(types, x) }
+            for x in types.functions[f.raw].generic_packs { s.pack_edge(types, x) }
+            s.pack_edge(types, types.functions[f.raw].arg_types)
+            s.pack_edge(types, types.functions[f.raw].ret_types)
+        }
+        .Table(t) => {
+            s.property_edges(types, types.tables[t.raw].props, types.tables[t.raw].indexer)
+            for x in types.tables[t.raw].instantiated_type_params { s.edge(types, x) }
+            for x in types.tables[t.raw].instantiated_type_pack_params { s.pack_edge(types, x) }
+        }
+        .Metatable(m) => {
+            s.edge(types, m.table)
+            s.edge(types, m.metatable)
+        }
+        .Union(u) => { for x in types.unions[u.raw].options { s.edge(types, x) } }
+        .Intersection(i) => { for x in types.intersections[i.raw].parts { s.edge(types, x) } }
+        .PendingExpansion(p) => {
+            for x in types.pending_expansions[p.raw].type_arguments { s.edge(types, x) }
+            for x in types.pending_expansions[p.raw].pack_arguments { s.pack_edge(types, x) }
+        }
+        .TypeFunctionInstance(t) => {
+            for x in types.instances[t.raw].type_arguments { s.edge(types, x) }
+            for x in types.instances[t.raw].pack_arguments { s.pack_edge(types, x) }
+        }
+        .Extern(e) => {
+            s.property_edges(types, types.externs[e.raw].props, .None)
+            s.optional_edge(types, types.externs[e.raw].parent)
+            s.optional_edge(types, types.externs[e.raw].metatable)
+            if types.externs[e.raw].indexer is .Some(i) {
+                s.edge(types, i.index_type)
+                s.edge(types, i.index_result_type)
+            }
+            if types.externs[e.raw].relation is .Some(relation) {
+                match relation {
+                    .Obj(instance) => s.edge(types, instance)
+                    .Klass(cls) => s.edge(types, cls)
+                }
+                for member in types.externs[e.raw].private_props.values_view() { s.edge(types, member) }
+            }
+        }
+        .Negation(x) => s.edge(types, x)
+        .Error(e) => s.optional_edge(types, e.synthetic)
+        _ => ()
+    }
+}

@@ -1,0 +1,354 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// User-defined classes and their instances (upstream `lclass.cpp`).
+///
+/// Upstream only has classes with the flag `DebugLuauUserDefinedClassesRuntime`. Here they always work: without the
+/// flag, no bytecode creates any.
+namespace luau.vm
+
+/// Creates a class without members: `luaR_newblankclass`.
+fn Vm.new_blank_class(mut vm: Vm, name: StrId, isopen: bool) -> ClassId {
+    let memcat = vm.cur.activememcat
+    vm.heap.charge(SIZEOF_CLASS, memcat)
+    // After 2^32 classes are created, all new classes get id of 0 which isn't used for comparison
+    let id = vm.lastclassid
+    if id != 0 { vm.lastclassid = id.wrapping_add(1) }
+    let c = Class {
+        marked: vm.heap.white(), memcat, name, id, super: NO_CLASS, staticmembers: [], privatestatics: 0, memberstooffset: NO_TABLE, offsettomember: [],
+        metatable: NO_TABLE, instancemetatable: NO_TABLE, numberofinstancemembers: 0, numberofmembers: 0, numberofprivatefields: 0,
+        ownprivatefieldsstart: 0, numberofprivatestaticmembers: 0, isopen, hasuserinitinchain: false,
+    }
+    if vm.heap.free_classes.try_pop() is .Some(i) {
+        vm.heap.classes[i] = move c
+        ClassId { raw: i }
+    } else {
+        vm.heap.classes.push(move c)
+        ClassId { raw: (vm.heap.classes.len() - 1).to_u32() }
+    }
+}
+
+/// Gives a class its `__call` metamethod and the default `__init`.
+///
+/// We rewrite both because in the inheritance scenario, a class is cloned from the original and flattened out. This
+/// flattened-out class's constructors need to have their closures updated. Otherwise they point at the old un-flattened
+/// class.
+fn Vm.setup_constructor(mut vm: Vm, class: ClassId, env: TableId) needs { Host } fails { LuaError } {
+    let mt = vm.table_new(0, 1)?
+    vm.heap.classes[class.raw].metatable = mt
+    let name = vm.intern("luaR_constructobject")
+    let ctor = vm.new_cclosure(0, env, FN_CONSTRUCT_OBJECT, 0, name)
+    vm.table_set(mt, Value.str(vm.tmname[TM_CALL]), Value.closure(ctor))?
+    vm.heap.tables[mt.raw].readonly = 1
+    // Add the default constructor.
+    //
+    // If the code defines an explicit __init method, LOP_NEWCLASSMEMBER will overwrite this.
+    let default_name = vm.intern("luaR_defaultcreateobject")
+    let default_ctor = vm.new_cclosure(1, env, FN_DEFAULT_CREATE_OBJECT, 0, default_name)
+    vm.heap.closures[default_ctor.raw].upvals[0] = Value.class(class)
+    let init = vm.intern("__init")
+    let offset = vm.member_offset(class, Value.str(init))
+    let i = offset.as_num().to_u32() - vm.heap.classes[class.raw].numberofinstancemembers
+    vm.heap.classes[class.raw].staticmembers[i] = Value.closure(default_ctor)
+}
+
+/// Creates a class: `luaR_newclass`. The collector must be paused.
+///
+/// `memberstooffset` maps member names to their offset within the class, and `offsettomember` has the name of the member
+/// at each offset, except for private static members.
+fn Vm.new_class(
+    mut vm: Vm, name: StrId, memberstooffset: TableId, move offsettomember: Vec<StrId>, numinstance: u32, numstatic: u32, numprivatefields: u32,
+    numprivatemethods: u32, env: TableId,
+) -> ClassId needs { Host } fails { LuaError } {
+    let class = vm.new_blank_class(name, false)
+    let memcat = vm.heap.classes[class.raw].memcat
+    vm.heap.charge(numstatic.to_u64() * 16 + offsettomember.len() * 8, memcat)
+    vm.heap.classes[class.raw].staticmembers = Vec.filled(numstatic.to_u64(), NIL)
+    vm.heap.classes[class.raw].memberstooffset = memberstooffset
+    vm.heap.classes[class.raw].offsettomember = move offsettomember
+    vm.heap.classes[class.raw].numberofinstancemembers = numinstance
+    vm.heap.classes[class.raw].numberofmembers = numinstance + numstatic
+    vm.heap.classes[class.raw].numberofprivatefields = numprivatefields
+    vm.heap.classes[class.raw].ownprivatefieldsstart = numinstance - numprivatefields
+    vm.heap.classes[class.raw].numberofprivatestaticmembers = numprivatemethods
+    vm.heap.classes[class.raw].privatestatics = numstatic - numprivatemethods
+    vm.setup_constructor(class, env)?
+    class
+}
+
+/// The offset of a public member as a number, or nil.
+@inline
+pub fn Vm.member_offset(vm: Vm, class: ClassId, key: Value) -> Value {
+    vm.heap.tables[vm.heap.classes[class.raw].memberstooffset.raw].get(vm.heap.strings, key)
+}
+
+/// The member of an instance at a public offset: `luaR_lookupmemberatoffset`.
+@inline
+pub fn Vm.member_at(vm: Vm, o: ObjectId, offset: u32) -> Value {
+    let class = vm.heap.objects[o.raw].class.raw
+    let first = vm.heap.classes[class].numberofinstancemembers
+    if offset < first { vm.heap.objects[o.raw].members[offset] } else { vm.heap.classes[class].staticmembers[offset - first] }
+}
+
+/// Creates a class with a child's members and methods, and the relevant fields inherited from a parent:
+/// `luaR_inheritclass`.
+///
+/// Rather than mutating the child, we create a new class because the classes created at load time are stored in the
+/// constants of a function. If that function is called repeatedly, this would result in the class stored there being
+/// mutated repeatedly.
+fn Vm.inherit_class(mut vm: Vm, child: ClassId, parent: ClassId) -> ClassId needs { Host } fails { LuaError } {
+    // First check if parent is open
+    if !vm.heap.classes[parent.raw].isopen {
+        fail vm.run_error(cat3("Non-open class '", vm.str_bytes(vm.heap.classes[parent.raw].name), "' cannot be extended"))
+    }
+    let parent_instance = vm.heap.classes[parent.raw].numberofinstancemembers
+    let child_instance = vm.heap.classes[child.raw].numberofinstancemembers
+    let parent_names = vm.heap.classes[parent.raw].offsettomember.clone()
+    let child_names = vm.heap.classes[child.raw].offsettomember.clone()
+    // Next, check for illegal instance member overrides
+    for idx in 0..parent_instance.to_u64() {
+        let name = parent_names[idx]
+        if name.is_none() || vm.member_offset(child, Value.str(name)).is_nil() { continue }
+        let msg = cat4("Cannot override instance member '", vm.str_bytes(name), "' of parent class '", vm.str_bytes(vm.heap.classes[parent.raw].name))
+        fail vm.run_error(cat4(msg, "' in child class '", vm.str_bytes(vm.heap.classes[child.raw].name), "'"))
+    }
+    let name = vm.heap.classes[child.raw].name
+    let class = vm.new_blank_class(name, vm.heap.classes[child.raw].isopen)
+    let memcat = vm.heap.classes[class.raw].memcat
+    vm.heap.classes[class.raw].super = parent
+    // Find the static members we'll actually need to copy from parent, ie non-overridden ones. We start at
+    // numberofinstancemembers so we only look at static members, and there are no names of private static members.
+    let inherited: Vec<u64> = []
+    for idx in parent_instance.to_u64()..parent_names.len() {
+        if vm.member_offset(child, Value.str(parent_names[idx])).is_nil() { inherited.push(idx) }
+    }
+    let child_members = vm.heap.classes[child.raw].numberofmembers
+    let child_private = vm.heap.classes[child.raw].numberofprivatestaticmembers
+    let nummembers = child_members + parent_instance + inherited.len().to_u32()
+    // Private fields don't need memberstooffset entries
+    let named = nummembers - vm.heap.classes[child.raw].numberofprivatefields - vm.heap.classes[parent.raw].numberofprivatefields - child_private
+    let offsets = vm.table_new(0, named.to_u64())?
+    vm.heap.classes[class.raw].memberstooffset = offsets
+    vm.heap.classes[class.raw].hasuserinitinchain = vm.heap.classes[parent.raw].hasuserinitinchain
+
+    // Instance members of the parent come first, then the ones of the child, then static members
+    let names: Vec<StrId> = Vec.with_capacity<StrId>((nummembers - child_private).to_u64())
+    for idx in 0..parent_instance.to_u64() { names.push(parent_names[idx]) }
+    for idx in 0..child_instance.to_u64() { names.push(child_names[idx]) }
+    let numinstance = names.len().to_u32()
+    let statics: Vec<Value> = Vec.with_capacity<Value>((nummembers - numinstance).to_u64())
+    for idx in inherited {
+        names.push(parent_names[idx])
+        statics.push(vm.heap.classes[parent.raw].staticmembers[idx - parent_instance.to_u64()])
+    }
+    for idx in child_instance.to_u64()..child_names.len() {
+        names.push(child_names[idx])
+        statics.push(vm.heap.classes[child.raw].staticmembers[idx - child_instance.to_u64()])
+    }
+    let privatestatics = statics.len().to_u32()
+    // Private methods have no offsettomember/memberstooffset entries
+    for i in 0..child_private.to_u64() {
+        statics.push(vm.heap.classes[child.raw].staticmembers[vm.heap.classes[child.raw].privatestatics.to_u64() + i])
+    }
+    // Only public fields have names at runtime
+    for i in 0..names.len() { if !names[i].is_none() { vm.table_set(offsets, Value.str(names[i]), Value.num(i.to_f64()))? } }
+
+    vm.heap.charge(names.len() * 8 + statics.len() * 16, memcat)
+    vm.heap.classes[class.raw].offsettomember = move names
+    vm.heap.classes[class.raw].staticmembers = move statics
+    vm.heap.classes[class.raw].privatestatics = privatestatics
+    vm.heap.classes[class.raw].numberofprivatestaticmembers = child_private
+    vm.heap.classes[class.raw].numberofinstancemembers = numinstance
+    vm.heap.classes[class.raw].numberofmembers = nummembers
+    vm.heap.classes[class.raw].numberofprivatefields = vm.heap.classes[child.raw].numberofprivatefields + vm.heap.classes[parent.raw].numberofprivatefields
+    vm.heap.classes[class.raw].ownprivatefieldsstart = vm.heap.classes[child.raw].ownprivatefieldsstart + parent_instance
+
+    // Copy instance metatable
+    // Ignoring the child's instance metatable is sound because it is only ever created during NEWCLASSMEMBER instructions,
+    // which are only emitted after NEWCLASS.
+    let mt = vm.heap.classes[parent.raw].instancemetatable
+    if !mt.is_none() {
+        let copy = vm.table_clone(mt)
+        vm.heap.classes[class.raw].instancemetatable = copy
+    }
+    vm.setup_constructor(class, vm.current_env())?
+    class
+}
+
+/// Sets a public static member, which has to be declared: `luaR_addpublicstaticmember`.
+fn Vm.add_public_static_member(mut vm: Vm, class: ClassId, name: StrId, value: Value) needs { Host } fails { LuaError } {
+    let offset = vm.member_offset(class, Value.str(name)).as_num().to_u32()
+    vm.heap.classes[class.raw].staticmembers[offset - vm.heap.classes[class.raw].numberofinstancemembers] = value
+    vm.barrier(LUA_TCLASS, class.raw, value)
+    let init = vm.intern("__init")
+    if name.raw == init.raw { vm.heap.classes[class.raw].hasuserinitinchain = true }
+    // Only metamethods in the parser's allowlist are supported (see ALLOWED_METAMETHODS in Parser.cpp)
+    let tostr = vm.intern("__tostring")
+    let ismeta = name.raw == tostr.raw
+    for n in vm.tmname { if n.raw == name.raw { ismeta = true } }
+    if !ismeta { return }
+    let mt = vm.heap.classes[class.raw].instancemetatable
+    if mt.is_none() {
+        mt = vm.table_new(0, 1)?
+        vm.heap.classes[class.raw].instancemetatable = mt
+        vm.barrier(LUA_TCLASS, class.raw, Value.table(mt))
+    } else if name.raw == vm.tmname[TM_EQ].raw || name.raw == vm.tmname[TM_LT].raw || name.raw == vm.tmname[TM_LE].raw {
+        // Check if we're overriding a comparison metamethod
+        if !vm.heap.tables[mt.raw].get(vm.heap.strings, Value.str(name)).is_nil() {
+            fail vm.run_error(cat5("Overriding comparison metamethods is not allowed ('", vm.str_bytes(name), "' in class '", vm.str_bytes(vm.heap.classes[class.raw].name), "')"))
+        }
+    }
+    vm.table_set(mt, Value.str(name), value)?
+}
+
+/// Sets a private static member by its index: `luaR_addprivatestaticmember`.
+fn Vm.add_private_static_member(mut vm: Vm, class: ClassId, pindex: u32, value: Value) needs { Host } {
+    let i = vm.heap.classes[class.raw].privatestatics + pindex
+    vm.heap.classes[class.raw].staticmembers[i] = value
+    vm.barrier(LUA_TCLASS, class.raw, value)
+}
+
+/// Creates an instance with the given members: `luaR_newblankobject`.
+fn Vm.new_object(mut vm: Vm, class: ClassId, move members: Vec<Value>) -> ObjectId {
+    let memcat = vm.cur.activememcat
+    vm.heap.charge(SIZEOF_OBJECT + members.len() * 16, memcat)
+    let o = Object { marked: vm.heap.white(), memcat, class, members: move members }
+    if vm.heap.free_objects.try_pop() is .Some(i) {
+        vm.heap.objects[i] = move o
+        ObjectId { raw: i }
+    } else {
+        vm.heap.objects.push(move o)
+        ObjectId { raw: (vm.heap.objects.len() - 1).to_u32() }
+    }
+}
+
+/// Creates an instance and passes the arguments on to its `__init` method: `luaR_constructobject`, the `__call`
+/// metamethod of classes.
+fn Vm.construct_object(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    // try_func_tm has inserted the class being called ahead of the call arguments
+    let class = vm.cur.stack[vm.cur.base].as_class()
+    let n = vm.heap.classes[class.raw].numberofinstancemembers.to_u64()
+    let self_ = vm.new_object(class, Vec.filled(n, NIL))
+    let init = vm.intern("__init")
+    let offset = vm.member_offset(class, Value.str(init)).as_num().to_u32() - vm.heap.classes[class.raw].numberofinstancemembers
+    let f = vm.heap.classes[class.raw].staticmembers[offset]
+    // Discount the class object
+    let numargs = vm.cur.top - vm.cur.base - 1
+    // Put self onto the stack to ensure that it unconditionally survives GC during execution of __init.
+    // The reference via the `self` argument to __init is insufficient to guarantee survival because `__init` may do `self =
+    // nil` and trigger GC.
+    vm.push_unchecked(Value.object(self_))
+    vm.reserve_stack(2 + numargs)?
+    let func = vm.cur.top
+    vm.push_unchecked(f) // __init itself
+    vm.push_unchecked(Value.object(self_)) // self
+    // Forward arguments
+    // Skip the class object placed on the stack by try_func_tm
+    for i in 1..numargs + 1 { vm.push_unchecked(vm.cur.stack[vm.cur.base + i]) }
+    vm.call_at(func, 0)?
+    // self is still on top
+    1
+}
+
+/// The default `__init`: copies each instance member from a field of the second argument. `luaR_defaultcreateobject`.
+fn Vm.default_create_object(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let class = vm.heap.closures[vm.current_function().raw].upvals[0].as_class()
+    let name = vm.heap.classes[class.raw].name
+    if vm.heap.classes[class.raw].hasuserinitinchain {
+        fail vm.error(cat3("Class ", vm.str_bytes(name), " must define a constructor because it is derived from a class that defines one"))
+    }
+    if vm.heap.classes[class.raw].numberofprivatefields != 0 {
+        let why = if vm.heap.classes[class.raw].super.is_none() { " must define a constructor because it has private fields" } else { " must define a constructor because it or a class it inherits from has private fields" }
+        fail vm.error(cat3("Class ", vm.str_bytes(name), why))
+    }
+    let numargs = vm.get_top()
+    if numargs != 2 {
+        fail vm.error(cat4("The constructor of ", vm.str_bytes(name), " must be called with 2 arguments.  Got ", num_to_bytes(numargs.to_f64())))
+    }
+    let inst = vm.cur.stack[vm.cur.base]
+    if inst.tag != LUA_TOBJECT {
+        fail vm.error(cat2(vm.str_bytes(name), ".__init must be called with an instance of the class as its first argument"))
+    }
+    let o = inst.as_object()
+    if vm.heap.objects[o.raw].class.raw != class.raw {
+        let other = vm.heap.classes[vm.heap.objects[o.raw].class.raw].name
+        fail vm.error(cat4("Cannot call ", vm.str_bytes(name), ".__init on an instance of class ", vm.str_bytes(other)))
+    }
+    // Use the second argument to initialize all class members.
+    let props = vm.cur.base + 1
+    for idx in 0..vm.heap.classes[class.raw].numberofinstancemembers.to_u64() {
+        let key = vm.heap.classes[class.raw].offsettomember[idx]
+        if key.is_none() { continue }
+        let v = vm.val_get(vm.cur.stack[props], Value.str(key))?
+        vm.heap.objects[o.raw].members[idx] = v
+        vm.barrier(LUA_TOBJECT, o.raw, v)
+    }
+    0
+}
+
+/// Whether a table constructor's fields fit an instance: `luaR_classmatchesshape`.
+fn Vm.class_matches_shape(vm: Vm, class: ClassId, shape: TableId) -> ConstructMatch {
+    let c = vm.heap.classes[class.raw]
+    // custom constructor means we cannot directly construct from a shape
+    if c.hasuserinitinchain || c.numberofprivatefields > 0 { return .Mismatch }
+    let membercount: u32 = 0
+    let defaultinit = true
+    for n in vm.heap.tables[shape.raw].node {
+        let key = n.key()
+        // no key in shape, field will initialize to nil
+        if key.is_nil() { continue }
+        if !key.is_str() { return .Mismatch }
+        let offset = vm.member_offset(class, key)
+        if !offset.is_num() { return .Mismatch }
+        // cannot override static members
+        if offset.as_num().to_u32() >= c.numberofinstancemembers { return .Mismatch }
+        membercount += 1
+        // check if the default table shape constants are all 0.0 exactly, to use a faster path
+        if !(n.val.is_num() && n.val.bits == 0) { defaultinit = false }
+    }
+    if defaultinit && membercount == c.numberofinstancemembers { .MatchZeroed } else { .Match }
+}
+
+/// Runs CONSTRUCT: creates an instance if the callee is a class whose members are the fields of the table constructor, or the
+/// table otherwise. `luaR_tryconstructobject`.
+fn Vm.try_construct_object(mut vm: Vm, target: u64, maybeclass: Value, slotid: u64) {
+    let p = vm.cur.base_ci[vm.cur.ci].p.raw
+    let .Construct { shape, classid, matched } = vm.heap.protos[p].feedbackvec[slotid] else { return }
+    let table = vm.heap.protos[p].k[shape].as_table()
+    if maybeclass.tag == LUA_TCLASS {
+        let class = maybeclass.as_class()
+        let id = vm.heap.classes[class.raw].id
+        let m = matched
+        if classid != id {
+            // when we ran out of class IDs, don't cache
+            m = if id == 0 { .Mismatch } else { vm.class_matches_shape(class, table) }
+            vm.heap.protos[p].feedbackvec[slotid] = .Construct { shape, classid: id, matched: m }
+        }
+        if m != .Mismatch {
+            let n = vm.heap.classes[class.raw].numberofinstancemembers.to_u64()
+            let members: Vec<Value> = []
+            if m == .MatchZeroed {
+                members = Vec.filled(n, Value.num(0.0))
+            } else {
+                members = Vec.with_capacity<Value>(n)
+                for i in 0..n { members.push(vm.heap.tables[table.raw].get(vm.heap.strings, Value.str(vm.heap.classes[class.raw].offsettomember[i]))) }
+            }
+            let o = vm.new_object(class, move members)
+            vm.cur.stack[target] = Value.object(o)
+            return
+        }
+    }
+    let t = vm.table_clone(table)
+    vm.cur.stack[target] = Value.table(t)
+}
+
+/// Whether `class` is `ancestor` or derived from it: `luaR_issubclass`.
+pub fn Vm.is_subclass(vm: Vm, class: ClassId, ancestor: ClassId) -> bool {
+    let c = class
+    while !c.is_none() {
+        if c.raw == ancestor.raw { return true }
+        c = vm.heap.classes[c.raw].super
+    }
+    false
+}
+
+/// `luaR_isinstance`
+pub fn Vm.is_instance(vm: Vm, o: ObjectId, class: ClassId) -> bool { vm.is_subclass(vm.heap.objects[o.raw].class, class) }

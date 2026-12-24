@@ -1,0 +1,260 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+// The cases of TypeVar.test.cpp that build types by hand, and tests of the model itself.
+
+test "names are interned bytes, and common names have fixed ids" {
+    let types = TypeStore.new()
+    assert types.names.intern("__index") == META_INDEX
+    assert types.names.intern("typeofRoot") == TYPEOF_ROOT_TAG
+    assert types.names.intern("") == EMPTY_NAME
+    let a = types.names.intern(b"\xff")
+    let b = types.names.intern("a")
+    assert types.names.less(b, a) && types.names.intern(b"\xff") == a
+    assert types.names.find("nobody").is_none()
+}
+
+test "props stay sorted by name" {
+    let types = TypeStore.new()
+    let props = Props {}
+    for s in ["m", "b", "zz", "a", "z", "k", "c", "y", "x", "w"] {
+        let name = types.names.intern(s)
+        props.insert(types.names, name, Property.rw(NIL_TYPE))
+    }
+    let m = types.names.intern("m")
+    props.insert(types.names, m, Property.readonly(ANY_TYPE))
+    let text = ""
+    for p in props.entries { text.push(types.names.text(p.name)) }
+    assert text == "abckmwxyzzz"
+    assert props.get(types.names, m) is .Some(p) && p.is_read_only()
+    assert props.remove(types.names, m).is_some() && !props.contains(types.names, m) && props.len() == 9
+}
+
+test "binding, copying and reassigning" {
+    let types = TypeStore.new()
+    let arena = types.new_arena()
+    let free = types.fresh_type(arena, .None, Polarity.UNKNOWN)
+    let a = types.add_type(arena, .Bound(free))
+    let b = types.add_type(arena, .Bound(a))
+    assert types.follow(b) == free
+    types.bind(free, STRING_TYPE)
+    assert types.follow(b) == STRING_TYPE && types.arena_of(b) == arena
+
+    let table = types.add_table(arena, TableType {})
+    let copy = types.add_type(arena, types.copy_type(types.get(table)))
+    assert types.get(copy) is .Table(t) && types.get(table) is .Table(u) && t != u
+    if types.get(copy) is .Table(t) { types.tables[t.raw].state = .Sealed }
+    assert types.get(table) is .Table(t) && types.tables[t.raw].state == .Unsealed
+    types.reassign(table, copy)
+    assert types.get(table) is .Table(t) && types.tables[t.raw].state == .Sealed
+}
+
+/// Seals every table under a type: the shape of most passes over the graph.
+priv fn seal_tables(mut types: TypeStore, mut seen: Set<TypeId>, id: TypeId) {
+    let ty = types.follow(id)
+    if !seen.insert(ty) { return }
+    match types.get(ty) {
+        .Table(t) => {
+            types.tables[t.raw].state = .Sealed
+            for i in 0..types.tables[t.raw].props.len() {
+                let p = types.tables[t.raw].props.entries[i].prop
+                if p.read_ty is .Some(read) { seal_tables(mut types, mut seen, read) }
+            }
+        }
+        .Union(u) => { for option in types.union_options(u) { seal_tables(mut types, mut seen, option) } }
+        _ => ()
+    }
+}
+
+test "passes match on a type and write to the store in the arms" {
+    let types = TypeStore.new()
+    let x = types.names.intern("x")
+    let inner = types.add_table(BUILTIN_ARENA, TableType {})
+    let optional = types.add_union(BUILTIN_ARENA, [inner, NIL_TYPE])
+    let outer = types.make_table(TableType {})
+    if outer is .Table(t) { types.tables[t.raw].props.insert(types.names, x, Property.rw(optional)) }
+    let root = types.add_type(BUILTIN_ARENA, outer)
+    let seen: Set<TypeId> = Set.new()
+    seal_tables(mut types, mut seen, root)
+    assert types.get(inner) is .Table(t) && types.tables[t.raw].state == .Sealed
+
+    // A loop over a payload may write to other pools.
+    let negations: Vec<TypeId> = []
+    for option in types.unions[as_union(types, optional).raw].options {
+        negations.push(types.add_type(BUILTIN_ARENA, .Negation(option)))
+    }
+    assert types.get(negations[1]) is .Negation(ty) && ty == NIL_TYPE
+}
+
+test "clearing an arena leaves the others alone" {
+    let types = TypeStore.new()
+    let arena = types.new_arena()
+    let other = types.new_arena()
+    let gone = types.add_union(arena, [NIL_TYPE, STRING_TYPE])
+    let kept = types.add_union(other, [NIL_TYPE, STRING_TYPE])
+    types.add_type_pack(arena, [gone], .None)
+    assert types.arenas[arena.raw].type_count == 1 && types.arenas[arena.raw].pack_count == 1
+    types.clear_arena(arena)
+    assert types.get(gone) is .Any && types.is_optional(kept) && types.arenas[arena.raw].type_count == 0
+}
+
+/// The union that `ty` is.
+priv fn as_union(types: TypeStore, ty: TypeId) -> UnionId {
+    if types.get(ty) is .Union(u) { return u }
+    assert types.get(ty) is .Union(_)
+    UnionId { raw: std.u32.MAX }
+}
+
+priv fn new_union(mut types: TypeStore, move options: Vec<TypeId>) -> UnionId {
+    as_union(types, types.add_union(BUILTIN_ARENA, move options))
+}
+
+test "subset_check" {
+    let types = TypeStore.new()
+    let super = new_union(mut types, [NUMBER_TYPE, STRING_TYPE, BOOLEAN_TYPE])
+    let sub = new_union(mut types, [NUMBER_TYPE, STRING_TYPE])
+    let not_sub = new_union(mut types, [NUMBER_TYPE, NIL_TYPE])
+    assert types.is_subset(super, sub)
+    assert !types.is_subset(super, not_sub)
+}
+
+test "iterate_over_UnionType" {
+    let types = TypeStore.new()
+    let u = new_union(mut types, [NUMBER_TYPE, STRING_TYPE, ANY_TYPE])
+    assert types.union_options(u) == types.unions[u.raw].options
+}
+
+// Also stands for iterating_over_nested_UnionTypes_postfix_operator_plus_plus.
+test "iterating_over_nested_UnionTypes" {
+    let types = TypeStore.new()
+    let inner = types.add_union(BUILTIN_ARENA, [NUMBER_TYPE, STRING_TYPE])
+    let u = new_union(mut types, [ANY_TYPE, inner])
+    assert types.union_options(u) == [ANY_TYPE, NUMBER_TYPE, STRING_TYPE]
+}
+
+test "iterator_detects_cyclic_UnionTypes_and_skips_over_them" {
+    let types = TypeStore.new()
+    let a = types.add_union(BUILTIN_ARENA, [])
+    let b = types.add_union(BUILTIN_ARENA, [NUMBER_TYPE, STRING_TYPE, a])
+    types.unions[as_union(types, a).raw].options.push(b)
+    assert types.union_options(as_union(types, b)) == [NUMBER_TYPE, STRING_TYPE]
+}
+
+// Also stands for UnionTypeIterator_with_vector_iter_ctor.
+test "iterator_descends_on_nested_in_first_operator*" {
+    let types = TypeStore.new()
+    let inner = types.add_union(BUILTIN_ARENA, [STRING_TYPE, NUMBER_TYPE])
+    let u = new_union(mut types, [inner, BOOLEAN_TYPE])
+    assert types.union_options(u) == [STRING_TYPE, NUMBER_TYPE, BOOLEAN_TYPE]
+}
+
+test "UnionTypeIterator_with_empty_union" {
+    let types = TypeStore.new()
+    let u = new_union(mut types, [])
+    assert types.union_options(u).is_empty()
+}
+
+test "UnionTypeIterator_with_only_cyclic_union" {
+    let types = TypeStore.new()
+    let ty = types.add_union(BUILTIN_ARENA, [])
+    let u = as_union(types, ty)
+    types.unions[u.raw].options.push(ty)
+    types.unions[u.raw].options.push(ty)
+    assert types.union_options(u).is_empty()
+}
+
+test "tagging_tables" {
+    let types = TypeStore.new()
+    let foo = types.names.intern("foo")
+    let ty = types.add_table(BUILTIN_ARENA, TableType {})
+    assert !types.has_tag(ty, foo)
+    types.attach_tag(ty, foo)
+    assert types.has_tag(ty, foo)
+}
+
+test "tagging_extern_types" {
+    let types = TypeStore.new()
+    let foo = types.names.intern("foo")
+    let base = types.add_extern(BUILTIN_ARENA, ExternType { name: types.names.intern("Base") })
+    assert !types.has_tag(base, foo)
+    types.attach_tag(base, foo)
+    assert types.has_tag(base, foo)
+}
+
+test "tagging_subextern_types" {
+    let types = TypeStore.new()
+    let foo = types.names.intern("foo")
+    let bar = types.names.intern("bar")
+    let base = types.add_extern(BUILTIN_ARENA, ExternType { name: types.names.intern("Base") })
+    let derived = types.add_extern(BUILTIN_ARENA, ExternType { name: types.names.intern("Derived"), parent: .Some(base) })
+    assert !types.has_tag(base, foo) && !types.has_tag(derived, foo)
+    types.attach_tag(base, foo)
+    assert types.has_tag(base, foo) && types.has_tag(derived, foo)
+    types.attach_tag(derived, bar)
+    assert !types.has_tag(base, bar) && types.has_tag(derived, bar)
+}
+
+test "tagging_functions" {
+    let types = TypeStore.new()
+    let foo = types.names.intern("foo")
+    let ty = types.add_function(BUILTIN_ARENA, FunctionType { arg_types: EMPTY_TYPE_PACK, ret_types: EMPTY_TYPE_PACK })
+    assert !types.has_tag(ty, foo)
+    types.attach_tag(ty, foo)
+    assert types.has_tag(ty, foo)
+}
+
+test "tagging_props" {
+    let types = TypeStore.new()
+    let foo = types.names.intern("foo")
+    let prop = Property {}
+    assert !types.tags_contain(prop.tags, foo)
+    prop.tags = types.with_tag(prop.tags, foo)
+    assert types.tags_contain(prop.tags, foo)
+}
+
+test "isString_on_string_singletons" {
+    let types = TypeStore.new()
+    let hello = types.add_type(BUILTIN_ARENA, types.make_string_singleton("hello"))
+    assert types.is_string(hello)
+}
+
+test "isString_on_unions_of_various_string_singletons" {
+    let types = TypeStore.new()
+    let hello = types.add_type(BUILTIN_ARENA, types.make_string_singleton("hello"))
+    let bye = types.add_type(BUILTIN_ARENA, types.make_string_singleton("bye"))
+    assert types.is_string(types.add_union(BUILTIN_ARENA, [hello, bye]))
+}
+
+test "proof_that_isString_uses_all_of" {
+    let types = TypeStore.new()
+    let hello = types.add_type(BUILTIN_ARENA, types.make_string_singleton("hello"))
+    let bye = types.add_type(BUILTIN_ARENA, types.make_string_singleton("bye"))
+    assert !types.is_string(types.add_union(BUILTIN_ARENA, [hello, bye, BOOLEAN_TYPE]))
+}
+
+test "isBoolean_on_boolean_singletons" { assert TypeStore.new().is_boolean(TRUE_TYPE) }
+
+test "isBoolean_on_unions_of_true_or_false_singletons" {
+    let types = TypeStore.new()
+    assert types.is_boolean(types.add_union(BUILTIN_ARENA, [TRUE_TYPE, FALSE_TYPE]))
+}
+
+test "proof_that_isBoolean_uses_all_of" {
+    let types = TypeStore.new()
+    assert !types.is_boolean(types.add_union(BUILTIN_ARENA, [TRUE_TYPE, FALSE_TYPE, STRING_TYPE]))
+}
+
+test "content_reassignment" {
+    let types = TypeStore.new()
+    let symbol = types.names.intern("@global/any")
+    let my_any = types.add_type(BUILTIN_ARENA, .Any)
+    types.nodes[my_any.raw].persistent = true
+    types.nodes[my_any.raw].documentation_symbol = .Some(symbol)
+    let arena = types.new_arena()
+    let future_any = types.fresh_type_at(arena, .None, TypeLevel {})
+    types.reassign(future_any, my_any)
+    assert types.get(future_any) is .Any
+    assert !types.nodes[future_any.raw].persistent
+    assert types.nodes[future_any.raw].documentation_symbol == .Some(symbol)
+    assert types.arena_of(future_any) == arena
+}

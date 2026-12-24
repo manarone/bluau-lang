@@ -1,0 +1,140 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// An optional reason or replacement from @deprecated.
+pub struct LintDeprecation {
+    pub replacement: Option<str> = .None
+    pub reason: Option<str> = .None
+}
+
+pub struct LintProperty {
+    pub deprecated: Option<str> = .None
+    pub read: Option<TypeId> = .None
+}
+
+@derive(Copy, Eq)
+pub enum LintIndexer { Other, Missing, String }
+
+pub enum LintType {
+    Other
+    Number
+    String
+    Function { returns: u64, deprecated: Option<LintDeprecation> }
+    Table { name: Option<str>, indexer: LintIndexer }
+    Extern(str)
+    Metatable { table: TypeId, metatable: TypeId }
+    Union(Vec<TypeId>)
+    Intersection(Vec<TypeId>)
+}
+
+/// The checker supplies followed ids and the relevant projection of its
+/// type tables. Property queries include inherited extern properties.
+/// Missing denotes a non-generic table with named fields and no indexer.
+pub service LintTypes {
+    fn expression_type(expr: luau.ast.ExprId) -> Option<TypeId>
+    fn describe(ty: TypeId) -> LintType { .Other }
+    fn property(ty: TypeId, name: str) -> Option<LintProperty> from {} { .None }
+    /// The names of all deprecated properties, if there is no deprecated function. Nothing if that isn't known.
+    fn deprecated_properties() -> Option<Vec<str>> { .None }
+}
+
+pub layer LintTypes.Syntax: LintTypes {
+    fn expression_type(expr: luau.ast.ExprId) -> Option<TypeId> { .None }
+}
+
+priv fn lint_deprecated_function(ty: TypeId, stack: [TypeId], depth: u32) -> Option<LintDeprecation> needs { LintTypes } {
+    if depth >= 128 { return .None }
+    match LintTypes.describe(ty) {
+        .Function { deprecated, .. } => if lint_contains(stack, ty) { .None } else { deprecated.clone() }
+        .Union(parts) | .Intersection(parts) => {
+            let first: Option<LintDeprecation> = .None
+            for part in parts {
+                let candidate = lint_deprecated_function(part, stack, depth + 1)?
+                if first.is_none() { first = .Some(move candidate) }
+            }
+            first
+        }
+        _ => .None
+    }
+}
+
+priv fn lint_deprecation(mut c: LintContext, loc: luau.ast.Location, label: str, info: LintDeprecation) {
+    let text = "$label is deprecated"
+    if info.replacement is .Some(name) { text.push(", use '$name' instead") }
+    if info.reason is .Some(reason) { text.push(". $reason") }
+    lint_warn(mut c, .DeprecatedApi, loc, move text)
+}
+
+priv fn lint_property(ty: TypeId, name: str, depth: u32) -> Option<(Option<str>, LintProperty)> needs { LintTypes } {
+    if depth >= 128 { return .None }
+    match LintTypes.describe(ty) {
+        .Extern(owner) => {
+            let prop = LintTypes.property(ty, name)?
+            .Some((.Some(owner.clone()), move prop))
+        }
+        .Table { name: owner, .. } => {
+            let prop = LintTypes.property(ty, name)?
+            if owner is .Some(s) && s.starts_with("typeof(") && s.ends_with(")") {
+                return .Some((.Some(s[7..s.len() - 1].clone()), move prop))
+            }
+            .Some((owner.clone(), move prop))
+        }
+        .Metatable { table, metatable } => {
+            if lint_property(table, name, depth + 1) is .Some(found) { return .Some(move found) }
+            if !(LintTypes.describe(metatable) is .Table { .. }) { return .None }
+            let index = LintTypes.property(metatable, "__index")?
+            lint_property(index.read?, name, depth + 1)
+        }
+        _ => .None
+    }
+}
+
+priv fn member_label(container: Option<str>, name: str) -> str {
+    if container is .Some(owner) { "Member '$owner.$name'" } else { "Member '$name'" }
+}
+
+priv fn lint_member(mut c: LintContext, tree: luau.ast.Ast, id: luau.ast.ExprId, env: LintEnvironment, stack: [TypeId]) needs { LintTypes } {
+    let .IndexName { expr, index, .. } = tree.expr_kind(id) else { return }
+    let loc = tree.expr(id).loc
+    let name = tree.names.text(index)
+    let global: Option<str> = if tree.expr_kind(expr) is .Global(n) { .Some(tree.names.text(n)) } else { .None }
+    let ty: Option<TypeId> = .None
+    if LintTypes.expression_type(expr) is .Some(receiver) {
+        if lint_property(receiver, name, 0) is .Some(pair) {
+            let (owner, prop) = move pair
+            if prop.deprecated is .Some(replacement) {
+                let info = LintDeprecation {}
+                if !replacement.is_empty() { info.replacement = .Some(replacement.clone()) }
+                lint_deprecation(mut c, loc, member_label(owner, name), info)
+                return
+            }
+            ty = prop.read
+        } else { ty = LintTypes.expression_type(id) }
+    } else if tree.expr_kind(expr) is .Global(n) && env.globals.get_view(n) is .Some(binding) &&
+        binding.deprecated_members.get_view(name) is .Some(replacement) {
+        let info = LintDeprecation {}
+        if !replacement.is_empty() { info.replacement = .Some(replacement.to_owned()) }
+        lint_deprecation(mut c, loc, member_label(global, name), info)
+    }
+    if ty is .Some(t) && lint_deprecated_function(t, stack, 0) is .Some(info) {
+        lint_deprecation(mut c, loc, member_label(global, name), info)
+    }
+}
+
+priv fn lint_fenv(mut c: LintContext, tree: luau.ast.Ast, loc: luau.ast.Location, func: luau.ast.ExprId, level: luau.ast.ExprId) needs { LintTypes } {
+    let .Global(n) = tree.expr_kind(func) else { return }
+    let name = tree.names.text(n)
+    if name != "getfenv" && name != "setfenv" { return }
+    if tree.expr_kind(level) is .ConstantNumber { .. } || (LintTypes.expression_type(level) is .Some(t) && LintTypes.describe(t) is .Number) {
+        let hint = if name == "getfenv" { "; consider using 'debug.info' instead" } else { "" }
+        lint_warn(mut c, .DeprecatedApi, loc, "Function '$name' is deprecated$hint")
+    }
+}
+
+/// A name of a function that may be deprecated.
+priv fn lint_deprecated_name(mut l: Linter, tree: luau.ast.Ast, id: luau.ast.ExprId, name: luau.ast.Name) needs { LintTypes } {
+    if l.skips_deprecation { return }
+    if LintTypes.expression_type(id) is .Some(t) && !l.stack.contains(t) && LintTypes.describe(t) is .Function { deprecated: .Some(info), .. } {
+        lint_deprecation(mut l.c, tree.expr(id).loc, "Function '${tree.names.text(name)}'", info)
+    }
+}

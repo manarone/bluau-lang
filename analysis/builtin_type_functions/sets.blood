@@ -1,0 +1,260 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv struct UnionArguments { options: TypeIds = TypeIds {} }
+
+impl TypeVisitor for UnionArguments {
+    fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit {
+        if types.get(ty) is .Union(_) { return .Children }
+        if types.get(ty) is .TypeFunctionInstance(i) && types.instances[i.raw].function == .Union { return .Children }
+        let _ = v.options.insert_raw(ty)
+        .Skip
+    }
+
+    fn visit_pack(mut v: Self, types: TypeStore, tp: TypePackId, walk: TypeWalk) -> Visit { .Skip }
+}
+
+priv fn union_type_function(mut types: TypeStore, graph: ConstraintGraph, arena: ArenaId, subject: TypeId, args: [TypeId]) -> TypeFunctionReductionResult fails { InternalCompilerError } {
+    if args.len() == 1 { return reduced(types.follow(args[0])) }
+    let collector = UnionArguments {}
+    let walk = TypeWalk.once("CollectUnionTypeOptions", true)
+    types.traverse(mut walk, mut collector, .Type(subject))?
+    let blocked_types: Vec<TypeId> = []
+    for t in collector.options.items() {
+        if types.get(t) is .TypeFunctionInstance(_) || graph.is_pending(types, t) { blocked_types.push(t) }
+    }
+    if !blocked_types.is_empty() { return TypeFunctionReductionResult { blocked_types: move blocked_types } }
+    let result = NEVER_TYPE
+    for t in collector.options.items() {
+        let next = types.simplify_union(arena, result, t)?
+        if !next.blocked_types.is_empty() { return TypeFunctionReductionResult { blocked_types: move next.blocked_types } }
+        result = next.result
+    }
+    reduced(result)
+}
+
+priv fn intersect_type_function(mut types: TypeStore, graph: ConstraintGraph, arena: ArenaId, args: [TypeId]) -> TypeFunctionReductionResult fails { InternalCompilerError } {
+    if args.len() == 1 { return reduced(types.follow(args[0])) }
+    if args.len() == 2 {
+        if types.followed(args[1]) is .NoRefine { return reduced(types.follow(args[0])) }
+        if types.followed(args[0]) is .NoRefine { return reduced(types.follow(args[1])) }
+    }
+    for arg in args {
+        let ty = types.follow(arg)
+        if graph.is_pending(types, ty) { return reduction_blocked(ty) }
+        if types.get(ty) is .Never { return reduced(NEVER_TYPE) }
+    }
+    let result = UNKNOWN_TYPE
+    let incompatible = TypeIds {}
+    for arg in args {
+        let ty = types.follow(arg)
+        if types.get(ty) is .NoRefine { continue }
+        let next = if types.intersect_with_simple_discriminant(arena, result, ty) is .Some(simple) {
+            SimplifyResult { result: simple }
+        } else { types.simplify_intersection(arena, result, ty)? }
+        // Preserve an explanation for autocomplete when the simplified intersection would be never.
+        if types.get(next.result) is .Never {
+            incompatible.insert(types, ty)
+            continue
+        }
+        if (next.blocked_types.any { t => !(types.get(t) is .Generic(_)) }) {
+            return TypeFunctionReductionResult { blocked_types: move next.blocked_types }
+        }
+        result = next.result
+    }
+    if !incompatible.is_empty() {
+        // Upstream iterates a hash set of pointers. It puts what was refined in front of the refinement more often than not.
+        let parts = TypeIds {}
+        let _ = parts.insert_raw(result)
+        for ty in incompatible.items() { let _ = parts.insert_raw(ty) }
+        if parts.len() == 1 { return reduced(parts.items()[0]) }
+        return reduced(types.add_intersection(arena, parts.take()))
+    }
+    if types.get(result) is .Never { return reduced(types.add_intersection(arena, args.to_vec())) }
+    reduced(result)
+}
+
+priv fn logical_type_function(mut types: TypeStore, graph: ConstraintGraph, arena: ArenaId, subject: TypeId, op: TypeFunction, args: [TypeId]) -> TypeFunctionReductionResult fails { InternalCompilerError } {
+    let lhs = types.follow(args[0])
+    let rhs = types.follow(args[1])
+    if lhs != rhs {
+        if rhs == subject { return reduced(lhs) }
+        if lhs == subject { return reduced(rhs) }
+    }
+    for t in [lhs, rhs] {
+        if is_blocked_or_unsolved_type(types, t) || (op == .And && graph.is_pending(types, t)) { return reduction_blocked(t) }
+    }
+    let filtered = types.simplify_intersection(arena, lhs, if op == .And { FALSY_TYPE } else { TRUTHY_TYPE })?
+    let overall = types.simplify_union(arena, rhs, filtered.result)?
+    filtered.blocked_types.append_move(move overall.blocked_types)
+    TypeFunctionReductionResult { result: .Some(overall.result), blocked_types: move filtered.blocked_types }
+}
+
+@derive(Copy) priv struct RefinableType { found: bool = false }
+
+impl TypeVisitor for RefinableType {
+    fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit {
+        if v.found { return .Skip }
+        match types.get(ty) {
+            .NoRefine => .Skip
+            .Table(_) | .Metatable(_) | .Function(_) | .Union(_) | .Intersection(_) | .Negation(_) => .Children
+            _ => { v.found = true; .Skip }
+        }
+    }
+}
+
+/// Whether a refinement refers to something other than NoRefine: upstream's `ContainsRefinableType`.
+priv fn is_refinable(types: TypeStore, ty: TypeId) -> bool fails { InternalCompilerError } {
+    // Most are a simple type or its negation.
+    let first = if types.get(ty) is .Negation(x) { types.followed(x) } else { types.get(ty) }
+    if !(first is .NoRefine | .Table(_) | .Metatable(_) | .Function(_) | .Union(_) | .Intersection(_) | .Negation(_)) { return true }
+    let v = RefinableType {}
+    let walk = TypeWalk.once("ContainsRefinableType", true)
+    types.traverse(mut walk, mut v, .Type(ty))?
+    v.found
+}
+
+priv struct RefinementBlockers { found: Vec<TypeId> = [] }
+
+impl TypeVisitor for RefinementBlockers {
+    fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit {
+        match types.get(ty) {
+            .Blocked(_) | .PendingExpansion(_) => { v.found.push(ty); .Skip }
+            .Extern(_) => .Skip
+            _ => .Children
+        }
+    }
+}
+
+@derive(Copy) priv struct RefineTypeScrubber { needle: TypeId }
+
+impl Substitutor for RefineTypeScrubber {
+    fn is_pack_dirty(mut v: Self, s: Substitution, types: TypeStore, tp: TypePackId) -> bool { false }
+    fn clean_pack(mut v: Self, mut s: Substitution, mut types: TypeStore, tp: TypePackId) -> TypePackId { tp }
+
+    fn is_dirty(mut v: Self, s: Substitution, types: TypeStore, ty: TypeId) -> bool {
+        match types.get(ty) {
+            .Union(u) => types.union_options(u).contains(v.needle)
+            .Intersection(i) => types.intersection_parts(i).contains(v.needle)
+            _ => ty == v.needle
+        }
+    }
+
+    fn ignore_children(v: Self, s: Substitution, types: TypeStore, ty: TypeId) -> bool {
+        !(types.get(ty) is .Union(_) | .Intersection(_))
+    }
+
+    fn clean(mut v: Self, mut s: Substitution, mut types: TypeStore, ty: TypeId) -> TypeId {
+        let keep = TypeIds {}
+        let union = types.get(ty) is .Union(_)
+        let items = match types.get(ty) {
+            .Union(u) => types.union_options(u)
+            .Intersection(i) => types.intersection_parts(i)
+            _ => return if ty == v.needle { UNKNOWN_TYPE } else { ty }
+        }
+        for part in items {
+            if part == v.needle { continue }
+            if (union && types.get(part) is .Never) || (!union && types.get(part) is .Unknown) { continue }
+            keep.insert(types, part)
+        }
+        if keep.is_empty() { return if union { NEVER_TYPE } else { UNKNOWN_TYPE } }
+        if keep.len() == 1 { return keep.items()[0] }
+        if union { types.add_union(s.arena, keep.take()) } else { types.add_intersection(s.arena, keep.take()) }
+    }
+}
+
+priv fn refine_type_function(mut types: TypeStore, mut n: Normalizer, graph: ConstraintGraph, arena: ArenaId, subject: TypeId, args: [TypeId]) -> TypeFunctionReductionResult fails { InternalCompilerError } {
+    let target = types.follow(args[0])
+    // Clip the recursive part of t1 = refine<T | t1, Y>. Upstream's occurs check visits unions only.
+    if target == subject || (types.get(target) is .Union(u) && types.union_options(u).contains(subject)) {
+        let scrubber = RefineTypeScrubber { needle: subject }
+        let subst = Substitution.new(NO_LOG, arena)
+        target = subst.substitute(mut types, mut scrubber, target) ?? target
+    }
+    let discriminants: Vec<TypeId> = []
+    for i in 1..args.len() {
+        let t = types.follow(args[i])
+        if types.get(t) is .Unknown | .NoRefine { continue }
+        if is_refinable(types, t)? { discriminants.push(t) }
+    }
+    if discriminants.is_empty() { return reduced(target) }
+    if is_blocked_or_unsolved_type(types, target) { return reduction_blocked(target) }
+    for t in discriminants { if graph.is_pending(types, t) { return reduction_blocked(t) } }
+    while (try discriminants.pop()).ok() is .Some(t) {
+        let d = types.follow(t)
+        if types.get(d) is .Union(u) {
+            let working = NEVER_TYPE
+            for j in 0..types.unions[u.raw].options.len() {
+                let option = types.unions[u.raw].options[j]
+                let next = types.simplify_union(arena, working, option)?
+                if !next.blocked_types.is_empty() { return TypeFunctionReductionResult { blocked_types: move next.blocked_types } }
+                working = next.result
+            }
+            d = working
+        }
+        // Distribute a & (b | c) over a union that didn't simplify away.
+        if types.get(d) is .Union(u) {
+            let combined = NEVER_TYPE
+            for j in 0..types.unions[u.raw].options.len() {
+                let option = types.follow(types.unions[u.raw].options[j])
+                let step = step_refine(mut types, mut n, arena, target, option)?
+                let .Some(refined) = step.result else { return step }
+                let next = types.simplify_union(arena, combined, refined)?
+                if !next.blocked_types.is_empty() { return TypeFunctionReductionResult { blocked_types: move next.blocked_types } }
+                combined = next.result
+            }
+            target = combined
+        } else {
+            let step = step_refine(mut types, mut n, arena, target, d)?
+            let .Some(refined) = step.result else { return step }
+            target = refined
+        }
+    }
+    reduced(target)
+}
+
+priv fn step_refine(mut types: TypeStore, mut n: Normalizer, arena: ArenaId, target: TypeId, d: TypeId) -> TypeFunctionReductionResult fails { InternalCompilerError } {
+    let first = if types.get(d) is .Negation(x) { types.followed(x) } else { types.get(d) }
+    if first is .Blocked(_) || !is_walk_leaf(first) {
+        let blockers = RefinementBlockers {}
+        let walk = TypeWalk.once("FindRefinementBlockers", true)
+        types.traverse(mut walk, mut blockers, .Type(d))?
+        if !blockers.found.is_empty() { return TypeFunctionReductionResult { blocked_types: move blockers.found } }
+    }
+    if types.intersect_with_simple_discriminant(arena, target, d) is .Some(t) { return reduced(t) }
+    if types.get(d) is .Negation(x) && types.is_nil(types.follow(x)) {
+        let result = types.simplify_intersection(arena, target, d)?
+        let blocked_types: Vec<TypeId> = []
+        for t in result.blocked_types {
+            if types.followed(t) is .Blocked(_) | .PendingExpansion(_) { blocked_types.push(t) }
+        }
+        if types.followed(target) is .Union(u) {
+            for t in types.union_options(u) { if is_blocked_or_unsolved_type(types, t) { blocked_types.push(t) } }
+        }
+        if !blocked_types.is_empty() { return TypeFunctionReductionResult { blocked_types: move blocked_types } }
+        return reduced(result.result)
+    }
+    if types.get(target) is .Table(_) || types.is_approximately_truthy_type(d) || types.is_approximately_falsy_type(d) {
+        let result = types.simplify_intersection(arena, target, d)?
+        if (result.blocked_types.any { t => !(types.followed(t) is .Free(_) | .Generic(_)) }) {
+            return TypeFunctionReductionResult { blocked_types: move result.blocked_types }
+        }
+        return reduced(result.result)
+    }
+    let intersection = types.add_intersection(arena, [target, d])
+    let .Some(both) = n.normalize(mut types, intersection)? else { return TypeFunctionReductionResult {} }
+    defer { n.release(both) }
+    let .Some(original) = n.normalize(mut types, target)? else { return TypeFunctionReductionResult {} }
+    defer { n.release(original) }
+    let blocked_types: Vec<TypeId> = []
+    let both_norm: view NormalizedType = n.normal(both)
+    for slot in both_norm.tyvars.slots {
+        if slot.present && types.followed(slot.ty) is .Blocked(_) { blocked_types.push(types.follow(slot.ty)) }
+    }
+    if !blocked_types.is_empty() { return TypeFunctionReductionResult { blocked_types: move blocked_types } }
+    let ty = n.type_from_normal(mut types, both)
+    if n.normal(original).should_suppress_errors(types) && !n.normal(both).should_suppress_errors(types) {
+        ty = types.union_of(arena, [ty, ERROR_TYPE])
+    }
+    reduced(ty)
+}

@@ -1,0 +1,165 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn block_kind_name(kind: CfgBlockKind) -> str {
+    match kind { .Entry => "entry", .Linear => "linear", .Condition => "condition" }
+}
+
+priv fn cfg_dump_constraint(mut out: Vec<u8>, target: str, c: NarrowingConstraint) {
+    match c.leaf {
+        .TypeEq { is_typeof, .. } | .TypeNeq { is_typeof, .. } => out.push_str(if is_typeof { "typeof(" } else { "type(" })
+        _ => ()
+    }
+    out.push_str(target)
+    for part in c.path {
+        out.push('.')
+        out.append_copy(part)
+    }
+    match c.leaf {
+        .Truthy => out.push_str(" is truthy")
+        .Falsy => out.push_str(" is falsy")
+        .TypeEq { ty, .. } | .TypeNeq { ty, .. } => {
+            out.push_str(if c.leaf is .TypeEq { .. } { ") == \"" } else { ") ~= \"" })
+            out.append_copy(ty)
+            out.push('"')
+        }
+        .SingletonEq(s) | .SingletonNeq(s) => {
+            out.push_str(if c.leaf is .SingletonEq(_) { " == " } else { " ~= " })
+            match s {
+                .String(v) => {
+                    out.push('"')
+                    out.append_copy(v)
+                    out.push('"')
+                }
+                .Boolean(v) => out.push_str(if v { "true" } else { "false" })
+                .Nil => out.push_str("nil")
+            }
+        }
+    }
+}
+
+pub fn dump_cfg_instruction(g: ControlFlowGraph, tree: luau.ast.Ast, id: SsaId, concise: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let name = g.versioned_name(tree, id)
+    match g.definitions[id.raw].instruction {
+        .Declare => out.push_str(if concise { "local $name" } else { "local $name = <expr>" })
+        .LocalFunction => out.push_str("local function $name")
+        .GlobalFunction => out.push_str("global function $name")
+        .Arg => out.push_str("param $name")
+        .Upvalue => out.push_str("$name = upvalue")
+        .Assign => out.push_str("$name = <expr>")
+        .Join(ops) => {
+            out.push_str("$name = join(")
+            for i in 0..ops.len() {
+                if i > 0 { out.push_str(", ") }
+                out.push_str(g.versioned_name(tree, ops[i]))
+            }
+            out.push(')')
+        }
+        .Refine { target, constraint } => {
+            out.push_str("$name = refine(")
+            let value = g.versioned_name(tree, target)
+            if concise { out.push_str(value) }
+            else { cfg_dump_constraint(mut out, value, constraint) }
+            out.push(')')
+        }
+        .Dead(_) => out.push_str("<dead>")
+    }
+    out
+}
+
+pub fn dump_cfg_block(g: ControlFlowGraph, tree: luau.ast.Ast, id: CfgBlockId, concise: bool) -> Vec<u8> {
+    let block = g.blocks[id.raw]
+    let out: Vec<u8> = []
+    if concise {
+        out.push_str("B${id.raw} ${block_kind_name(block.kind)} \"${block.debug_name}\" [${block.instructions.len()} instrs]\n")
+    }
+    for inst in block.instructions {
+        if g.definitions[inst.raw].instruction is .Dead(_) { continue }
+        out.push_str("  ")
+        out.append_copy(dump_cfg_instruction(g, tree, inst, concise))
+        out.push('\n')
+    }
+    out
+}
+
+/// Raw bytes preserve arbitrary Luau string literal contents.
+pub fn dump_cfg(g: ControlFlowGraph, tree: luau.ast.Ast) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..g.blocks.len() {
+        let block = g.blocks[i]
+        out.push_str("Block $i (${block_kind_name(block.kind)}")
+        if !block.debug_name.is_empty() { out.push_str(" \"${block.debug_name}\"") }
+        out.push(')')
+        if !block.successors.is_empty() {
+            out.push_str(" -> [")
+            for j in 0..block.successors.len() {
+                if j > 0 { out.push_str(", ") }
+                out.push_str("B${block.successors[j].raw}")
+            }
+            out.push(']')
+        }
+        out.push_str(":\n")
+        out.append_copy(dump_cfg_block(g, tree, CfgBlockId { raw: i.to_u32() }, false))
+    }
+    out
+}
+
+@derive(Copy)
+priv struct IonLoop {
+    header: bool = false
+    backedge: bool = false
+    delta: i64 = 0
+}
+
+priv fn cfg_dump_edges(mut e: JsonEmitter, blocks: [CfgBlockId]) {
+    let list = e.write_array()
+    defer list.finish(mut e)
+    for id in blocks { list.write_value(mut e, id.raw) }
+}
+
+/// Single-line iongraph format. Each backwards edge adds one level of
+/// loop depth on the inclusive interval from the header to its source.
+pub fn dump_cfg_json(g: ControlFlowGraph, tree: luau.ast.Ast) -> Vec<u8> {
+    let loops: Vec<IonLoop> = []
+    for i in 0..(g.blocks.len() + 1) { loops.push(IonLoop {}) }
+    for i in 0..g.blocks.len() {
+        for pred in g.blocks[i].predecessors {
+            if pred.raw > i {
+                loops[i].header = true
+                loops[pred.raw].backedge = true
+                loops[i].delta += 1
+                loops[pred.raw + 1].delta -= 1
+            }
+        }
+    }
+    let e = JsonEmitter {}
+    e.write_raw("{\"functions\":[{\"name\":\"cfg\",\"passes\":[{\"name\":\"CFG\",\"mir\":{\"blocks\":[")
+    let depth: i64 = 0
+    let next: u64 = 1
+    for i in 0..g.blocks.len() {
+        let block = g.blocks[i]
+        depth += loops[i].delta
+        if i > 0 { e.write_raw(",") }
+        e.write_raw("{\"number\":$i,\"loopDepth\":$depth,\"attributes\":")
+        let attributes = e.write_array()
+        if loops[i].header { attributes.write_value(mut e, "loopheader") }
+        if loops[i].backedge { attributes.write_value(mut e, "backedge") }
+        attributes.finish(mut e)
+        e.write_raw(",\"predecessors\":")
+        cfg_dump_edges(mut e, block.predecessors)
+        e.write_raw(",\"successors\":")
+        cfg_dump_edges(mut e, block.successors)
+        e.write_raw(",\"instructions\":[")
+        for j in 0..block.instructions.len() {
+            if j > 0 { e.write_raw(",") }
+            e.write_raw("{\"id\":$next,\"opcode\":")
+            next += 1
+            e.write_string(dump_cfg_instruction(g, tree, block.instructions[j], false))
+            e.write_raw(",\"attributes\":[],\"inputs\":[],\"uses\":[],\"memInputs\":[],\"type\":\"\"}")
+        }
+        e.write_raw("]}")
+    }
+    e.write_raw("]},\"lir\":{\"blocks\":[]}}]}]}")
+    std.bytes.Bytes.into_vec(move e.data)
+}

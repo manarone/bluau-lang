@@ -1,0 +1,221 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn cg_expr_list(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, exprs: [luau.ast.ExprId], expected: [Option<TypeId>], generalize: bool) -> TypePackId fails { InternalCompilerError } {
+    let head: Vec<TypeId> = []
+    let tail: Option<TypePackId> = .None
+    for i in 0..exprs.len() {
+        let e: Option<TypeId> = if i < expected.len() { expected[i] } else { .None }
+        if i + 1 < exprs.len() { head.push(cg_check(mut c, mut types, tree, s, exprs[i], e, false, generalize)?.ty) }
+        else { tail = .Some(cg_expr_pack(mut c, mut types, tree, s, exprs[i], e, generalize)?.tp) }
+    }
+    cg_pack(mut types, c.arena, move head, tail)
+}
+
+priv fn cg_expr_pack(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.ExprId, expected: Option<TypeId>, generalize: bool) -> InferencePack fails { InternalCompilerError } {
+    c.recursion_count += 1
+    defer { c.recursion_count -= 1 }
+    if cg_limit(mut c, tree.expr(id).loc) { return InferencePack { tp: ERROR_TYPE_PACK } }
+    let result = match tree.expr_kind(id) {
+        .Call { .. } => cg_call(mut c, mut types, tree, s, id, expected)?
+        .Varargs => InferencePack { tp: types.scopes[s.raw].vararg_pack ?? ERROR_TYPE_PACK }
+        _ => {
+            let t = cg_check(mut c, mut types, tree, s, id, expected, false, expected.is_none() && generalize)?.ty
+            InferencePack { tp: types.add_type_pack(c.arena, [t], .None) }
+        }
+    }
+    c.module.ast_type_packs.insert(id, result.tp)
+    result
+}
+
+priv fn cg_flatten(mut c: ConstraintGenerator, mut types: TypeStore, s: ScopeId, loc: luau.ast.Location, pack: InferencePack) -> Inference {
+    let refinement = pack.refinements.get(0) ?? .None
+    if types.first_of_pack(pack.tp, true) is .Some(ty) { return Inference { ty, refinement } }
+    let ty = cg_blocked(mut types, c.arena)
+    let _ = cg_unpack(mut c, mut types, s, loc, [ty], pack.tp)
+    Inference { ty, refinement }
+}
+
+priv fn cg_expected_arg(mut c: ConstraintGenerator, mut types: TypeStore, mut expected: Vec<Option<TypeId>>, index: u64, ty: TypeId) {
+    if index == expected.len() {
+        expected.push(.Some(ty))
+        return
+    }
+    if expected[index] is .Some(t) {
+        let options = types.reduce_union([t, ty])
+        let result = if options.is_empty() { NEVER_TYPE } else if options.len() == 1 { options[0] } else {
+            let union = types.union_of(c.arena, options)
+            if types.get(union) is .Union(_) { c.unions_to_simplify.push(union) }
+            union
+        }
+        expected[index] = .Some(result)
+    } else { expected[index] = .Some(ty) }
+}
+
+priv fn cg_expected_overloads(mut c: ConstraintGenerator, mut types: TypeStore, fn_type: TypeId) -> Vec<Option<TypeId>> {
+    let .Intersection(it) = types.followed(fn_type) else { return [] }
+    let overloads = types.intersection_parts(it)
+    let expected: Vec<Option<TypeId>> = []
+    for overload in overloads {
+        let .Function(f) = types.followed(overload) else { continue }
+        let (head, tail) = types.flatten(types.functions[f.raw].arg_types)
+        let start: u64 = if types.functions[f.raw].has_self { 1 } else { 0 }
+        let index: u64 = 0
+        for i in start..head.len() {
+            cg_expected_arg(mut c, mut types, mut expected, index, head[i])
+            index += 1
+        }
+        if tail is .Some(p) && types.followed_pack(p) is .Variadic(v) {
+            while index < overloads.len() {
+                cg_expected_arg(mut c, mut types, mut expected, index, v.ty)
+                index += 1
+            }
+        }
+    }
+    expected
+}
+
+priv fn cg_call(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.ExprId, expected: Option<TypeId>) -> InferencePack fails { InternalCompilerError } {
+    let loc = tree.expr(id).loc
+    let .Call { func, args, r#self: method, type_arguments, .. } = tree.expr_kind(id) else { fail cg_ice(c, loc, "Expected a call") }
+    let args = tree.list(args)
+    let fn_start = c.graph.constraints.len()
+    let old = c.in_conditional
+    c.in_conditional = false
+    let fn_type = cg_expr(mut c, mut types, tree, s, func)?.ty
+    c.in_conditional = old
+    let fn_end = c.graph.constraints.len()
+    let exprs: Vec<luau.ast.ExprId> = []
+    if method {
+        let .IndexName { expr, .. } = tree.expr_kind(func) else {
+            fail InternalCompilerError { message: "method call expression has no 'self'", module_name: .Some(c.module_name) }
+        }
+        exprs.push(expr)
+    }
+    for arg in args { exprs.push(arg) }
+    let refinements: Vec<Option<RefinementId>> = []
+    let discriminants: Vec<Option<TypeId>> = []
+    for arg in exprs {
+        if c.dfg.get_refinement_key(arg) is .Some(key) {
+            let d = cg_blocked(mut types, c.arena)
+            refinements.push(c.refinement_arena.implicit_proposition(.Some(key), d))
+            discriminants.push(.Some(d))
+        } else { discriminants.push(.None) }
+    }
+    let set_meta = match_set_metatable(tree, id)
+    let expectations = cg_expected_overloads(mut c, mut types, fn_type)
+    if set_meta && expected is .Some(t) && types.followed(t) is .Metatable(mt) {
+        expectations = [.Some(mt.table), .Some(mt.metatable)]
+    }
+    c.module.ast_original_call_types.insert(func, fn_type)
+    let arg_start = c.graph.constraints.len()
+    let head: Vec<TypeId> = []
+    let tail: Option<TypePackId> = .None
+    let first_refinement: Option<RefinementId> = .None
+    let assertion = match_assert(tree, id)
+    // setmetatable builds a metatable directly, so its lambdas must be
+    // generalized here when there's no expected return type.
+    let generalize = set_meta && expected.is_none()
+    for i in 0..exprs.len() {
+        let arg = exprs[i]
+        let e = expectations.get(i) ?? .None
+        if i == 0 && method {
+            if c.module.ast_types.lookup(arg) is .Some(t) { head.push(t) }
+            else { head.push(cg_fresh(mut c, mut types, s, Polarity.NEGATIVE)) }
+        } else if i + 1 == exprs.len() && tree.expr_kind(arg) is .Call { .. } | .Varargs {
+            let pack = cg_expr_pack(mut c, mut types, tree, s, arg, e, true)?
+            tail = .Some(pack.tp)
+            if i == 0 { first_refinement = pack.refinements.get(0) ?? .None }
+        } else {
+            if i == 0 && assertion { c.in_conditional = true }
+            let result = cg_check(mut c, mut types, tree, s, arg, e, false, generalize)?
+            c.in_conditional = old
+            head.push(result.ty)
+            if i == 0 { first_refinement = result.refinement }
+        }
+    }
+    let arg_end = c.graph.constraints.len()
+    if c.user_defined_classes && head.len() >= 2 && tree.expr_kind(func) is .IndexName { expr, index, op, .. } &&
+        op == '.' && tree.names.bytes(index).eq("isa") && tree.expr_kind(expr) is .Global(_) &&
+        c.dfg.get_refinement_key(args[0]) is .Some(key) {
+        // The class may come from a required module and still be unsolved.
+        let instance = cg_instance(mut c, mut types, s, loc, .Objectof, [head[1]])
+        refinements.push(c.refinement_arena.implicit_proposition(.Some(key), instance))
+    }
+    if set_meta {
+        let tp = cg_set_metatable(mut c, mut types, tree, s, id, args[0], head, tail, expected, arg_start, arg_end)?
+        return InferencePack { tp, refinements: [c.refinement_arena.variadic(move refinements)] }
+    }
+    if match_table_freeze(tree, id) && tree.expr_kind(args[0]).is_lvalue() {
+        let ty = cg_blocked(mut types, c.arena)
+        if c.dfg.get_def_optional(args[0]) is .Some(def) {
+            types.scopes[s.raw].lvalue_types.insert(def, ty)
+            cg_update(c, mut types, tree, s, def, ty)
+        }
+    }
+    if assertion { cg_apply(mut c, mut types, tree, s, tree.expr(args[0]).loc, first_refinement)? }
+    let result = types.add_pack(c.arena, types.make_blocked_pack())
+    let args_pack = cg_pack(mut types, c.arena, move head, tail)
+    let (tys, packs) = cg_arguments(mut c, mut types, tree, s, tree.call_types(type_arguments))?
+    // Solve the callee, propagate argument types, solve the arguments,
+    // and only then dispatch the call.
+    let callee_loc = tree.expr(func).loc
+    let check = cg_add(mut c, s, callee_loc, .FunctionCheck(FunctionCheckConstraint { fn_type, args_pack, call_site: .Some(id) }))
+    cg_depend(mut c, fn_start, fn_end, check, false)
+    let call = cg_add(mut c, s, callee_loc, .FunctionCall(FunctionCallConstraint {
+        fn_type, args_pack, result, call_site: .Some(id), discriminant_types: move discriminants,
+        type_arguments: move tys, type_pack_arguments: move packs
+    }))
+    if types.get_pack(result) is .Blocked(b) { types.set_pack(result, .Blocked(BlockedTypePack { owner: .Some(call), ..b })) }
+    let _ = c.graph.add_dependency_of(check, call)
+    cg_reverse(mut c, arg_start, arg_end, check)
+    cg_depend(mut c, arg_start, arg_end, call, false)
+    InferencePack { tp: result, refinements: [c.refinement_arena.variadic(move refinements)] }
+}
+
+priv fn cg_with_metatable(mut types: TypeStore, arena: ArenaId, target: TypeId, metatable: TypeId) -> TypeId {
+    // As upstream, this doesn't account for a protected __metatable.
+    let table = if types.followed(target) is .Metatable(mt) { mt.table } else { types.follow(target) }
+    types.add_type(arena, .Metatable(MetatableType { table, metatable }))
+}
+
+priv fn cg_set_metatable(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.ExprId, arg: luau.ast.ExprId, head: [TypeId], tail: Option<TypePackId>,
+    expected: Option<TypeId>, start: u64, end: u64) -> TypePackId fails { InternalCompilerError } {
+    let loc = tree.expr(id).loc
+    let target = head[0]
+    let metatable = NO_TYPE
+    if head.len() == 2 { metatable = head[1] }
+    else if tail is .Some(pack) {
+        let extra = types.extend_type_pack(c.arena, pack, 1)
+        if extra.head.len() == 1 { metatable = extra.head[0] }
+        else {
+            metatable = cg_blocked(mut types, c.arena)
+            let _ = cg_unpack(mut c, mut types, s, loc, [metatable], pack)
+        }
+    } else { fail cg_ice(c, loc, "Missing metatable argument") }
+    target = types.follow(target)
+    let result = if types.is_table_union(target) && types.get(target) is .Union(u) {
+        let builder = UnionBuilder {}
+        for option in types.union_options(u) {
+            let t = cg_with_metatable(mut types, c.arena, option, metatable)
+            builder.add(types, t)
+        }
+        builder.build(mut types, c.arena)
+    } else { cg_with_metatable(mut types, c.arena, target, metatable) }
+    c.module.ast_types.insert(id, result)
+    if expected is .Some(t) { cg_push(mut c, s, loc, id, t, result, start, end) }
+    if tree.expr_kind(arg) is .Local { local, .. } {
+        let sym = types.symbol_of_local(tree, local)
+        let binding = types.scopes[s.raw].bindings.lookup(sym) ?? Binding { type_id: result }
+        binding.type_id = result
+        types.scopes[s.raw].bindings.insert(sym, binding)
+        let def = cg_def(c, tree, arg)?
+        types.scopes[s.raw].lvalue_types.insert(def, result)
+        cg_update(c, mut types, tree, s, def, result)
+        // Replace the old target so the local doesn't become a union of a
+        // table and the same table with its new metatable.
+        let _ = c.inferred_bindings.modify(sym) { b => b.types.erase(target) }
+        cg_record(mut c, types, sym, result)
+    }
+    types.add_type_pack(c.arena, [result], .None)
+}

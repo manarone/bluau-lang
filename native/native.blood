@@ -1,0 +1,197 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// Compiles functions of a VM to machine code and owns the memory they are in (in place of upstream's `CodeGenContext.cpp` and
+/// `CodeAllocator.cpp`).
+///
+/// An embedder calls `create` once, forwards `enter_machine_code` of `luau.vm.Host` to `Engine.enter`, and calls `compile` with
+/// functions it has loaded.
+namespace luau.native
+
+/// A function that stays interpreted, and why.
+pub struct CompilationFailure {
+    /// Which of the functions it was
+    pub index: u64
+    pub result: luau.codegen.CodeGenCompilationResult
+    pub debugname: Vec<u8>
+    pub line: i32
+    pub ir_inst_count: u32
+}
+
+/// Where machine code is in memory. `proto` is `luau.vm.NONE` for what all functions of a block share.
+@derive(Copy)
+pub struct CodeRange { pub proto: u32, pub address: u64, pub bytes: u64 }
+
+pub struct CompilationOutcome {
+    pub result: luau.codegen.CodeGenCompilationResult = .Success
+    pub failures: Vec<CompilationFailure> = []
+    pub functions_total: u32 = 0
+    pub functions_compiled: u32 = 0
+    pub bytecode_bytes: u64 = 0
+    pub native_code_bytes: u64 = 0
+    pub native_data_bytes: u64 = 0
+    /// In the order of their addresses
+    pub ranges: Vec<CodeRange> = []
+}
+
+/// Whether machine code can be executed on this computer.
+pub fn is_supported() -> bool { std.os.linux() && std.os.host_cpu() == .X86_64 }
+
+/// Makes a VM able to execute machine code. Returns false if that isn't possible here; everything stays interpreted then.
+pub fn create(mut vm: luau.vm.Vm) -> bool needs { Engine } {
+    if vm.machine.gate != 0 { return true }
+    if !is_supported() { return false }
+    let build = luau.codegen.AssemblyBuilderX64.new(false, .SystemV, 0)
+    luau.codegen.build_bluau_gate_x64(mut build)
+    let peek = luau.codegen.build_peek_x64(mut build)
+    if !build.finalize() { return false }
+    let place = Engine.place([], build.code)
+    let .Some((block, start)) = place else { return false }
+    if !verify_layout(mut vm, start + peek.to_u64()) {
+        Engine.release(block)
+        return false
+    }
+    vm.machine.gate = start
+    vm.heap.code_blocks.push(luau.vm.MachineBlock { address: block.address, bytes: block.bytes, users: 1 })
+    true
+}
+
+/// Releases all machine code. Every function is interpreted from now on.
+pub fn close(mut vm: luau.vm.Vm) needs { Engine } {
+    for i in 0..vm.heap.protos.len() { if vm.heap.protos[i].exectarget != 0 { vm.heap.disable_machine_code(i.to_u32()) } }
+    vm.heap.unused_code.clear()
+    for block in vm.heap.code_blocks { if block.users != 0 { Engine.release(CodeBlock { address: block.address, bytes: block.bytes }) } }
+    vm.heap.code_blocks.clear()
+    vm.machine.gate = 0
+}
+
+/// Releases the blocks whose functions are gone.
+fn collect_code(mut vm: luau.vm.Vm) needs { Engine } {
+    let kept: Vec<u32> = []
+    for id in std.mem.take(mut vm.heap.unused_code) {
+        // a function that a breakpoint was set in can still be on its way out of its code
+        if vm.is_code_running(id) {
+            kept.push(id)
+            continue
+        }
+        vm.heap.code_blocks[id].users -= 1
+        if vm.heap.code_blocks[id].users == 0 {
+            Engine.release(CodeBlock { address: vm.heap.code_blocks[id].address, bytes: vm.heap.code_blocks[id].bytes })
+            vm.heap.code_blocks[id].address = 0
+        }
+    }
+    vm.heap.unused_code = move kept
+}
+
+/// The functions to compile of the one in `root` and those inside it, by their number in the bytecode, as in `gatherFunctions`.
+fn gather_functions(vm: luau.vm.Vm, root: u32, flags: u32) -> Vec<u32> {
+    let found: Vec<u32> = []
+    let only_marked = vm.heap.protos[root].flags.to_u32() & luau.bytecode.LPF_NATIVE_FUNCTION != 0
+    gather_function(vm, root, flags, only_marked, true, mut found)
+    [id for id in found if id != luau.vm.NONE]
+}
+
+priv fn gather_function(vm: luau.vm.Vm, id: u32, flags: u32, only_marked: bool, is_root: bool, mut found: Vec<u32>) {
+    let p: view luau.vm.Proto = vm.heap.protos[id]
+    // lazy-load stubs have no code yet; they run interpreted once built
+    if p.lazychunk != luau.vm.NONE { return }
+    let at = p.bytecodeid.to_u64()
+    if found.len() <= at { found.append_copy(Vec.filled(at + 1 - found.len(), luau.vm.NONE)) }
+
+    // Skip protos that we've already compiled in this run: this happens because at -O2, inlined functions get their protos reused
+    if found[at] != luau.vm.NONE { return }
+    let own = p.flags.to_u32()
+    // if native module, compile cold functions if requested
+    // if not native module, compile function if it has native attribute and is not root
+    let wanted = if only_marked { !is_root && own & luau.bytecode.LPF_NATIVE_FUNCTION != 0 }
+    else { own & luau.bytecode.LPF_NATIVE_COLD == 0 || flags & luau.codegen.CODEGEN_COLD_FUNCTIONS != 0 }
+    if wanted { found[at] = id }
+
+    // Recursively traverse child protos even if we aren't compiling this one
+    for child in p.p { gather_function(vm, child.raw, flags, only_marked, false, mut found) }
+}
+
+/// Compiles the Luau function `closure` and the ones inside it, as the options say: `Luau::CodeGen::compile`.
+pub fn compile(mut vm: luau.vm.Vm, closure: luau.vm.ClosureId, options: luau.codegen.CompilationOptions) -> CompilationOutcome needs { Engine, luau.codegen.HostIrHooks } {
+    compile_with_limit(mut vm, closure, options, luau.codegen.HEURISTICS_INSTRUCTION_LIMIT)
+}
+
+/// The same where the functions together have fewer instructions of the code generator than `instruction_limit`.
+pub fn compile_with_limit(mut vm: luau.vm.Vm, closure: luau.vm.ClosureId, options: luau.codegen.CompilationOptions, instruction_limit: u32) -> CompilationOutcome
+    needs { Engine, luau.codegen.HostIrHooks }
+{
+    if vm.machine.gate == 0 { return CompilationOutcome { result: .CodeGenNotInitialized } }
+    let root = vm.heap.closures[closure.raw].p.raw
+    let marks = luau.bytecode.LPF_NATIVE_MODULE | luau.bytecode.LPF_NATIVE_FUNCTION
+    if options.flags & luau.codegen.CODEGEN_ONLY_NATIVE_MODULES != 0 && vm.heap.protos[root].flags.to_u32() & marks == 0 {
+        return CompilationOutcome { result: .NotNativeModule }
+    }
+    let ids = gather_functions(vm, root, options.flags)
+    // Skip protos that have been compiled during previous invocations of compile
+    ids.retain({ id => vm.heap.protos[id].exectarget == 0 })
+    compile_functions(mut vm, ids, options, instruction_limit, [])
+}
+
+/// Compiles these functions together.
+pub fn compile_functions(
+    mut vm: luau.vm.Vm,
+    ids: [u32],
+    options: luau.codegen.CompilationOptions,
+    instruction_limit: u32,
+    feedbacks: [luau.codegen.BytecodeFeedback]
+) -> CompilationOutcome needs { Engine, luau.codegen.HostIrHooks } {
+    let outcome = CompilationOutcome { functions_total: ids.len().to_u32() }
+    collect_code(mut vm)
+    if ids.is_empty() {
+        outcome.result = .NothingToCompile
+        return outcome
+    }
+    let protos: Vec<luau.codegen.Proto> = []
+    for id in ids {
+        protos.push(load_proto(vm, id))
+        outcome.bytecode_bytes += vm.heap.protos[id].code.len() * 4
+    }
+    let environment = luau.codegen.VmEnvironmentInfo { has_pcall: !vm.builtin_pcall.is_none(), has_xpcall: !vm.builtin_xpcall.is_none() }
+    let settings = luau.codegen.AssemblyOptions { layout: .Bluau, compilation_options: options.clone() }
+    let code = luau.codegen.compile_for_bluau_x64(move protos, environment, settings, instruction_limit, feedbacks)
+    for i in 0..ids.len() {
+        let result = code.functions[i].result
+        if result == .Success {
+            outcome.functions_compiled += 1
+            continue
+        }
+        let p: view luau.vm.Proto = vm.heap.protos[ids[i]]
+        let name: Vec<u8> = if p.debugname.is_none() { [] } else { vm.str_bytes(p.debugname).to_vec() }
+        outcome.failures.push(CompilationFailure { index: i, result, debugname: move name, line: p.linedefined, ir_inst_count: code.functions[i].ir_inst_count })
+    }
+    if outcome.functions_compiled == 0 {
+        outcome.result = outcome.failures[0].result
+        return outcome
+    }
+    let place = Engine.place(code.data, code.code)
+    let .Some((block, start)) = place else {
+        outcome.result = .AllocationFailed
+        outcome.functions_compiled = 0
+        return outcome
+    }
+    outcome.native_code_bytes = code.code.len()
+    outcome.native_data_bytes = code.data.len()
+    let at = vm.heap.code_blocks.len().to_u32()
+    for i in 0..at { if vm.heap.code_blocks[i].users == 0 { at = i } }
+    if at.to_u64() == vm.heap.code_blocks.len() { vm.heap.code_blocks.push(luau.vm.MachineBlock { address: 0, bytes: 0, users: 0 }) }
+    vm.heap.code_blocks[at] = luau.vm.MachineBlock { address: block.address, bytes: block.bytes, users: outcome.functions_compiled }
+    outcome.ranges.push(CodeRange { proto: luau.vm.NONE, address: start, bytes: code.code.len() })
+    for i in 0..ids.len() {
+        if code.functions[i].result != .Success { continue }
+        let id = ids[i]
+        let entry = code.functions[i].entry.to_u64()
+        // the range before ends here
+        let last = outcome.ranges.len() - 1
+        outcome.ranges[last].bytes = start + entry - outcome.ranges[last].address
+        outcome.ranges.push(CodeRange { proto: id, address: start + entry, bytes: code.code.len() - entry })
+        assert code.functions[i].positions.len() == vm.heap.protos[id].code.len()
+        vm.heap.protos[id].execdata = std.mem.take(mut code.functions[i].positions)
+        vm.heap.protos[id].execdata.append_copy(code.functions[i].counters)
+        vm.heap.protos[id].execblock = at
+        vm.heap.protos[id].exectarget = start + code.functions[i].entry.to_u64()
+    }
+    outcome
+}

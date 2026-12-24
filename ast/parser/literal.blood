@@ -1,0 +1,199 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.ast
+
+priv const BROKEN_STRING: str = "Malformed string; did you forget to finish it?"
+priv const DOUBLE_BRACE: str = "Double braces are not permitted within interpolated strings; did you mean '\\{'?"
+priv const MALFORMED_ESCAPE: str = "String literal contains malformed escape sequence"
+
+priv fn string_details(p: Parser, t: Lexeme) -> CstString {
+    let style: CstQuoteStyle = match t.kind {
+        .RawString => .QuotedRaw
+        .InterpStringSimple => .QuotedInterp
+        _ => if t.single_quoted(p.l.source) { .QuotedSingle } else { .QuotedDouble }
+    }
+    CstString { source_string: copy_bytes(t.data(p.l.source)), quote_style: style,
+        block_depth: if style == .QuotedRaw { t.block_depth(p.l.source) } else { 0 } }
+}
+
+priv fn char_array(mut p: Parser) -> Option<Text> {
+    let t = p.l.current
+    next_lexeme(mut p)
+    let bytes = if t.kind == .RawString { Option.Some(fixup_multiline_string(t.data(p.l.source))) }
+        else { fixup_quoted_string(t.data(p.l.source)) }
+    .Some(p.ast.add_text(bytes?))
+}
+
+priv fn parse_string(mut p: Parser) -> ExprId fails { ParseAbort } {
+    let t = p.l.current
+    let quote_style: QuoteStyle = if p.l.current.kind == .RawString { .QuotedRaw } else { .QuotedSimple }
+    let .Some(value) = char_array(mut p) else { return expr_error(mut p, t.loc, [], MALFORMED_ESCAPE.clone())? }
+    let node = p.ast.add_expr(t.loc, .ConstantString { value, quote_style })
+    if p.options.store_cst_data { p.cst.nodes.insert(.Expr(node), .ExprConstantString(string_details(p, t))) }
+    node
+}
+
+priv fn interp_string(mut p: Parser) -> ExprId fails { ParseAbort } {
+    let start = p.l.current.loc
+    let end = start
+    let strings: Vec<Text> = []
+    let source_strings: Vec<Vec<u8>> = []
+    let string_positions: Vec<Position> = []
+    let expressions: Vec<ExprId> = []
+    loop {
+        let t = p.l.current
+        end = t.loc
+        if p.options.store_cst_data {
+            source_strings.push(copy_bytes(t.data(p.l.source)))
+            string_positions.push(end.begin)
+        }
+        let bytes = fixup_quoted_string(t.data(p.l.source))
+        next_lexeme(mut p)
+        let .Some(value) = bytes else {
+            return expr_error(mut p, Location.join(start, end), [], "Interpolated string literal contains malformed escape sequence")?
+        }
+        strings.push(p.ast.add_text(value))
+        if t.kind is .InterpStringEnd | .InterpStringSimple { break }
+        if p.l.current.kind is .InterpStringMid | .InterpStringEnd | .BrokenString {
+            let message = if p.l.current.kind == .BrokenString { "Malformed interpolated string; did you forget to add a '`'?" }
+                else { "Malformed interpolated string, expected expression inside '{}'" }
+            next_lexeme(mut p)
+            expressions.push(expr_error(mut p, end, [], move message)?)
+            break
+        }
+        expressions.push(expression(mut p, 0)?)
+        match p.l.current.kind {
+            .InterpStringBegin | .InterpStringMid | .InterpStringEnd => ()
+            .BrokenInterpDoubleBrace => {
+                next_lexeme(mut p)
+                return expr_error(mut p, end, [], DOUBLE_BRACE.clone())?
+            }
+            .BrokenString | .Eof => {
+                if p.l.current.kind == .BrokenString { next_lexeme(mut p) }
+                end = p.l.previous
+                match p.l.brace_top() {
+                    .Some(.InterpolatedString) => report(mut p, end, "Malformed interpolated string; did you forget to add a '}'?")?
+                    .None => report(mut p, end, "Malformed interpolated string; did you forget to add a '`'?")?
+                    .Some(.Normal) => ()
+                }
+                break
+            }
+            _ => return expr_error(mut p, end, [], "Malformed interpolated string, got ${describe(p)}")?
+        }
+    }
+    finish_interp_string(mut p, Location.join(start, end), move strings, move expressions, move source_strings, move string_positions)
+}
+
+@inline(never)
+priv fn finish_interp_string(mut p: Parser, loc: Location, move strings: Vec<Text>, move expressions: Vec<ExprId>,
+    move source_strings: Vec<Vec<u8>>, move string_positions: Vec<Position>) -> ExprId {
+    let node = p.ast.add_expr(loc, .InterpString { strings: p.ast.add_list(strings), expressions: p.ast.add_list(expressions) })
+    if p.options.store_cst_data { p.cst.nodes.insert(.Expr(node), .ExprInterpString { source_strings, string_positions }) }
+    node
+}
+
+priv fn parse_integer(data: [u8], base: u64) -> (f64, ConstantNumberParseResult) {
+    let value: u64 = 0
+    let overflow = false
+    for c in data {
+        let .Some(d) = std.enc.hex_nibble(c) else { return (0.0, .Malformed) }
+        if d >= base { return (0.0, .Malformed) }
+        if value > std.u64.MAX / base { overflow = true }
+        else { value = value * base + d.to_u64() }
+    }
+    if overflow { return (std.u64.MAX.to_f64(), if base == 16 { .HexOverflow } else { .BinOverflow }) }
+    let x = value.to_f64()
+    // The conversion back saturates, so that 2^64 - 1 counts as precise. Upstream leaves it to the processor, with the same answer.
+    if x.to_u64() != value { (x, .Imprecise) } else { (x, .Ok) }
+}
+
+priv fn parse_double(data: [u8]) -> (f64, ConstantNumberParseResult) {
+    if data.len() > 2 && data[0] == '0' {
+        if data[1] is 'b' | 'B' { return parse_integer(data[2..], 2) }
+        if data[1] is 'x' | 'X' { return parse_integer(data[2..], 16) }
+    }
+    let value = std.num.parse_f64_bytes(data) catch { std.Malformed { .. } => return (0.0, .Malformed) }
+    if value >= 9007199254740992.0 {
+        for c in data { if !digit(c) { return (value, .Ok) } }
+        if !data.eq(std.text.fmt_f64_fixed_ties_even(value, 0)) { return (value, .Imprecise) }
+    }
+    (value, .Ok)
+}
+
+pub fn number_literal(data: [u8]) -> (f64, ConstantNumberParseResult) {
+    for c in data {
+        if c == '_' {
+            let digits = Vec.with_capacity<u8>(data.len())
+            for b in data { if b != '_' { digits.push(b) } }
+            return parse_double(digits)
+        }
+    }
+    parse_double(data)
+}
+
+priv fn parse_number(mut p: Parser) -> ExprId fails { ParseAbort } {
+    let t = p.l.current
+    let (value, parse_result) = number_literal(t.data(p.l.source))
+    next_lexeme(mut p)
+    if parse_result == .Malformed { return expr_error(mut p, t.loc, [], "Malformed number")? }
+    let node = p.ast.add_expr(t.loc, .ConstantNumber { value, parse_result })
+    if p.options.store_cst_data { p.cst.nodes.insert(.Expr(node), .ExprConstantNumber(copy_bytes(t.data(p.l.source)))) }
+    node
+}
+
+// printf %g with round-to-nearest-even. Blood's scientific formatter rounds
+// exact midpoints away from zero. The scaled significand is a midpoint iff
+// cancelling powers of two leaves 2 as the only denominator.
+priv fn decimal_half(x: f64, scale: i64) -> bool {
+    let bits = x.to_bits()
+    let exp = ((bits >> 52) & 2047).to_i64()
+    let m = bits & 0xfffffffffffff
+    if exp != 0 { m |= 1 << 52 }
+    let power = std.num.max(exp, 1) - 1075 + m.trailing_zeros().to_i64()
+    if power + scale != -1 { return false }
+    let i = scale
+    while i < 0 {
+        if m % 5 != 0 { return false }
+        m /= 5
+        i += 1
+    }
+    true
+}
+
+priv fn general_number(x: f64, precision: u64) -> str {
+    if x.is_nan() { return "NaN" }
+    if x.is_infinite() { return if x < 0.0 { "-Infinity" } else { "Infinity" } }
+    if x == 0.0 { return if x.to_bits() >> 63 != 0 { "-0" } else { "0" } }
+    if x < 0.0 { return "-${general_number(-x, precision)}" }
+    if x < 1e17 && x == x.to_u64().to_f64() && precision == 17 { return "${x.to_u64()}" }
+    let sci = std.text.fmt_f64_sci(x, precision - 1)
+    let e = sci.find("e") ?? sci.len()
+    if e == sci.len() { return sci }
+    let exponent = std.num.parse_i64(sci[e + 2..]) ?? 0
+    if sci.byte(e + 1) == '-' { exponent = -exponent }
+    let digits: Vec<u8> = [sci.byte(0)]
+    for i in 2..e { digits.push(sci.byte(i)) }
+    if digits[precision - 1] % 2 != 0 && decimal_half(x, precision.to_i64() - 1 - exponent) {
+        digits[precision - 1] -= 1
+    }
+    while digits.len() > 1 && digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
+    let out: Vec<u8> = []
+    if exponent < -4 || exponent >= precision.to_i64() {
+        out.push(digits[0])
+        if digits.len() > 1 {
+            out.push('.')
+            out.push_bytes(digits.view_of()[1..])
+        }
+        out.push_str(sci[e..])
+    } else if exponent < 0 {
+        out.push_str("0.")
+        for i in 0..(-exponent - 1).to_u64() { out.push('0') }
+        out.append_copy(digits)
+    } else {
+        let point = exponent.to_u64() + 1
+        for i in 0..std.num.max(point, digits.len()) {
+            if i == point { out.push('.') }
+            out.push(if i < digits.len() { digits[i] } else { '0' })
+        }
+    }
+    out.to_str() ?? ""
+}

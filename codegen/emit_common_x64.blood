@@ -1,0 +1,554 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+// MS x64 ABI reminder:
+// Arguments: rcx, rdx, r8, r9 ('overlapped' with xmm0-xmm3)
+// Return: rax, xmm0
+// Nonvolatile: r12-r15, rdi, rsi, rbx, rbp
+// SIMD: only xmm6-xmm15 are non-volatile, all ymm upper parts are volatile
+//
+// AMD64 ABI reminder:
+// Arguments: rdi, rsi, rdx, rcx, r8, r9 (xmm0-xmm7)
+// Return: rax, rdx, xmm0, xmm1
+// Nonvolatile: r12-r15, rbx, rbp
+// SIMD: all volatile
+
+const FUNCTION_ALIGNMENT_X64: u32 = 32
+
+// Data that is very common to access is placed in non-volatile registers
+const R_STATE_X64: RegisterX64 = R15 // lua_State* L
+const R_BASE_X64: RegisterX64 = R14 // StkId base
+const R_NATIVE_CONTEXT_X64: RegisterX64 = R13 // NativeContext* context
+const R_CONSTANTS_X64: RegisterX64 = R12 // TValue* k
+
+/// Number of 8 byte slots available for specialized local variables specified below
+const EXTRA_LOCALS: i32 = 3
+/// Number of 8 byte slots available for register allocator to spill data into
+const SPILL_SLOTS_X64: i32 = 23
+
+const WINDOWS_FIRST_NON_VOL_XMM_REG: u8 = 6
+/// Some xmm regs are non-volatile, we have to balance how many we want to use/preserve
+const WINDOWS_USABLE_XMM_REGS: u8 = 10
+/// All xmm regs are volatile
+const SYSTEM_V_USABLE_XMM_REGS: u8 = 16
+
+// Native code is as stackless as the interpreter, so we can place some data on the stack once and have it accessible at any point
+// Stack is separated into sections for different data. See code_gen_x64.blood for layout overview
+const STACK_ALIGN: i32 = 8 // Bytes we need to align the stack for non-vol xmm register storage
+const STACK_LOCAL_STORAGE: i32 = 8 * EXTRA_LOCALS
+const STACK_SPILL_STORAGE: i32 = 8 * SPILL_SLOTS_X64
+const STACK_EXTRA_ARGUMENT_STORAGE: i32 = 2 * 8 // Bytes for 5th and 6th function call arguments used under Windows ABI
+const STACK_REG_HOME_STORAGE: i32 = 4 * 8 // Register 'home' locations that can be used by callees under Windows ABI
+
+// Useful offsets to specific parts
+const STACK_OFFSET_TO_LOCALS: i32 = STACK_EXTRA_ARGUMENT_STORAGE + STACK_REG_HOME_STORAGE
+const STACK_OFFSET_TO_SPILL_SLOTS: i32 = STACK_OFFSET_TO_LOCALS + STACK_LOCAL_STORAGE
+
+const S_CLOSURE: OperandX64 = qword(RSP, STACK_OFFSET_TO_LOCALS) // Closure* cl
+const S_CODE: OperandX64 = qword(RSP, STACK_OFFSET_TO_LOCALS + 8) // Instruction* code
+const S_TEMPORARY_SLOT: OperandX64 = addr(RSP, STACK_OFFSET_TO_LOCALS + 16)
+const S_SPILL_AREA: OperandX64 = addr(RSP, STACK_OFFSET_TO_SPILL_SLOTS)
+
+fn get_xmm_register_count(abi: ABIX64) -> u8 {
+    if abi == .SystemV { SYSTEM_V_USABLE_XMM_REGS } else { WINDOWS_USABLE_XMM_REGS }
+}
+
+fn get_non_vol_xmm_storage_size(abi: ABIX64, xmm_reg_count: u8) -> u32 {
+    if abi == .SystemV { return 0 }
+    // First 6 are volatile
+    if xmm_reg_count <= WINDOWS_FIRST_NON_VOL_XMM_REG { return 0 }
+    assert xmm_reg_count <= 16
+    (xmm_reg_count - WINDOWS_FIRST_NON_VOL_XMM_REG).to_u32() * 16
+}
+
+fn get_full_stack_size(abi: ABIX64, xmm_reg_count: u8) -> u32 {
+    (STACK_OFFSET_TO_SPILL_SLOTS + STACK_SPILL_STORAGE + STACK_ALIGN).to_u32() + get_non_vol_xmm_storage_size(abi, xmm_reg_count)
+}
+
+fn luau_reg(ri: i32) -> OperandX64 { xmmword(R_BASE_X64, ri * SIZEOF_TVALUE) }
+fn luau_reg_address(ri: i32) -> OperandX64 { addr(R_BASE_X64, ri * SIZEOF_TVALUE) }
+fn luau_reg_value(ri: i32) -> OperandX64 { qword(R_BASE_X64, ri * SIZEOF_TVALUE + TVALUE_VALUE) }
+fn luau_reg_tag(ri: i32) -> OperandX64 { dword(R_BASE_X64, ri * SIZEOF_TVALUE + TVALUE_TT) }
+fn luau_reg_extra(ri: i32) -> OperandX64 { dword(R_BASE_X64, ri * SIZEOF_TVALUE + TVALUE_EXTRA) }
+fn luau_reg_value_int(ri: i32) -> OperandX64 { dword(R_BASE_X64, ri * SIZEOF_TVALUE + TVALUE_VALUE) }
+fn luau_reg_value_vector(ri: i32, index: i32) -> OperandX64 {
+    dword(R_BASE_X64, ri * SIZEOF_TVALUE + TVALUE_VALUE + 4 * index)
+}
+
+fn luau_constant(ki: i32) -> OperandX64 { xmmword(R_CONSTANTS_X64, ki * SIZEOF_TVALUE) }
+fn luau_constant_address(ki: i32) -> OperandX64 { addr(R_CONSTANTS_X64, ki * SIZEOF_TVALUE) }
+fn luau_constant_tag(ki: i32) -> OperandX64 { dword(R_CONSTANTS_X64, ki * SIZEOF_TVALUE + TVALUE_TT) }
+fn luau_constant_value(ki: i32) -> OperandX64 { qword(R_CONSTANTS_X64, ki * SIZEOF_TVALUE + TVALUE_VALUE) }
+fn luau_node_key_value(node: RegisterX64) -> OperandX64 { qword(node, LUA_NODE_KEY + TKEY_VALUE) }
+
+// Note: tag has dirty upper bits
+fn luau_node_key_tag(node: RegisterX64) -> OperandX64 {
+    dword(node, LUA_NODE_KEY + OFFSET_OF_TKEY_TAG_NEXT)
+}
+
+fn set_luau_reg(mut build: AssemblyBuilderX64, tmp: RegisterX64, ri: i32, op: OperandX64) {
+    assert op.is_mem()
+    build.vmovups(tmp, op)
+    build.vmovups(luau_reg(ri), tmp)
+}
+
+fn jump_if_tag_is(mut build: AssemblyBuilderX64, ri: i32, tag: u8, mut label: Label) {
+    build.cmp(luau_reg_tag(ri), tag.to_i32())
+    build.jcc(.Equal, mut label)
+}
+
+fn jump_if_tag_is_not(mut build: AssemblyBuilderX64, ri: i32, tag: u8, mut label: Label) {
+    build.cmp(luau_reg_tag(ri), tag.to_i32())
+    build.jcc(.NotEqual, mut label)
+}
+
+/// Jumps to a block if a register holds nil or false, and maybe to the block `fallthrough` otherwise, which should be
+/// placed after this condition.
+fn jump_if_falsy(mut l: IrLoweringX64, ri: i32, target: u32, fallthrough: u32) {
+    jump_if_tag_is(mut l.build, ri, LUA_TNIL, mut l.function.blocks[target].label) // false if nil
+    jump_if_tag_is_not(mut l.build, ri, LUA_TBOOLEAN, mut l.function.blocks[fallthrough].label) // true if not nil or boolean
+    l.build.cmp(luau_reg_value_int(ri), 0i32)
+    l.build.jcc(.Equal, mut l.function.blocks[target].label) // true if boolean value is 'true'
+}
+
+/// The opposite of `jump_if_falsy`.
+fn jump_if_truthy(mut l: IrLoweringX64, ri: i32, target: u32, fallthrough: u32) {
+    jump_if_tag_is(mut l.build, ri, LUA_TNIL, mut l.function.blocks[fallthrough].label) // false if nil
+    jump_if_tag_is_not(mut l.build, ri, LUA_TBOOLEAN, mut l.function.blocks[target].label) // true if not nil or boolean
+    l.build.cmp(luau_reg_value_int(ri), 0i32)
+    l.build.jcc(.NotEqual, mut l.function.blocks[target].label) // true if boolean value is 'true'
+}
+
+fn jump_on_number_cmp(
+    mut build: AssemblyBuilderX64,
+    tmp: RegisterX64,
+    a: OperandX64,
+    b: OperandX64,
+    cond: IrCondition,
+    mut label: Label,
+    float_precision: bool
+) {
+    // Refresher on comi/ucomi EFLAGS:
+    // all zero: greater
+    // CF only: less
+    // ZF only: equal
+    // PF+CF+ZF: unordered (NaN)
+    // To avoid the lack of conditional jumps that check for "greater" conditions in IEEE 754 compliant way, we use "less" forms to emulate these
+    let swapped = cond == .Greater || cond == .GreaterEqual || cond == .NotGreater || cond == .NotGreaterEqual
+    let lhs = if swapped { b } else { a }
+    let rhs = if swapped { a } else { b }
+    if float_precision {
+        if rhs.is_reg() { build.vucomiss(rhs.base(), lhs) }
+        else {
+            build.vmovss(tmp, rhs)
+            build.vucomiss(tmp, lhs)
+        }
+    } else {
+        if rhs.is_reg() { build.vucomisd(rhs.base(), lhs) }
+        else {
+            build.vmovsd(tmp, rhs)
+            build.vucomisd(tmp, lhs)
+        }
+    }
+
+    // Keep in mind that 'Not' conditions want 'true' for comparisons with NaN
+    // And because of NaN, integer check interchangeability like 'not less or equal' <-> 'greater' does not hold
+    match cond {
+        .NotLessEqual | .NotGreaterEqual => {
+            // (b < a) is the same as !(a <= b). jnae checks CF=1 which means < or NaN
+            build.jcc(.NotAboveEqual, mut label)
+        }
+        .LessEqual | .GreaterEqual => {
+            // (b >= a) is the same as (a <= b). jae checks CF=0 which means >= and not NaN
+            build.jcc(.AboveEqual, mut label)
+        }
+        .NotLess | .NotGreater => {
+            // (b <= a) is the same as !(a < b). jna checks CF=1 or ZF=1 which means <= or NaN
+            build.jcc(.NotAbove, mut label)
+        }
+        .Less | .Greater => {
+            // (b > a) is the same as (a < b). ja checks CF=0 and ZF=0 which means > and not NaN
+            build.jcc(.Above, mut label)
+        }
+        .NotEqual => {
+            // ZF=0 or PF=1 means != or NaN
+            build.jcc(.NotZero, mut label)
+            build.jcc(.Parity, mut label)
+        }
+        _ => {
+            assert false // Unsupported condition
+        }
+    }
+}
+
+fn get_condition_int(cond: IrCondition) -> ConditionX64 {
+    match cond {
+        .Equal => .Equal
+        .NotEqual => .NotEqual
+        .Less => .Less
+        .NotLess => .NotLess
+        .LessEqual => .LessEqual
+        .NotLessEqual => .NotLessEqual
+        .Greater => .Greater
+        .NotGreater => .NotGreater
+        .GreaterEqual => .GreaterEqual
+        .NotGreaterEqual => .NotGreaterEqual
+        .UnsignedLess => .Below
+        .UnsignedLessEqual => .BelowEqual
+        .UnsignedGreater => .Above
+        .UnsignedGreaterEqual => .AboveEqual
+        _ => {
+            assert false // Unsupported condition
+            .Zero
+        }
+    }
+}
+
+fn get_table_node_at_cached_slot(
+    mut build: AssemblyBuilderX64,
+    tmp: RegisterX64,
+    node: RegisterX64,
+    table: RegisterX64,
+    pcpos: i32
+) {
+    assert tmp != node
+    assert table != node
+    build.mov(node, qword(table, LUA_TABLE_NODE))
+
+    // compute cached slot
+    build.mov(tmp, S_CODE)
+    build.movzx(dword_reg(tmp), byte_ptr(tmp, pcpos * SIZEOF_INSTRUCTION + OFFSET_OF_INSTRUCTION_C))
+    build.and_(byte_reg(tmp), byte_ptr(table, LUA_TABLE_NODEMASK8))
+
+    // LuaNode* n = &h->node[slot];
+    build.shl(dword_reg(tmp), LUA_NODE_SIZE_LOG2)
+    build.add(node, tmp)
+}
+
+fn convert_number_to_index_or_jump(
+    mut build: AssemblyBuilderX64,
+    tmp: RegisterX64,
+    numd: RegisterX64,
+    numi: RegisterX64,
+    mut label: Label
+) {
+    assert numi.size() == .Dword
+
+    // Convert to integer, NaN is converted into 0x80000000
+    build.vcvttsd2si(numi, numd)
+
+    // Convert that integer back to double
+    build.vcvtsi2sd(tmp, numd, numi)
+    build.vucomisd(tmp, numd) // Sets ZF=1 if equal or NaN
+    // We don't need non-integer values
+    // But to skip the PF=1 check, we proceed with NaN because 0x80000000 index is out of bounds
+    build.jcc(.NotZero, mut label)
+}
+
+fn call_arith_helper(mut l: IrLoweringX64, ra: i32, b: OperandX64, c: OperandX64, tm: i32) {
+    let call_wrap = IrCallWrapperX64.new(l.build.abi)
+    call_wrap.add_argument(.Qword, R_STATE_X64)
+    call_wrap.add_argument(.Qword, luau_reg_address(ra))
+    call_wrap.add_argument(.Qword, b)
+    call_wrap.add_argument(.Qword, c)
+    match tm {
+        TM_ADD => call_wrap.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_LUA_V_DOARITHADD))
+        TM_SUB => call_wrap.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_LUA_V_DOARITHSUB))
+        TM_MUL => call_wrap.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_LUA_V_DOARITHMUL))
+        TM_DIV => call_wrap.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_LUA_V_DOARITHDIV))
+        TM_IDIV => call_wrap.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_LUA_V_DOARITHIDIV))
+        TM_MOD => call_wrap.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_LUA_V_DOARITHMOD))
+        TM_POW => call_wrap.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_LUA_V_DOARITHPOW))
+        TM_UNM => call_wrap.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_LUA_V_DOARITHUNM))
+        _ => {
+            assert false // Invalid doarith helper operation tag
+        }
+    }
+    emit_update_base(mut l.build)
+}
+
+fn call_length_helper(mut l: IrLoweringX64, ra: i32, rb: i32) {
+    let call_wrap = IrCallWrapperX64.new(l.build.abi)
+    call_wrap.add_argument(.Qword, R_STATE_X64)
+    call_wrap.add_argument(.Qword, luau_reg_address(ra))
+    call_wrap.add_argument(.Qword, luau_reg_address(rb))
+    call_wrap.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_LUA_V_DOLEN))
+    emit_update_base(mut l.build)
+}
+
+fn call_get_table(mut l: IrLoweringX64, rb: i32, c: OperandX64, ra: i32) {
+    let call_wrap = IrCallWrapperX64.new(l.build.abi)
+    call_wrap.add_argument(.Qword, R_STATE_X64)
+    call_wrap.add_argument(.Qword, luau_reg_address(rb))
+    call_wrap.add_argument(.Qword, c)
+    call_wrap.add_argument(.Qword, luau_reg_address(ra))
+    call_wrap.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_LUA_V_GETTABLE))
+    emit_update_base(mut l.build)
+}
+
+fn call_set_table(mut l: IrLoweringX64, rb: i32, c: OperandX64, ra: i32) {
+    let call_wrap = IrCallWrapperX64.new(l.build.abi)
+    call_wrap.add_argument(.Qword, R_STATE_X64)
+    call_wrap.add_argument(.Qword, luau_reg_address(rb))
+    call_wrap.add_argument(.Qword, c)
+    call_wrap.add_argument(.Qword, luau_reg_address(ra))
+    call_wrap.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_LUA_V_SETTABLE))
+    emit_update_base(mut l.build)
+}
+
+fn check_object_barrier_conditions(
+    mut build: AssemblyBuilderX64,
+    tmp: RegisterX64,
+    object: RegisterX64,
+    ra: RegisterX64,
+    ra_op: IrOp,
+    ratag: i32,
+    mut skip: Label
+) {
+    // Barrier should've been optimized away if we know that it's not collectable, checking for correctness
+    if ratag == -1 || !is_gco(ratag.to_u8()) {
+        // iscollectable(ra)
+        if ra_op.kind == .Inst {
+            build.vpextrd(dword_reg(tmp), ra, 3)
+            build.cmp(dword_reg(tmp), LUA_TSTRING.to_i32())
+        } else {
+            let tag: OperandX64 = if ra_op.kind == .VmReg { luau_reg_tag(vm_reg_op(ra_op)) } else { luau_constant_tag(vm_const_op(ra_op)) }
+            build.cmp(tag, LUA_TSTRING.to_i32())
+        }
+        build.jcc(.Less, mut skip)
+    }
+
+    // isblack(obj2gco(o))
+    build.test_(byte_ptr(object, GC_HEADER_MARKED), BLACK_MARK)
+    build.jcc(.Zero, mut skip)
+
+    // iswhite(gcvalue(ra))
+    if ra_op.kind == .Inst { build.vmovq(tmp, ra) }
+    else {
+        let value: OperandX64 = if ra_op.kind == .VmReg { luau_reg_value(vm_reg_op(ra_op)) } else { luau_constant_value(vm_const_op(ra_op)) }
+        build.mov(tmp, value)
+    }
+    build.test_(byte_ptr(tmp, GC_HEADER_MARKED), WHITE_MARKS)
+    build.jcc(.Zero, mut skip)
+}
+
+fn call_barrier_object(mut l: IrLoweringX64, object: RegisterX64, object_op: IrOp, ra: RegisterX64, ra_op: IrOp, ratag: i32) {
+    let skip = Label {}
+    let tmp = l.scoped_reg(.Qword)
+    defer { tmp.drop(mut l) }
+    check_object_barrier_conditions(mut l.build, tmp.reg, object, ra, ra_op, ratag, mut skip)
+    {
+        let spill_guard = l.scoped_spills()
+        defer { l.restore_scoped_spills(spill_guard) }
+        let call_wrap = IrCallWrapperX64.new(l.build.abi)
+        call_wrap.add_argument(.Qword, R_STATE_X64)
+        call_wrap.add_argument(.Qword, object, object_op)
+        call_wrap.add_scoped_argument(.Qword, mut tmp)
+        call_wrap.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_LUA_C_BARRIERF))
+    }
+    l.build.set_label(mut skip)
+}
+
+fn call_barrier_table_fast(mut l: IrLoweringX64, table: RegisterX64, table_op: IrOp) {
+    let skip = Label {}
+    // isblack(obj2gco(t))
+    l.build.test_(byte_ptr(table, GC_HEADER_MARKED), BLACK_MARK)
+    l.build.jcc(.Zero, mut skip)
+    {
+        let spill_guard = l.scoped_spills()
+        defer { l.restore_scoped_spills(spill_guard) }
+        let call_wrap = IrCallWrapperX64.new(l.build.abi)
+        call_wrap.add_argument(.Qword, R_STATE_X64)
+        call_wrap.add_argument(.Qword, table, table_op)
+        call_wrap.add_argument(.Qword, addr(table, LUA_TABLE_GCLIST))
+        call_wrap.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_LUA_C_BARRIERBACK))
+    }
+    l.build.set_label(mut skip)
+}
+
+fn call_step_gc(mut l: IrLoweringX64) {
+    let skip = Label {}
+    {
+        let tmp1 = l.scoped_reg(.Qword)
+        defer { tmp1.drop(mut l) }
+        let tmp2 = l.scoped_reg(.Qword)
+        defer { tmp2.drop(mut l) }
+        l.build.mov(tmp1.reg, qword(R_STATE_X64, LUA_STATE_GLOBAL))
+        l.build.mov(tmp2.reg, qword(tmp1.reg, GLOBAL_STATE_TOTALBYTES))
+        l.build.cmp(tmp2.reg, qword(tmp1.reg, GLOBAL_STATE_GC_THRESHOLD))
+        l.build.jcc(.Below, mut skip)
+    }
+    {
+        let spill_guard = l.scoped_spills()
+        defer { l.restore_scoped_spills(spill_guard) }
+        let call_wrap = IrCallWrapperX64.new(l.build.abi)
+        call_wrap.add_argument(.Qword, R_STATE_X64)
+        call_wrap.add_argument(.Dword, 1i32)
+        call_wrap.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_LUA_C_STEP))
+        emit_update_base(mut l.build)
+    }
+    l.build.set_label(mut skip)
+}
+
+fn emit_clear_native_flag(mut build: AssemblyBuilderX64) {
+    build.mov(RAX, qword(R_STATE_X64, LUA_STATE_CI))
+    build.and_(dword(RAX, CALL_INFO_FLAGS), ~LUA_CALLINFO_NATIVE)
+}
+
+fn emit_exit(mut build: AssemblyBuilderX64, continue_in_vm: bool) {
+    if continue_in_vm { build.mov(EAX, 1i32) }
+    else { build.xor_(EAX, EAX) }
+    build.jmp_to(qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_GATE_EXIT))
+}
+
+fn emit_update_base(mut build: AssemblyBuilderX64) { build.mov(R_BASE_X64, qword(R_STATE_X64, LUA_STATE_BASE)) }
+fn emit_interrupt(mut build: AssemblyBuilderX64) {
+    // rax = pcpos + 1
+    // rbx = return address in native code
+    // note: rbx is non-volatile so it will be saved across interrupt call automatically
+    let r_arg1 = suggest_argument_register(build.abi, 0, .Qword)
+    let r_arg2 = suggest_argument_register(build.abi, 1, .Qword)
+    let skip = Label {}
+    // Update L->ci->savedpc; required in case interrupt errors
+    build.mov(RCX, S_CODE)
+    build.lea(RCX, addr(RCX, 0, RAX, 4))
+    build.mov(RAX, qword(R_STATE_X64, LUA_STATE_CI))
+    build.mov(qword(RAX, CALL_INFO_SAVEDPC), RCX)
+
+    // Load interrupt handler; it may be nullptr in case the update raced with the check before we got here
+    build.mov(RAX, qword(R_STATE_X64, LUA_STATE_GLOBAL))
+    build.mov(RAX, qword(RAX, GLOBAL_STATE_CB_INTERRUPT))
+    build.test_(RAX, RAX)
+    build.jcc(.Zero, mut skip)
+
+    // Call interrupt
+    build.mov(r_arg1, R_STATE_X64)
+    build.mov(dword_reg(r_arg2), -1i32)
+    build.call(RAX)
+
+    // Check if we need to exit
+    build.mov(AL, byte_ptr(R_STATE_X64, LUA_STATE_STATUS))
+    build.test_(AL, AL)
+    build.jcc(.Zero, mut skip)
+    build.mov(RAX, qword(R_STATE_X64, LUA_STATE_CI))
+    build.sub(qword(RAX, CALL_INFO_SAVEDPC), SIZEOF_INSTRUCTION)
+    emit_exit(mut build, false)
+    build.set_label(mut skip)
+    emit_update_base(mut build) // interrupt may have reallocated stack
+    build.jmp_to(RBX)
+}
+
+fn emit_fallback(mut l: IrLoweringX64, offset: i32, pcpos: i32) {
+    // fallback(L, instruction, base, k)
+    let call_wrap = IrCallWrapperX64.new(l.build.abi)
+    call_wrap.add_argument(.Qword, R_STATE_X64)
+    let reg = call_wrap.suggest_next_argument_register(mut l, .Qword)
+    l.build.mov(reg, S_CODE)
+    call_wrap.add_argument(.Qword, addr(reg, pcpos * SIZEOF_INSTRUCTION))
+    call_wrap.add_argument(.Qword, R_BASE_X64)
+    call_wrap.add_argument(.Qword, R_CONSTANTS_X64)
+    call_wrap.call(mut l, qword(R_NATIVE_CONTEXT_X64, offset))
+    emit_update_base(mut l.build)
+}
+
+fn emit_update_pc_for_exit(mut build: AssemblyBuilderX64) {
+    // edx = pcpos * sizeof(Instruction)
+    build.add(RDX, S_CODE)
+    build.mov(RAX, qword(R_STATE_X64, LUA_STATE_CI))
+    build.mov(qword(RAX, CALL_INFO_SAVEDPC), RDX)
+}
+
+fn emit_return(mut build: AssemblyBuilderX64, mut helpers: ModuleHelpers) {
+    // input: res in rdi, number of written values in ecx
+    let res = RDI
+    let written = ECX
+    let ci = R8
+    let cip = R9
+    let nresults = ESI
+    build.mov(ci, qword(R_STATE_X64, LUA_STATE_CI))
+    build.lea(cip, addr(ci, -SIZEOF_CALL_INFO))
+
+    // nresults = ci->nresults
+    build.mov(nresults, dword(ci, CALL_INFO_NRESULTS))
+    let skip_result_copy = Label {}
+    // Fill the rest of the expected results (nresults - written) with 'nil'
+    let counter = written
+    build.sub(counter, nresults) // counter = -(nresults - written)
+    build.jcc(.GreaterEqual, mut skip_result_copy)
+    let repeat_nil_loop = build.new_label()
+    build.mov(dword(res, TVALUE_TT), LUA_TNIL.to_i32())
+    build.add(res, SIZEOF_TVALUE)
+    build.inc(counter)
+    build.jcc(.NotZero, mut repeat_nil_loop)
+    build.set_label(mut skip_result_copy)
+    build.mov(qword(R_STATE_X64, LUA_STATE_CI), cip) // L->ci = cip
+    build.mov(R_BASE_X64, qword(cip, CALL_INFO_BASE)) // sync base = L->base while we have a chance
+    build.mov(qword(R_STATE_X64, LUA_STATE_BASE), R_BASE_X64) // L->base = cip->base
+    let skip_fixed_ret_top = Label {}
+    build.test_(nresults, nresults) // test here will set SF=1 for a negative number and it always sets OF to 0
+    build.jcc(.Less, mut skip_fixed_ret_top) // jl jumps if SF != OF
+    build.mov(res, qword(cip, CALL_INFO_TOP)) // res = cip->top
+    build.set_label(mut skip_fixed_ret_top)
+    build.mov(qword(R_STATE_X64, LUA_STATE_TOP), res) // L->top = res
+    // Unlikely, but this might be the last return from VM
+    build.test_(byte_ptr(ci, CALL_INFO_FLAGS), LUA_CALLINFO_RETURN)
+    build.jcc(.NotZero, mut helpers.exit_no_continue_vm)
+
+    // Returning back to the previous function is a bit tricky
+    // Registers alive: r9 (cip)
+    let proto = RCX
+    let execdata = RBX
+
+    // Change closure
+    build.mov(RAX, qword(cip, CALL_INFO_FUNC))
+    build.mov(RAX, qword(RAX, TVALUE_VALUE_GC))
+    build.mov(S_CLOSURE, RAX)
+    build.mov(proto, qword(cip, CALL_INFO_P))
+    build.mov(execdata, qword(proto, PROTO_EXECDATA))
+    build.test_(byte_ptr(cip, CALL_INFO_FLAGS), LUA_CALLINFO_NATIVE)
+    build.jcc(.Zero, mut helpers.exit_continue_vm) // Continue in interpreter if function has no native data
+    // Change constants
+    build.mov(R_CONSTANTS_X64, qword(proto, PROTO_K))
+
+    // Change code
+    build.mov(RDX, qword(proto, PROTO_CODE))
+    build.mov(S_CODE, RDX)
+    build.mov(RAX, qword(cip, CALL_INFO_SAVEDPC))
+
+    // To get instruction index from instruction pointer, we need to divide byte offset by 4
+    // But we will actually need to scale instruction index by 4 back to byte offset later so it cancels out
+    build.sub(RAX, RDX)
+
+    // Get new instruction location and jump to it
+    build.mov(EDX, dword(execdata, 0, RAX))
+    build.add(RDX, qword(proto, PROTO_EXECTARGET))
+    build.jmp_to(RDX)
+}
+
+fn emit_dispatch_luau_call(mut build: AssemblyBuilderX64, mut helpers: ModuleHelpers) {
+    let proto = RCX // Sync with emitContinueCallInVm
+    let ci = RDX
+    build.mov(ci, qword(R_STATE_X64, LUA_STATE_CI))
+
+    // Switch current Closure (sClosure = ci->func->value.gc)
+    build.mov(RAX, qword(ci, CALL_INFO_FUNC))
+    build.mov(RAX, qword(RAX, TVALUE_VALUE_GC))
+    build.mov(S_CLOSURE, RAX)
+    build.mov(proto, qword(ci, CALL_INFO_P))
+
+    // Switch current code
+    build.mov(RAX, qword(proto, PROTO_CODE))
+    build.mov(S_CODE, RAX)
+
+    // Switch current constants
+    build.mov(R_CONSTANTS_X64, qword(proto, PROTO_K))
+
+    // Get native function entry
+    build.mov(RAX, qword(proto, PROTO_EXECTARGET))
+    build.test_(RAX, RAX)
+    build.jcc(.Zero, mut helpers.exit_continue_vm)
+
+    // Mark call frame as native
+    build.or_(dword(ci, CALL_INFO_FLAGS), LUA_CALLINFO_NATIVE)
+    build.jmp_to(RAX)
+}

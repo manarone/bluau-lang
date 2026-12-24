@@ -1,0 +1,177 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// `visit(AstType*)`
+priv fn tc_type(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, id: luau.ast.TypeId) fails { InternalCompilerError } {
+    let depth = tc_enter(mut c, .Type(id))
+    if c.module.types.ast_resolved_types.get_cloned(id) is .Some(ty) { let _ = tc_reduce(mut c, mut types, types.follow(ty), tree.ty(id).loc)? }
+    match tree.type_kind(id) {
+        .Reference { .. } => {
+            tc_type_reference(mut c, mut types, tree, id)?
+        }
+        .Table { props, indexer } => {
+            for prop in tree.list(props) { tc_type(mut c, mut types, tree, prop.ty)? }
+            if tree.indexer(indexer) is .Some(x) {
+                tc_type(mut c, mut types, tree, x.index_type)?
+                tc_type(mut c, mut types, tree, x.result_type)?
+            }
+        }
+        .Function { generics, generic_packs, arg_types, return_types, .. } => {
+            tc_generics(mut c, mut types, tree, tree.list(generics), tree.list(generic_packs))?
+            tc_type_list(mut c, mut types, tree, arg_types)?
+            tc_type_pack(mut c, mut types, tree, return_types)?
+        }
+        .Typeof(expr) => tc_expr(mut c, mut types, tree, expr, .RValue)?
+        .Union(list) | .Intersection(list) => for ty in tree.list(list) { tc_type(mut c, mut types, tree, ty)? }
+        .Group(inner) => tc_type(mut c, mut types, tree, inner)?
+        .Optional | .SingletonBool(_) | .SingletonString(_) | .Error { .. } => ()
+    }
+    c.stack.truncate(depth)
+}
+
+/// `visit(AstTypePack*)`
+priv fn tc_type_pack(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, id: luau.ast.TypePackId) fails { InternalCompilerError } {
+    let loc = tree.type_pack(id).loc
+    match tree.type_pack_kind(id) {
+        .Explicit(list) => tc_type_list(mut c, mut types, tree, list)?
+        .Variadic(ty) => tc_type(mut c, mut types, tree, ty)?
+        .Generic(n) => {
+            let name = types.name_of(tree, n)
+            let failed = c.module.types.ast_type_pack_reference_lookup_failures.contains(id)
+            if generic_pack_error(types, tc_scope(c), name, failed) is .Some(error) { tc_report(mut c, types, loc, move error) }
+        }
+    }
+}
+
+priv fn tc_type_list(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, list: luau.ast.TypeList) fails { InternalCompilerError } {
+    for ty in tree.list(list.types) { tc_type(mut c, mut types, tree, ty)? }
+    if list.tail_type is .Some(tp) { tc_type_pack(mut c, mut types, tree, tp)? }
+}
+
+/// `visitTypeArguments`
+priv fn tc_type_arguments(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, arguments: [luau.ast.TypeOrPack]) fails { InternalCompilerError } {
+    for argument in arguments {
+        match argument {
+            .Type(ty) => tc_type(mut c, mut types, tree, ty)?
+            .TypePack(tp) => tc_type_pack(mut c, mut types, tree, tp)?
+        }
+    }
+}
+
+/// `visitGenerics`
+priv fn tc_generics(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, generics: [luau.ast.GenericTypeId], packs: [luau.ast.GenericTypePackId]) fails { InternalCompilerError } {
+    let seen: Set<luau.ast.Name> = Set.new()
+    for id in generics {
+        let g = tree.generic_type(id)
+        if !seen.insert(g.name) { tc_report(mut c, types, g.loc, .DuplicateGenericParameter(types.name_of(tree, g.name))) }
+        if g.default_value is .Some(ty) { tc_type(mut c, mut types, tree, ty)? }
+    }
+    for id in packs {
+        let g = tree.generic_type_pack(id)
+        if !seen.insert(g.name) { tc_report(mut c, types, g.loc, .DuplicateGenericParameter(types.name_of(tree, g.name))) }
+        if g.default_value is .Some(tp) { tc_type_pack(mut c, mut types, tree, tp)? }
+    }
+}
+
+/// `visit(AstTypeReference*)`
+priv fn tc_type_reference(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, id: luau.ast.TypeId) fails { InternalCompilerError } {
+    let .Reference { parameters, .. } = tree.type_kind(id) else { return }
+    tc_type_arguments(mut c, mut types, tree, tree.list(parameters))?
+    let scope = tc_scope(c)
+    for error in type_reference_errors(c.module, mut types, tree, id, scope, true) { tc_report(mut c, types, tree.ty(id).loc, error.clone()) }
+}
+
+// The nonstrict type checker shares these.
+
+/// What is wrong with a generic type pack such as `T...`. `failed` is whether constraint generation didn't find it.
+priv fn generic_pack_error(types: TypeStore, scope: ScopeId, name: Name, failed: bool) -> Option<TypeErrorData> {
+    if scope.lookup_pack(types, name).is_some() {
+        // Generic defaults should be resolved before the corresponding type parameter is added to the alias scope.
+        // At this point however, the parameter is present in the scope because of how `ConstraintGenerator` is set up.
+        // As a result, we can't use `scope.lookup_pack` to check for the existence of the type pack, because it will find
+        // the parameter incorrectly, and thus accept a self-referece as a default value.
+        return if failed { .Some(.UnknownSymbol { name, context: .Type }) } else { .None }
+    }
+    if scope.lookup_type(types, name).is_some() { return .Some(.SwappedGenericTypeParameter { name, kind: .Pack }) }
+    .Some(.UnknownSymbol { name, context: .Type })
+}
+
+/// What is wrong with a reference to a type and the number of its parameters, in the order of upstream's reports.
+///
+/// The strict and the nonstrict checker have slightly different rules for missing parameters.
+priv fn type_reference_errors(m: Module, mut types: TypeStore, tree: luau.ast.Ast, id: luau.ast.TypeId, scope: ScopeId, is_strict: bool) -> Vec<TypeErrorData> {
+    let .Reference { prefix, name: n, parameters, has_parameter_list, .. } = tree.type_kind(id) else { return [] }
+    let name = types.name_of(tree, n)
+    let alias = if tree.type_prefix(prefix) is .Some(p) { scope.lookup_imported_type(types, types.name_of(tree, p.name), name) } else { scope.lookup_type(types, name) }
+    let .Some(type_fun) = alias else {
+        if scope.lookup_pack(types, name).is_some() { return [.SwappedGenericTypeParameter { name, kind: .Type }] }
+        let symbol: Vec<u8> = []
+        if tree.type_prefix(prefix) is .Some(p) {
+            symbol.push_bytes(tree.names.bytes(p.name))
+            symbol.push('.')
+        }
+        symbol.push_bytes(tree.names.bytes(n))
+        return [.UnknownSymbol { name: types.names.intern(symbol), context: .Type }]
+    }
+
+    // Generic defaults should be resolved before the corresponding type parameter is added to the alias scope.
+    // At this point however, the parameter is present in the scope because of how `ConstraintGenerator` is set up.
+    // As a result, we can't use `scope.lookup_type` to check for the existence of the type, because it will find
+    // the parameter incorrectly, and thus accept a self-referece as a default value.
+    if prefix.is_none() && m.types.ast_type_reference_lookup_failures.contains(id) { return [.UnknownSymbol { name, context: .Type }] }
+
+    let errors: Vec<TypeErrorData> = []
+    if !is_strict && !has_parameter_list {
+        let needs_types = !type_fun.type_params.is_empty() && !type_fun.type_params.any({ p => p.default_value.is_some() })
+        let needs_packs = !type_fun.type_pack_params.is_empty() && !type_fun.type_pack_params.any({ p => p.default_value.is_some() })
+        if needs_types || needs_packs { errors.push(.GenericError(b"Type parameter list is required")) }
+    }
+
+    let types_required = type_fun.type_params.len()
+    let packs_required = type_fun.type_pack_params.len()
+    let types_provided: u64 = 0
+    let extra_types: u64 = 0
+    let packs_provided: u64 = 0
+    for parameter in tree.list(parameters) {
+        match parameter {
+            .Type(_) => {
+                if packs_provided != 0 {
+                    errors.push(.GenericError(b"Type parameters must come before type pack parameters"))
+                } else if types_provided < types_required {
+                    types_provided += 1
+                } else {
+                    extra_types += 1
+                }
+            }
+            .TypePack(p) => {
+                // `lookupPackAnnotation`
+                let .Some(resolved) = m.types.ast_resolved_type_packs.get_cloned(p) else { continue }
+                let tp = types.follow_pack(resolved)
+                if types_provided < types_required && types.pack_size(tp) == 1 && types.is_finite_pack(tp) && types.first_of_pack(tp, true).is_some() {
+                    types_provided += 1
+                } else {
+                    packs_provided += 1
+                }
+            }
+        }
+    }
+
+    // If we require type parameters, but no types are provided and only packs are provided, we report an error.
+    if is_strict && types_required != 0 && types_provided == 0 && packs_provided != 0 {
+        errors.push(.GenericError(b"Type parameters must come before type pack parameters"))
+    }
+    if extra_types != 0 && packs_provided == 0 {
+        // Extra types are only collected into a pack if a pack is expected
+        if packs_required != 0 { packs_provided += 1 } else { types_provided += extra_types }
+    }
+    for i in types_provided..types_required { if type_fun.type_params[i].default_value.is_some() { types_provided += 1 } }
+    for i in packs_provided..packs_required { if type_fun.type_pack_params[i].default_value.is_some() { packs_provided += 1 } }
+
+    // If the type parameter list is explicitly provided, allow an empty type pack to satisfy the expected pack count.
+    if extra_types == 0 && packs_provided + 1 == packs_required && (has_parameter_list || !is_strict) { packs_provided += 1 }
+
+    if types_provided != types_required || packs_provided != packs_required {
+        errors.push(.IncorrectGenericParameterCount { name, type_fun, actual_parameters: types_provided, actual_pack_parameters: packs_provided })
+    }
+    errors
+}

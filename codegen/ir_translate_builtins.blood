@@ -1,0 +1,1253 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+// TODO: when nresults is less than our actual result count, we can skip computing/writing unused results
+
+@derive(Copy, Eq)
+pub enum BuiltinImplType {
+    None
+    /// Uses fallback for unsupported cases
+    UsesFallback
+    /// Is either implemented in full, or exits to VM
+    Full
+}
+
+@derive(Copy)
+pub struct BuiltinImplResult {
+    pub ty: BuiltinImplType
+    pub actual_result_count: i32
+}
+
+const MIN_MAX_UNROLLED_PARAMS: i32 = 5
+const BIT32_BINARY_OP_UNROLLED_PARAMS: i32 = 5
+
+const NOT_TRANSLATED: BuiltinImplResult = BuiltinImplResult { ty: .None, actual_result_count: -1 }
+
+@inline priv fn full(actual_result_count: i32) -> BuiltinImplResult { BuiltinImplResult { ty: .Full, actual_result_count } }
+@inline priv fn uses_fallback(actual_result_count: i32) -> BuiltinImplResult { BuiltinImplResult { ty: .UsesFallback, actual_result_count } }
+
+priv fn builtin_check_double(mut build: IrBuilder, arg: IrOp, pcpos: i32) {
+    if arg.kind == .Constant { assert build.function.as_double_op(arg).is_some() }
+    else { build.load_and_check_tag(arg, LUA_TNUMBER, build.vm_exit(pcpos.to_u32())) }
+}
+
+priv fn builtin_load_double(mut build: IrBuilder, arg: IrOp) -> IrOp {
+    if arg.kind == .Constant { return arg }
+    build.inst(.LOAD_DOUBLE, arg)
+}
+
+/// Wrapper code for all builtins with a fixed signature and manual assembly lowering of the body
+priv fn translate_builtin_number_to_number_libm(
+    mut build: IrBuilder,
+    bfid: u32,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 1 || nresults > 1 { return NOT_TRANSLATED }
+    builtin_check_double(mut build, build.vm_reg(arg), pcpos)
+    let va = builtin_load_double(mut build, build.vm_reg(arg))
+    let res = build.inst(.INVOKE_LIBM, build.const_uint(bfid), va)
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), res)
+    if ra != arg { build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER)) }
+    full(1)
+}
+
+priv fn translate_builtin2_number_to_number_libm(
+    mut build: IrBuilder,
+    bfid: u32,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 2 || nresults > 1 { return NOT_TRANSLATED }
+    builtin_check_double(mut build, build.vm_reg(arg), pcpos)
+    builtin_check_double(mut build, args, pcpos)
+    let va = builtin_load_double(mut build, build.vm_reg(arg))
+    let vb = builtin_load_double(mut build, args)
+    if bfid == luau.bytecode.LBF_MATH_LDEXP { vb = build.inst(.NUM_TO_INT, vb) }
+    let res = build.inst(.INVOKE_LIBM, build.const_uint(bfid), va, vb)
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), res)
+    if ra != arg { build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER)) }
+    full(1)
+}
+
+/// (number, ...) -> (number, number)
+priv fn translate_builtin_number_to2_number(
+    mut build: IrBuilder,
+    bfid: u32,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 1 || nresults > 2 { return NOT_TRANSLATED }
+    builtin_check_double(mut build, build.vm_reg(arg), pcpos)
+    build.emit(.FASTCALL, build.const_uint(bfid), build.vm_reg(ra), build.vm_reg(arg), build.const_int(if nresults == 1 { 1 } else { 2 }))
+    full(2)
+}
+
+priv fn translate_builtin_assert(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 1 || nresults != 0 { return NOT_TRANSLATED }
+    let tag = build.inst(.LOAD_TAG, build.vm_reg(arg))
+    // We don't know if it's really a boolean at this point, but we will only check this value if it is
+    let value = build.inst(.LOAD_INT, build.vm_reg(arg))
+    build.emit(.CHECK_TRUTHY, tag, value, build.vm_exit(pcpos.to_u32()))
+    uses_fallback(0)
+}
+
+priv fn translate_builtin_math_deg_rad(
+    mut build: IrBuilder,
+    cmd: IrCmd,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 1 || nresults > 1 { return NOT_TRANSLATED }
+    builtin_check_double(mut build, build.vm_reg(arg), pcpos)
+    let rpd = std.f64.PI / 180.0
+    let varg = builtin_load_double(mut build, build.vm_reg(arg))
+    let value = build.inst(cmd, varg, build.const_double(rpd))
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), value)
+    if ra != arg { build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER)) }
+    full(1)
+}
+
+priv fn translate_builtin_math_log(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 1 || nresults > 1 { return NOT_TRANSLATED }
+    let libm_id = luau.bytecode.LBF_MATH_LOG.to_i32()
+    let denom: Option<f64> = .None
+    if nparams != 1 {
+        let y = build.function.as_double_op(args)
+        let .Some(y) = y else { return NOT_TRANSLATED }
+        if y == 2.0 { libm_id = LBF_IR_MATH_LOG2.to_i32() }
+        else if y == 10.0 { libm_id = luau.bytecode.LBF_MATH_LOG10.to_i32() }
+        else { denom = .Some(luau.libm.log(y)) }
+    }
+    builtin_check_double(mut build, build.vm_reg(arg), pcpos)
+    let va = builtin_load_double(mut build, build.vm_reg(arg))
+    let res = build.inst(.INVOKE_LIBM, build.const_uint(libm_id.to_u32()), va)
+    if denom is .Some(denom) { res = build.inst(.DIV_NUM, res, build.const_double(denom)) }
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), res)
+    if ra != arg { build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER)) }
+    full(1)
+}
+
+priv fn translate_builtin_math_min_max(
+    mut build: IrBuilder,
+    cmd: IrCmd,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 2 || nparams > MIN_MAX_UNROLLED_PARAMS || nresults > 1 {
+        return NOT_TRANSLATED
+    }
+    builtin_check_double(mut build, build.vm_reg(arg), pcpos)
+    builtin_check_double(mut build, args, pcpos)
+    if nparams >= 3 { builtin_check_double(mut build, arg3, pcpos) }
+    for i in 4..=nparams { builtin_check_double(mut build, build.vm_reg(vm_reg_op(args) + (i - 2)), pcpos) }
+    let varg1 = builtin_load_double(mut build, build.vm_reg(arg))
+    let varg2 = builtin_load_double(mut build, args)
+    let res = build.inst(cmd, varg2, varg1) // Swapped arguments are required for consistency with VM builtins
+    if nparams >= 3 {
+        let value = builtin_load_double(mut build, arg3)
+        res = build.inst(cmd, value, res)
+    }
+    for i in 4..=nparams {
+        let value = builtin_load_double(mut build, build.vm_reg(vm_reg_op(args) + (i - 2)))
+        res = build.inst(cmd, value, res)
+    }
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), res)
+    if ra != arg { build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER)) }
+    full(1)
+}
+
+priv fn translate_builtin_math_clamp(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nresults: i32,
+    fallback: IrOp,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 3 || nresults > 1 { return NOT_TRANSLATED }
+    assert args.kind == .VmReg
+    builtin_check_double(mut build, build.vm_reg(arg), pcpos)
+    builtin_check_double(mut build, args, pcpos)
+    builtin_check_double(mut build, arg3, pcpos)
+    let min = builtin_load_double(mut build, args)
+    let max = builtin_load_double(mut build, arg3)
+    build.emit(.CHECK_CMP_NUM, min, max, build.cond(.LessEqual), fallback)
+    let v = builtin_load_double(mut build, build.vm_reg(arg))
+    let r = build.inst(.MAX_NUM, min, v)
+    let clamped = build.inst(.MIN_NUM, max, r)
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), clamped)
+    if ra != arg { build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER)) }
+    uses_fallback(1)
+}
+
+priv fn translate_builtin_vector_lerp(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 3 || nresults > 1 { return NOT_TRANSLATED }
+    let arg1 = build.vm_reg(arg)
+    build.load_and_check_tag(arg1, LUA_TVECTOR, build.vm_exit(pcpos.to_u32()))
+    build.load_and_check_tag(args, LUA_TVECTOR, build.vm_exit(pcpos.to_u32()))
+    builtin_check_double(mut build, arg3, pcpos)
+    let a = build.inst(.LOAD_TVALUE, arg1)
+    let b = build.inst(.LOAD_TVALUE, args)
+    let t = builtin_load_double(mut build, arg3)
+    let tvec = build.inst(.FLOAT_TO_VEC, build.inst(.NUM_TO_FLOAT, t))
+    let one = build.inst(.FLOAT_TO_VEC, build.const_double(1.0))
+    let diff = build.inst(.SUB_VEC, b, a)
+    let res = build.inst(.MULADD_VEC, diff, tvec, a)
+    let ret = build.inst(.SELECT_VEC, res, b, tvec, one)
+    build.emit(.STORE_TVALUE, build.vm_reg(ra), build.inst(.TAG_VECTOR, ret))
+    full(1)
+}
+
+priv fn translate_builtin_math_lerp(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nresults: i32,
+    fallback: IrOp,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 3 || nresults > 1 { return NOT_TRANSLATED }
+    builtin_check_double(mut build, build.vm_reg(arg), pcpos)
+    builtin_check_double(mut build, args, pcpos)
+    builtin_check_double(mut build, arg3, pcpos)
+    let a = builtin_load_double(mut build, build.vm_reg(arg))
+    let b = builtin_load_double(mut build, args)
+    let t = builtin_load_double(mut build, arg3)
+    let l = build.inst(.MULADD_NUM, build.inst(.SUB_NUM, b, a), t, a)
+    let r = build.inst(.SELECT_NUM, l, b, t, build.const_double(1.0)) // select on t==1.0
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), r)
+    if ra != arg { build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER)) }
+    full(1)
+}
+
+priv fn translate_builtin_math_unary(
+    mut build: IrBuilder,
+    cmd: IrCmd,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 1 || nresults > 1 { return NOT_TRANSLATED }
+    builtin_check_double(mut build, build.vm_reg(arg), pcpos)
+    let varg = builtin_load_double(mut build, build.vm_reg(arg))
+    let result = build.inst(cmd, varg)
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), result)
+    if ra != arg { build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER)) }
+    full(1)
+}
+
+priv fn translate_builtin_math_is_nan(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 1 || nresults > 1 { return NOT_TRANSLATED }
+    builtin_check_double(mut build, build.vm_reg(arg), pcpos)
+    let varg = builtin_load_double(mut build, build.vm_reg(arg))
+    let result = build.inst(.CMP_SPLIT_TVALUE, build.const_tag(LUA_TNUMBER), build.const_tag(LUA_TNUMBER), varg, varg, build.cond(.NotEqual))
+    build.emit(.STORE_INT, build.vm_reg(ra), result)
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TBOOLEAN))
+    full(1)
+}
+
+priv fn translate_builtin_type(mut build: IrBuilder, nparams: i32, ra: i32, arg: i32, args: IrOp, nresults: i32) -> BuiltinImplResult {
+    if nparams < 1 || nresults > 1 { return NOT_TRANSLATED }
+    let tag = build.inst(.LOAD_TAG, build.vm_reg(arg))
+    let name = build.inst(.GET_TYPE, tag)
+    build.emit(.STORE_POINTER, build.vm_reg(ra), name)
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TSTRING))
+    full(1)
+}
+
+priv fn translate_builtin_typeof(mut build: IrBuilder, nparams: i32, ra: i32, arg: i32, args: IrOp, nresults: i32) -> BuiltinImplResult {
+    if nparams < 1 || nresults > 1 { return NOT_TRANSLATED }
+    let name = build.inst(.GET_TYPEOF, build.vm_reg(arg))
+    build.emit(.STORE_POINTER, build.vm_reg(ra), name)
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TSTRING))
+    full(1)
+}
+
+priv fn translate_builtin_bit32_multiarg_op(
+    mut build: IrBuilder,
+    cmd: IrCmd,
+    btest: bool,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 1 || nparams > BIT32_BINARY_OP_UNROLLED_PARAMS || nresults > 1 {
+        return NOT_TRANSLATED
+    }
+    builtin_check_double(mut build, build.vm_reg(arg), pcpos)
+    if nparams >= 2 { builtin_check_double(mut build, args, pcpos) }
+    if nparams >= 3 { builtin_check_double(mut build, arg3, pcpos) }
+    for i in 4..=nparams { builtin_check_double(mut build, build.vm_reg(vm_reg_op(args) + (i - 2)), pcpos) }
+    let va = builtin_load_double(mut build, build.vm_reg(arg))
+    let res = build.inst(.NUM_TO_UINT, va)
+    if nparams >= 2 {
+        let vb = builtin_load_double(mut build, args)
+        let operand = build.inst(.NUM_TO_UINT, vb)
+        res = build.inst(cmd, res, operand)
+    }
+    if nparams >= 3 {
+        let vc = builtin_load_double(mut build, arg3)
+        let operand = build.inst(.NUM_TO_UINT, vc)
+        res = build.inst(cmd, res, operand)
+    }
+    for i in 4..=nparams {
+        let vc = builtin_load_double(mut build, build.vm_reg(vm_reg_op(args) + (i - 2)))
+        let operand = build.inst(.NUM_TO_UINT, vc)
+        res = build.inst(cmd, res, operand)
+    }
+    if btest {
+        let value = build.inst(.CMP_INT, res, build.const_int(0), build.cond(.NotEqual))
+        build.emit(.STORE_INT, build.vm_reg(ra), value)
+        build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TBOOLEAN))
+    } else {
+        let value = build.inst(.UINT_TO_NUM, res)
+        build.emit(.STORE_DOUBLE, build.vm_reg(ra), value)
+        if ra != arg { build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER)) }
+    }
+    full(1)
+}
+
+priv fn translate_builtin_bit32_bnot(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 1 || nresults > 1 { return NOT_TRANSLATED }
+    builtin_check_double(mut build, build.vm_reg(arg), pcpos)
+    let va = builtin_load_double(mut build, build.vm_reg(arg))
+    let vaui = build.inst(.NUM_TO_UINT, va)
+    let not_ = build.inst(.BITNOT_UINT, vaui)
+    let value = build.inst(.UINT_TO_NUM, not_)
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), value)
+    if ra != arg { build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER)) }
+    full(1)
+}
+
+priv fn translate_builtin_bit32_shift(
+    mut build: IrBuilder,
+    cmd: IrCmd,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 2 || nresults > 1 { return NOT_TRANSLATED }
+    builtin_check_double(mut build, build.vm_reg(arg), pcpos)
+    builtin_check_double(mut build, args, pcpos)
+    let va = builtin_load_double(mut build, build.vm_reg(arg))
+    let vb = builtin_load_double(mut build, args)
+    let vaui = build.inst(.NUM_TO_UINT, va)
+    let vbi = IrOp {}
+    let vbd = build.function.as_double_op(vb)
+    if vbd is .Some(vbd) && vbd >= std.i32.MIN.to_f64() && vbd <= std.i32.MAX.to_f64() { vbi = build.const_int(vbd.to_i32()) }
+    else { vbi = build.inst(.NUM_TO_INT, vb) }
+    let known_good_shift = (build.function.as_int_op(vbi) ?? -1).to_u32() < 32
+    if !known_good_shift {
+        // unsigned(s) < 32
+        build.emit(.CHECK_CMP_INT, vbi, build.const_int(32), build.cond(.UnsignedLess), build.vm_exit(pcpos.to_u32()))
+    }
+    let shift = build.inst(cmd, vaui, vbi)
+    let value = build.inst(.UINT_TO_NUM, shift)
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), value)
+    if ra != arg { build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER)) }
+    full(1)
+}
+
+priv fn translate_builtin_bit32_rotate(
+    mut build: IrBuilder,
+    cmd: IrCmd,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 2 || nresults > 1 { return NOT_TRANSLATED }
+    builtin_check_double(mut build, build.vm_reg(arg), pcpos)
+    builtin_check_double(mut build, args, pcpos)
+    let va = builtin_load_double(mut build, build.vm_reg(arg))
+    let vb = builtin_load_double(mut build, args)
+    let vaui = build.inst(.NUM_TO_UINT, va)
+    let vbi = build.inst(.NUM_TO_INT, vb)
+    let shift = build.inst(cmd, vaui, vbi)
+    let value = build.inst(.UINT_TO_NUM, shift)
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), value)
+    if ra != arg { build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER)) }
+    full(1)
+}
+
+priv fn translate_builtin_bit32_extract(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 2 || nresults > 1 { return NOT_TRANSLATED }
+    if nparams == 2 && args.kind == .Constant && build.function.double_op(args).to_i32().to_u32() >= 32 {
+        return NOT_TRANSLATED
+    }
+    builtin_check_double(mut build, build.vm_reg(arg), pcpos)
+    builtin_check_double(mut build, args, pcpos)
+    let va = builtin_load_double(mut build, build.vm_reg(arg))
+    let vb = builtin_load_double(mut build, args)
+    let n = build.inst(.NUM_TO_UINT, va)
+    let value = IrOp {}
+    if nparams == 2 {
+        if vb.kind == .Constant {
+            let f = build.function.double_op(vb).to_i32()
+            assert f.to_u32() < 32 // checked above
+            value = n
+            if f != 0 { value = build.inst(.BITRSHIFT_UINT, value, build.const_int(f)) }
+            if f + 1 < 32 { value = build.inst(.BITAND_UINT, value, build.const_int(1)) }
+        } else {
+            let f = build.inst(.NUM_TO_INT, vb)
+            // unsigned(f) < 32
+            build.emit(.CHECK_CMP_INT, f, build.const_int(32), build.cond(.UnsignedLess), build.vm_exit(pcpos.to_u32()))
+            let shift = build.inst(.BITRSHIFT_UINT, n, f)
+            value = build.inst(.BITAND_UINT, shift, build.const_int(1))
+        }
+    } else {
+        let f = build.inst(.NUM_TO_INT, vb)
+        builtin_check_double(mut build, arg3, pcpos)
+        let vc = builtin_load_double(mut build, arg3)
+        let w = build.inst(.NUM_TO_INT, vc)
+        let fw = build.inst(.ADD_INT, f, w)
+        // f >= 0 && w > 0 && unsigned(f) + w <= 32
+        build.emit(.CHECK_CMP_INT, f, build.const_int(0), build.cond(.GreaterEqual), build.vm_exit(pcpos.to_u32()))
+        build.emit(.CHECK_CMP_INT, w, build.const_int(0), build.cond(.Greater), build.vm_exit(pcpos.to_u32()))
+        build.emit(.CHECK_CMP_INT, fw, build.const_int(32), build.cond(.UnsignedLessEqual), build.vm_exit(pcpos.to_u32()))
+        let shift = build.inst(.BITLSHIFT_UINT, build.const_int(-2), build.inst(.SUB_INT, w, build.const_int(1)))
+        let m = build.inst(.BITNOT_UINT, shift)
+        let nf = build.inst(.BITRSHIFT_UINT, n, f)
+        value = build.inst(.BITAND_UINT, nf, m)
+    }
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), build.inst(.UINT_TO_NUM, value))
+    if ra != arg { build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER)) }
+    full(1)
+}
+
+priv fn translate_builtin_bit32_extract_k(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 2 || nresults > 1 { return NOT_TRANSLATED }
+    builtin_check_double(mut build, build.vm_reg(arg), pcpos)
+    let va = builtin_load_double(mut build, build.vm_reg(arg))
+    let n = build.inst(.NUM_TO_UINT, va)
+    let a2 = build.function.double_op(args)
+    let fw = a2.to_i32()
+    let f = fw & 31
+    let w1 = fw >> 5
+    let m = ~(-2 << w1)
+    let result = n
+    if f != 0 { result = build.inst(.BITRSHIFT_UINT, result, build.const_int(f)) }
+    // Cast to unsigned to avoid a signed integer overflow
+    if f.to_u32() + w1.to_u32() + 1 < 32 {
+        result = build.inst(.BITAND_UINT, result, build.const_int(m))
+    }
+    let value = build.inst(.UINT_TO_NUM, result)
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), value)
+    if ra != arg { build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER)) }
+    full(1)
+}
+
+priv fn translate_builtin_bit32_unary(
+    mut build: IrBuilder,
+    cmd: IrCmd,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 1 || nresults > 1 { return NOT_TRANSLATED }
+    builtin_check_double(mut build, build.vm_reg(arg), pcpos)
+    let va = builtin_load_double(mut build, build.vm_reg(arg))
+    let vaui = build.inst(.NUM_TO_UINT, va)
+    let bin = build.inst(cmd, vaui)
+    let value = build.inst(.UINT_TO_NUM, bin)
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), value)
+    if ra != arg { build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER)) }
+    full(1)
+}
+
+priv fn translate_builtin_bit32_replace(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 3 || nresults > 1 { return NOT_TRANSLATED }
+    builtin_check_double(mut build, build.vm_reg(arg), pcpos)
+    builtin_check_double(mut build, args, pcpos)
+    builtin_check_double(mut build, arg3, pcpos)
+    let va = builtin_load_double(mut build, build.vm_reg(arg))
+    let vb = builtin_load_double(mut build, args)
+    let vc = builtin_load_double(mut build, arg3)
+    let n = build.inst(.NUM_TO_UINT, va)
+    let v = build.inst(.NUM_TO_UINT, vb)
+    let f = build.inst(.NUM_TO_INT, vc)
+    let value = IrOp {}
+    if nparams == 3 {
+        // unsigned(f) < 32
+        build.emit(.CHECK_CMP_INT, f, build.const_int(32), build.cond(.UnsignedLess), build.vm_exit(pcpos.to_u32()))
+        let m = build.const_int(1)
+        let shift = build.inst(.BITLSHIFT_UINT, m, f)
+        let not_ = build.inst(.BITNOT_UINT, shift)
+        let lhs = build.inst(.BITAND_UINT, n, not_)
+        let vm = build.inst(.BITAND_UINT, v, m)
+        let rhs = build.inst(.BITLSHIFT_UINT, vm, f)
+        value = build.inst(.BITOR_UINT, lhs, rhs)
+    } else {
+        builtin_check_double(mut build, build.vm_reg(vm_reg_op(args) + 2), pcpos)
+        let vd = builtin_load_double(mut build, build.vm_reg(vm_reg_op(args) + 2))
+        let w = build.inst(.NUM_TO_INT, vd)
+        let fw = build.inst(.ADD_INT, f, w)
+        // f >= 0 && w > 0 && unsigned(f) + w <= 32
+        build.emit(.CHECK_CMP_INT, f, build.const_int(0), build.cond(.GreaterEqual), build.vm_exit(pcpos.to_u32()))
+        build.emit(.CHECK_CMP_INT, w, build.const_int(0), build.cond(.Greater), build.vm_exit(pcpos.to_u32()))
+        build.emit(.CHECK_CMP_INT, fw, build.const_int(32), build.cond(.UnsignedLessEqual), build.vm_exit(pcpos.to_u32()))
+        let shift1 = build.inst(.BITLSHIFT_UINT, build.const_int(-2), build.inst(.SUB_INT, w, build.const_int(1)))
+        let m = build.inst(.BITNOT_UINT, shift1)
+        let shift2 = build.inst(.BITLSHIFT_UINT, m, f)
+        let not_ = build.inst(.BITNOT_UINT, shift2)
+        let lhs = build.inst(.BITAND_UINT, n, not_)
+        let vm = build.inst(.BITAND_UINT, v, m)
+        let rhs = build.inst(.BITLSHIFT_UINT, vm, f)
+        value = build.inst(.BITOR_UINT, lhs, rhs)
+    }
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), build.inst(.UINT_TO_NUM, value))
+    if ra != arg { build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER)) }
+    full(1)
+}
+
+priv fn translate_builtin_vector(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 2 || nresults > 1 { return NOT_TRANSLATED }
+    if nparams == 2 {
+        builtin_check_double(mut build, build.vm_reg(arg), pcpos)
+        builtin_check_double(mut build, args, pcpos)
+        let x = builtin_load_double(mut build, build.vm_reg(arg))
+        let y = builtin_load_double(mut build, args)
+        let xf = build.inst(.NUM_TO_FLOAT, x)
+        let yf = build.inst(.NUM_TO_FLOAT, y)
+        build.emit(.STORE_VECTOR, build.vm_reg(ra), xf, yf, build.const_double(0.0))
+    } else {
+        builtin_check_double(mut build, build.vm_reg(arg), pcpos)
+        builtin_check_double(mut build, args, pcpos)
+        builtin_check_double(mut build, arg3, pcpos)
+        let x = builtin_load_double(mut build, build.vm_reg(arg))
+        let y = builtin_load_double(mut build, args)
+        let z = builtin_load_double(mut build, arg3)
+        let xf = build.inst(.NUM_TO_FLOAT, x)
+        let yf = build.inst(.NUM_TO_FLOAT, y)
+        let zf = build.inst(.NUM_TO_FLOAT, z)
+        build.emit(.STORE_VECTOR, build.vm_reg(ra), xf, yf, zf)
+    }
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TVECTOR))
+    full(1)
+}
+
+priv fn translate_builtin_table_insert(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams != 2 || nresults > 0 { return NOT_TRANSLATED }
+    build.load_and_check_tag(build.vm_reg(arg), LUA_TTABLE, build.vm_exit(pcpos.to_u32()))
+    let table = build.inst(.LOAD_POINTER, build.vm_reg(arg))
+    build.emit(.CHECK_READONLY, table, build.vm_exit(pcpos.to_u32()))
+    let pos = build.inst(.ADD_INT, build.inst(.TABLE_LEN, table), build.const_int(1))
+    let setnum = build.inst(.TABLE_SETNUM, table, pos)
+    if args.kind == .Constant {
+        assert build.function.as_double_op(args).is_some()
+        // No barrier necessary since numbers aren't collectable
+        build.emit(.STORE_DOUBLE, setnum, args)
+        build.emit(.STORE_TAG, setnum, build.const_tag(LUA_TNUMBER))
+    } else {
+        let va = build.inst(.LOAD_TVALUE, args)
+        build.emit(.STORE_TVALUE, setnum, va)
+        // Compiler only generates FASTCALL*K for source-level constants, so dynamic imports are not affected
+        assert build.function.has_proto
+        let argstag: IrOp = if args.kind == .VmConst { build.const_tag(build.function.proto.k[vm_const_op(args).to_u32()].tag()) } else { build.undef() }
+        build.emit(.BARRIER_TABLE_FORWARD, table, args, argstag)
+    }
+    full(0)
+}
+
+priv fn translate_builtin_string_len(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    if nparams < 1 || nresults > 1 { return NOT_TRANSLATED }
+    build.load_and_check_tag(build.vm_reg(arg), LUA_TSTRING, build.vm_exit(pcpos.to_u32()))
+    let ts = build.inst(.LOAD_POINTER, build.vm_reg(arg))
+    let len = build.inst(.STRING_LEN, ts)
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), build.inst(.INT_TO_NUM, len))
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER))
+    full(1)
+}
+
+priv fn translate_buffer_args_and_check_bounds(
+    mut build: IrBuilder,
+    nparams: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    size: i32,
+    pcpos: i32,
+    mut buf: IrOp,
+    mut int_index: IrOp
+) {
+    build.load_and_check_tag(build.vm_reg(arg), LUA_TBUFFER, build.vm_exit(pcpos.to_u32()))
+    builtin_check_double(mut build, args, pcpos)
+    if nparams >= 3 { builtin_check_double(mut build, arg3, pcpos) }
+    buf = build.inst(.LOAD_POINTER, build.vm_reg(arg))
+    let num_index = builtin_load_double(mut build, args)
+    int_index = build.inst(.NUM_TO_INT, num_index)
+    build.emit(.CHECK_BUFFER_LEN, buf, int_index, build.const_int(0), build.const_int(size), build.undef(), build.vm_exit(pcpos.to_u32()))
+}
+
+priv fn translate_builtin_buffer_read(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nresults: i32,
+    pcpos: i32,
+    read_cmd: IrCmd,
+    size: i32,
+    conv_cmd: IrCmd
+) -> BuiltinImplResult {
+    if nparams < 2 || nresults > 1 { return NOT_TRANSLATED }
+    let buf = IrOp {}
+    let int_index = IrOp {}
+    translate_buffer_args_and_check_bounds(mut build, nparams, arg, args, arg3, size, pcpos, mut buf, mut int_index)
+    let result = build.inst(read_cmd, buf, int_index, build.const_tag(LUA_TBUFFER))
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), if conv_cmd == .NOP { result } else { build.inst(conv_cmd, result) })
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER))
+    full(1)
+}
+
+priv fn translate_builtin_buffer_write(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nresults: i32,
+    pcpos: i32,
+    write_cmd: IrCmd,
+    size: i32,
+    conv_cmd: IrCmd
+) -> BuiltinImplResult {
+    if nparams < 3 || nresults > 0 { return NOT_TRANSLATED }
+    let buf = IrOp {}
+    let int_index = IrOp {}
+    translate_buffer_args_and_check_bounds(mut build, nparams, arg, args, arg3, size, pcpos, mut buf, mut int_index)
+    let num_value = builtin_load_double(mut build, arg3)
+    build.emit(write_cmd, buf, int_index, if conv_cmd == .NOP { num_value } else { build.inst(conv_cmd, num_value) }, build.const_tag(LUA_TBUFFER))
+    full(0)
+}
+
+/// buffer.readvectorf32x{2,3}: read 'count' contiguous f32 components and construct a vector (missing components are zeroed).
+priv fn translate_builtin_buffer_read_vector(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nresults: i32,
+    pcpos: i32,
+    count: i32
+) -> BuiltinImplResult {
+    if nparams < 2 || nresults > 1 { return NOT_TRANSLATED }
+    let buf = IrOp {}
+    let int_index = IrOp {}
+    translate_buffer_args_and_check_bounds(mut build, nparams, arg, args, arg3, count * 4, pcpos, mut buf, mut int_index)
+    let vec = build.inst(.BUFFER_READVECTOR, buf, int_index, build.const_tag(LUA_TBUFFER), build.const_int(count))
+    build.emit(.STORE_TVALUE, build.vm_reg(ra), build.inst(.TAG_VECTOR, vec))
+    full(1)
+}
+
+/// buffer.writevectorf32x{2,3}: write 'count' contiguous f32 components from a vector argument.
+priv fn translate_builtin_buffer_write_vector(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nresults: i32,
+    pcpos: i32,
+    count: i32
+) -> BuiltinImplResult {
+    if nparams < 3 || nresults > 0 || arg3.kind == .Constant {
+        return NOT_TRANSLATED
+    }
+    build.load_and_check_tag(build.vm_reg(arg), LUA_TBUFFER, build.vm_exit(pcpos.to_u32()))
+    builtin_check_double(mut build, args, pcpos)
+    build.load_and_check_tag(arg3, LUA_TVECTOR, build.vm_exit(pcpos.to_u32()))
+    let buf = build.inst(.LOAD_POINTER, build.vm_reg(arg))
+    let num_index = builtin_load_double(mut build, args)
+    let int_index = build.inst(.NUM_TO_INT, num_index)
+    build.emit(.CHECK_BUFFER_LEN, buf, int_index, build.const_int(0), build.const_int(count * 4), build.undef(), build.vm_exit(pcpos.to_u32()))
+    let vec = build.inst(.LOAD_TVALUE, arg3)
+    build.emit(.BUFFER_WRITEVECTOR, buf, int_index, vec, build.const_tag(LUA_TBUFFER), build.const_int(count))
+    full(0)
+}
+
+priv fn translate_builtin_vector_magnitude(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    let arg1 = build.vm_reg(arg)
+    if nparams != 1 || nresults > 1 || arg1.kind == .Constant {
+        return NOT_TRANSLATED
+    }
+    build.load_and_check_tag(arg1, LUA_TVECTOR, build.vm_exit(pcpos.to_u32()))
+    let a = build.inst(.LOAD_TVALUE, arg1, build.const_int(0))
+    let sum = build.inst(.DOT_VEC, a, a, build.const_int(3))
+    let mag = build.inst(.SQRT_FLOAT, sum)
+    mag = build.inst(.FLOAT_TO_NUM, mag)
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), mag)
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER))
+    full(1)
+}
+
+priv fn translate_builtin_vector_normalize(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    let arg1 = build.vm_reg(arg)
+    if nparams != 1 || nresults > 1 || arg1.kind == .Constant {
+        return NOT_TRANSLATED
+    }
+    build.load_and_check_tag(arg1, LUA_TVECTOR, build.vm_exit(pcpos.to_u32()))
+    let a = build.inst(.LOAD_TVALUE, arg1, build.const_int(0))
+    let sum = build.inst(.DOT_VEC, a, a, build.const_int(3))
+    let mag = build.inst(.SQRT_FLOAT, sum)
+    let inv = build.inst(.DIV_FLOAT, build.const_double(1.0), mag)
+    let invvec = build.inst(.FLOAT_TO_VEC, inv)
+    let result = build.inst(.MUL_VEC, a, invvec)
+    result = build.inst(.TAG_VECTOR, result)
+    build.emit(.STORE_TVALUE, build.vm_reg(ra), result)
+    full(1)
+}
+
+priv fn translate_builtin_vector_cross(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    let arg1 = build.vm_reg(arg)
+    if nparams != 2 || nresults > 1 || arg1.kind == .Constant || args.kind == .Constant {
+        return NOT_TRANSLATED
+    }
+    build.load_and_check_tag(arg1, LUA_TVECTOR, build.vm_exit(pcpos.to_u32()))
+    build.load_and_check_tag(args, LUA_TVECTOR, build.vm_exit(pcpos.to_u32()))
+    let x1 = build.inst(.LOAD_FLOAT, arg1, build.const_int(0))
+    let x2 = build.inst(.LOAD_FLOAT, args, build.const_int(0))
+    let y1 = build.inst(.LOAD_FLOAT, arg1, build.const_int(4))
+    let y2 = build.inst(.LOAD_FLOAT, args, build.const_int(4))
+    let z1 = build.inst(.LOAD_FLOAT, arg1, build.const_int(8))
+    let z2 = build.inst(.LOAD_FLOAT, args, build.const_int(8))
+    let y1z2 = build.inst(.MUL_FLOAT, y1, z2)
+    let z1y2 = build.inst(.MUL_FLOAT, z1, y2)
+    let xr = build.inst(.SUB_FLOAT, y1z2, z1y2)
+    let z1x2 = build.inst(.MUL_FLOAT, z1, x2)
+    let x1z2 = build.inst(.MUL_FLOAT, x1, z2)
+    let yr = build.inst(.SUB_FLOAT, z1x2, x1z2)
+    let x1y2 = build.inst(.MUL_FLOAT, x1, y2)
+    let y1x2 = build.inst(.MUL_FLOAT, y1, x2)
+    let zr = build.inst(.SUB_FLOAT, x1y2, y1x2)
+    build.emit(.STORE_VECTOR, build.vm_reg(ra), xr, yr, zr)
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TVECTOR))
+    full(1)
+}
+
+priv fn translate_builtin_vector_dot(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    let arg1 = build.vm_reg(arg)
+    if nparams != 2 || nresults > 1 || arg1.kind == .Constant || args.kind == .Constant {
+        return NOT_TRANSLATED
+    }
+    build.load_and_check_tag(arg1, LUA_TVECTOR, build.vm_exit(pcpos.to_u32()))
+    build.load_and_check_tag(args, LUA_TVECTOR, build.vm_exit(pcpos.to_u32()))
+    let a = build.inst(.LOAD_TVALUE, arg1, build.const_int(0))
+    let b = build.inst(.LOAD_TVALUE, args, build.const_int(0))
+    let sum = build.inst(.DOT_VEC, a, b, build.const_int(3))
+    sum = build.inst(.FLOAT_TO_NUM, sum)
+    build.emit(.STORE_DOUBLE, build.vm_reg(ra), sum)
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TNUMBER))
+    full(1)
+}
+
+priv fn translate_builtin_vector_map1x4(
+    mut build: IrBuilder,
+    cmd: IrCmd,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    let arg1 = build.vm_reg(arg)
+    if nparams != 1 || nresults > 1 || arg1.kind == .Constant {
+        return NOT_TRANSLATED
+    }
+    build.load_and_check_tag(arg1, LUA_TVECTOR, build.vm_exit(pcpos.to_u32()))
+    let value = build.inst(.LOAD_TVALUE, arg1)
+    let ret = build.inst(cmd, value)
+    build.emit(.STORE_TVALUE, build.vm_reg(ra), build.inst(.TAG_VECTOR, ret))
+    full(1)
+}
+
+priv fn translate_builtin_vector_map1(
+    mut build: IrBuilder,
+    cmd: IrCmd,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    let arg1 = build.vm_reg(arg)
+    if nparams != 1 || nresults > 1 || arg1.kind == .Constant {
+        return NOT_TRANSLATED
+    }
+    build.load_and_check_tag(arg1, LUA_TVECTOR, build.vm_exit(pcpos.to_u32()))
+    let x1 = build.inst(.LOAD_FLOAT, arg1, build.const_int(0))
+    let y1 = build.inst(.LOAD_FLOAT, arg1, build.const_int(4))
+    let z1 = build.inst(.LOAD_FLOAT, arg1, build.const_int(8))
+    let xr = build.inst(cmd, x1)
+    let yr = build.inst(cmd, y1)
+    let zr = build.inst(cmd, z1)
+    build.emit(.STORE_VECTOR, build.vm_reg(ra), xr, yr, zr)
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TVECTOR))
+    full(1)
+}
+
+priv fn translate_builtin_vector_clamp(
+    mut build: IrBuilder,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nresults: i32,
+    fallback: IrOp,
+    pcpos: i32
+) -> BuiltinImplResult {
+    let arg1 = build.vm_reg(arg)
+    if nparams != 3 || nresults > 1 || arg1.kind == .Constant || args.kind == .Constant || arg3.kind == .Constant {
+        return NOT_TRANSLATED
+    }
+    build.load_and_check_tag(arg1, LUA_TVECTOR, build.vm_exit(pcpos.to_u32()))
+    build.load_and_check_tag(args, LUA_TVECTOR, build.vm_exit(pcpos.to_u32()))
+    build.load_and_check_tag(arg3, LUA_TVECTOR, build.vm_exit(pcpos.to_u32()))
+    let x = build.inst(.LOAD_FLOAT, arg1, build.const_int(0))
+    let xmin = build.inst(.LOAD_FLOAT, args, build.const_int(0))
+    let xmax = build.inst(.LOAD_FLOAT, arg3, build.const_int(0))
+    build.emit(.CHECK_CMP_FLOAT, xmin, xmax, build.cond(.LessEqual), fallback)
+    let y = build.inst(.LOAD_FLOAT, arg1, build.const_int(4))
+    let ymin = build.inst(.LOAD_FLOAT, args, build.const_int(4))
+    let ymax = build.inst(.LOAD_FLOAT, arg3, build.const_int(4))
+    build.emit(.CHECK_CMP_FLOAT, ymin, ymax, build.cond(.LessEqual), fallback)
+    let z = build.inst(.LOAD_FLOAT, arg1, build.const_int(8))
+    let zmin = build.inst(.LOAD_FLOAT, args, build.const_int(8))
+    let zmax = build.inst(.LOAD_FLOAT, arg3, build.const_int(8))
+    build.emit(.CHECK_CMP_FLOAT, zmin, zmax, build.cond(.LessEqual), fallback)
+    let xtemp = build.inst(.MAX_FLOAT, xmin, x)
+    let xclamped = build.inst(.MIN_FLOAT, xmax, xtemp)
+    let ytemp = build.inst(.MAX_FLOAT, ymin, y)
+    let yclamped = build.inst(.MIN_FLOAT, ymax, ytemp)
+    let ztemp = build.inst(.MAX_FLOAT, zmin, z)
+    let zclamped = build.inst(.MIN_FLOAT, zmax, ztemp)
+    build.emit(.STORE_VECTOR, build.vm_reg(ra), xclamped, yclamped, zclamped)
+    build.emit(.STORE_TAG, build.vm_reg(ra), build.const_tag(LUA_TVECTOR))
+    uses_fallback(1)
+}
+
+priv fn translate_builtin_vector_min_max(
+    mut build: IrBuilder,
+    cmd: IrCmd,
+    nparams: i32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nresults: i32,
+    pcpos: i32
+) -> BuiltinImplResult {
+    let arg1 = build.vm_reg(arg)
+    if nparams != 2 || nresults > 1 || arg1.kind == .Constant || args.kind == .Constant {
+        return NOT_TRANSLATED
+    }
+    build.load_and_check_tag(arg1, LUA_TVECTOR, build.vm_exit(pcpos.to_u32()))
+    build.load_and_check_tag(args, LUA_TVECTOR, build.vm_exit(pcpos.to_u32()))
+    let value1 = build.inst(.LOAD_TVALUE, arg1)
+    let value2 = build.inst(.LOAD_TVALUE, args)
+    // Swapped arguments are required for consistency with VM builtins
+    let ret = build.inst(cmd, value2, value1)
+    build.emit(.STORE_TVALUE, build.vm_reg(ra), build.inst(.TAG_VECTOR, ret))
+    full(1)
+}
+
+pub fn translate_builtin(
+    mut build: IrBuilder,
+    bfid: u32,
+    ra: i32,
+    arg: i32,
+    args: IrOp,
+    arg3: IrOp,
+    nparams: i32,
+    nresults: i32,
+    fallback: IrOp,
+    pcpos: i32
+) -> BuiltinImplResult {
+    // Builtins are not allowed to handle variadic arguments
+    if nparams == -1 { return NOT_TRANSLATED }
+    match bfid {
+        luau.bytecode.LBF_ASSERT => translate_builtin_assert(mut build, nparams, ra, arg, args, nresults, pcpos)
+        luau.bytecode.LBF_MATH_DEG => {
+            translate_builtin_math_deg_rad(mut build, .DIV_NUM, nparams, ra, arg, args, nresults, pcpos)
+        }
+        luau.bytecode.LBF_MATH_RAD => {
+            translate_builtin_math_deg_rad(mut build, .MUL_NUM, nparams, ra, arg, args, nresults, pcpos)
+        }
+        luau.bytecode.LBF_MATH_LOG => {
+            translate_builtin_math_log(mut build, nparams, ra, arg, args, nresults, pcpos)
+        }
+        luau.bytecode.LBF_MATH_MIN => {
+            translate_builtin_math_min_max(mut build, .MIN_NUM, nparams, ra, arg, args, arg3, nresults, pcpos)
+        }
+        luau.bytecode.LBF_MATH_MAX => {
+            translate_builtin_math_min_max(mut build, .MAX_NUM, nparams, ra, arg, args, arg3, nresults, pcpos)
+        }
+        luau.bytecode.LBF_MATH_CLAMP => {
+            translate_builtin_math_clamp(mut build, nparams, ra, arg, args, arg3, nresults, fallback, pcpos)
+        }
+        luau.bytecode.LBF_MATH_FLOOR => {
+            translate_builtin_math_unary(mut build, .FLOOR_NUM, nparams, ra, arg, nresults, pcpos)
+        }
+        luau.bytecode.LBF_MATH_CEIL => {
+            translate_builtin_math_unary(mut build, .CEIL_NUM, nparams, ra, arg, nresults, pcpos)
+        }
+        luau.bytecode.LBF_MATH_SQRT => {
+            translate_builtin_math_unary(mut build, .SQRT_NUM, nparams, ra, arg, nresults, pcpos)
+        }
+        luau.bytecode.LBF_MATH_ABS => {
+            translate_builtin_math_unary(mut build, .ABS_NUM, nparams, ra, arg, nresults, pcpos)
+        }
+        luau.bytecode.LBF_MATH_ROUND => {
+            translate_builtin_math_unary(mut build, .ROUND_NUM, nparams, ra, arg, nresults, pcpos)
+        }
+        luau.bytecode.LBF_MATH_EXP | luau.bytecode.LBF_MATH_ASIN | luau.bytecode.LBF_MATH_SIN |
+        luau.bytecode.LBF_MATH_SINH | luau.bytecode.LBF_MATH_ACOS | luau.bytecode.LBF_MATH_COS |
+        luau.bytecode.LBF_MATH_COSH | luau.bytecode.LBF_MATH_ATAN | luau.bytecode.LBF_MATH_TAN |
+        luau.bytecode.LBF_MATH_TANH | luau.bytecode.LBF_MATH_LOG10 => {
+            translate_builtin_number_to_number_libm(mut build, bfid, nparams, ra, arg, nresults, pcpos)
+        }
+        luau.bytecode.LBF_MATH_SIGN => {
+            translate_builtin_math_unary(mut build, .SIGN_NUM, nparams, ra, arg, nresults, pcpos)
+        }
+        luau.bytecode.LBF_MATH_POW | luau.bytecode.LBF_MATH_FMOD | luau.bytecode.LBF_MATH_ATAN2 |
+        luau.bytecode.LBF_MATH_LDEXP => {
+            translate_builtin2_number_to_number_libm(mut build, bfid, nparams, ra, arg, args, nresults, pcpos)
+        }
+        luau.bytecode.LBF_MATH_FREXP | luau.bytecode.LBF_MATH_MODF => {
+            translate_builtin_number_to2_number(mut build, bfid, nparams, ra, arg, args, nresults, pcpos)
+        }
+        luau.bytecode.LBF_BIT32_BAND => {
+            translate_builtin_bit32_multiarg_op(mut build, .BITAND_UINT, false, nparams, ra, arg, args, arg3, nresults, pcpos)
+        }
+        luau.bytecode.LBF_BIT32_BOR => {
+            translate_builtin_bit32_multiarg_op(mut build, .BITOR_UINT, false, nparams, ra, arg, args, arg3, nresults, pcpos)
+        }
+        luau.bytecode.LBF_BIT32_BXOR => {
+            translate_builtin_bit32_multiarg_op(mut build, .BITXOR_UINT, false, nparams, ra, arg, args, arg3, nresults, pcpos)
+        }
+        luau.bytecode.LBF_BIT32_BTEST => {
+            translate_builtin_bit32_multiarg_op(mut build, .BITAND_UINT, true, nparams, ra, arg, args, arg3, nresults, pcpos)
+        }
+        luau.bytecode.LBF_BIT32_BNOT => {
+            translate_builtin_bit32_bnot(mut build, nparams, ra, arg, args, nresults, pcpos)
+        }
+        luau.bytecode.LBF_BIT32_LSHIFT => {
+            translate_builtin_bit32_shift(mut build, .BITLSHIFT_UINT, nparams, ra, arg, args, nresults, pcpos)
+        }
+        luau.bytecode.LBF_BIT32_RSHIFT => {
+            translate_builtin_bit32_shift(mut build, .BITRSHIFT_UINT, nparams, ra, arg, args, nresults, pcpos)
+        }
+        luau.bytecode.LBF_BIT32_ARSHIFT => {
+            translate_builtin_bit32_shift(mut build, .BITARSHIFT_UINT, nparams, ra, arg, args, nresults, pcpos)
+        }
+        luau.bytecode.LBF_BIT32_LROTATE => {
+            translate_builtin_bit32_rotate(mut build, .BITLROTATE_UINT, nparams, ra, arg, args, nresults, pcpos)
+        }
+        luau.bytecode.LBF_BIT32_RROTATE => {
+            translate_builtin_bit32_rotate(mut build, .BITRROTATE_UINT, nparams, ra, arg, args, nresults, pcpos)
+        }
+        luau.bytecode.LBF_BIT32_EXTRACT => {
+            translate_builtin_bit32_extract(mut build, nparams, ra, arg, args, arg3, nresults, pcpos)
+        }
+        luau.bytecode.LBF_BIT32_EXTRACTK => {
+            translate_builtin_bit32_extract_k(mut build, nparams, ra, arg, args, nresults, pcpos)
+        }
+        luau.bytecode.LBF_BIT32_COUNTLZ => {
+            translate_builtin_bit32_unary(mut build, .BITCOUNTLZ_UINT, nparams, ra, arg, args, nresults, pcpos)
+        }
+        luau.bytecode.LBF_BIT32_COUNTRZ => {
+            translate_builtin_bit32_unary(mut build, .BITCOUNTRZ_UINT, nparams, ra, arg, args, nresults, pcpos)
+        }
+        luau.bytecode.LBF_BIT32_REPLACE => {
+            translate_builtin_bit32_replace(mut build, nparams, ra, arg, args, arg3, nresults, pcpos)
+        }
+        luau.bytecode.LBF_TYPE => translate_builtin_type(mut build, nparams, ra, arg, args, nresults)
+        luau.bytecode.LBF_TYPEOF => translate_builtin_typeof(mut build, nparams, ra, arg, args, nresults)
+        luau.bytecode.LBF_VECTOR => {
+            translate_builtin_vector(mut build, nparams, ra, arg, args, arg3, nresults, pcpos)
+        }
+        luau.bytecode.LBF_TABLE_INSERT => {
+            translate_builtin_table_insert(mut build, nparams, ra, arg, args, nresults, pcpos)
+        }
+        luau.bytecode.LBF_STRING_LEN => {
+            translate_builtin_string_len(mut build, nparams, ra, arg, args, nresults, pcpos)
+        }
+        luau.bytecode.LBF_BIT32_BYTESWAP => {
+            translate_builtin_bit32_unary(mut build, .BYTESWAP_UINT, nparams, ra, arg, args, nresults, pcpos)
+        }
+        luau.bytecode.LBF_BUFFER_READI8 => {
+            translate_builtin_buffer_read(mut build, nparams, ra, arg, args, arg3, nresults, pcpos, .BUFFER_READI8, 1, .INT_TO_NUM)
+        }
+        luau.bytecode.LBF_BUFFER_READU8 => {
+            translate_builtin_buffer_read(mut build, nparams, ra, arg, args, arg3, nresults, pcpos, .BUFFER_READU8, 1, .INT_TO_NUM)
+        }
+        luau.bytecode.LBF_BUFFER_WRITEU8 => {
+            translate_builtin_buffer_write(mut build, nparams, ra, arg, args, arg3, nresults, pcpos, .BUFFER_WRITEI8, 1, .NUM_TO_UINT)
+        }
+        luau.bytecode.LBF_BUFFER_READI16 => {
+            translate_builtin_buffer_read(mut build, nparams, ra, arg, args, arg3, nresults, pcpos, .BUFFER_READI16, 2, .INT_TO_NUM)
+        }
+        luau.bytecode.LBF_BUFFER_READU16 => {
+            translate_builtin_buffer_read(mut build, nparams, ra, arg, args, arg3, nresults, pcpos, .BUFFER_READU16, 2, .INT_TO_NUM)
+        }
+        luau.bytecode.LBF_BUFFER_WRITEU16 => {
+            translate_builtin_buffer_write(mut build, nparams, ra, arg, args, arg3, nresults, pcpos, .BUFFER_WRITEI16, 2, .NUM_TO_UINT)
+        }
+        luau.bytecode.LBF_BUFFER_READI32 => {
+            translate_builtin_buffer_read(mut build, nparams, ra, arg, args, arg3, nresults, pcpos, .BUFFER_READI32, 4, .INT_TO_NUM)
+        }
+        luau.bytecode.LBF_BUFFER_READU32 => {
+            translate_builtin_buffer_read(mut build, nparams, ra, arg, args, arg3, nresults, pcpos, .BUFFER_READI32, 4, .UINT_TO_NUM)
+        }
+        luau.bytecode.LBF_BUFFER_WRITEU32 => {
+            translate_builtin_buffer_write(mut build, nparams, ra, arg, args, arg3, nresults, pcpos, .BUFFER_WRITEI32, 4, .NUM_TO_UINT)
+        }
+        luau.bytecode.LBF_BUFFER_READF32 => {
+            translate_builtin_buffer_read(mut build, nparams, ra, arg, args, arg3, nresults, pcpos, .BUFFER_READF32, 4, .FLOAT_TO_NUM)
+        }
+        luau.bytecode.LBF_BUFFER_WRITEF32 => {
+            translate_builtin_buffer_write(mut build, nparams, ra, arg, args, arg3, nresults, pcpos, .BUFFER_WRITEF32, 4, .NUM_TO_FLOAT)
+        }
+        luau.bytecode.LBF_BUFFER_READF64 => {
+            translate_builtin_buffer_read(mut build, nparams, ra, arg, args, arg3, nresults, pcpos, .BUFFER_READF64, 8, .NOP)
+        }
+        luau.bytecode.LBF_BUFFER_WRITEF64 => {
+            translate_builtin_buffer_write(mut build, nparams, ra, arg, args, arg3, nresults, pcpos, .BUFFER_WRITEF64, 8, .NOP)
+        }
+        luau.bytecode.LBF_BUFFER_READVECTORF32X2 => {
+            translate_builtin_buffer_read_vector(mut build, nparams, ra, arg, args, arg3, nresults, pcpos, 2)
+        }
+        luau.bytecode.LBF_BUFFER_READVECTORF32X3 => {
+            translate_builtin_buffer_read_vector(mut build, nparams, ra, arg, args, arg3, nresults, pcpos, 3)
+        }
+        luau.bytecode.LBF_BUFFER_WRITEVECTORF32X2 => {
+            translate_builtin_buffer_write_vector(mut build, nparams, ra, arg, args, arg3, nresults, pcpos, 2)
+        }
+        luau.bytecode.LBF_BUFFER_WRITEVECTORF32X3 => {
+            translate_builtin_buffer_write_vector(mut build, nparams, ra, arg, args, arg3, nresults, pcpos, 3)
+        }
+        luau.bytecode.LBF_VECTOR_MAGNITUDE => {
+            translate_builtin_vector_magnitude(mut build, nparams, ra, arg, args, arg3, nresults, pcpos)
+        }
+        luau.bytecode.LBF_VECTOR_NORMALIZE => {
+            translate_builtin_vector_normalize(mut build, nparams, ra, arg, args, arg3, nresults, pcpos)
+        }
+        luau.bytecode.LBF_VECTOR_CROSS => {
+            translate_builtin_vector_cross(mut build, nparams, ra, arg, args, arg3, nresults, pcpos)
+        }
+        luau.bytecode.LBF_VECTOR_DOT => {
+            translate_builtin_vector_dot(mut build, nparams, ra, arg, args, arg3, nresults, pcpos)
+        }
+        luau.bytecode.LBF_VECTOR_FLOOR => {
+            translate_builtin_vector_map1x4(mut build, .FLOOR_VEC, nparams, ra, arg, args, arg3, nresults, pcpos)
+        }
+        luau.bytecode.LBF_VECTOR_CEIL => {
+            translate_builtin_vector_map1x4(mut build, .CEIL_VEC, nparams, ra, arg, args, arg3, nresults, pcpos)
+        }
+        luau.bytecode.LBF_VECTOR_ABS => {
+            translate_builtin_vector_map1x4(mut build, .ABS_VEC, nparams, ra, arg, args, arg3, nresults, pcpos)
+        }
+        luau.bytecode.LBF_VECTOR_SIGN => {
+            translate_builtin_vector_map1(mut build, .SIGN_FLOAT, nparams, ra, arg, args, arg3, nresults, pcpos)
+        }
+        luau.bytecode.LBF_VECTOR_CLAMP => {
+            translate_builtin_vector_clamp(mut build, nparams, ra, arg, args, arg3, nresults, fallback, pcpos)
+        }
+        luau.bytecode.LBF_VECTOR_MIN => {
+            translate_builtin_vector_min_max(mut build, .MIN_VEC, nparams, ra, arg, args, arg3, nresults, pcpos)
+        }
+        luau.bytecode.LBF_VECTOR_MAX => {
+            translate_builtin_vector_min_max(mut build, .MAX_VEC, nparams, ra, arg, args, arg3, nresults, pcpos)
+        }
+        luau.bytecode.LBF_VECTOR_LERP => {
+            translate_builtin_vector_lerp(mut build, nparams, ra, arg, args, arg3, nresults, pcpos)
+        }
+        luau.bytecode.LBF_MATH_LERP => {
+            translate_builtin_math_lerp(mut build, nparams, ra, arg, args, arg3, nresults, fallback, pcpos)
+        }
+        luau.bytecode.LBF_MATH_ISNAN => {
+            translate_builtin_math_is_nan(mut build, nparams, ra, arg, args, nresults, pcpos)
+        }
+        _ => NOT_TRANSLATED
+    }
+}

@@ -1,0 +1,170 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+pub struct FragmentAncestry {
+    pub resume: luau.ast.FragmentParseResumeSettings
+    pub ancestry: Vec<luau.ast.NodeId>
+    pub fragment_range: FragmentRegion
+}
+
+pub struct FragmentParseResult {
+    pub fragment_to_parse: Vec<u8>
+    pub tree: luau.ast.Ast
+    pub root: luau.ast.StatId
+    pub ancestry: Vec<luau.ast.NodeId>
+    pub nearest_statement: luau.ast.StatId
+    pub comment_locations: Vec<luau.ast.Comment>
+    pub scope_pos: luau.ast.Position
+}
+
+priv fn fragment_parameters(tree: luau.ast.Ast, expr: luau.ast.ExprId, include_self: bool, mut locals: Vec<luau.ast.LocalId>) {
+    if tree.expr_kind(expr) is .Function(id) {
+        let f: view luau.ast.Function = tree.function(id)
+        if include_self && f.r#self is .Some(s) { locals.push(s) }
+        for id in tree.list(f.args) { locals.push(id) }
+    }
+}
+
+priv fn fragment_bindings(tree: luau.ast.Ast, body: [luau.ast.StatId], start: luau.ast.Position, cursor: luau.ast.Position, mut locals: Vec<luau.ast.LocalId>) {
+    for id in body {
+        let stat: view luau.ast.StatNode = tree.stat(id)
+        if stat.loc.begin >= start { continue }
+        match stat.kind {
+            .Local { vars, .. } => { for v in tree.list(vars) { locals.push(v) } }
+            .LocalFunction { name, func, .. } => {
+                locals.push(name)
+                if stat.loc.contains(cursor) { fragment_parameters(tree, func, false, mut locals) }
+            }
+            .Function { func, .. } if stat.loc.contains(cursor) => fragment_parameters(tree, func, true, mut locals)
+            .TypeFunction { body: expr, .. } if stat.loc.contains(cursor) => fragment_parameters(tree, expr, false, mut locals)
+            .For { var, .. } if tree.local(var).loc.begin < start => locals.push(var)
+            .ForIn { vars, .. } => {
+                for v in tree.list(vars) { if tree.local(v).loc.begin < start { locals.push(v) } }
+            }
+            .Class { local_name, expr_name, members, .. } => {
+                if local_name is .Some(name) { locals.push(name) }
+                else if expr_name is .Some(e) && tree.expr_kind(e) is .Local { local, .. } { locals.push(local) }
+                if !stat.loc.contains_closed(cursor) { continue }
+                let current: Option<luau.ast.ExprId> = .None
+                for member in tree.list(members) {
+                    if member is .Method { function, .. } && tree.expr_kind(function) is .Function(f) &&
+                        tree.stat(tree.function(f).body).loc.begin < cursor { current = .Some(function) }
+                }
+                if current is .Some(method) { fragment_parameters(tree, method, false, mut locals) }
+            }
+            _ => ()
+        }
+    }
+}
+
+pub fn find_ancestry_for_fragment_parse(stale: luau.ast.Ast, old_root: luau.ast.StatId, cursor: luau.ast.Position, fresh: luau.ast.Ast, new_root: luau.ast.StatId) -> FragmentAncestry {
+    let fragment_range = fragment_region_diff(stale, old_root, fresh, new_root, cursor)
+    let ancestry = find_ancestry_at_position_for_autocomplete(stale, old_root, cursor)
+    let start = fragment_range.fragment_location.begin
+    let resume = luau.ast.FragmentParseResumeSettings { resume_position: start }
+    for node in ancestry {
+        match node {
+            .Stat(s) => match stale.stat_kind(s) {
+                .Block { body, .. } => fragment_bindings(stale, stale.list(body), start, cursor, mut resume.local_stack)
+                .If { condition_local: .Some(local), thenbody, .. } if stale.stat(thenbody).loc.contains_closed(cursor) => resume.local_stack.push(local)
+                .While { condition_local: .Some(local), body, .. } if stale.stat(body).loc.contains_closed(cursor) => resume.local_stack.push(local)
+                _ => ()
+            }
+            .Expr(e) if stale.expr(e).loc.contains(cursor) => fragment_parameters(stale, e, false, mut resume.local_stack)
+            _ => ()
+        }
+    }
+    for local in resume.local_stack { resume.local_map.insert(stale.local(local).name, local) }
+    FragmentAncestry { resume: move resume, ancestry: move ancestry, fragment_range }
+}
+
+/// Where a position is in the text. The end of the text isn't a position, and nothing is past the end of a line.
+priv struct LineScan { line: u32 = 0, start: u64 = 0 }
+
+/// Goes on to a later line, unless the text ends before.
+priv fn LineScan.advance(mut scan: LineScan, src: [u8], line: u32) -> bool {
+    while scan.line < line {
+        let i = std.bytes.find_byte(src, scan.start, src.len(), '\n')
+        if i + 1 >= src.len() { return false }
+        scan.line += 1
+        scan.start = i + 1
+    }
+    true
+}
+
+priv fn LineScan.offset(mut scan: LineScan, src: [u8], pos: luau.ast.Position) -> Option<u64> {
+    if !scan.advance(src, pos.line) { return .None }
+    let at = scan.start + pos.column.to_u64()
+    if at >= src.len() || std.bytes.find_byte(src, scan.start, at, '\n') != at { .None } else { .Some(at) }
+}
+
+priv fn document_slice(src: [u8], start: luau.ast.Position, end: luau.ast.Position) -> Vec<u8> {
+    let scan = LineScan {}
+    let begin_at = scan.offset(src, start)
+    if end.line < start.line { scan = LineScan {} }
+    let end_at = scan.offset(src, end)
+    if begin_at is .Some(first) && end_at.is_none() && scan.advance(src, end.line + 1) {
+        // The end is behind its line.
+        end_at = .Some(std.num.max(first, scan.start) - 1)
+    }
+    let a = begin_at ?? 0
+    let b = end_at ?? (if begin_at.is_some() { src.len() } else { 0 })
+    src[std.num.min(a,b)..std.num.max(a,b)].to_vec()
+}
+
+priv fn fragment_node_kind(t: luau.ast.Ast, node: luau.ast.NodeId) -> str {
+    match node {
+        .Stat(s) => fragment_statement_name(t.stat_kind(s))
+        .Expr(e) => fragment_expr_name(t.expr_kind(e))
+        .Type(a) => fragment_type_name(t.type_kind(a))
+        .TypePack(p) => fragment_typepack_name(t.type_pack_kind(p))
+        .Attr(_) => "AstAttr"
+        .GenericType(_) => "AstGenericType"
+        .GenericTypePack(_) => "AstGenericTypePack"
+    }
+}
+
+/// Parses the whole new text, for `parse_fragment_of`. This tree and the fragment share pools, so the patched ancestry can
+/// refer to both. The prefix of the local pool retains the stale symbol ids.
+priv fn parse_edited(stale: luau.ast.Ast, src: [u8], user_defined_classes: bool) -> luau.ast.ParseResult<luau.ast.StatId> {
+    let base = luau.ast.Ast { names: stale.names.clone(), locals: stale.locals.clone() }
+    // The annotations of the stale locals are nodes of the stale tree. Only their locations matter here.
+    for i in 0..base.locals.len() {
+        let .Some(annotation) = base.locals[i].annotation else { continue }
+        let placeholder = base.add_ty(stale.ty(annotation).loc, .Error { types: luau.ast.List {}, is_missing: false, message_index: 0 })
+        base.locals[i].annotation = .Some(placeholder)
+    }
+    luau.ast.parse_into(move base, src.to_vec(), luau.ast.ParseOptions { capture_comments: true, user_defined_classes })
+}
+
+pub fn parse_fragment(stale: luau.ast.Ast, old_root: luau.ast.StatId, src: [u8], cursor: luau.ast.Position, end: Option<luau.ast.Position>,
+    error_limit: u64 = luau.ast.ERROR_LIMIT, user_defined_classes: bool = false) -> Option<FragmentParseResult> {
+    parse_fragment_of(stale, old_root, parse_edited(stale, src, user_defined_classes), src, cursor, end, error_limit, user_defined_classes)
+}
+
+/// `fresh` is what `parse_edited` made of the new text.
+priv fn parse_fragment_of(stale: luau.ast.Ast, old_root: luau.ast.StatId, move fresh: luau.ast.ParseResult<luau.ast.StatId>, src: [u8],
+    cursor: luau.ast.Position, end: Option<luau.ast.Position>, error_limit: u64, user_defined_classes: bool) -> Option<FragmentParseResult> {
+    // The editor can discard a recovered tree earlier than the parser does.
+    // Both the latest full parse and the selected fragment need usable roots.
+    if fresh.errors.len() >= error_limit { return .None }
+    let new_root = fresh.root?
+    let info = find_ancestry_for_fragment_parse(stale, old_root, cursor, fresh.ast, new_root)
+    let fragment_range = info.fragment_range
+    let loc = fragment_range.fragment_location
+    let text = document_slice(src, loc.begin, end ?? loc.end)
+    let ancestry = find_ancestry_at_position_for_autocomplete(fresh.ast, new_root, cursor)
+    let scope_pos = fresh.ast.stat(fragment_range.parent_block).loc.begin
+    let opts = luau.ast.ParseOptions { capture_comments: true, user_defined_classes, parse_fragment: .Some(move info.resume) }
+    let p = luau.ast.parse_into(move fresh.ast, text.clone(), opts)
+    if p.errors.len() >= error_limit { return .None }
+    let root = p.root?
+    let parts = find_ancestry_at_position_for_autocomplete(p.ast, root, cursor)
+    for i in 0..std.num.min(ancestry.len(), parts.len()) {
+        let a = ancestry.len() - i - 1
+        let b = parts.len() - i - 1
+        if fragment_node_kind(p.ast, parts[b]) == fragment_node_kind(p.ast, ancestry[a]) { ancestry[a] = parts[b] }
+    }
+    .Some(FragmentParseResult { fragment_to_parse: move text, tree: move p.ast, root, ancestry: move ancestry,
+        nearest_statement: fragment_range.nearest_statement ?? root, comment_locations: move p.comment_locations, scope_pos })
+}

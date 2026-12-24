@@ -1,0 +1,231 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn rt_native(op: RuntimeOp) -> u32 {
+    for i in 0..RT_FUNCTIONS.len() {
+        if RT_FUNCTIONS[i].0 == op { return luau.vm.HOST_FUNCTION + i.to_u32() }
+    }
+    assert false
+    0
+}
+
+priv fn rt_lib_function(mut vm: luau.vm.Vm, op: RuntimeOp, name: str) needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    vm.push_cfunction(rt_native(op), name)?
+    vm.set_field(-2, name)?
+}
+
+/// The fields of `types` that are types. They are the first nodes of the pool.
+priv const RT_TYPES: [RuntimeKind; 8] = [.Unknown, .Never, .Any, .Primitive(.Boolean), .Primitive(.Number), .Primitive(.String), .Primitive(.Thread), .Primitive(.Buffer)]
+
+priv fn rt_environment(mut vm: luau.vm.Vm, p: RuntimePool) needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    vm.open_lib("math", luau.vm.FN_OPEN_MATH)?
+    vm.open_lib("table", luau.vm.FN_OPEN_TABLE)?
+    vm.open_lib("string", luau.vm.FN_OPEN_STRING)?
+    vm.open_lib("bit32", luau.vm.FN_OPEN_BIT32)?
+    vm.open_lib("utf8", luau.vm.FN_OPEN_UTF8)?
+    vm.open_lib("buffer", luau.vm.FN_OPEN_BUFFER)?
+    vm.open_lib("", luau.vm.FN_OPEN_BASE)?
+    for name in ["gcinfo", "getfenv", "newproxy", "setfenv"] {
+        vm.push_cfunction(rt_native(.Unsupported), name)?
+        vm.set_global(name)?
+    }
+    vm.push_cfunction(rt_native(.Print), "print")?
+    vm.set_global("print")?
+
+    let _ = vm.new_metatable("type")?
+    vm.push_string("type")?
+    vm.set_field(-2, "__type")?
+    vm.push_string("The metatable is locked")?
+    vm.set_field(-2, "__metatable")?
+    rt_lib_function(mut vm, .Eq, "__eq")?
+    rt_lib_function(mut vm, .ToString, "__tostring")?
+    vm.new_table()?
+    let first_method = (rt_native(.Is) - luau.vm.HOST_FUNCTION).to_u64()
+    for i in first_method..RT_FUNCTIONS.len() { rt_lib_function(mut vm, RT_FUNCTIONS[i].0, RT_FUNCTIONS[i].1)? }
+    vm.set_readonly(-1, true)
+    vm.push_cclosure(rt_native(.Index), "__index", 1, 0)?
+    vm.set_field(-2, "__index")?
+    vm.set_readonly(-1, true)
+    vm.set_userdata_metatable(TYPE_UDATA)
+
+    vm.new_table()?
+    let first_function = (rt_native(.Singleton) - luau.vm.HOST_FUNCTION).to_u64()
+    for i in first_function..first_method { rt_lib_function(mut vm, RT_FUNCTIONS[i].0, RT_FUNCTIONS[i].1)? }
+    for i in 0..RT_TYPES.len() {
+        let id = RuntimeId { raw: i.to_u32() }
+        rt_push(mut vm, id)?
+        vm.set_field(-2, rt_tag(p, id))?
+    }
+    vm.set_global("types")?
+    vm.sandbox()?
+    vm.sandbox_thread()?
+}
+
+priv fn rt_failure(mut vm: luau.vm.Vm, name: str, status: u8) -> TypeFunctionError needs { luau.vm.Host } {
+    if status == luau.vm.LUA_YIELD || status == luau.vm.LUA_BREAK { return rt_error("'$name' type function errored: unexpected yield or break") }
+    if vm.get_top() == 0 { return rt_error("'$name' type function errored unexpectedly") }
+    let message = std.bytes.Bytes.new()
+    message.push_str("'$name' type function errored at runtime: ")
+    if vm.to_string(-1) is .Some(s) { message.push_bytes(rt_c_string(vm.str_bytes(s))) }
+    else {
+        message.push_str("raised an error of type ")
+        message.push_bytes(vm.type_name_at(-1))
+    }
+    TypeFunctionError { data: .RuntimeError { message: message.into_vec() } }
+}
+
+priv fn rt_load(mut vm: luau.vm.Vm, names: NameTable, code: RuntimeCode) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError, TypeFunctionError } {
+    let thread = vm.new_thread()?
+    let main = vm.enter_thread(thread)
+    defer { let _ = vm.enter_thread(main); vm.pop(1) }
+    vm.sandbox_thread()?
+    vm.set_readonly(luau.vm.LUA_GLOBALSINDEX, true)
+    let name = names.text(code.name)
+    if !vm.load("=$name", code.bytecode, 0)? { fail rt_failure(mut vm, name, luau.vm.LUA_ERRRUN) }
+    let status = vm.pcall(0, 1, 0)?
+    if status != luau.vm.LUA_OK { fail rt_failure(mut vm, name, status) }
+    if !vm.is_function(-1) { fail TypeFunctionError { data: .TypeFunctionMissing { function_name: code.name } } }
+    vm.make_ref(-1)?
+}
+
+@derive(Copy)
+priv enum RuntimeAlias { Value(RuntimeId), Generic(TypeFunId) }
+
+priv struct RuntimeBindings {
+    functions: Map<Name, luau.ast.StatId> = Map.new()
+    aliases: Map<Name, RuntimeAlias> = Map.new()
+}
+
+// The frozen values and lexical bindings of closures, including partially initialized environments. Each VM that runs
+// a closure fills its environment from here.
+priv struct RuntimeEnvironments { bindings: Map<luau.ast.StatId, RuntimeBindings> = Map.new() }
+
+/// A VM with the type library and the functions that were loaded into it. Nothing else outlives a call in it: libraries
+/// and environments are read-only, and functions have no variables of their own outside of a call.
+///
+/// Calls that run at the same time, because one led to a type alias that needs the other, have a VM each.
+priv struct RuntimeSession {
+    vm: luau.vm.Vm
+    /// Whether the library is there, and what each of `functions` needs. A VM that isn't ready can't be used again.
+    is_ready: bool = false
+    /// The registry reference of each function that can be called, along with all that it refers to.
+    functions: Map<(ModuleId, luau.ast.StatId), i32> = Map.new()
+}
+
+/// Forgets all functions and environments, but keeps the VMs.
+priv fn rt_reset(mut runtime: TypeFunctionRuntime) {
+    runtime.environments.clear()
+    for session in mut runtime.idle {
+        for ref in session.functions.values_view() { let _ = session.vm.unref(ref) }
+        session.functions.clear()
+    }
+    rt_cut_pool(mut runtime.pool, RuntimePoolSize { nodes: std.num.min(runtime.pool.nodes.len(), RT_TYPES.len()) })
+    runtime.pool_kept = rt_pool_size(runtime.pool)
+}
+
+priv fn rt_initialize(mut env: RuntimeEnvironments, mut pool: RuntimePool, types: TypeStore, data: UserDefinedFunctionData) fails { TypeFunctionError } {
+    let failure: Option<TypeFunctionError> = .None
+    for (id, depth) in data.environment_function.values_view() {
+        if env.bindings.contains(id) { continue }
+        let bindings = RuntimeBindings {}
+        for (key, def) in data.environment_function.entries() {
+            if def.1 >= depth { bindings.functions.insert(key, def.0) }
+        }
+        for (key, def) in data.environment_alias.entries() {
+            if def.1 < depth { continue }
+            let alias = types.type_funs[def.0.raw]
+            if !alias.type_params.is_empty() || !alias.type_pack_params.is_empty() {
+                bindings.aliases.insert(key, .Generic(def.0))
+            } else if failure.is_none() {
+                // A serialization limit leaves the name unbound. An unsupported
+                // type also reports an error on the initializing call only.
+                let value = rt_serialize(mut pool, types, alias.ty) catch {
+                    TypeFunctionError { data: .RuntimeError { .. }, .. } => continue
+                    error => { failure = .Some(move error); continue }
+                }
+                rt_freeze(mut pool, value)
+                bindings.aliases.insert(key, .Value(value))
+            }
+        }
+        env.bindings.insert(id, move bindings)
+    }
+    if failure is .Some(error) { fail error }
+}
+
+/// Finds the function in the VM. The first time it loads it, with everything it refers to.
+priv fn rt_prepare(mut s: RuntimeSession, mut e: TypeExecution, user: UserFuncId) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError, TypeFunctionError } {
+    if e.runtime.pool.nodes.is_empty() { for kind in RT_TYPES { let _ = rt_add(mut e.runtime.pool, kind) } }
+    let size = e.runtime.pool.nodes.len()
+    let owner = e.types.user_funcs[user.raw].owner
+    let definition = e.types.user_funcs[user.raw].definition
+    let env = e.runtime.environments.remove(owner) ?? RuntimeEnvironments {}
+    defer {
+        e.runtime.environments.insert(owner, move env)
+        if e.runtime.pool.nodes.len() != size { e.runtime.pool_kept = rt_pool_size(e.runtime.pool) }
+    }
+    rt_initialize(mut env, mut e.runtime.pool, e.types, e.types.user_funcs[user.raw])?
+    if !s.is_ready { rt_environment(mut s.vm, e.runtime.pool)? }
+    s.is_ready = false
+    // A closure may have been initialized in another scope. Load its original
+    // dependencies even when a name is shadowed in the calling scope.
+    let added: Vec<luau.ast.StatId> = []
+    let queue: Vec<luau.ast.StatId> = [definition]
+    while queue.try_pop() is .Some(id) {
+        if s.functions.contains((owner, id)) { continue }
+        let .Some(code) = e.runtime.functions.get_view((owner, id)) else { fail rt_error("user-defined type function reference cannot be registered") }
+        let .Some(bindings) = env.bindings.get_view(id) else { fail rt_error("user-defined type function reference cannot be found in the registry") }
+        s.functions.insert((owner, id), rt_load(mut s.vm, e.types.names, code)?)
+        added.push(id)
+        for def in bindings.functions.values_view() { queue.push(def) }
+    }
+    for id in added {
+        let .Some(bindings) = env.bindings.get_view(id) else { fail rt_error("user-defined type function reference cannot be found in the registry") }
+        let _ = s.vm.raw_geti(luau.vm.LUA_REGISTRYINDEX, s.functions.lookup((owner, id)) ?? 0)?
+        s.vm.get_fenv(-1)?
+        s.vm.set_readonly(-1, false)
+        for (key, def) in bindings.functions.entries() {
+            let _ = s.vm.raw_geti(luau.vm.LUA_REGISTRYINDEX, s.functions.lookup((owner, def)) ?? 0)?
+            s.vm.set_field(-2, e.types.names.bytes(key))?
+        }
+        for (key, alias) in bindings.aliases.entries() {
+            match alias {
+                .Value(value) => rt_push(mut s.vm, rt_shallow_copy(mut e.runtime.pool, value, true))?
+                .Generic(def) => {
+                    s.vm.push_light_userdata(def.raw.to_u64(), 0)?
+                    s.vm.push_cclosure(rt_native(.Alias), e.types.names.bytes(key), 1, 0)?
+                }
+            }
+            s.vm.set_field(-2, e.types.names.bytes(key))?
+        }
+        s.vm.set_readonly(-1, true)
+        s.vm.pop(2)
+    }
+    s.is_ready = true
+    let .Some(target) = s.functions.lookup((owner, definition)) else { fail rt_error("user-defined type function reference cannot be found in the registry") }
+    target
+}
+
+/// Calls the function in a thread of its own, which is still the current one afterwards.
+priv fn rt_execute(mut s: RuntimeSession, mut e: TypeExecution, user: UserFuncId, name: str, args: [TypeId]) -> TypeId needs { luau.vm.Host } fails { luau.vm.LuaError, TypeFunctionError } {
+    let target = rt_prepare(mut s, mut e, user)?
+    let thread = s.vm.new_thread()?
+    let _ = s.vm.enter_thread(thread)
+    rt_run(mut s.vm, mut e, target, name, args)?
+}
+
+priv fn rt_run(mut vm: luau.vm.Vm, mut e: TypeExecution, target: i32, name: str, args: [TypeId]) -> TypeId needs { luau.vm.Host } fails { luau.vm.LuaError, TypeFunctionError } {
+    let _ = vm.raw_geti(luau.vm.LUA_REGISTRYINDEX, target)?
+    let _ = vm.get_global("math")?
+    let _ = vm.get_field(-1, "randomseed")?
+    vm.push_number(0.0)?
+    vm.call(1, 0)?
+    vm.pop(1)
+    for ty in args {
+        let id = rt_serialize(mut e.runtime.pool, e.types, ty)?
+        rt_push(mut vm, rt_shallow_copy(mut e.runtime.pool, id))?
+    }
+    let status = rt_pcall(mut vm, mut e, args.len().to_i32())?
+    if status != luau.vm.LUA_OK { fail rt_failure(mut vm, name, status) }
+    let .Some(ud) = vm.to_userdata_tagged(1, TYPE_UDATA) else { fail rt_error("'$name' type function: returned a non-type value") }
+    rt_deserialize(mut e.types, e.ctx, e.runtime.pool, rt_read(vm, ud))?
+}

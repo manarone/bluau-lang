@@ -1,0 +1,468 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+@derive(Copy)
+struct InterruptHandlerA64 {
+    entry: Label
+    pcpos: u32
+    /// Where the function goes on after the interrupt
+    resume: Label
+}
+
+/// Turns the IR of one function into A64 code, like `IrLoweringX64`.
+pub struct IrLoweringA64 {
+    pub build: AssemblyBuilderA64
+    pub helpers: ModuleHelpers = ModuleHelpers {}
+    pub function: IrFunction
+    pub stats: LoweringStats = LoweringStats {}
+    regs: RegAllocStateA64
+    tracking: IrValueLocationTracking = IrValueLocationTracking {}
+    interrupt_handlers: Vec<InterruptHandlerA64> = []
+    exit_handlers: Vec<ExitHandler> = []
+    /// Indices into `exit_handlers` by PC position
+    exit_handler_map: Map<u32, u32> = Map.new()
+    exit_sync_alloc_token: u32 = 0
+    exit_sync_inst_idx: u32 = INVALID_INST_IDX
+}
+
+fn IrLoweringA64.new(move build: AssemblyBuilderA64, helpers: ModuleHelpers, move function: IrFunction) -> IrLoweringA64 {
+    let regs = RegAllocStateA64.new(function.instructions.len())
+    IrLoweringA64 { build: move build, helpers: helpers.clone(), function: move function, regs: move regs }
+}
+
+impl ValueLocationHost for IrLoweringA64 {
+    @inline(always) fn function_of(h: IrLoweringA64) -> view IrFunction { h.function }
+    @inline(always) fn tracking_of(h: IrLoweringA64) -> view IrValueLocationTracking { h.tracking }
+    @inline(always) fn with_tracking(mut h: IrLoweringA64, f: |mut IrFunction, mut IrValueLocationTracking| -> ()) { f(mut h.function, mut h.tracking) }
+    @inline(always) fn needs_reload(h: IrLoweringA64, inst_idx: u32) -> bool { h.regs.locations[inst_idx].needs_reload }
+    fn restore_value(mut h: IrLoweringA64, inst_idx: u32) { h.restore_reg(inst_idx) }
+    @inline(always) fn logs_locations(h: IrLoweringA64) -> bool { h.build.logger.include_reg_spills }
+    fn log_location(mut h: IrLoweringA64, text: str) {
+        h.build.logger.prefix()
+        h.build.logger.text.push_str("  ; $text\n")
+    }
+}
+
+impl LoweringTarget for IrLoweringA64 {
+    fn lower_inst(mut l: IrLoweringA64, index: u32, next: u32) { l.lower_instruction(index, next) }
+    fn start_block(mut l: IrLoweringA64, block_idx: u32) { l.enter_block(block_idx) }
+    fn finish_block(mut l: IrLoweringA64, block_idx: u32, next_idx: Option<u32>) { l.leave_block(block_idx, next_idx) }
+    fn finish_function(mut l: IrLoweringA64) { l.emit_handlers() }
+
+    @inline(always) fn has_error(l: IrLoweringA64) -> bool { l.regs.error }
+    fn check_safe_env(mut l: IrLoweringA64, target: IrOp, index: u32, next: u32) { l.guard_safe_env(target, index) }
+    @inline(always) fn set_current_inst(mut l: IrLoweringA64, inst_idx: u32) { l.regs.curr_inst_idx = inst_idx }
+    fn with_log(mut l: IrLoweringA64, f: |mut LogBuilder, IrFunction| -> ()) { f(mut l.build.logger, l.function) }
+    fn place_block(mut l: IrLoweringA64, block_idx: u32) { l.build.set_label(mut l.function.blocks[block_idx].label) }
+    fn mark_location(mut l: IrLoweringA64) -> u32 {
+        let label = l.build.new_label()
+        l.build.get_label_offset(label)
+    }
+    fn label_offset(l: IrLoweringA64, label: Label) -> u32 { l.build.get_label_offset(label) }
+    fn code_bytes(l: IrLoweringA64) -> u64 { l.build.code.len() * 4 }
+    fn nop(mut l: IrLoweringA64, bytes: u32) { l.build.nop(bytes) }
+}
+
+/// Emits code for an instruction. Jumps to the block that comes after this one, which starts at `next`, are left out.
+priv fn IrLoweringA64.lower_instruction(mut l: IrLoweringA64, index: u32, next: u32) {
+    let inst = l.function.instructions[index]
+    l.regs.curr_inst_idx = index
+    before_inst_lowering(mut l, inst)
+    let lowered = match get_lowering_group(inst.cmd) {
+        .Memory => l.lower_memory_inst(inst, index)
+        .Arithmetic => l.lower_arithmetic_inst(inst, index)
+        .Control => l.lower_control_inst(inst, index, next)
+        .Runtime => l.lower_runtime_inst(inst, index, next)
+        .Integer => l.lower_integer_inst(inst, index)
+    }
+    assert lowered // Pseudo instructions should not be lowered
+    after_inst_lowering(mut l, inst, index)
+    l.regs.curr_inst_idx = INVALID_INST_IDX
+    l.free_last_use_regs(inst, index)
+    l.free_temp_regs()
+
+    // Free register if there is no user of the result
+    if inst.last_use == 0 && has_result(inst.cmd) {
+        l.free_reg(l.regs.locations[index].reg)
+        l.regs.locations[index].reg = NOREG_A64
+    }
+}
+
+priv fn IrLoweringA64.enter_block(mut l: IrLoweringA64, block_idx: u32) {
+    let block = l.function.blocks[block_idx]
+    if block.startpc != BLOCK_NO_START_PC {
+        l.alloc_and_increment_counter_at(if block.kind == .Fallback { .FallbackBlockExecuted } else { .RegularBlockExecuted }, block.startpc)
+    }
+    if block.kind == .ExitSync {
+        l.setup_exit_sync_entry(block_idx)
+
+        // With register state restored, we can restore value location tracking
+        track_exit_sync_entry(mut l, block_idx)
+    }
+}
+
+/// `next_idx` is the block that follows in the code, if any.
+priv fn IrLoweringA64.leave_block(l: IrLoweringA64, curr_idx: u32, next_idx: Option<u32>) {
+    if l.regs.spills.is_empty() { return }
+    let .Some(next) = next_idx else {
+        assert false
+        return
+    }
+
+    // If we have spills remaining, we have to immediately lower the successor block
+    for pred_idx in predecessors(l.function.cfg, next) { assert pred_idx == curr_idx || l.function.blocks[pred_idx].kind == .Dead }
+
+    // And the next block cannot be a join block in cfg
+    assert l.function.blocks[next].use_count == 1
+}
+
+priv fn IrLoweringA64.emit_handlers(mut l: IrLoweringA64) {
+    if l.build.logger.include_assembly { l.build.logger.text.push_str("; interrupt handlers\n") }
+    for i in 0..l.interrupt_handlers.len() {
+        let handler = l.interrupt_handlers[i]
+        l.build.set_label(mut handler.entry)
+        l.build.mov_imm(X0, (handler.pcpos.to_i32() + 1) * SIZEOF_INSTRUCTION)
+        l.build.adr(X1, mut handler.resume)
+        l.build.b(mut l.helpers.interrupt)
+    }
+    if l.build.logger.include_assembly { l.build.logger.text.push_str("; exit handlers\n") }
+    for i in 0..l.exit_handlers.len() {
+        let handler = l.exit_handlers[i]
+        l.build.set_label(mut handler.entry)
+        if handler.pcpos == VM_EXIT_ENTRY_GUARD_PC {
+            l.alloc_and_increment_counter_at(.VmExitTaken, std.u32.MAX)
+            l.build.b(mut l.helpers.exit_continue_vm_clear_native_flag)
+        } else {
+            l.alloc_and_increment_counter_at(.VmExitTaken, handler.pcpos)
+            l.build.mov_imm(X0, handler.pcpos.to_i32() * SIZEOF_INSTRUCTION)
+            l.build.b(mut l.helpers.update_pc_and_continue_in_vm)
+        }
+    }
+
+    // An undefined instruction is placed after the function to be used as an aborting jump offset
+    let end = l.build.new_label()
+    l.function.end_location = l.build.get_label_offset(end)
+    l.build.udf()
+    if l.regs.error { l.stats.reg_alloc_errors += 1 }
+}
+
+fn IrLoweringA64.is_fallthrough_block(l: IrLoweringA64, target_idx: u32, next: u32) -> bool { l.function.blocks[target_idx].start == next }
+
+/// Finds the label for `op`. There is none yet for the first jump to a VM exit and for aborting on an undefined target.
+fn IrLoweringA64.get_target_label(l: IrLoweringA64, op: IrOp) -> LabelPlace {
+    if op.kind == .Undef { return .Fresh }
+    if op.kind == .VmExit {
+        return if l.exit_handler_map.lookup(vm_exit_op(op)) is .Some(index) { .ExitHandler(index) } else { .Fresh }
+    }
+    assert op.kind == .Block
+    .Block(op.index)
+}
+
+/// A copy of the label at `place`, to be given to `keep_label` after jumps to it.
+fn IrLoweringA64.take_label(l: IrLoweringA64, place: LabelPlace, fresh: Label) -> Label {
+    match place {
+        .Fresh => fresh
+        .ExitHandler(i) => l.exit_handlers[i].entry
+        .Block(i) => l.function.blocks[i].label
+    }
+}
+
+fn IrLoweringA64.keep_label(mut l: IrLoweringA64, place: LabelPlace, mut fresh: Label, label: Label) {
+    match place {
+        .Fresh => { fresh = label }
+        .ExitHandler(i) => { l.exit_handlers[i].entry = label }
+        .Block(i) => { l.function.blocks[i].label = label }
+    }
+}
+
+/// Has to follow the last jump that an instruction makes to a guard's target.
+fn IrLoweringA64.finalize_target_label(mut l: IrLoweringA64, op: IrOp, index: u32, mut fresh: Label) {
+    if op.kind == .Undef { emit_abort(mut l.build, mut fresh) }
+    else if op.kind == .Block && l.function.blocks[op.index].kind == .ExitSync {
+        // Multi-branch instructions must capture exit_sync_alloc_token before the first branch to verify all sync exit branches have same state
+        if l.exit_sync_inst_idx == index { assert l.exit_sync_alloc_token == l.regs.alloc_action_count }
+
+        // Snapshot current register/spill locations of values the exit sync block needs, and release registers at last use
+        let arg_ops: Vec<IrOp> = []
+        if l.function.vm_exit_info.get_view(index) is .Some(sync_info) { arg_ops = sync_info.arg_ops.clone() }
+        for arg_op in arg_ops { l.record_and_free_last_use(op.index, arg_op.index, index) }
+    } else if op.kind == .VmExit && fresh.id != 0 {
+        l.exit_handler_map.insert(vm_exit_op(op), l.exit_handlers.len().to_u32())
+        l.exit_handlers.push(ExitHandler { entry: fresh, pcpos: vm_exit_op(op) })
+    }
+}
+
+fn IrLoweringA64.jump_or_fallthrough(mut l: IrLoweringA64, target_idx: u32, next: u32) {
+    if !l.is_fallthrough_block(target_idx, next) { l.build.b(mut l.function.blocks[target_idx].label) }
+}
+
+/// Jumps to the block `target`, or to `abort` when it is undefined.
+fn IrLoweringA64.b_cond_or_abort(mut l: IrLoweringA64, cond: ConditionA64, target: IrOp, mut abort: Label) {
+    if target.kind == .Undef { l.build.b_cond(cond, mut abort) }
+    else { l.build.b_cond(cond, mut l.function.blocks[target.index].label) }
+}
+
+fn IrLoweringA64.guard_safe_env(mut l: IrLoweringA64, target: IrOp, index: u32) {
+    let temp = l.alloc_temp(.X)
+    let tempw = cast_reg(.W, temp)
+    l.build.ldr(temp, mem(R_CLOSURE, CLOSURE_ENV))
+    l.build.ldrb(tempw, mem(temp, LUA_TABLE_SAFEENV))
+    let place = l.get_target_label(target)
+    let fresh = Label {} // used when guard aborts execution or jumps to a VM exit
+    let fail = l.take_label(place, fresh)
+    l.build.cbz(tempw, mut fail)
+    l.keep_label(place, mut fresh, fail)
+    l.finalize_target_label(target, index, mut fresh)
+}
+
+fn IrLoweringA64.alloc_and_increment_counter_at(mut l: IrLoweringA64, kind: CodeGenCounter, pcpos: u32) {
+    if !l.function.record_counters { return }
+    if l.build.logger.include_assembly {
+        l.build.logger.text.push_str("; counter kind ${kind.value()} at pcpos ${pcpos.cast_signed()}\n")
+    }
+
+    // {uint32_t, uint32_t, uint64_t}
+    l.function.extra_native_data.push(kind.value())
+    l.function.extra_native_data.push(pcpos)
+    l.increment_counter_at(l.function.extra_native_data.len().to_i32())
+    l.function.extra_native_data.push(0)
+    l.function.extra_native_data.push(0)
+}
+
+fn IrLoweringA64.increment_counter_at(mut l: IrLoweringA64, offset: i32) {
+    let temp1 = l.alloc_temp(.X)
+    let temp2 = l.alloc_temp(.X)
+
+    // Get counter slot
+    l.build.ldr(temp1, mem(R_STATE_A64, LUA_STATE_CI))
+    l.build.ldr(temp1, mem(temp1, CALL_INFO_P))
+    l.build.ldr(temp1, mem(temp1, PROTO_EXECDATA))
+    emit_add_offset(mut l.build, temp2, temp1, (l.function.proto.sizecode() + offset) * 4)
+
+    // Increment
+    l.build.ldr(temp1, mem(temp2))
+    l.build.add_imm(temp1, temp1, 1)
+    l.build.str(temp1, mem(temp2))
+    l.free_temp(temp1)
+    l.free_temp(temp2)
+}
+
+fn IrLoweringA64.check_object_barrier_conditions(
+    mut l: IrLoweringA64,
+    object: RegisterA64,
+    temp: RegisterA64,
+    ra: RegisterA64,
+    ra_op: IrOp,
+    ratag: i32,
+    mut skip: Label
+) {
+    let tempw = cast_reg(.W, temp)
+
+    // iscollectable(ra)
+    if ratag == -1 || !is_gco(ratag.to_u8()) {
+        if ra_op.kind == .Inst { l.build.umov_4s(tempw, ra, 3) }
+        else {
+            let addr = l.temp_addr(ra_op, TVALUE_TT, temp)
+            l.build.ldr(tempw, addr)
+        }
+        l.build.cmp_imm(tempw, LUA_TSTRING.to_u16())
+        l.build.b_cond(.Less, mut skip)
+    }
+
+    // isblack(obj2gco(o))
+    l.build.ldrb(tempw, mem(object, GC_HEADER_MARKED))
+    l.build.tbz(tempw, 2, mut skip)
+
+    // iswhite(gcvalue(ra))
+    if ra_op.kind == .Inst { l.build.fmov(temp, cast_reg(.D, ra)) }
+    else {
+        let addr = l.temp_addr(ra_op, TVALUE_VALUE, temp)
+        l.build.ldr(temp, addr)
+    }
+    l.build.ldrb(tempw, mem(temp, GC_HEADER_MARKED))
+    l.build.tst_imm(tempw, WHITE_MARKS.to_u32())
+    l.build.b_cond(.Equal, mut skip) // Equal = Zero after tst
+}
+
+fn IrLoweringA64.temp_double(mut l: IrLoweringA64, op: IrOp) -> RegisterA64 {
+    if op.kind == .Inst { l.reg_op(op) }
+    else if op.kind == .Constant {
+        let val = l.double_op(op)
+        if is_fmov_supported_fp64(val) {
+            let temp = l.alloc_temp(.D)
+            l.build.fmov_f64(temp, val)
+            temp
+        } else {
+            let temp1 = l.alloc_temp(.X)
+            let temp2 = l.alloc_temp(.D)
+            let vali = val.to_bits()
+            if (vali << 16) == 0 {
+                l.build.movz(temp1, (vali >> 48).to_u16(), 48)
+                l.build.fmov(temp2, temp1)
+            } else if (vali << 32) == 0 {
+                l.build.movz(temp1, (vali >> 48).to_u16(), 48)
+                l.build.movk(temp1, (vali >> 32).to_u16(), 32)
+                l.build.fmov(temp2, temp1)
+            } else {
+                l.build.adr_f64(temp1, val)
+                l.build.ldr(temp2, mem(temp1))
+            }
+            temp2
+        }
+    } else {
+        assert false // Unsupported instruction form
+        NOREG_A64
+    }
+}
+
+fn IrLoweringA64.temp_float(mut l: IrLoweringA64, op: IrOp) -> RegisterA64 {
+    if op.kind == .Inst { l.reg_op(op) }
+    else if op.kind == .Constant {
+        let val = l.double_op(op).to_f32()
+        if is_fmov_supported_fp32(val) {
+            let temp = l.alloc_temp(.S)
+            l.build.fmov_f32(temp, val)
+            temp
+        } else {
+            let temp = l.alloc_temp(.S)
+            let vali = val.to_bits()
+            if (vali & 0xffff) == 0 {
+                let temp2 = l.alloc_temp(.W)
+                l.build.movz(temp2, (vali >> 16).to_u16(), 16)
+                l.build.fmov(temp, temp2)
+            } else {
+                let temp2 = l.alloc_temp(.X)
+                l.build.adr_f32(temp2, val)
+                l.build.ldr(temp, mem(temp2))
+            }
+            temp
+        }
+    } else {
+        assert false // Unsupported instruction form
+        NOREG_A64
+    }
+}
+
+fn IrLoweringA64.temp_int(mut l: IrLoweringA64, op: IrOp) -> RegisterA64 {
+    if op.kind == .Inst { l.reg_op(op) }
+    else if op.kind == .Constant {
+        let temp = l.alloc_temp(.W)
+        l.build.mov_imm(temp, l.int_op(op))
+        temp
+    } else {
+        assert false // Unsupported instruction form
+        NOREG_A64
+    }
+}
+
+fn IrLoweringA64.temp_int64(mut l: IrLoweringA64, op: IrOp) -> RegisterA64 {
+    if op.kind == .Inst { l.reg_op(op) }
+    else if op.kind == .Constant {
+        let temp = l.alloc_temp(.X)
+        let u = l.int64_op(op).to_u64()
+
+        // Start from all zeros or from all ones, whichever matches more halfwords, and move in the others
+        let movz_count: i32 = 0
+        let movn_count: i32 = 0
+        for i in 0u32..4 {
+            let halfword = (u >> (i * 16) & 0xffff).to_u16()
+            if halfword != 0 { movz_count += 1 }
+            if halfword != 0xffff { movn_count += 1 }
+        }
+        let ones = movz_count > movn_count
+        let first = true
+        for i in 0u32..4 {
+            let halfword = (u >> (i * 16) & 0xffff).to_u16()
+            let shift = i.to_i32() * 16
+            if halfword == if ones { 0xffffu16 } else { 0 } { continue }
+            if !first { l.build.movk(temp, halfword, shift) }
+            else if ones { l.build.movn(temp, ~halfword, shift) }
+            else { l.build.movz(temp, halfword, shift) }
+            first = false
+        }
+        if first && ones { l.build.movn(temp, 0) }
+        else if first { l.build.movz(temp, 0) }
+        temp
+    } else {
+        assert false // Unsupported instruction form
+        NOREG_A64
+    }
+}
+
+fn IrLoweringA64.temp_uint(mut l: IrLoweringA64, op: IrOp) -> RegisterA64 {
+    if op.kind == .Inst { l.reg_op(op) }
+    else if op.kind == .Constant {
+        let temp = l.alloc_temp(.W)
+        l.build.mov_imm(temp, l.int_op(op).to_u32().to_i32())
+        temp
+    } else {
+        assert false // Unsupported instruction form
+        NOREG_A64
+    }
+}
+
+fn IrLoweringA64.temp_addr(mut l: IrLoweringA64, op: IrOp, offset: i32, temp_storage: RegisterA64 = NOREG_A64) -> AddressA64 {
+    // This is needed to tighten the bounds checks in the VmConst case below
+    assert offset % 4 == 0
+
+    // Full encoded range is wider depending on the load size, but this assertion helps establish a smaller guaranteed working range [0..4096)
+    assert offset >= 0 && (offset / 4).to_u32() <= MAX_IMMEDIATE_A64
+    if op.kind == .VmReg { mem(R_BASE_A64, vm_reg_op(op) * SIZEOF_TVALUE + offset) }
+    else if op.kind == .VmConst {
+        let constant_offset = vm_const_op(op) * SIZEOF_TVALUE + offset
+
+        // Note: cumulative offset is guaranteed to be divisible by 4; we can use that to expand the useful range that doesn't require temporaries
+        if constant_offset / 4 <= MAX_OFFSET_A64.to_i32() { return mem(R_CONSTANTS_A64, constant_offset) }
+        let temp: RegisterA64 = if temp_storage == NOREG_A64 { l.alloc_temp(.X) } else { temp_storage }
+        assert temp.kind() == .X // temp storage, when provided, must be an 'x' register
+        emit_add_offset(mut l.build, temp, R_CONSTANTS_A64, constant_offset)
+        mem(temp)
+    } else if op.kind == .Inst {
+        // If we have a register, we assume it's a pointer to TValue
+        assert get_cmd_value_kind(l.function.instructions[op.index].cmd) == .Pointer
+        mem(l.reg_op(op), offset)
+    } else {
+        assert false // Unsupported instruction form
+        mem(NOREG_A64)
+    }
+}
+
+fn IrLoweringA64.temp_addr_buffer(mut l: IrLoweringA64, buffer_op: IrOp, index_op: IrOp, tag: u8) -> AddressA64 {
+    assert tag == LUA_TUSERDATA || tag == LUA_TBUFFER || tag == LUA_TVECTOR
+    let data_offset = if tag == LUA_TBUFFER { BUFFER_DATA } else if tag == LUA_TVECTOR { LUAU_VECTOR_V } else { UDATA_DATA }
+    if index_op.kind == .Inst {
+        assert !produces_dirty_high_register_bits(l.function.instructions[index_op.index].cmd)
+        let temp = l.alloc_temp(.X)
+        let index = l.reg_op(index_op)
+        l.build.add(temp, l.reg_op(buffer_op), index) // implicit uxtw
+        mem(temp, data_offset)
+    } else if index_op.kind == .Constant {
+        // Since the resulting address may be used to load any size, including 1 byte, from an unaligned offset, we are limited by unscaled
+        // encoding
+        if l.int_op(index_op).to_u32().wrapping_add(data_offset.to_u32()) <= 255 {
+            return mem(l.reg_op(buffer_op), l.int_op(index_op) + data_offset)
+        }
+        // indexOp can only be negative in dead code (since offsets are checked); this avoids assertion in emitAddOffset
+        if l.int_op(index_op) < 0 { return mem(l.reg_op(buffer_op), data_offset) }
+        let temp = l.alloc_temp(.X)
+        emit_add_offset(mut l.build, temp, l.reg_op(buffer_op), l.int_op(index_op))
+        mem(temp, data_offset)
+    } else {
+        assert false // Unsupported instruction form
+        mem(NOREG_A64)
+    }
+}
+
+fn IrLoweringA64.reg_op(mut l: IrLoweringA64, op: IrOp) -> RegisterA64 {
+    let inst_idx = op.index
+    if l.regs.locations[inst_idx].spilled || l.regs.locations[inst_idx].needs_reload { l.restore_reg(inst_idx) }
+    assert l.regs.locations[inst_idx].reg != NOREG_A64
+    l.regs.locations[inst_idx].reg
+}
+
+fn IrLoweringA64.tag_op(l: IrLoweringA64, op: IrOp) -> u8 { l.function.tag_op(op) }
+fn IrLoweringA64.int_op(l: IrLoweringA64, op: IrOp) -> i32 { l.function.int_op(op) }
+fn IrLoweringA64.int64_op(l: IrLoweringA64, op: IrOp) -> i64 { l.function.int64_op(op) }
+fn IrLoweringA64.uint_op(l: IrLoweringA64, op: IrOp) -> u32 { l.function.uint_op(op) }
+fn IrLoweringA64.import_op(l: IrLoweringA64, op: IrOp) -> u32 { l.function.import_op(op) }
+fn IrLoweringA64.double_op(l: IrLoweringA64, op: IrOp) -> f64 { l.function.double_op(op) }

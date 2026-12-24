@@ -1,0 +1,488 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// Runs upstream's conformance scripts the way `tests/Conformance.test.cpp` does: `bluau-vm --conformance FILE...`.
+///
+/// Each script runs in a new state with the functions that the C++ test registers for it, once for each of the test's
+/// configurations. It passes if it returns "OK", the test's own checks hold and the heap is valid afterwards. `BLUAU_LAZY=1` loads
+/// every script lazily, and `BLUAU_VM_STRESS` works as in `bluau-vm`. With `--codegen`, functions are compiled to machine code
+/// like in upstream's tests with the same option.
+namespace luau.cli.vm.conformance
+
+/// The largest allocation in tests of failing allocations: `limitedRealloc`.
+const ALLOC_LIMIT: u64 = 8388608
+
+/// How a script is compiled and loaded.
+struct Config {
+    optimization: u32 = 1,
+    debug: u32 = 1,
+    coverage: bool = false,
+    lazy: bool = false,
+    name: str = "",
+    native: NativeOptions = NativeOptions {},
+}
+
+/// The configurations of a script, usually one.
+fn configurations(name: str) -> Vec<Config> {
+    match name {
+        "vector.luau" | "vector_library.luau" | "native_userdata.luau" => [
+            Config { optimization: 0, name: " (O0)" }, Config { name: " (O1)" }, Config { optimization: 2, name: " (O2)" },
+        ],
+        "debugger.luau" => [Config { debug: 2 }, Config { debug: 2, name: " (SingleStep)" }, Config { debug: 2, lazy: true, name: " (LazyLoad)" }],
+        "tmerror.luau" => [Config {}, Config { name: " (Break)" }],
+        "udata_direct.luau" => [Config { name: " (DirectAccess)" }, Config { name: " (ValidateMetatable)" }],
+        "ndebug_upvalues.luau" => [Config { optimization: 0, debug: 0 }],
+        "coverage.luau" => [Config { coverage: true }],
+        "basic.luau" => [Config {}, Config { name: " (InterruptInspection)" }, Config { lazy: true, name: " (LazyLoad)" }],
+        "calls.luau" | "classes.luau" | "closure.luau" | "constructs.luau" | "coroutine.luau" | "debug.luau" | "errors.luau" | "events.luau"
+            | "locals.luau" | "safeenv.luau" | "vararg.luau" => [Config {}, Config { lazy: true, name: " (LazyLoad)" }],
+        "lazyload.luau" => [Config { lazy: true }],
+        _ => [Config {}],
+    }
+}
+
+/// The ones with machine code.
+fn native_configurations(name: str) -> Vec<Config> {
+    let levels: [str; 3] = ["O0", "O1", "O2"]
+    let list = configurations(name)
+    if name == "native.luau" { list = [Config { optimization: i, name: " (${levels[i]})" } for i in 0u32..3] }
+    for config in mut list { config.native.enabled = !(name == "debugger.luau" || config.name == " (InterruptInspection)") }
+    let hooks: Option<luau.tests.hooks.HookSet> = match name {
+        "vector.luau" => .Some(.Vectors),
+        "native_userdata.luau" => .Some(.All),
+        "promotion.luau" => {
+            list[0].native.hooks = .Some(.WithoutUserdataTypes)
+            .None
+        },
+        "jit_inliner.luau" => {
+            list.push(Config { native: NativeOptions { enabled: true, record_counters: true }, name: " (RecordCounters)" })
+            .None
+        },
+        _ => .None,
+    }
+    if hooks.is_some() {
+        for i in 0u32..3 { list.push(Config { optimization: i, native: NativeOptions { enabled: true, hooks }, name: " (IrHooks ${levels[i]})" }) }
+    }
+    list
+}
+
+/// Why a script can't run here, or nothing.
+fn reason_to_skip(name: str, native: bool) -> str {
+    match name {
+        // upstream skips these in the same case
+        "native.luau" | "native_types.luau" => if native { "" } else { "it needs native code" },
+        "native_atomic_calls.luau" => "its hooks call C functions by their address",
+        "types.luau" => "it compares the globals with the type checker's",
+        _ => "",
+    }
+}
+
+fn set_yieldable(mut vm: luau.vm.Vm, name: str, id: u32) needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    vm.push_cclosure(id, name, 0, id)?
+    vm.set_global(name)?
+}
+
+/// Extra test-specific setup.
+fn set_up(mut vm: luau.vm.Vm, st: State, name: str, config: Config) needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    let s = st.get()
+    match name {
+        "tables.luau" => {
+            vm.heap.alloc_limit = ALLOC_LIMIT
+            set_function(mut vm, "makelud", T_MAKELUD)?
+            set_function(mut vm, "setallocationlimit", T_SETALLOCATIONLIMIT)?
+        },
+        "gc.luau" => set_function(mut vm, "setblockallocations", T_SETBLOCKALLOCATIONS)?,
+        "apicalls.luau" | "exceptions.luau" => { vm.heap.alloc_limit = ALLOC_LIMIT },
+        "pcall.luau" => {
+            vm.heap.alloc_limit = ALLOC_LIMIT
+            set_function(mut vm, "cxxthrow", T_CXXTHROW)?
+            set_function(mut vm, "resumeerror", T_RESUMEERROR)?
+        },
+        "coroutinehost.luau" => {
+            set_function(mut vm, "hostresume", T_HOSTRESUME)?
+            set_function(mut vm, "hostcancel", T_HOSTCANCEL)?
+        },
+        "cyield.luau" => {
+            set_yieldable(mut vm, "singleYield", T_SINGLE_YIELD)?
+            set_yieldable(mut vm, "multipleYields", T_MULTIPLE_YIELDS)?
+            set_yieldable(mut vm, "multipleYieldsWithNestedCall", T_MULTIPLE_YIELDS_NESTED)?
+            set_yieldable(mut vm, "passthroughCall", T_PASS_CALL)?
+            set_yieldable(mut vm, "passthroughCallMoreResults", T_PASS_CALL_MORE)?
+            set_yieldable(mut vm, "passthroughCallArgReuse", T_PASS_CALL_REUSE)?
+            set_yieldable(mut vm, "passthroughCallVaradic", T_PASS_CALL_VARIADIC)?
+            set_yieldable(mut vm, "passthroughCallWithState", T_PASS_CALL_STATE)?
+            for protected in 0i32..2 {
+                vm.push_integer(protected)?
+                vm.push_cclosure(T_PCALL_THEN_CALL, if protected == 0 { "pcallThenCall" } else { "pcallThenPcall" }, 1, T_PCALL_THEN_CALL)?
+                vm.set_global(if protected == 0 { "pcallThenCall" } else { "pcallThenPcall" })?
+            }
+        },
+        "iter.luau" => set_yieldable(mut vm, "cYieldingIterator", T_YIELDING_ITERATOR)?,
+        "userdata.luau" => setup_int64(mut vm)?,
+        "vector.luau" | "native_types.luau" => setup_vectors(mut vm)?,
+        "native_userdata.luau" | "promotion.luau" => {
+            vm.hooks.userdatatypes = true
+            setup_vectors(mut vm)?
+            setup_userdata(mut vm)?
+        },
+        "udata_direct.luau" => {
+            setup_vectors(mut vm)?
+            setup_userdata(mut vm)?
+            if config.name == " (DirectAccess)" {
+                check(st, vm.register_direct_access(TAG_VEC2, T_VEC2_INDEX, T_VEC2_NEWINDEX, T_VEC2_NAMECALL), 6)
+                check(st, vm.register_direct_access(TAG_VERTEX, T_VERTEX_INDEX, T_VERTEX_NEWINDEX, T_VERTEX_NAMECALL), 7)
+            }
+        },
+        "coverage.luau" => set_function(mut vm, "getcoverage", T_GETCOVERAGE)?,
+        "debugger.luau" => {
+            vm.heap.alloc_limit = ALLOC_LIMIT
+            s.mode = .Debugger
+            vm.set_singlestep(config.name == " (SingleStep)")
+            vm.hooks.debugstep = true // this will only be called in single step mode
+            vm.hooks.debugbreak = true
+            vm.hooks.debuginterrupt = true
+            vm.hooks.debugprotectederror = true
+            set_function(mut vm, "failnextdebugerror", T_FAILNEXTDEBUGERROR)?
+            set_function(mut vm, "errexchange", T_ERREXCHANGE)?
+            set_function(mut vm, "breakpoint", T_BREAKPOINT)?
+        },
+        "tmerror.luau" => {
+            s.mode = .TagMethodError { stop: config.name == " (Break)" }
+            vm.hooks.debugprotectederror = true
+        },
+        "basic.luau" => {
+            if config.name == " (InterruptInspection)" {
+                s.mode = .InterruptInspection
+                vm.hooks.interrupt = true
+            }
+        },
+        _ => {},
+    }
+    if s.mode != .Plain { st.set(s) }
+    match name {
+        "buffers.luau" | "iter.luau" | "vector.luau" | "vector_library.luau" | "native.luau" | "native_types.luau" => {
+            set_function(mut vm, "is_native", T_IS_NATIVE)?
+            set_function(mut vm, "is_native_if_supported", T_IS_NATIVE_IF_SUPPORTED)?
+        },
+        _ => {},
+    }
+}
+
+/// Pushes the local variable `name` of a stack level.
+fn find_local(mut vm: luau.vm.Vm, level: i32, name: str) -> bool fails { luau.vm.LuaError } {
+    let n: i32 = 1
+    while vm.get_local(level, n)? is .Some(s) {
+        if std.bytes.eq(vm.str_bytes(s), name) { return true }
+        vm.pop(1)
+        n += 1
+    }
+    false
+}
+
+/// Checks and pops an integer.
+fn check_integer(mut vm: luau.vm.Vm, st: State, value: i32, n: u32) {
+    check(st, vm.to_integer(-1) == .Some(value), n)
+    vm.pop(1)
+}
+
+/// Looks around at a breakpoint of debugger.luau. Returns whether the script continues with an error.
+fn inspect_break(mut vm: luau.vm.Vm, st: State) -> bool needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    let s = st.get()
+    if s.protectederror {
+        s.protectederror = false
+        let co = s.interrupted
+        s.interrupted = luau.vm.NO_THREAD
+        st.set(s)
+        if co.is_none() { return true }
+        check(st, vm.resume_with_error(co, false) == luau.vm.LUA_OK, 10)
+        return false
+    }
+    check(st, s.breakhits % 2 == 1, 11)
+    match s.breakhits {
+        1 => {
+            check(st, vm.get_argument(0, 1)?, 12)
+            check_integer(mut vm, st, 50, 13)
+            check(st, vm.get_argument(0, 2)?, 14)
+            check_integer(mut vm, st, 42, 15)
+            check(st, find_local(mut vm, 0, "b")?, 16)
+            check_integer(mut vm, st, 50, 17)
+            vm.get_info(0, "f")?
+            let name = vm.get_upvalue(-1, 1)?
+            check(st, if name is .Some(u) { std.bytes.eq(vm.str_bytes(u), b"a") } else { false }, 18)
+            check_integer(mut vm, st, 5, 19)
+            vm.pop(1)
+        },
+        // validate assignment via get_local
+        3 => {
+            check(st, find_local(mut vm, 0, "a")?, 20)
+            check_integer(mut vm, st, 6, 21)
+        },
+        5 | 7 | 9 => {
+            check(st, find_local(mut vm, 1, "a")?, 22)
+            check_integer(mut vm, st, 7 + (s.breakhits - 5) / 2, 23)
+        },
+        13 => {
+            check(st, find_local(mut vm, 0, "a")?, 24)
+            check(st, vm.at(-1).is_nil(), 25)
+            vm.pop(1)
+        },
+        15 => {
+            let name = vm.get_local(2, 1)?
+            check(st, if name is .Some(x) { std.bytes.eq(vm.str_bytes(x), b"x") } else { false }, 26)
+            vm.pop(1)
+            check(st, vm.get_local(2, 2)?.is_none(), 27)
+        },
+        17 | 19 | 23 | 25 => {
+            check(st, !s.interrupted.is_none(), 28)
+            if !s.interrupted.is_none() {
+                let old = vm.enter_thread(s.interrupted)
+                check(st, find_local(mut vm, 0, "arg")?, 29)
+                check_integer(mut vm, st, 21, 30)
+                vm.enter_thread(old)
+            }
+        },
+        21 => {
+            let name = vm.get_local(0, 2)?
+            check(st, if name is .Some(x) { std.bytes.eq(vm.str_bytes(x), b"value") } else { false }, 31)
+            check_integer(mut vm, st, 42, 32)
+        },
+        _ => {},
+    }
+    if !s.interrupted.is_none() {
+        let co = s.interrupted
+        s = st.get()
+        s.interrupted = luau.vm.NO_THREAD
+        st.set(s)
+        vm.resume(co, false, 0)
+    }
+    false
+}
+
+/// Looks around when the script has stopped. Returns whether it continues with an error, or `.None` if it wasn't meant to stop.
+fn inspect(mut vm: luau.vm.Vm, st: State, name: str) -> Option<bool> needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    match st.get().mode {
+        .Debugger => .Some(inspect_break(mut vm, st)?),
+        .TagMethodError { .. } => .Some(true),
+        .InterruptInspection => {
+            // debug info can be retrieved from every location
+            check(st, vm.get_info(0, "nsl")?.is_some(), 33)
+            vm.call_hook { state, _ => check(st, state.get_info(0, "nsl")?.is_some(), 52) }?
+            .Some(false)
+        },
+        _ => {
+            if name != "ndebug_upvalues.luau" { return .None }
+            // the first upvalue of the second frame's closure, whose name is unknown without debug info
+            vm.get_info(1, "f")?
+            let u = vm.get_upvalue(-1, 1)?
+            check(st, if u is .Some(s) { s.is_none() || vm.str_bytes(s).len() == 0 } else { false }, 34)
+            check_integer(mut vm, st, 5, 35)
+            vm.pop(1)
+            .Some(false)
+        },
+    }
+}
+
+/// Runs a global function of the script in a thread of its own. Returns the thread; the caller pops it.
+fn start(mut vm: luau.vm.Vm, st: State, mode: Mode, name: str) -> (luau.vm.ThreadId, u8) needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    let s = st.get()
+    s.mode = mode
+    s.index = 0
+    st.set(s)
+    let co = vm.new_thread()?
+    let old = vm.enter_thread(co)
+    vm.get_global(name)?
+    vm.enter_thread(old)
+    (co, vm.resume(co, false, 0))
+}
+
+fn has_timed_out(mut vm: luau.vm.Vm, co: luau.vm.ThreadId, status: u8) -> bool needs { luau.vm.Host } {
+    let old = vm.enter_thread(co)
+    let found = false
+    if vm.to_string(-1) is .Some(s) { found = std.text.from_utf8_lossy(vm.str_bytes(s)).contains("timeout") }
+    vm.enter_thread(old)
+    status == luau.vm.LUA_ERRRUN && found
+}
+
+/// What the C++ test does after the script returned.
+fn check_afterwards(mut vm: luau.vm.Vm, st: State, name: str, config: Config) needs { std.sys.Stdio, luau.vm.Host } fails { luau.vm.LuaError } {
+    let s = st.get()
+    match name {
+        "debugger.luau" => {
+            check(st, s.breakhits == 26, 40) // 2 hits per breakpoint
+            if config.name == " (SingleStep)" { check(st, s.stephits > 100, 41) }
+        },
+        "tmerror.luau" => check(st, s.index == 3, 42),
+        "interrupt.luau" => {
+            vm.hooks.interrupt = true
+            let (co, status) = start(mut vm, st, .InterruptLines, "test")?
+            check(st, status == luau.vm.LUA_YIELD && st.get().index == 4, 43)
+            check(st, vm.resume(co, false, 0) == luau.vm.LUA_OK && st.get().index == 22, 44)
+            vm.pop(1)
+            for i in 1..11 {
+                let (_, stopped) = start(mut vm, st, .InterruptYield, "infloop$i")?
+                check(st, stopped == luau.vm.LUA_YIELD && st.get().index == 11, 45)
+                vm.pop(1) // abandon the thread
+            }
+            for i in 1..8 {
+                let (hung, failed) = start(mut vm, st, .InterruptTimeout, "hang$i")?
+                check(st, has_timed_out(mut vm, hung, failed), 46)
+                vm.pop(1)
+            }
+            let (_, caught) = start(mut vm, st, .InterruptRepeatedTimeout, "hangpcall")?
+            check(st, caught == luau.vm.LUA_OK, 47)
+            vm.pop(1)
+            vm.hooks.interrupt = false
+        },
+        "jit_inliner.luau" => {
+            vm.hooks.interrupt = true
+            for i in 1..4 {
+                let (hung, failed) = start(mut vm, st, .InterruptTimeout, "fuzzfail_infinite$i")?
+                check(st, has_timed_out(mut vm, hung, failed), 48)
+                vm.pop(1)
+            }
+            vm.hooks.interrupt = false
+            let (_, done) = start(mut vm, st, .Plain, "fuzzfail_stale_feedback_pc")?
+            check(st, done == luau.vm.LUA_OK, 49)
+            vm.pop(1)
+            vm.get_global("counters_proto_promotion")?
+            check(st, vm.pcall(0, 0, 0)? == luau.vm.LUA_OK, 50)
+            if config.native.record_counters {
+                vm.get_global("counters_proto_promotion")?
+                let found = luau.native.counters(vm, vm.at(-1).as_closure())
+                vm.pop(1)
+                let hits: u64 = 0
+                for f in found { for v in f.values { hits = hits.wrapping_add(v.hits) } }
+                check(st, !found.is_empty() && hits > 0, 53)
+            }
+        },
+        "exceptions.luau" => check_errors(mut vm, st)?,
+        "apicalls.luau" => check_api_calls(mut vm, st)?,
+        "promotion.luau" => check_promotion(mut vm, st)?,
+        _ => {},
+    }
+}
+
+/// Compiles the function on top of the stack to machine code. Returns why that failed, or nothing.
+fn compile_natively(mut vm: luau.vm.Vm, native: NativeOptions) -> str needs { std.sys.Stdio, luau.native.Engine } {
+    let options = native.settings()
+    let closure = vm.at(-1).as_closure()
+    let outcome = if native.hooks is .Some(set) { provide { luau.tests.hooks.ConformanceHooks(set) } { luau.native.compile(mut vm, closure, options) } }
+    else { provide { luau.codegen.HostIrHooks.Plain } { luau.native.compile(mut vm, closure, options) } }
+    for failure in outcome.failures { std.sys.Stdio.eprintln("  line ${failure.line}: ${failure.result.text()}") }
+    if outcome.result == .Success { "" } else { "machine code: ${outcome.result.text()}" }
+}
+
+/// Runs one script. Returns why it failed, or nothing.
+fn run_conformance(mut vm: luau.vm.Vm, st: State, name: str, source: [u8], config: Config) -> str
+    needs { luau.vm.Host, std.sys.Env, std.sys.Stdio, luau.native.Engine }
+    fails { luau.vm.LuaError }
+{
+    if config.native.enabled { assert luau.native.create(mut vm) }
+    if name == "jit_inliner.luau" { vm.enable_jit_inliner() }
+    vm.open_libs()?
+    // Register a few global functions for conformance tests
+    vm.push_value(luau.vm.LUA_GLOBALSINDEX)?
+    let functions: [luau.vm.LibFn; 3] = [
+        luau.vm.LibFn { name: "collectgarbage", f: T_COLLECTGARBAGE }, luau.vm.LibFn { name: "loadstring", f: T_LOADSTRING },
+        luau.vm.LibFn { name: "print", f: T_PRINT },
+    ]
+    vm.register("", functions)?
+    vm.pop(1)
+    vm.push_integer(luau.vm.LUAI_MAXCSTACK.to_i32())?
+    vm.set_global("maxcstack")?
+    // upstream opens this library only with the flags that the tests of classes turn on
+    let classes = name == "classes.luau" || name == "jit_inliner.luau" || config.lazy
+    if classes {
+        vm.open_lib("class", luau.vm.FN_OPEN_CLASS)?
+        let state = st.get()
+        state.classes = true
+        st.set(state)
+    }
+    set_up(mut vm, st, name, config)?
+    // Protect core libraries and metatables from modification
+    vm.sandbox()?
+    // Create a new writable global table for current thread
+    vm.sandbox_thread()?
+    // Lua conformance tests treat _G synonymously with getfenv(); for now cater to them
+    vm.push_value(luau.vm.LUA_GLOBALSINDEX)?
+    vm.set_field(-1, "_G")?
+
+    let options = luau.compiler.CompileOptions {
+        optimization_level: config.optimization, debug_level: config.debug,
+        user_defined_classes: classes, type_info_level: 1, coverage_level: if config.coverage { 2 } else { 0 },
+        userdata_types: if name == "native_userdata.luau" { ["vec2", "color", "mat3", "vertex"] } else { [] }
+    }
+    let bytecode = luau.compiler.compile(source, options, luau.ast.ParseOptions { user_defined_classes: classes })
+    let lazy = config.lazy || (std.sys.Env.var("BLUAU_LAZY") ?? "") == "1"
+    let loaded = if lazy { vm.load_lazy("=$name", move bytecode, 0)? } else { vm.load("=$name", bytecode, 0)? }
+    if config.native.enabled && loaded {
+        let why = compile_natively(mut vm, config.native)
+        if why.len() > 0 { return why }
+    }
+    let main_id = vm.mainthread
+    let status = if loaded { vm.resume(main_id, false, 0) } else { luau.vm.LUA_ERRSYNTAX }
+    while status == luau.vm.LUA_YIELD || status == luau.vm.LUA_BREAK {
+        let .Some(with_error) = inspect(mut vm, st, name)? else { break }
+        status = if with_error { vm.resume_with_error(main_id, false) } else { vm.resume(main_id, false, 0) }
+    }
+    vm.validate_heap()
+    if status == luau.vm.LUA_OK {
+        if vm.to_string(-1) is .Some(s) {
+            if std.bytes.eq(vm.str_bytes(s), b"OK") {
+                vm.pop(1)
+                check_afterwards(mut vm, st, name, config)?
+                vm.validate_heap()
+                let failure = st.get().failure
+                return if failure == 0 { "" } else { "check $failure failed" }
+            }
+        }
+        return "the script didn't return OK"
+    }
+    let error: str = "thread yielded unexpectedly"
+    if status != luau.vm.LUA_YIELD { if vm.to_string(-1) is .Some(s) { error = std.text.from_utf8_lossy(vm.str_bytes(s)) } }
+    let trace = vm.debug_trace()?
+    let failure = st.get().failure
+    "$error (check $failure)\nstacktrace:\n${std.text.from_utf8_lossy(trace)}"
+}
+
+/// Runs one script in a new state. Returns why it failed, or nothing.
+fn run_script(st: State, name: str, source: [u8], config: Config) -> str
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, luau.native.Engine }
+{
+    provide { TestHost(st) } {
+        let vm = luau.vm.Vm.new()
+        vm.set_stress(luau.cli.vm.stress_mode())
+        vm.heap.shuffle = luau.cli.vm.shuffle_mode()
+        let why = try { run_conformance(mut vm, st, name, source, config)? } catch { luau.vm.LuaError { status } => "error outside of the script (status $status)" }
+        luau.native.close(mut vm)
+        why
+    }
+}
+
+/// Runs scripts one after the other. Returns the exit status.
+pub fn run_scripts(paths: Vec<str>, native: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, luau.native.Engine } {
+    let failed: u8 = 0
+    for path in paths {
+        let source = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("cannot read $path")
+            return 2
+        } }
+        let parts = path.split("/")
+        let name = parts[parts.len() - 1].clone()
+        let skip = reason_to_skip(name, native)
+        if skip.len() > 0 {
+            std.sys.Stdio.eprintln("skip $name: $skip")
+            continue
+        }
+        for config in (if native { native_configurations(name) } else { configurations(name) }) {
+            let st = State.new(config.native)
+            let why = run_script(st, name, source, config)
+            State.close(move st)
+            if why.len() > 0 {
+                failed = 1
+                std.sys.Stdio.eprintln("FAIL $name${config.name}: $why")
+            } else {
+                std.sys.Stdio.eprintln("ok $name${config.name}")
+            }
+        }
+    }
+    failed
+}

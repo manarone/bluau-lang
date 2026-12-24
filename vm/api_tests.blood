@@ -1,0 +1,580 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// The API used from the host side (upstream `tests/Conformance.test.cpp`, the tests that need no compiler).
+namespace luau.vm
+
+priv const T_OVERFLOW_STACK: u32 = 65536
+
+/// What the host of these tests remembers.
+@derive(Copy)
+priv struct Seen {
+    /// Sum of the first integers of destroyed userdata, and how many there were.
+    destroyed: i32 = 0,
+    dtorhits: i32 = 0,
+    markhits: i32 = 0,
+    /// The userdata's native object is alive.
+    marked: bool = false,
+    requested: i32 = 0,
+    performed: i32 = 0,
+    /// The weak reference that the native object owns, 0 for none.
+    owned: i32 = 0,
+}
+
+priv layer ApiHost(seen: std.cell.Cell<Seen>): Host {
+    fn call(mut vm: Vm, id: u32) -> i32 fails { LuaError } { provide { ApiHost(seen) } { api_function(mut vm, id)? } }
+    fn useratom(s: [u8]) -> i16 { if std.bytes.eq(s, b"string") { 0 } else if std.bytes.eq(s, b"important") { 1 } else { -1 } }
+    fn destroy_userdata(mut vm: Vm, id: u32, move data: Vec<u8>) {
+        let s = seen.get()
+        s.dtorhits += 1
+        if data.len() >= 4 { s.destroyed += std.bytes.load_u32_le(data, 0).to_i32() } else if data.len() > 0 { s.destroyed += data[0].to_i32() }
+        seen.set(s)
+    }
+    fn mark_userdata(vm: Vm, id: u32, data: [u8]) {
+        let s = seen.get()
+        s.markhits += 1
+        s.marked = true
+        seen.set(s)
+    }
+    fn embedder_gc(vm: Vm, mark: bool) -> Vec<i32> {
+        let s = seen.get()
+        let refs: Vec<i32> = []
+        if !mark {
+            s.marked = false
+            s.requested = 0
+            s.performed = 0
+        } else {
+            s.requested += 1
+            if s.marked && s.performed == 0 && s.owned != 0 {
+                s.performed += 1
+                refs.push(s.owned)
+            }
+        }
+        seen.set(s)
+        refs
+    }
+}
+
+priv fn api_function(mut vm: Vm, id: u32) -> i32 needs { Host } fails { LuaError } {
+    if id == T_OVERFLOW_STACK {
+        for _ in 0..LUAI_MAXCSTACK * 2 {
+            vm.need_stack(1, "test")?
+            vm.push_number(1.0)?
+        }
+    }
+    0
+}
+
+priv fn has_text(mut vm: Vm, idx: i32, text: str) -> bool needs { Host } { if vm.to_string(idx) is .Some(s) { std.bytes.eq(vm.str_bytes(s), text) } else { false } }
+
+priv fn has_name(vm: Vm, idx: i32, name: str) -> bool { std.bytes.eq(vm.type_name_at(idx), name) }
+
+/// Checks and pops a string or a number.
+priv fn pop_text(mut vm: Vm, text: str) -> bool needs { Host } {
+    let ok = has_text(mut vm, -1, text)
+    vm.pop(1)
+    ok
+}
+
+priv fn seen_nothing() -> std.cell.Cell<Seen> { std.cell.Cell.new(Seen {}) }
+
+test "api: the VM and the compiler hash short strings alike" {
+    // upstream's two functions give different results from 32 bytes on, which only makes hash slot predictions fail
+    for s in ["", "lua", "luau", "luaubytecode", "luaubytecodehash"] {
+        assert hash_string(s) == luau.bytecode.BytecodeBuilder.get_string_hash(s)
+    }
+}
+
+priv fn references(seen: std.cell.Cell<Seen>) fails { LuaError } {
+    let vm = Vm.new()
+    provide { ApiHost(seen) } {
+        // note, we push two userdata objects but only pin one of them (the first one)
+        vm.new_userdata_dtor([], 1)?
+        vm.new_userdata_dtor([], 1)?
+        vm.gc(LUA_GCCOLLECT, 0)
+        assert seen.get().dtorhits == 0
+        let r = vm.make_ref(-2)?
+        vm.pop(2)
+        vm.gc(LUA_GCCOLLECT, 0)
+        assert seen.get().dtorhits == 1
+        vm.raw_geti(LUA_REGISTRYINDEX, r)?
+        assert vm.is_userdata(-1)
+        vm.pop(1)
+        vm.gc(LUA_GCCOLLECT, 0)
+        assert seen.get().dtorhits == 1
+        assert vm.unref(r) == LUA_NOREF
+        assert vm.unref(LUA_REFNIL) == LUA_NOREF
+        assert vm.unref(LUA_NOREF) == LUA_NOREF
+        vm.gc(LUA_GCCOLLECT, 0)
+        assert seen.get().dtorhits == 2
+        vm.validate_heap()
+    }
+}
+
+test "api: references" { references(seen_nothing())? }
+
+test "api: a state without libraries can be sandboxed" {
+    let vm = Vm.new()
+    provide { NoHost } {
+        vm.open_lib("", FN_OPEN_BASE)?
+        vm.sandbox()?
+        assert vm.get_readonly(LUA_GLOBALSINDEX)
+    }
+}
+
+test "api: tables" {
+    let vm = Vm.new()
+    provide { NoHost } {
+        vm.new_table()?
+        vm.push_number(123.0)?
+        vm.set_field(-2, "key")?
+        vm.push_number(456.0)?
+        vm.raw_set_field(-2, "key2")?
+        vm.push_string("key3")?
+        vm.raw_seti(-2, 5)?
+        vm.push_string("key4")?
+        vm.raw_setp(-2, 1000, 0)?
+        vm.push_string("key5")?
+        vm.raw_setp(-2, 2000, 1)?
+        vm.push_string("key6")?
+        vm.raw_setp(-2, 2000, 2)?
+
+        vm.push_string("key")?
+        assert vm.get_table(-2)? == LUA_TNUMBER.to_i32()
+        assert vm.to_number(-1) == .Some(123.0)
+        vm.pop(1)
+        assert vm.get_field(-1, "key")? == LUA_TNUMBER.to_i32()
+        assert vm.to_number(-1) == .Some(123.0)
+        vm.pop(1)
+        assert vm.raw_get_field(-1, "key2")? == LUA_TNUMBER.to_i32()
+        assert vm.to_number(-1) == .Some(456.0)
+        vm.pop(1)
+        vm.push_string("key")?
+        assert vm.raw_get(-2) == LUA_TNUMBER.to_i32()
+        assert vm.to_number(-1) == .Some(123.0)
+        vm.pop(1)
+        assert vm.raw_geti(-1, 5)? == LUA_TSTRING.to_i32()
+        assert pop_text(mut vm, "key3")
+        assert vm.raw_getp(-1, 1000, 0)? == LUA_TSTRING.to_i32()
+        assert pop_text(mut vm, "key4")
+        assert vm.raw_getp(-1, 2000, 1)? == LUA_TSTRING.to_i32()
+        assert pop_text(mut vm, "key5")
+        assert vm.raw_getp(-1, 2000, 2)? == LUA_TSTRING.to_i32()
+        assert pop_text(mut vm, "key6")
+        assert vm.raw_getp(-1, 2000, 0)? == LUA_TNIL.to_i32()
+        vm.pop(1)
+
+        // a clone doesn't change the original
+        vm.clone_table(-1)?
+        assert vm.get_field(-1, "key")? == LUA_TNUMBER.to_i32()
+        assert vm.to_number(-1) == .Some(123.0)
+        vm.pop(1)
+        vm.push_number(456.0)?
+        vm.raw_set_field(-2, "key")?
+        vm.pop(1)
+        assert vm.get_field(-1, "key")? == LUA_TNUMBER.to_i32()
+        assert vm.to_number(-1) == .Some(123.0)
+        vm.pop(1)
+
+        vm.clear_table(-1)?
+        vm.push_nil()?
+        assert !vm.next(-2)?
+        vm.pop(1)
+        vm.validate_heap()
+    }
+}
+
+/// The sum of the numeric keys and values of the table on top of the stack, with `raw_iter`.
+priv fn iteration_sum(mut vm: Vm) -> f64 fails { LuaError } {
+    let sum: f64 = 0.0
+    let index: i32 = 0
+    loop {
+        index = vm.raw_iter(-1, index)?
+        if index < 0 { return sum }
+        sum += (vm.to_number(-2) ?? 0.0) + (vm.to_number(-1) ?? 0.0)
+        vm.pop(2) // pop both key and value
+    }
+}
+
+test "api: iteration" {
+    let vm = Vm.new()
+    provide { NoHost } {
+        vm.new_table()?
+        vm.push_number(123.0)?
+        vm.set_field(-2, "key")?
+        vm.push_number(456.0)?
+        vm.raw_set_field(-2, "key2")?
+        vm.push_string("test")?
+        vm.raw_seti(-2, 1)?
+        // Lua-compatible iteration interface
+        let sum: f64 = 0.0
+        vm.push_nil()?
+        while vm.next(-2)? {
+            sum += (vm.to_number(-2) ?? 0.0) + (vm.to_number(-1) ?? 0.0)
+            vm.pop(1) // pop value, key is used by next
+        }
+        assert sum == 580.0
+        // Luau iteration interface (faster and preferable)
+        assert iteration_sum(mut vm)? == 580.0
+        // the same at the stack limit of native functions
+        vm.set_top(18)?
+        vm.push_value(1)?
+        assert vm.get_top() == 19
+        assert iteration_sum(mut vm)? == 580.0
+        vm.pop(19)
+    }
+}
+
+priv fn atoms(seen: std.cell.Cell<Seen>) fails { LuaError } {
+    let vm = Vm.new()
+    provide { ApiHost(seen) } {
+        vm.push_string("string")?
+        vm.push_string("import")?
+        vm.push_string("ant")?
+        vm.concat(2)?
+        vm.push_string("unimportant")?
+        assert vm.to_string_atom(-3) is .Some((_, 0))
+        assert vm.to_string_atom(-2) is .Some((_, 1))
+        assert vm.to_string_atom(-1) is .Some((_, -1))
+        assert has_text(mut vm, -2, "important")
+    }
+}
+
+test "api: atoms" { atoms(seen_nothing())? }
+
+test "api: types and their names" {
+    let vm = Vm.new()
+    provide { NoHost } {
+        vm.push_number(2.0)?
+        assert has_name(vm, -1, "number") && has_name(vm, 1, "number")
+        assert vm.type_at(-1) == LUA_TNUMBER.to_i32() && vm.type_at(1) == LUA_TNUMBER.to_i32()
+        assert has_name(vm, 2, "no value")
+        assert vm.type_at(2) == LUA_TNONE && type_name(vm.type_at(2)) == "no value"
+        vm.new_userdata([], 0)?
+        assert has_name(vm, -1, "userdata") && vm.type_at(-1) == LUA_TUSERDATA.to_i32()
+        vm.new_table()?
+        vm.push_string("hello")?
+        vm.set_field(-2, "__type")?
+        vm.set_metatable(-2)?
+        assert has_name(vm, -1, "hello") && vm.type_at(-1) == LUA_TUSERDATA.to_i32()
+    }
+}
+
+test "api: buffers" {
+    let vm = Vm.new()
+    provide { NoHost } {
+        let b = vm.push_buffer(Vec.filled(1000, 0u8))?
+        assert vm.type_at(-1) == LUA_TBUFFER.to_i32() && vm.obj_len(-1) == 1000 && has_name(vm, -1, "buffer")
+        assert vm.to_buffer(-1) == .Some(b) && vm.check_buffer(-1)? == b
+        assert vm.to_pointer(-1) != 0
+        vm.push_buffer([])?
+        vm.push_value(-2)?
+        assert vm.equal(-3, -1)? && !vm.equal(-2, -1)?
+        vm.pop(1)
+    }
+}
+
+priv fn stack_limits(seen: std.cell.Cell<Seen>) fails { LuaError } {
+    let vm = Vm.new()
+    provide { ApiHost(seen) } {
+        let co = vm.new_thread()?
+        let old = vm.enter_thread(co)
+        vm.push_cfunction(T_OVERFLOW_STACK, "foo")?
+        assert vm.pcall(0, 0, 0)? == LUA_ERRRUN
+        assert has_text(mut vm, -1, "stack overflow (test)")
+        vm.enter_thread(old)
+
+        let second = vm.new_thread()?
+        vm.enter_thread(second)
+        assert vm.check_stack(100)
+        vm.heap.alloc_limit = 0
+        assert !vm.check_stack(1000)
+        vm.heap.alloc_limit = std.u64.MAX
+        assert vm.check_stack(1000)
+        assert !vm.check_stack(LUAI_MAXCSTACK.to_i32() * 2)
+        let _ = vm.enter_thread(old)
+    }
+}
+
+test "api: stack limits" { stack_limits(seen_nothing())? }
+
+test "api: the allocation rate after a full collection" {
+    let vm = Vm.new()
+    provide { NoHost } {
+        // data that stays alive, so that allocating after the full collection doesn't immediately start a new cycle
+        for count in [10000i32, 100000, 1000] {
+            if count == 1000 {
+                // the full collection shrinks the heap below its size at the end of the last incremental cycle
+                vm.pop(1)
+                vm.gc(LUA_GCCOLLECT, 0)
+                // allocation rate is only measured over intervals longer than 1ms
+                let start = clock()
+                while clock() - start < 0.002 {}
+                assert vm.allocation_rate() >= 0
+            }
+            vm.create_table(0, 0)?
+            for i in 1i32..count + 1 {
+                vm.create_table(1, 0)?
+                vm.raw_seti(-2, i)?
+            }
+        }
+        assert vm.allocation_rate() > 0
+    }
+}
+
+test "api: encoded pointers" {
+    let vm = Vm.new()
+    // changing the key changes the pointer, and the result is not random
+    vm.set_pointer_encode_key(111111, 222222, 333333, 444444)
+    let a = vm.encode_pointer(0xc0ffee12)
+    assert vm.encode_pointer(0xc0ffee12) == a
+    vm.set_pointer_encode_key(999999, 888888, 777777, 666666)
+    assert a != 0xc0ffee12 && vm.encode_pointer(0xc0ffee12) != a
+    // identity keys
+    vm.set_pointer_encode_key(1, 0, 0, 0)
+    assert vm.encode_pointer(0xc0ffee12) == 0xc0ffee12
+    vm.set_pointer_encode_key(0, 1, 0, 0)
+    assert vm.encode_pointer(0xc0ffee12) == 0xc0ffee12
+    // exact values
+    vm.set_pointer_encode_key(111111, 222222, 333333, 444444)
+    assert vm.encode_pointer(0xc0ffee12) == 0xc497c9f06c9901c3
+    vm.set_pointer_encode_key(999999, 888888, 777777, 666666)
+    assert vm.encode_pointer(0x0123456789abcdef) == 0xc7bb09966ae1c6d4
+    vm.set_pointer_encode_key(0x0706050403020100, 0x0f0e0d0c0b0a0908, 0x1716151413121110, 0x1f1e1d1c1b1a1918)
+    assert vm.encode_pointer(0xfedcba9876543210) == 0xd6729ee7b7c47d59
+    vm.set_pointer_encode_key(0, 0, 0, 0)
+    assert vm.encode_pointer(0xffffffffffffffff) == 0xcd819a7f2506d0f7
+}
+
+priv fn int_bytes(n: i32) -> Vec<u8> {
+    let data: Vec<u8> = []
+    data.push_u32_le(n.to_u32())
+    data
+}
+
+priv fn userdata(seen: std.cell.Cell<Seen>) fails { LuaError } {
+    let vm = Vm.new()
+    provide { ApiHost(seen) } {
+        // setup dtor for tag 42 (created later)
+        assert vm.udatagc[42] == 0
+        vm.set_userdata_dtor(42, 1)
+        // light user data
+        vm.push_light_userdata(1234, 0)?
+        assert vm.to_light_userdata(-1) == .Some(1234) && vm.to_pointer(-1) == 1234
+        // regular user data
+        let ud1 = vm.new_userdata(int_bytes(42), 0)?
+        assert vm.to_light_userdata(-1).is_none() && vm.to_userdata(-1) == .Some(ud1)
+        // tagged user data
+        let ud2 = vm.new_userdata(int_bytes(-4), 42)?
+        assert vm.to_userdata_tagged(-1, 42) == .Some(ud2) && vm.to_userdata_tagged(-1, 41).is_none()
+        assert vm.userdata_tag(-1) == 42
+        vm.set_userdata_tag(-1, 43)
+        assert vm.userdata_tag(-1) == 43
+        vm.set_userdata_tag(-1, 42)
+        // user data with inline dtor
+        vm.new_userdata_dtor(int_bytes(43), 1)?
+        vm.new_userdata_dtor(int_bytes(3), 1)?
+        // user data with named metatable
+        vm.new_metatable("udata1")?
+        vm.new_metatable("udata2")?
+        let ud5 = vm.new_userdata([], 0)?
+        vm.get_field(LUA_REGISTRYINDEX, "udata1")?
+        vm.set_metatable(-2)?
+        let ud6 = vm.new_userdata([], 0)?
+        vm.get_field(LUA_REGISTRYINDEX, "udata2")?
+        vm.set_metatable(-2)?
+        assert vm.check_userdata(-2, "udata1")? == ud5 && vm.check_userdata(-1, "udata2")? == ud6
+        // tagged user data with fast metatable access
+        vm.new_metatable("udata3")?
+        vm.push_value(-1)?
+        vm.set_userdata_metatable(50)
+        vm.new_metatable("udata4")?
+        vm.push_value(-1)?
+        vm.set_userdata_metatable(51)
+        let ud7 = vm.new_userdata(Vec.filled(16, 0u8), 50)?
+        vm.get_userdata_metatable(50)?
+        vm.set_metatable(-2)?
+        let ud8 = vm.new_userdata_with_metatable(Vec.filled(16, 0u8), 51)?
+        assert vm.check_userdata(-2, "udata3")? == ud7 && vm.check_userdata(-1, "udata4")? == ud8
+        vm.validate_heap()
+        vm.close()
+        // the untagged one has no destructor
+        assert seen.get().destroyed == 42
+    }
+}
+
+test "api: userdata and destructors" { userdata(seen_nothing())? }
+
+priv fn mark_callback(seen: std.cell.Cell<Seen>) fails { LuaError } {
+    let vm = Vm.new()
+    provide { ApiHost(seen) } {
+        vm.set_userdata_mark(42, 1)
+        vm.new_userdata(int_bytes(0), 42)?
+        vm.make_ref(-1)?
+        vm.pop(1)
+        vm.gc(LUA_GCCOLLECT, 0)
+        assert seen.get().markhits == 1
+    }
+}
+
+test "api: the collector tells the host which userdata live" { mark_callback(seen_nothing())? }
+
+priv fn weak_references(seen: std.cell.Cell<Seen>) fails { LuaError } {
+    let vm = Vm.new()
+    provide { ApiHost(seen) } {
+        vm.set_userdata_mark(42, 1)
+        vm.hooks.embeddergc = true
+        // the userdata is reachable through the registry, and a table is owned only by its native object
+        vm.new_userdata(int_bytes(0), 42)?
+        let ud = vm.make_ref(-1)?
+        vm.pop(1)
+        vm.new_table()?
+        let owned = vm.weak_ref(-1)?
+        let address = vm.to_pointer(-1)
+        vm.pop(1)
+        let s = seen.get()
+        s.owned = owned
+        seen.set(s)
+        // cycle 1: userdata alive -> native object marked -> table marked
+        vm.gc(LUA_GCCOLLECT, 0)
+        assert vm.get_weak_ref(owned)? == LUA_TTABLE.to_i32() && vm.to_pointer(-1) == address
+        vm.pop(1)
+        assert seen.get().requested == 2 && seen.get().performed == 1
+        // cycle 2: userdata unreachable -> table never marked and collected
+        vm.unref(ud)
+        vm.gc(LUA_GCCOLLECT, 0)
+        assert vm.get_weak_ref(owned)? == LUA_TNIL.to_i32()
+        vm.pop(1)
+        assert seen.get().requested == 1 && seen.get().performed == 0
+        vm.validate_heap()
+    }
+}
+
+test "api: weak references that the host keeps alive" { weak_references(seen_nothing())? }
+
+test "api: tagged light userdata" {
+    let vm = Vm.new()
+    provide { NoHost } {
+        let value: u64 = 0x12345678
+        vm.push_light_userdata(value, 1)?
+        assert vm.light_userdata_tag(-1) == 1
+        assert vm.to_light_userdata_tagged(-1, 0).is_none() && vm.to_light_userdata_tagged(-1, 1) == .Some(value)
+        vm.set_light_userdata_name(1, "id")
+        assert vm.light_userdata_name(0).is_none() && has_name(vm, -1, "id")
+        vm.pop(1)
+        vm.push_light_userdata(value, 0)?
+        vm.push_light_userdata(value, 1)?
+        assert !vm.raw_equal(-1, -2)
+        vm.pop(2)
+        // tags make different table keys
+        vm.new_table()?
+        for tag in 2u32..4 {
+            vm.push_light_userdata(value, tag)?
+            vm.push_integer(tag.to_i32() * 10)?
+            vm.set_table(-3)?
+        }
+        for tag in 2u32..4 {
+            vm.push_light_userdata(value, tag)?
+            vm.get_table(-2)?
+            assert vm.to_integer(-1) == .Some(tag.to_i32() * 10)
+            vm.pop(1)
+        }
+        vm.pop(1)
+        // still possible to rename the global light userdata name using a metatable
+        vm.push_light_userdata(value, 0)?
+        assert has_name(vm, -1, "userdata")
+        vm.create_table(0, 1)?
+        vm.push_string("luserdata")?
+        vm.set_field(-2, "__type")?
+        vm.set_metatable(-2)?
+        assert has_name(vm, -1, "luserdata")
+        vm.pop(1)
+    }
+}
+
+test "api: debug information needs a function" {
+    let vm = Vm.new()
+    provide { NoHost } {
+        vm.push_number(10.0)?
+        assert vm.get_info(-1, "f")?.is_none() // number is not a function
+        assert vm.get_info(-10, "f")?.is_none() // not on stack
+    }
+}
+
+test "api: sandboxing freezes the metatable of vectors" {
+    let vm = Vm.new()
+    provide { NoHost } {
+        vm.push_vector(0.0, 0.0, 0.0)?
+        vm.new_metatable("Vector7")?
+        vm.push_boolean(true)?
+        vm.set_field(-2, "Supported")?
+        vm.set_metatable(-2)?
+        vm.sandbox()?
+        vm.push_vector(0.0, 0.0, 0.0)?
+        assert vm.get_metatable(-1)?
+        assert vm.get_readonly(-1)
+    }
+}
+
+/// What a tree of tables with cross references, weak tables and closures looks like after collections in small steps.
+test "api: incremental collection keeps the heap valid" {
+    let vm = Vm.new()
+    provide { NoHost } {
+        vm.open_libs()?
+        vm.set_stress(.Steps)
+        vm.new_table()?
+        for i in 1i32..200 {
+            vm.new_table()?
+            vm.push_value(1)?
+            vm.set_field(-2, "parent")?
+            vm.push_string("name$i")?
+            vm.push_value(-1)?
+            vm.set_table(-3)?
+            // every third one is garbage
+            if i % 3 == 0 { vm.pop(1) } else { vm.raw_seti(1, i)? }
+        }
+        vm.set_stress(.Off)
+        vm.gc(LUA_GCCOLLECT, 0)
+        vm.validate_heap()
+        for i in 1i32..200 {
+            let kept = vm.raw_geti(1, i)? == LUA_TTABLE.to_i32()
+            assert kept == (i % 3 != 0)
+            vm.pop(1)
+        }
+    }
+}
+
+priv layer MarkRoot(root: std.cell.Cell<i32>): Host {
+    fn embedder_gc(vm: Vm, mark: bool) -> Vec<i32> {
+        if !mark || root.get() <= LUA_REFNIL { return [] }
+        let ref = root.get()
+        root.set(LUA_NOREF)
+        [ref]
+    }
+}
+
+priv fn weak_root(root: std.cell.Cell<i32>, keep: bool) fails { LuaError } {
+    provide { MarkRoot(root) } {
+        let vm = Vm.new()
+        vm.new_table()?
+        let ref = vm.weak_ref(-1)?
+        let address = vm.to_pointer(-1)
+        vm.pop(1)
+        vm.hooks.embeddergc = true
+        if keep { root.set(ref) }
+        vm.gc(LUA_GCCOLLECT, 0)
+        if keep {
+            assert vm.get_weak_ref(ref)? == LUA_TTABLE.to_i32()
+            assert vm.to_pointer(-1) == address
+            vm.pop(1)
+            ref = vm.weak_unref(ref)?
+            assert ref == LUA_NOREF
+            vm.gc(LUA_GCCOLLECT, 0)
+        }
+        assert vm.get_weak_ref(ref)? == LUA_TNIL.to_i32()
+        vm.pop(1)
+        assert vm.weak_unref(LUA_REFNIL)? == LUA_NOREF
+        assert vm.weak_unref(LUA_NOREF)? == LUA_NOREF
+    }
+}
+
+test "WeakRefSurvivesWhenMarked" { weak_root(std.cell.Cell.new(LUA_NOREF), true)? }
+test "WeakRefCollectedWhenNotMarked" { weak_root(std.cell.Cell.new(LUA_NOREF), false)? }

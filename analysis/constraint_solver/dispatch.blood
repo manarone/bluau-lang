@@ -1,0 +1,279 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// Attempt to dispatch a constraint.  Returns true if it was successful. If
+/// it returns false, the constraint remains in the unsolved set
+/// and will be retried later.
+priv fn try_dispatch<R: TypeFunctionSolver + TypeFunctionReducer, E: SolverEnvironment>(
+    mut s: ConstraintSolver, mut types: TypeStore, mut r: R, mut modules: [SolverModule], env: E, id: ConstraintId, force: bool
+) -> bool fails { InternalCompilerError } {
+    let at = s.dispatch_of(id)
+    // Handlers add constraints, so the contents of this one can't stay in the graph. Nothing looks at them there.
+    let kind = std.mem.replace(mut s.graph.nodes[id.raw].c, .Simplify(SimplifyConstraint { ty: NEVER_TYPE }))
+    let success = match kind {
+        .Subtype(c) => {
+            if s.is_blocked(types, c.sub_type) { s.block(types, at, c.sub_type) }
+            else if s.is_blocked(types, c.super_type) { s.block(types, at, c.super_type) }
+            else {
+                let _ = s.unify_types(mut types, at, c.sub_type, c.super_type)?
+                true
+            }
+        }
+        .PackSubtype(c) => {
+            if s.is_pack_blocked(types, c.sub_pack) { s.block_on_pack(types, at, c.sub_pack) }
+            else if s.is_pack_blocked(types, c.super_pack) { s.block_on_pack(types, at, c.super_pack) }
+            else {
+                let _ = s.unify_packs(mut types, at, c.sub_pack, c.super_pack)?
+                true
+            }
+        }
+        .Generalization(c) => dispatch_generalization(mut s, mut types, env, at, c)?
+        .Iterable(c) => dispatch_iterable(mut s, mut types, mut modules, at, c)?
+        .Name(c) => dispatch_name(mut s, mut types, at, c)
+        .TypeAliasExpansion(c) => dispatch_type_alias_expansion(mut s, mut types, at, c.target)
+        .FunctionCall(c) => dispatch_function_call(mut s, mut types, mut r, mut modules, env, at, c)?
+        .FunctionCheck(c) => dispatch_function_check(mut s, mut types, mut modules, env, at, c)?
+        .HasProp(c) => dispatch_has_prop(mut s, mut types, at, c)?
+        .HasIndexer(c) => dispatch_has_indexer(mut s, mut types, at, c)?
+        .AssignProp(c) => dispatch_assign_prop(mut s, mut types, at, c)?
+        .AssignIndex(c) => dispatch_assign_index(mut s, mut types, at, c)?
+        .Unpack(c) => dispatch_unpack(mut s, mut types, at, c)?
+        .Reduce(c) => dispatch_reduce(mut s, mut types, mut r, at, c.ty, force)?
+        .ReducePack(c) => dispatch_reduce_pack(mut s, mut types, mut r, at, c.tp)?
+        .Equality(c) => dispatch_equality(mut s, mut types, at, c)?
+        .Simplify(c) => dispatch_simplify(mut s, mut types, at, c.ty, force)?
+        .PushFunctionType(c) => dispatch_push_function_type(mut s, mut types, env, at, c)
+        .PushType(c) => dispatch_push_type(mut s, mut types, mut modules, env, at, c)?
+        .TypeInstantiation(c) => {
+            if s.is_blocked(types, c.function_type) { s.block(types, at, c.function_type) } else {
+                let ty = instantiate_function_type(s, mut types, c.function_type, c.type_arguments, c.type_pack_arguments, at.scope)
+                s.bind(mut types, at, c.placeholder_type, ty)
+                true
+            }
+        }
+    }
+    s.graph.nodes[id.raw].c = move kind
+    success
+}
+
+priv fn dispatch_generalization<E: SolverEnvironment>(mut s: ConstraintSolver, mut types: TypeStore, env: E, at: Dispatch, c: GeneralizationConstraint) -> bool fails { InternalCompilerError } {
+    let generalized_type = types.follow(c.generalized_type)
+    if s.is_blocked(types, c.source_type) { return s.block(types, at, c.source_type) }
+    if types.get(generalized_type) is .PendingExpansion(_) { return s.block(types, at, generalized_type) }
+
+    // Upstream reports CodeTooComplex if this fails, but it can't.
+    let ty = types.generalize(s.arena, at.scope, c.source_type, .None)
+    types.prune_unnecessary_generics(s.arena, at.scope, ty)
+    if types.get(generalized_type) is .Blocked(_) {
+        s.bind(mut types, at, generalized_type, ty)
+    } else {
+        let _ = s.unify_types(mut types, at, generalized_type, ty)?
+    }
+    if c.maybe_deprecated_attr is .Some(attr) && types.followed(generalized_type) is .Function(f) {
+        types.functions[f.raw].is_deprecated_function = true
+        types.has_deprecated_functions = true
+        types.functions[f.raw].deprecated_info = .Some(deprecated_info_of(mut types, env.tree(at.module_name), attr))
+    }
+
+    generalize_interior_types(mut s, mut types, at)
+
+    if c.no_generics && types.get(c.source_type) is .Function(f) {
+        for g in std.mem.replace(mut types.functions[f.raw].generics, []) { types.set(g, .Bound(UNKNOWN_TYPE)) }
+        for g in std.mem.replace(mut types.functions[f.raw].generic_packs, []) { types.set_pack(g, .Bound(UNKNOWN_TYPE_PACK)) }
+    }
+    true
+}
+
+/// Generalizes the free types that were made inside of the scope, but aren't part of the function's signature.
+priv fn generalize_interior_types(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch) {
+    // Generalizing can't add to these lists, as only new free types would go there.
+    let interior = std.mem.replace(mut types.scopes[at.scope.raw].interior_free_types, .None)
+    if interior is .Some(list) {
+        for start in list {
+            let ty = types.follow(start)
+            match types.get(ty) {
+                .Free(f) => {
+                    let params = GeneralizationParams { found_outside_functions: true, use_count: 1, polarity: types.frees[f.raw].polarity }
+                    let _ = types.generalize_type(s.arena, at.scope, ty, params)
+                }
+                .Table(_) => types.seal_table(at.scope, ty)
+                _ => ()
+            }
+            s.unblock(types, ty)
+        }
+    }
+    types.scopes[at.scope.raw].interior_free_types = move interior
+
+    let interior_packs = std.mem.replace(mut types.scopes[at.scope.raw].interior_free_type_packs, .None)
+    if interior_packs is .Some(list) {
+        for start in list {
+            let tp = types.follow_pack(start)
+            let .Free(f) = types.get_pack(tp) else { continue }
+            let params = GeneralizationParams { found_outside_functions: true, use_count: 1, polarity: types.free_packs[f.raw].polarity }
+            let _ = types.generalize_type_pack(s.arena, at.scope, tp, params)
+        }
+    }
+    types.scopes[at.scope.raw].interior_free_type_packs = move interior_packs
+}
+
+priv fn dispatch_unpack(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, c: UnpackConstraint) -> bool fails { InternalCompilerError } {
+    let source = types.follow_pack(c.source_pack)
+    if s.is_pack_blocked(types, source) { return s.block_on_pack(types, at, source) }
+
+    let head = types.extend_type_pack(s.arena, source, c.result_pack.len()).head
+    for i in 0..c.result_pack.len() {
+        let result = types.follow(c.result_pack[i])
+        if i >= head.len() {
+            // We know that result_pack does not have a tail, but we don't know if
+            // source_pack is long enough to fill every value.  Replace every remaining
+            // result with `nil`.
+            if types.get(result) is .Blocked(_) | .PendingExpansion(_) { s.bind(mut types, at, result, NIL_TYPE) }
+            continue
+        }
+        let ty = types.follow(head[i])
+        if !(types.get(result) is .Blocked(_)) {
+            let _ = s.unify_types(mut types, at, ty, result)?
+        } else if ty == result {
+            // It is sometimes the case that we find that a blocked type
+            // is only blocked on itself. This doesn't actually
+            // constitute any meaningful constraint, so we replace it
+            // with a free type.
+            let free = types.fresh_type(s.arena, .Some(at.scope), Polarity.POSITIVE) // FIXME?  Is this the right polarity?
+            types.track_interior_free_type(.Some(at.scope), free)
+            s.bind(mut types, at, result, free)
+        } else {
+            s.bind(mut types, at, result, ty)
+        }
+    }
+    true
+}
+
+priv fn dispatch_reduce<R: TypeFunctionSolver + TypeFunctionReducer>(mut s: ConstraintSolver, mut types: TypeStore, mut r: R, at: Dispatch, start: TypeId, force: bool) -> bool fails { InternalCompilerError } {
+    let ty = types.follow(start)
+    let result = reduce_in_solver(mut s, mut types, mut r, at, .Type(ty), force)?
+    unblock_reduced(mut s, types, result)
+    for t in result.irreducible_types.items_view() {
+        let _ = s.uninhabited_type_functions.insert(.Type(t))
+        s.unblock(types, t)
+    }
+
+    // If we couldn't reduce this type function, stick it in the set!
+    ty = types.follow(ty)
+    if types.get(ty) is .TypeFunctionInstance(_) && !result.irreducible_types.contains(ty) { s.type_functions_to_finalize.insert(ty, at.id) }
+
+    if force || is_reduction_finished(result) {
+        for message in result.messages { s.report(message.data.clone(), message.location, at.module_name) }
+        record_uninhabited(mut s, result)
+    }
+    if force { return true }
+    block_on_reduction(mut s, types, at, result)
+}
+
+priv fn dispatch_reduce_pack<R: TypeFunctionSolver + TypeFunctionReducer>(mut s: ConstraintSolver, mut types: TypeStore, mut r: R, at: Dispatch, tp: TypePackId) -> bool fails { InternalCompilerError } {
+    let result = reduce_in_solver(mut s, mut types, mut r, at, .Pack(types.follow_pack(tp)), false)?
+    unblock_reduced(mut s, types, result)
+    if is_reduction_finished(result) { record_uninhabited(mut s, result) }
+    block_on_reduction(mut s, types, at, result)
+}
+
+priv fn is_reduction_finished(result: FunctionGraphReductionResult) -> bool { result.blocked_types.is_empty() && result.blocked_packs.is_empty() }
+
+priv fn unblock_reduced(mut s: ConstraintSolver, types: TypeStore, result: FunctionGraphReductionResult) {
+    for ty in result.reduced_types.items_view() { s.unblock(types, ty) }
+    for tp in result.reduced_packs.items_view() { s.unblock_pack(types, tp) }
+}
+
+/// if we're completely dispatching this constraint, we want to record any uninhabited type functions to unblock.
+priv fn record_uninhabited(mut s: ConstraintSolver, result: FunctionGraphReductionResult) {
+    for e in result.errors {
+        match e.data {
+            .UninhabitedTypeFunction(ty) => { let _ = s.uninhabited_type_functions.insert(.Type(ty)) }
+            .UninhabitedTypePackFunction(tp) => { let _ = s.uninhabited_type_functions.insert(.Pack(tp)) }
+            _ => ()
+        }
+    }
+}
+
+/// Waits for what the reduction needs. Answers whether that is nothing.
+priv fn block_on_reduction(mut s: ConstraintSolver, types: TypeStore, at: Dispatch, result: FunctionGraphReductionResult) -> bool {
+    for ty in result.blocked_types.items_view() { let _ = s.block(types, at, ty) }
+    for tp in result.blocked_packs.items_view() { let _ = s.block_on_pack(types, at, tp) }
+    is_reduction_finished(result)
+}
+
+/// Whether nothing is known about the type.
+priv fn is_unbounded_free_type(types: TypeStore, ty: TypeId) -> bool {
+    let .Free(f) = types.get(ty) else { return false }
+    types.followed(types.frees[f.raw].lower_bound) is .Never && types.followed(types.frees[f.raw].upper_bound) is .Unknown
+}
+
+priv fn dispatch_equality(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, c: EqualityConstraint) -> bool fails { InternalCompilerError } {
+    // TODO CLI-234809: This is fairly conservative as it only fires when
+    // one free type is unbound. Consider something like:
+    //
+    //  ('a <: number | string) ~ ('b <: string | boolean)
+    //
+    // ... in this case, we could consider a new free type 'c that has the
+    // upper bound `(number | string) & (string | boolean)` => `string`.
+    // Additionally, we could perform this check in the Unifier itself, so
+    // that this can be observed as, say, a result of two subtype constraints
+    // and not a single equality constraint.
+    let result = types.follow(c.result_type)
+    let assignment = types.follow(c.assignment_type)
+    if is_unbounded_free_type(types, result) {
+        s.bind(mut types, at, result, assignment)
+    } else if is_unbounded_free_type(types, assignment) {
+        s.bind(mut types, at, assignment, result)
+    } else {
+        let _ = s.unify_types(mut types, at, result, assignment)?
+        let _ = s.unify_types(mut types, at, assignment, result)?
+    }
+    true
+}
+
+priv struct FindAllUnionMembers { recorded: TypeIds = TypeIds {}, blocked: TypeIds = TypeIds {} }
+
+impl TypeVisitor for FindAllUnionMembers {
+    fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit {
+        match types.get(ty) {
+            .Union(_) => return .Children
+            .Blocked(_) | .PendingExpansion(_) | .Free(_) | .TypeFunctionInstance(_) => v.blocked.insert(types, ty)
+            .Table(t) if types.tables[t.raw].state != .Sealed => v.blocked.insert(types, ty)
+            _ => v.recorded.insert(types, ty)
+        }
+        .Skip
+    }
+}
+
+priv fn dispatch_simplify(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, start: TypeId, force: bool) -> bool fails { InternalCompilerError } {
+    let target = types.follow(start)
+    // If our target ends up being:
+    // - A persistent union like `false?`
+    // - A union from another arena
+    // - Something other than a union type
+    // Then it's either harmful or useless to fire this constraint, so we exit early.
+    if types.nodes[target.raw].persistent || types.arena_of(target) != s.arena || !(types.get(target) is .Union(_)) { return true }
+
+    let finder = FindAllUnionMembers {}
+    let walk = TypeWalk.once("FindAllUnionMembers", true)
+    types.traverse(mut walk, mut finder, .Type(target))?
+    if !finder.blocked.is_empty() && !force {
+        for ty in finder.blocked.items() { let _ = s.block(types, at, ty) }
+        return false
+    }
+    // If we forced, then there _may_ be blocked types, and we should
+    // include those in the union as well.
+    let members = finder.recorded.take()
+    for ty in finder.blocked.items() { members.push(ty) }
+    let result = NEVER_TYPE
+    for member in members {
+        let ty = types.follow(member)
+        if ty != target { result = types.simplify_union(s.arena, result, ty)?.result }
+    }
+    types.bind(target, result)
+    // HACK: This is one of the few spots in the constraint solver where
+    // we change a type that we do not claim we can mutate. Probably means
+    // this code is smelly and should be reworked.
+    s.graph.shift_type_references(types, target, result)
+    true
+}

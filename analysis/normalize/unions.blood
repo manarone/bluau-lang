@@ -1,0 +1,561 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+// ------- Normalizing unions
+
+priv fn union_of_tops(types: TypeStore, mut fuel: Fuel, here: TypeId, there: TypeId) -> TypeId fails { NormalizeStop } {
+    consume_fuel(mut fuel)?
+    if here == NEVER_TYPE || types.get(there) is .Any { there } else { here }
+}
+
+priv fn union_of_bools(types: TypeStore, mut fuel: Fuel, here: TypeId, there: TypeId) -> TypeId fails { NormalizeStop } {
+    consume_fuel(mut fuel)?
+    if here == NEVER_TYPE { return there }
+    if there == NEVER_TYPE { return here }
+    if types.get(here) is .Singleton(a) && types.get(there) is .Singleton(b) && a == b { return here }
+    BOOLEAN_TYPE
+}
+
+/// `isSubclass(TypeId, TypeId)`: both must be extern types.
+priv fn is_extern_subclass(types: TypeStore, child: TypeId, parent: TypeId) -> bool {
+    if child == parent { return true }
+    if types.get(child) is .Extern(t) && types.get(parent) is .Extern(p) { types.is_subclass(t, p) } else { false }
+}
+
+/// `unionExternTypesWithExternType(TypeIds&, TypeId)`
+priv fn union_negations_with_extern_type(types: TypeStore, mut fuel: Fuel, mut heres: TypeIds, there: TypeId) fails { NormalizeStop } {
+    consume_fuel(mut fuel)?
+    if heres.contains(types, there) { return }
+    let i: u64 = 0
+    while i < heres.len() {
+        let here = heres.at(i)
+        if is_extern_subclass(types, there, here) { return }
+        if is_extern_subclass(types, here, there) { heres.erase_at(i) } else { i += 1 }
+    }
+    heres.insert(types, there)
+}
+
+/// `unionExternTypes(TypeIds&, const TypeIds&)`
+priv fn union_negations(types: TypeStore, mut fuel: Fuel, mut heres: TypeIds, theres: TypeIds) fails { NormalizeStop } {
+    consume_fuel(mut fuel)?
+    for there in theres.items() { union_negations_with_extern_type(types, mut fuel, mut heres, there)? }
+}
+
+priv fn union_extern_types_with_extern_type(types: TypeStore, mut fuel: Fuel, mut heres: NormalizedExternType, there: TypeId) fails { NormalizeStop } {
+    consume_fuel(mut fuel)?
+    for i in 0..heres.parts.len() {
+        let here = heres.parts[i].ty
+
+        // If the incoming class is a subclass of another class in the map, we
+        // must ensure that it is negated by one of the negations in the same
+        // cluster. If it isn't, we do not need to insert it - the subtyping
+        // relationship is already handled by this entry. If it is, we must
+        // insert it, to capture the presence of this particular subtype.
+        if is_extern_subclass(types, there, here) {
+            let k: u64 = 0
+            while k < heres.parts[i].negations.len() {
+                let negation = heres.parts[i].negations.at(k)
+                // If the incoming class is a subclass of one of the negations,
+                // we must insert it into the class map.
+                if is_extern_subclass(types, there, negation) {
+                    heres.push_pair(there, TypeIds {})
+                    return
+                }
+                // If the incoming class is a superclass of one of the
+                // negations, then the negation no longer applies and must be
+                // removed. This is also true if they are equal. Since extern types
+                // are, at this time, entirely persistent (we do not clone
+                // them), a pointer identity check is sufficient.
+                //
+                // If the incoming class is unrelated to the negation, we move
+                // on to the next item.
+                if is_extern_subclass(types, negation, there) { heres.parts[i].negations.erase_at(k) } else { k += 1 }
+            }
+            // If, at the end of the above loop, we haven't returned, that means
+            // that the class is not a subclass of one of the negations, and is
+            // covered by the existing subtype relationship. We can return now.
+            return
+        }
+
+        // If the incoming class is a superclass of another class in the map, we
+        // need to replace the existing class with the incoming class,
+        // preserving the relevant negations.
+        if is_extern_subclass(types, here, there) {
+            let negations = heres.take_negations(i)
+            heres.push_pair(there, move negations)
+            return
+        }
+
+        // If the incoming class is unrelated to the class in the map, we move
+        // on. If we do not otherwise exit from this method body, we will
+        // eventually fall out of this loop and insert the incoming class, which
+        // we have proven to be completely unrelated to any class in the map,
+        // into the map itself.
+    }
+    heres.push_pair(there, TypeIds {})
+}
+
+priv fn union_extern_types(types: TypeStore, mut fuel: Fuel, mut heres: NormalizedExternType, theres: NormalizedExternType) fails { NormalizeStop } {
+    // This method bears much similarity with union_extern_types_with_extern_type, but is
+    // solving a more general problem. In union_extern_types_with_extern_type, we are dealing
+    // with a singular positive type. Since it's one type, we can use early
+    // returns as control flow. Since it's guaranteed to be positive, we do not
+    // have negations to worry about combining. The two aspects combine to make
+    // the tasks this method must perform different enough to warrant a separate
+    // implementation.
+    consume_fuel(mut fuel)?
+    for incoming in theres.parts {
+        // If it happens that there are _no_ extern types in the current map, or the
+        // incoming class is completely unrelated to any class in the current
+        // map, we must insert the incoming pair as-is.
+        if union_extern_part(types, mut fuel, mut heres, incoming)? {
+            heres.push_pair(incoming.ty, incoming.negations.clone())
+            for shape in theres.shape_extensions.items() { heres.shape_extensions.insert(types, shape) }
+        }
+    }
+}
+
+/// Answers whether the part still has to be inserted.
+priv fn union_extern_part(types: TypeStore, mut fuel: Fuel, mut heres: NormalizedExternType, incoming: NormalizedExternPart) -> bool fails { NormalizeStop } {
+    let there = incoming.ty
+    for i in 0..heres.parts.len() {
+        let here = heres.parts[i].ty
+        if is_extern_subclass(types, there, here) {
+            for k in 0..heres.parts[i].negations.len() {
+                let negation = heres.parts[i].negations.at(k)
+                // If the incoming class is a subclass of one of the negations,
+                // we must insert it into the class map.
+                if is_extern_subclass(types, there, negation) {
+                    heres.push_pair(there, incoming.negations.clone())
+                    return false
+                }
+                // If the incoming class is a superclass of one of the
+                // negations, then the negation no longer applies and must
+                // be removed. This is also true if they are equal. Since
+                // extern types are, at this time, entirely persistent (we do not
+                // clone them), a pointer identity check is sufficient.
+                if is_extern_subclass(types, negation, there) {
+                    heres.parts[i].negations.erase_at(k)
+                    return false
+                }
+                // If the incoming class is unrelated to the negation, we
+                // move on to the next item.
+            }
+        } else if is_extern_subclass(types, here, there) {
+            let negations = heres.take_negations(i)
+            union_negations(types, mut fuel, mut negations, incoming.negations)?
+            heres.push_pair(there, move negations)
+            return false
+        }
+    }
+    true
+}
+
+priv fn union_strings(names: NameTable, mut fuel: Fuel, mut here: NormalizedStringType, there: NormalizedStringType) fails { NormalizeStop } {
+    consume_fuel(mut fuel)?
+    if there.is_string() {
+        here.reset_to_string()
+    } else if here.is_union() && there.is_union() {
+        for x in there.singletons { here.add(names, x) }
+    } else if here.is_union() {
+        here.is_cofinite = true
+        for x in there.singletons { if here.mentions(names, x.name) { here.drop_name(names, x.name) } else { here.add(names, x) } }
+    } else if there.is_union() {
+        for x in there.singletons { here.drop_name(names, x.name) }
+    } else {
+        here.singletons.retain { x => there.mentions(names, x.name) }
+    }
+}
+
+/// `unionOfTypePacks` if `unite`, or else `intersectionOfTypePacks_INTERNAL`. Answers `.None` if there is no such pack.
+priv fn combine_type_packs(mut n: Normalizer, mut types: TypeStore, here: TypePackId, there: TypePackId, unite: bool) -> Option<TypePackId> fails { NormalizeStop } {
+    consume_fuel(mut n.fuel)?
+    if here == there { return .Some(here) }
+
+    let head: Vec<TypeId> = []
+    let tail: Option<TypePackId> = .None
+    // Whether the result is one of the two packs.
+    let is_here = true
+    let is_there = true
+
+    let ith = types.iterate_pack(here)
+    let itt = types.iterate_pack(there)
+    while ith.peek(types) is .Some(hty) && itt.peek(types) is .Some(tty) {
+        let ty = combine_types(mut n, mut types, hty, tty, unite)?
+        if ty != hty { is_here = false }
+        if ty != tty { is_there = false }
+        head.push(ty)
+        ith.next(types)
+        itt.next(types)
+    }
+    if !ith.at_end() && !combine_rest(mut n, mut types, mut ith, itt, unite, mut head, mut is_here, mut is_there)? { return .None }
+    if !itt.at_end() && !combine_rest(mut n, mut types, mut itt, ith, unite, mut head, mut is_there, mut is_here)? { return .None }
+
+    match (ith.tail(), itt.tail()) {
+        (.Some(htail), .Some(ttail)) => {
+            if htail == ttail {
+                tail = .Some(htail)
+            } else {
+                // Luau doesn't have unions of type pack variables
+                let .Variadic(h) = types.get_pack(htail) else { return .None }
+                let .Variadic(t) = types.get_pack(ttail) else { return .None }
+                let ty = combine_types(mut n, mut types, h.ty, t.ty, unite)?
+                // Upstream mixes up the two when it intersects.
+                if ty != h.ty { if unite { is_here = false } else { is_there = false } }
+                if ty != t.ty { if unite { is_there = false } else { is_here = false } }
+                tail = .Some(types.add_variadic_pack(n.arena, ty, h.hidden && t.hidden))
+            }
+        }
+        (.Some(htail), .None) => {
+            if !(types.get_pack(htail) is .Variadic(_)) { return .None }
+            if unite {
+                is_there = false
+                tail = .Some(htail)
+            } else {
+                is_here = false
+            }
+        }
+        (.None, .Some(ttail)) => {
+            if !(types.get_pack(ttail) is .Variadic(_)) { return .None }
+            // Upstream sets the tail to that of `here`, which is none.
+            if unite { is_here = false } else { is_there = false }
+        }
+        (.None, .None) => ()
+    }
+
+    if unite {
+        if is_there { return .Some(there) }
+        if is_here { return .Some(here) }
+    } else {
+        if is_here { return .Some(here) }
+        if is_there { return .Some(there) }
+    }
+    if head.is_empty() && tail.is_some() { return tail }
+    .Some(types.add_type_pack(n.arena, move head, tail))
+}
+
+priv fn combine_types(mut n: Normalizer, mut types: TypeStore, here: TypeId, there: TypeId, unite: bool) -> TypeId fails { NormalizeStop } {
+    if unite { union_type(mut n, mut types, here, there)? } else { intersection_type(mut n, mut types, here, there)? }
+}
+
+/// `dealWithDifferentArities`: combines the rest of the longer pack with the tail of the other one.
+priv fn combine_rest(mut n: Normalizer, mut types: TypeStore, mut long: TypePackIterator, short: TypePackIterator, unite: bool, mut head: Vec<TypeId>, mut is_long: bool, mut is_short: bool) -> bool fails { NormalizeStop } {
+    // Type packs of different arities are incomparable
+    let .Some(tail) = short.tail() else { return false }
+    // Luau doesn't have unions of type pack variables
+    let .Variadic(v) = types.get_pack(tail) else { return false }
+    while long.next(types) is .Some(hty) {
+        let ty = combine_types(mut n, mut types, hty, v.ty, unite)?
+        if ty != hty { is_long = false }
+        if ty != v.ty { is_short = false }
+        head.push(ty)
+    }
+    true
+}
+
+priv fn have_same_generics(types: TypeStore, a: FunctionId, b: FunctionId) -> bool {
+    types.functions[a.raw].generics == types.functions[b.raw].generics && types.functions[a.raw].generic_packs == types.functions[b.raw].generic_packs
+}
+
+/// A function type with the generics of another.
+priv fn add_function_like(mut types: TypeStore, arena: ArenaId, like: FunctionId, arg_types: TypePackId, ret_types: TypePackId) -> TypeId {
+    let f = FunctionType {
+        arg_types, ret_types,
+        generics: types.functions[like.raw].generics.clone(),
+        generic_packs: types.functions[like.raw].generic_packs.clone()
+    }
+    types.add_function(arena, move f)
+}
+
+/// Like `add_function_like`, but one of the two functions if that is the result.
+priv fn function_from_packs(mut types: TypeStore, arena: ArenaId, here: TypeId, h: FunctionId, there: TypeId, t: FunctionId, args: TypePackId, rets: TypePackId) -> TypeId {
+    if args == types.functions[h.raw].arg_types && rets == types.functions[h.raw].ret_types { return here }
+    if args == types.functions[t.raw].arg_types && rets == types.functions[t.raw].ret_types { return there }
+    add_function_like(mut types, arena, h, args, rets)
+}
+
+priv fn union_of_functions(mut n: Normalizer, mut types: TypeStore, here: TypeId, there: TypeId) -> Option<TypeId> fails { NormalizeStop } {
+    consume_fuel(mut n.fuel)?
+    if types.get(here) is .Error(_) { return .Some(here) }
+    if types.get(there) is .Error(_) { return .Some(there) }
+    let .Function(h) = types.get(here) else { return .None }
+    let .Function(t) = types.get(there) else { return .None }
+    if !have_same_generics(types, h, t) { return .None }
+
+    let h_args = types.functions[h.raw].arg_types
+    let t_args = types.functions[t.raw].arg_types
+    let .Some(args) = combine_type_packs(mut n, mut types, h_args, t_args, false)? else { return .None }
+    let h_rets = types.functions[h.raw].ret_types
+    let t_rets = types.functions[t.raw].ret_types
+    let .Some(rets) = combine_type_packs(mut n, mut types, h_rets, t_rets, true)? else { return .None }
+    .Some(function_from_packs(mut types, n.arena, here, h, there, t, args, rets))
+}
+
+priv fn union_functions(mut n: Normalizer, mut types: TypeStore, mut heres: NormalizedFunctionType, theres: NormalizedFunctionType) fails { NormalizeStop } {
+    consume_fuel(mut n.fuel)?
+    if heres.is_top { return }
+    if theres.is_top { heres.reset_to_top() }
+    if theres.is_never() { return }
+
+    let tmps = TypeIds {}
+    if heres.is_never() {
+        tmps.insert_all(types, theres.parts.items())
+    } else {
+        for here in heres.parts.items() {
+            for there in theres.parts.items() {
+                // Upstream's `errorRecoveryType(there)` is `there` itself.
+                let fun = union_of_functions(mut n, mut types, here, there)? ?? there
+                tmps.insert(types, fun)
+            }
+        }
+    }
+    heres.parts = move tmps
+}
+
+priv fn union_functions_with_function(mut n: Normalizer, mut types: TypeStore, mut heres: NormalizedFunctionType, there: TypeId) fails { NormalizeStop } {
+    consume_fuel(mut n.fuel)?
+    let tmps = TypeIds {}
+    if heres.is_never() {
+        tmps.insert(types, there)
+    } else {
+        for here in heres.parts.items() {
+            let fun = union_of_functions(mut n, mut types, here, there)? ?? there
+            tmps.insert(types, fun)
+        }
+    }
+    heres.parts = move tmps
+}
+
+priv fn union_tables_with_table(types: TypeStore, mut heres: TypeIds, there: TypeId) {
+    // TODO: remove unions of tables where possible
+
+    // we can always skip `never`
+    if !(types.get(there) is .Never) { heres.insert(types, there) }
+}
+
+priv fn union_tables(types: TypeStore, mut fuel: Fuel, mut heres: TypeIds, theres: TypeIds) fails { NormalizeStop } {
+    consume_fuel(mut fuel)?
+    for there in theres.items() {
+        if there == TABLE_TYPE {
+            heres.clear()
+            heres.insert(types, there)
+            return
+        }
+        union_tables_with_table(types, mut heres, there)
+    }
+}
+
+/// So why `ignore_smaller_tyvars`?
+///
+/// First up, what it does... Every tyvar has an index, and this parameter says to ignore
+/// any tyvars in `there` if their index is less than or equal to the parameter.
+/// The parameter is always greater than any tyvars mentioned in here, so the result is
+/// a lower bound on any tyvars in `here.tyvars`.
+///
+/// This is used to maintain in invariant, which is that in any tyvar `X&T`, any any tyvar
+/// `Y&U` in `T`, the index of `X` is less than the index of `Y`. This is an implementation
+/// of *ordered decision diagrams* (https://en.wikipedia.org/wiki/Binary_decision_diagram#Variable_ordering)
+/// which are a compression technique used to save memory usage when representing boolean formulae.
+///
+/// The idea is that if you have an out-of-order decision diagram
+/// like `Z&(X|Y)`, to re-order it in this case to `(X&Z)|(Y&Z)`.
+/// The hope is that by imposing a global order, there's a higher chance of sharing opportunities,
+/// and hence reduced memory.
+///
+/// And yes, this is essentially a SAT solver hidden inside a typechecker.
+/// That's what you get for having a type system with generics, intersection and union types.
+priv fn union_normals(mut n: Normalizer, mut types: TypeStore, mut here: NormalizedType, there: NormalizedType, ignore_smaller_tyvars: i64) fails { NormalizeStop } {
+    consume_fuel(mut n.fuel)?
+    here.is_cacheable = here.is_cacheable && there.is_cacheable
+
+    let tops = union_of_tops(types, mut n.fuel, here.tops, there.tops)?
+    if types.get(tops) is .Unknown && (here.has_errors() || there.has_errors()) { tops = ANY_TYPE }
+    if tops != NEVER_TYPE {
+        here.clear()
+        here.tops = tops
+        return
+    }
+
+    for slot in there.tyvars.slots {
+        if !slot.present { continue }
+        let index = tyvar_index(types, slot.ty)
+        if index <= ignore_smaller_tyvars { continue }
+        if here.tyvars.find(slot.ty) is .Some(i) {
+            union_normals(mut n, mut types, mut here.tyvars.slots[i].inter, slot.inter, index)?
+        } else {
+            let inter = NormalizedType.new()
+            union_normals(mut n, mut types, mut inter, here, index)?
+            union_normals(mut n, mut types, mut inter, slot.inter, index)?
+            here.tyvars.insert_or_assign(slot.ty, move inter)
+        }
+    }
+
+    here.booleans = union_of_bools(types, mut n.fuel, here.booleans, there.booleans)?
+    union_extern_types(types, mut n.fuel, mut here.extern_types, there.extern_types)?
+    if there.errors != NEVER_TYPE { here.errors = there.errors }
+    if there.nils != NEVER_TYPE { here.nils = there.nils }
+    if there.numbers != NEVER_TYPE { here.numbers = there.numbers }
+    union_strings(types.names, mut n.fuel, mut here.strings, there.strings)?
+    if there.threads != NEVER_TYPE { here.threads = there.threads }
+    if there.buffers != NEVER_TYPE { here.buffers = there.buffers }
+    union_functions(mut n, mut types, mut here.functions, there.functions)?
+    union_tables(types, mut n.fuel, mut here.tables, there.tables)?
+}
+
+/// See `union_normals` for an explanation of `ignore_smaller_tyvars`. `seen` has the unions and intersections that we
+/// are inside of.
+priv fn union_normal_with_ty(mut n: Normalizer, mut types: TypeStore, mut here: NormalizedType, start: TypeId, mut seen: TypeIds, ignore_smaller_tyvars: i64) fails { NormalizeStop } {
+    enter_recursion(mut n)?
+    consume_fuel(mut n.fuel)?
+    union_normal_with_followed(mut n, mut types, mut here, types.follow(start), mut seen, ignore_smaller_tyvars)?
+    n.counters.recursion_count -= 1
+}
+
+priv fn union_normal_with_followed(mut n: Normalizer, mut types: TypeStore, mut here: NormalizedType, there: TypeId, mut seen: TypeIds, ignore_smaller_tyvars: i64) fails { NormalizeStop } {
+    let ty = types.get(there)
+    if ty is .Any | .Unknown {
+        let tops = union_of_tops(types, mut n.fuel, here.tops, there)?
+        if types.get(tops) is .Unknown && here.has_errors() { tops = ANY_TYPE }
+        here.clear()
+        here.tops = tops
+        return
+    }
+    if ty is .Never || types.get(here.tops) is .Any { return }
+    let is_unknown = types.get(here.tops) is .Unknown
+    if ty is .Error(_) && is_unknown {
+        here.tops = ANY_TYPE
+        return
+    }
+    if ty is .Union(u) {
+        if !seen.insert_raw(there) { return }
+        for option in types.union_options(u) { union_normal_with_ty(mut n, mut types, mut here, option, mut seen, -1)? }
+        seen.erase(there)
+        return
+    }
+    if ty is .Intersection(i) {
+        if !seen.insert_raw(there) { return }
+        let norm = NormalizedType.with_tops(UNKNOWN_TYPE)
+        for part in types.intersection_parts(i) { intersect_normal_with_ty(mut n, mut types, mut norm, part, mut seen)? }
+        seen.erase(there)
+        return union_normals(mut n, mut types, mut here, norm, -1)?
+    }
+    if is_unknown { return }
+
+    match ty {
+        .Generic(_) | .Free(_) | .Blocked(_) | .PendingExpansion(_) | .TypeFunctionInstance(_) => {
+            if tyvar_index(types, there) <= ignore_smaller_tyvars { return }
+            here.tyvars.insert_or_assign(there, NormalizedType.with_tops(UNKNOWN_TYPE))
+            let checked = TypeIds {}
+            if !is_type_cacheable(types, there, mut checked) { here.is_cacheable = false }
+        }
+        .Function(_) => union_functions_with_function(mut n, mut types, mut here.functions, there)?
+        .Table(_) | .Metatable(_) => union_tables_with_table(types, mut here.tables, there)
+        .Extern(_) => union_extern_types_with_extern_type(types, mut n.fuel, mut here.extern_types, there)?
+        .Error(_) => here.errors = there
+        .Primitive(p) => match p.kind {
+            .Boolean => here.booleans = there
+            .Nil => here.nils = there
+            .Number => here.numbers = there
+            .String => here.strings.reset_to_string()
+            .Thread => here.threads = there
+            .Buffer => here.buffers = there
+            .Function => here.functions.reset_to_top()
+            .Table => {
+                here.tables.clear()
+                here.tables.insert(types, there)
+            }
+        }
+        .Singleton(.Bool(_)) => here.booleans = union_of_bools(types, mut n.fuel, here.booleans, there)?
+        .Singleton(.String(name)) => {
+            if here.strings.is_cofinite {
+                here.strings.drop_name(types.names, name)
+            } else {
+                here.strings.add(types.names, NormalizedString { name, ty: there })
+            }
+        }
+        .Negation(inner) => {
+            let negated = negate_type(mut n, mut types, inner)?
+            union_normals(mut n, mut types, mut here, negated, -1)?
+        }
+        // `*no-refine*`: nothing
+        _ => ()
+    }
+
+    for i in 0..here.tyvars.slots.len() {
+        if !here.tyvars.slots[i].present { continue }
+        let index = tyvar_index(types, here.tyvars.slots[i].ty)
+        union_normal_with_ty(mut n, mut types, mut here.tyvars.slots[i].inter, there, mut seen, index)?
+    }
+}
+
+// ------- Negations
+
+/// Normalizes a type and negates that. Fails with `.False` if either isn't possible.
+priv fn negate_type(mut n: Normalizer, mut types: TypeStore, ty: TypeId) -> NormalizedType fails { NormalizeStop } {
+    let found = normalize_within(mut n, mut types, ty)?
+    let .Some(id) = found else { fail .False }
+    let negated = negate_normal(types, mut n.fuel, n.normals[id.raw].norm)?
+    n.release(id)
+    if move negated is .Some(norm) { norm } else { fail .False }
+}
+
+priv fn negate_normal(types: TypeStore, mut fuel: Fuel, here: NormalizedType) -> Option<NormalizedType> fails { NormalizeStop } {
+    consume_fuel(mut fuel)?
+    let result = NormalizedType.new()
+    result.is_cacheable = here.is_cacheable
+
+    // The negation of unknown or any is never.  Easy.
+    if here.has_tops() { return .Some(result) }
+
+    if here.has_errors() {
+        // Negating an error yields the same error.
+        result.errors = here.errors
+        return .Some(result)
+    }
+
+    result.booleans = match types.get(here.booleans) {
+        .Never => BOOLEAN_TYPE
+        .Singleton(.Bool(value)) => if value { FALSE_TYPE } else { TRUE_TYPE }
+        _ => NEVER_TYPE
+    }
+
+    if here.extern_types.is_never() {
+        result.extern_types.reset_to_top()
+    } else {
+        let root_negations = TypeIds {}
+        for part in here.extern_types.parts {
+            if part.ty != EXTERN_TYPE { root_negations.insert(types, part.ty) }
+            for negation in part.negations.items() { union_extern_types_with_extern_type(types, mut fuel, mut result.extern_types, negation)? }
+        }
+        if !root_negations.is_empty() { result.extern_types.push_pair(EXTERN_TYPE, move root_negations) }
+    }
+
+    if !here.has_nils() { result.nils = NIL_TYPE }
+    if !here.has_numbers() { result.numbers = NUMBER_TYPE }
+    result.strings = here.strings.clone()
+    result.strings.is_cofinite = !result.strings.is_cofinite
+    if !here.has_threads() { result.threads = THREAD_TYPE }
+    if !here.has_buffers() { result.buffers = BUFFER_TYPE }
+
+    // Things get weird and so, so complicated if we allow negations of
+    // arbitrary function types.  Ordinary code can never form these kinds of
+    // types, so we decline to negate them.
+    if here.functions.is_never() {
+        result.functions.reset_to_top()
+    } else if !here.functions.is_top {
+        return .None
+    }
+
+    // It is not possible to negate an arbitrary table type, because function
+    // types are not runtime-testable. Thus, we prohibit negation of anything
+    // other than `table` and `never`.
+    if here.tables.is_empty() {
+        result.tables.insert(types, TABLE_TYPE)
+    } else if here.tables.len() != 1 || here.tables.front() != TABLE_TYPE {
+        return .None
+    }
+
+    // TODO: negating tables
+    // TODO: negating tyvars?
+    .Some(result)
+}

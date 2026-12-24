@@ -1,0 +1,718 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+/// Takes over the type information of the bytecode, or fills in unknown types when there is none.
+pub fn load_bytecode_type_info(mut f: IrFunction) {
+    if !f.has_proto { return }
+    if f.proto.type_info is .Some(info) {
+        f.bc_type_info = info.clone()
+        // Preserve original information
+        f.bc_original_type_info = info.clone()
+    } else {
+        // If there is no typeinfo, we generate default values for arguments and upvalues
+        f.bc_type_info.argument_types = Vec.filled(f.proto.numparams.to_u64(), LBC_TYPE_ANY)
+        f.bc_type_info.upvalue_types = Vec.filled(f.proto.nups.to_u64(), LBC_TYPE_ANY)
+    }
+}
+
+priv fn prepare_reg_type_info_lookups(mut info: BytecodeTypeInfo) {
+    // Sort by register first, then by end PC
+    let types = std.mem.take(mut info.reg_types)
+    let order = std_sort_order(types.len()) { a, b => if types[a].reg != types[b].reg { types[a].reg < types[b].reg } else { types[a].endpc < types[b].endpc } }
+    for i in order { info.reg_types.push(types[i]) }
+
+    // Prepare data for all registers as 'regTypes' might be missing temporaries
+    info.reg_type_offsets = Vec.filled(256 + 1, 0)
+
+    // Data is sorted by register order, so when we visit register Rn last time
+    // If means that register Rn+1 starts one after the slot where Rn ends
+    for i in 0..info.reg_types.len() { info.reg_type_offsets[info.reg_types[i].reg.to_u32() + 1] = i.to_u32() + 1 }
+
+    // Fill in holes with the offset of the previous register
+    for i in 1..info.reg_type_offsets.len() {
+        if info.reg_type_offsets[i] == 0 { info.reg_type_offsets[i] = info.reg_type_offsets[i - 1] }
+    }
+}
+
+/// The index of the live range of `reg` at `pc` in `reg_types`.
+priv fn find_reg_type(info: BytecodeTypeInfo, reg: u8, pc: i32) -> Option<u32> {
+    for i in info.reg_type_offsets[reg]..info.reg_type_offsets[reg.to_u32() + 1] {
+        if pc >= info.reg_types[i].startpc && pc < info.reg_types[i].endpc { return .Some(i) }
+    }
+    .None
+}
+
+priv fn refine_reg_type(mut info: BytecodeTypeInfo, reg: u8, pc: i32, ty: u8) {
+    if ty == LBC_TYPE_ANY { return }
+    if find_reg_type(info, reg, pc) is .Some(i) {
+        // Right now, we only refine register types that were unknown
+        if info.reg_types[i].ty == LBC_TYPE_ANY { info.reg_types[i].ty = ty }
+    } else if reg < info.argument_types.len() && info.argument_types[reg] == LBC_TYPE_ANY {
+        info.argument_types[reg] = ty
+    }
+}
+
+priv fn refine_upvalue_type(mut info: BytecodeTypeInfo, up: u32, ty: u8) {
+    if ty != LBC_TYPE_ANY && up < info.upvalue_types.len() && info.upvalue_types[up] == LBC_TYPE_ANY { info.upvalue_types[up] = ty }
+}
+
+priv fn get_bytecode_constant_tag(proto: Proto, ki: u32) -> u8 {
+    match proto.k[ki] {
+        .Nil => LBC_TYPE_NIL
+        .Boolean(_) => LBC_TYPE_BOOLEAN
+        .Number(_) => LBC_TYPE_NUMBER
+        .Vector(_, _, _) => LBC_TYPE_VECTOR
+        .String(_) => LBC_TYPE_STRING
+        .Table => LBC_TYPE_TABLE
+        .Closure => LBC_TYPE_FUNCTION
+        .Class => LBC_TYPE_ANY
+    }
+}
+
+/// What a builtin takes and answers. Arguments that can be left out are marked too.
+priv fn builtin_call_types(bfid: u32) -> BytecodeTypes {
+    match bfid {
+        luau.bytecode.LBF_MATH_ABS | luau.bytecode.LBF_MATH_ACOS | luau.bytecode.LBF_MATH_ASIN |
+        luau.bytecode.LBF_MATH_ATAN | luau.bytecode.LBF_MATH_CEIL | luau.bytecode.LBF_MATH_COSH |
+        luau.bytecode.LBF_MATH_COS | luau.bytecode.LBF_MATH_DEG | luau.bytecode.LBF_MATH_EXP |
+        luau.bytecode.LBF_MATH_FLOOR | luau.bytecode.LBF_MATH_FREXP | luau.bytecode.LBF_MATH_LOG10 |
+        luau.bytecode.LBF_MATH_MODF | luau.bytecode.LBF_MATH_RAD | luau.bytecode.LBF_MATH_SINH |
+        luau.bytecode.LBF_MATH_SIN | luau.bytecode.LBF_MATH_SQRT | luau.bytecode.LBF_MATH_TANH |
+        luau.bytecode.LBF_MATH_TAN | luau.bytecode.LBF_BIT32_BNOT | luau.bytecode.LBF_MATH_SIGN |
+        luau.bytecode.LBF_MATH_ROUND | luau.bytecode.LBF_BIT32_COUNTLZ | luau.bytecode.LBF_BIT32_COUNTRZ |
+        luau.bytecode.LBF_BIT32_BYTESWAP => {
+            BytecodeTypes { result: LBC_TYPE_NUMBER, a: LBC_TYPE_NUMBER }
+        }
+        luau.bytecode.LBF_MATH_ATAN2 | luau.bytecode.LBF_MATH_FMOD | luau.bytecode.LBF_MATH_LDEXP |
+        luau.bytecode.LBF_MATH_LOG | luau.bytecode.LBF_MATH_POW | luau.bytecode.LBF_BIT32_ARSHIFT |
+        luau.bytecode.LBF_BIT32_LROTATE | luau.bytecode.LBF_BIT32_LSHIFT | luau.bytecode.LBF_BIT32_RROTATE |
+        luau.bytecode.LBF_BIT32_RSHIFT | luau.bytecode.LBF_BIT32_EXTRACTK => {
+            BytecodeTypes { result: LBC_TYPE_NUMBER, a: LBC_TYPE_NUMBER, b: LBC_TYPE_NUMBER }
+        }
+        luau.bytecode.LBF_MATH_MAX | luau.bytecode.LBF_MATH_MIN | luau.bytecode.LBF_BIT32_BAND |
+        luau.bytecode.LBF_BIT32_BOR | luau.bytecode.LBF_BIT32_BXOR | luau.bytecode.LBF_BIT32_BTEST |
+        luau.bytecode.LBF_BIT32_EXTRACT | luau.bytecode.LBF_BIT32_REPLACE | luau.bytecode.LBF_MATH_CLAMP |
+        luau.bytecode.LBF_MATH_LERP => {
+            BytecodeTypes { result: LBC_TYPE_NUMBER, a: LBC_TYPE_NUMBER, b: LBC_TYPE_NUMBER, c: LBC_TYPE_NUMBER }
+        }
+        luau.bytecode.LBF_TYPE | luau.bytecode.LBF_TYPEOF | luau.bytecode.LBF_TOSTRING => {
+            BytecodeTypes { result: LBC_TYPE_STRING }
+        }
+        luau.bytecode.LBF_STRING_BYTE => {
+            BytecodeTypes { result: LBC_TYPE_NUMBER, a: LBC_TYPE_STRING, b: LBC_TYPE_NUMBER }
+        }
+        luau.bytecode.LBF_STRING_CHAR => {
+            BytecodeTypes { result: LBC_TYPE_STRING, a: LBC_TYPE_NUMBER, b: LBC_TYPE_NUMBER, c: LBC_TYPE_NUMBER }
+        }
+        luau.bytecode.LBF_STRING_LEN => BytecodeTypes { result: LBC_TYPE_NUMBER, a: LBC_TYPE_STRING }
+        luau.bytecode.LBF_STRING_SUB => {
+            BytecodeTypes { result: LBC_TYPE_STRING, a: LBC_TYPE_STRING, b: LBC_TYPE_NUMBER, c: LBC_TYPE_NUMBER }
+        }
+        luau.bytecode.LBF_RAWGET | luau.bytecode.LBF_RAWSET => BytecodeTypes { a: LBC_TYPE_TABLE }
+        luau.bytecode.LBF_RAWEQUAL => BytecodeTypes { result: LBC_TYPE_BOOLEAN }
+        luau.bytecode.LBF_TABLE_UNPACK => BytecodeTypes { a: LBC_TYPE_TABLE, b: LBC_TYPE_NUMBER }
+        luau.bytecode.LBF_VECTOR => {
+            BytecodeTypes { result: LBC_TYPE_VECTOR, a: LBC_TYPE_NUMBER, b: LBC_TYPE_NUMBER, c: LBC_TYPE_NUMBER }
+        }
+        luau.bytecode.LBF_RAWLEN | luau.bytecode.LBF_TONUMBER => BytecodeTypes { result: LBC_TYPE_NUMBER }
+        luau.bytecode.LBF_GETMETATABLE => BytecodeTypes { result: LBC_TYPE_TABLE }
+        luau.bytecode.LBF_BUFFER_READI8 | luau.bytecode.LBF_BUFFER_READU8 | luau.bytecode.LBF_BUFFER_READI16 |
+        luau.bytecode.LBF_BUFFER_READU16 | luau.bytecode.LBF_BUFFER_READI32 | luau.bytecode.LBF_BUFFER_READU32 |
+        luau.bytecode.LBF_BUFFER_READF32 | luau.bytecode.LBF_BUFFER_READF64 => {
+            BytecodeTypes { result: LBC_TYPE_NUMBER, a: LBC_TYPE_BUFFER, b: LBC_TYPE_NUMBER }
+        }
+        luau.bytecode.LBF_BUFFER_WRITEU8 | luau.bytecode.LBF_BUFFER_WRITEU16 | luau.bytecode.LBF_BUFFER_WRITEU32 |
+        luau.bytecode.LBF_BUFFER_WRITEF32 | luau.bytecode.LBF_BUFFER_WRITEF64 => {
+            BytecodeTypes { result: LBC_TYPE_NIL, a: LBC_TYPE_BUFFER, b: LBC_TYPE_NUMBER, c: LBC_TYPE_NUMBER }
+        }
+        luau.bytecode.LBF_BUFFER_READVECTORF32X2 | luau.bytecode.LBF_BUFFER_READVECTORF32X3 |
+        luau.bytecode.LBF_BUFFER_READVECTORF32X4 => {
+            BytecodeTypes { result: LBC_TYPE_VECTOR, a: LBC_TYPE_BUFFER, b: LBC_TYPE_NUMBER }
+        }
+        luau.bytecode.LBF_BUFFER_WRITEVECTORF32X2 | luau.bytecode.LBF_BUFFER_WRITEVECTORF32X3 |
+        luau.bytecode.LBF_BUFFER_WRITEVECTORF32X4 => {
+            BytecodeTypes { result: LBC_TYPE_NIL, a: LBC_TYPE_BUFFER, b: LBC_TYPE_NUMBER, c: LBC_TYPE_VECTOR }
+        }
+        luau.bytecode.LBF_TABLE_INSERT | luau.bytecode.LBF_TABLE_CLEAR => {
+            BytecodeTypes { result: LBC_TYPE_NIL, a: LBC_TYPE_TABLE }
+        }
+        luau.bytecode.LBF_TABLE_CREATE => BytecodeTypes { result: LBC_TYPE_TABLE, a: LBC_TYPE_NUMBER }
+        luau.bytecode.LBF_SETMETATABLE => BytecodeTypes { result: LBC_TYPE_TABLE, a: LBC_TYPE_TABLE, b: LBC_TYPE_TABLE }
+        luau.bytecode.LBF_VECTOR_MAGNITUDE => BytecodeTypes { result: LBC_TYPE_NUMBER, a: LBC_TYPE_VECTOR }
+        luau.bytecode.LBF_VECTOR_NORMALIZE => BytecodeTypes { result: LBC_TYPE_VECTOR, a: LBC_TYPE_VECTOR }
+        luau.bytecode.LBF_VECTOR_CROSS | luau.bytecode.LBF_VECTOR_FLOOR | luau.bytecode.LBF_VECTOR_CEIL |
+        luau.bytecode.LBF_VECTOR_ABS | luau.bytecode.LBF_VECTOR_SIGN | luau.bytecode.LBF_VECTOR_CLAMP => {
+            BytecodeTypes { result: LBC_TYPE_VECTOR, a: LBC_TYPE_VECTOR, b: LBC_TYPE_VECTOR }
+        }
+        luau.bytecode.LBF_VECTOR_DOT => BytecodeTypes { result: LBC_TYPE_NUMBER, a: LBC_TYPE_VECTOR, b: LBC_TYPE_VECTOR }
+        luau.bytecode.LBF_VECTOR_MIN | luau.bytecode.LBF_VECTOR_MAX => {
+            BytecodeTypes { result: LBC_TYPE_VECTOR, a: LBC_TYPE_VECTOR, b: LBC_TYPE_VECTOR, c: LBC_TYPE_VECTOR }
+        }
+        luau.bytecode.LBF_VECTOR_LERP => {
+            BytecodeTypes { result: LBC_TYPE_VECTOR, a: LBC_TYPE_VECTOR, b: LBC_TYPE_VECTOR, c: LBC_TYPE_NUMBER }
+        }
+        luau.bytecode.LBF_MATH_ISNAN | luau.bytecode.LBF_MATH_ISINF | luau.bytecode.LBF_MATH_ISFINITE => {
+            BytecodeTypes { result: LBC_TYPE_BOOLEAN, a: LBC_TYPE_NUMBER }
+        }
+        _ => BytecodeTypes {}
+    }
+}
+
+priv fn opcode_to_host_metamethod(op: u32) -> HostMetamethod {
+    match op {
+        luau.bytecode.LOP_ADD => .Add
+        luau.bytecode.LOP_SUB => .Sub
+        luau.bytecode.LOP_MUL => .Mul
+        luau.bytecode.LOP_DIV => .Div
+        luau.bytecode.LOP_IDIV => .Idiv
+        luau.bytecode.LOP_MOD => .Mod
+        luau.bytecode.LOP_POW => .Pow
+        luau.bytecode.LOP_ADDK => .Add
+        luau.bytecode.LOP_SUBK => .Sub
+        luau.bytecode.LOP_MULK => .Mul
+        luau.bytecode.LOP_DIVK => .Div
+        luau.bytecode.LOP_IDIVK => .Idiv
+        luau.bytecode.LOP_MODK => .Mod
+        luau.bytecode.LOP_POWK => .Pow
+        luau.bytecode.LOP_SUBRK => .Sub
+        luau.bytecode.LOP_DIVRK => .Div
+        _ => {
+            assert false // opcode is not assigned to a host metamethod
+            .Add
+        }
+    }
+}
+
+/// Using the same jump targets, create VM bytecode basic blocks
+pub fn build_bytecode_blocks(mut f: IrFunction, jump_targets: [bool]) {
+    assert f.has_proto
+    f.bc_blocks.push(BytecodeBlock { startpc: 0, finishpc: -1 })
+    let previ: i32 = 0
+    let i: i32 = 0
+    while i < f.proto.sizecode() {
+        let op = f.insn_op(i)
+        let nexti = i + get_op_length(op)
+        // If instruction is a jump target, begin new block starting from it
+        if i != 0 && jump_targets[i.to_u32()] {
+            f.bc_blocks[f.bc_blocks.len() - 1].finishpc = previ
+            f.bc_blocks.push(BytecodeBlock { startpc: i, finishpc: -1 })
+        }
+        let target = luau.bytecode.get_jump_target(f.insn(i), i.to_u32())
+        // Implicit fallthrough terminate the block and might start a new one
+        if target >= 0 && !luau.bytecode.is_fast_call(op) {
+            f.bc_blocks[f.bc_blocks.len() - 1].finishpc = i
+            // Start a new block if there was no explicit jump for the fallthrough
+            if !jump_targets[nexti.to_u32()] {
+                f.bc_blocks.push(BytecodeBlock { startpc: nexti, finishpc: -1 })
+            }
+        } else if op == luau.bytecode.LOP_RETURN {
+            // Returns just terminate the block
+            f.bc_blocks[f.bc_blocks.len() - 1].finishpc = i
+        }
+        previ = i
+        i = nexti
+        assert i <= f.proto.sizecode()
+    }
+}
+
+priv fn get_reg_tag(mut reg_tags: [u8; 256], info: BytecodeTypeInfo, reg: u8, pc: i32) -> u8 {
+    // Prefer the declared type from static analysis
+    // otherwise fall back to the computed type from a previous instruction
+    if find_reg_type(info, reg, pc) is .Some(i) {
+        if info.reg_types[i].ty != LBC_TYPE_ANY { reg_tags[reg] = info.reg_types[i].ty }
+    }
+    reg_tags[reg]
+}
+
+/// Tracks the types that registers have at each instruction, locally to basic blocks, and records what the operands of
+/// instructions and local variables without a declared type look like.
+pub fn analyze_bytecode_types(mut f: IrFunction) needs { HostIrHooks } {
+    assert f.has_proto
+    prepare_reg_type_info_lookups(mut f.bc_type_info)
+    // Setup our current knowledge of type tags based on arguments
+    let reg_tags: [u8; 256] = [LBC_TYPE_ANY; 256]
+    f.bc_types = Vec.filled(f.proto.code.len(), BytecodeTypes {})
+    // Now that we have VM basic blocks, we can attempt to track register type tags locally
+    for block_idx in 0..f.bc_blocks.len() {
+        let block = f.bc_blocks[block_idx]
+        assert block.startpc != -1
+        assert block.finishpc != -1
+        // At the block start, reset or knowledge to the starting state
+        // In the future we might be able to propagate some info between the blocks as well
+        for i in 0..f.bc_type_info.argument_types.len() {
+            let et = f.bc_type_info.argument_types[i]
+            // TODO: if argument is optional, this might force a VM exit unnecessarily
+            reg_tags[i] = et & ~LBC_TYPE_OPTIONAL_BIT
+        }
+        for i in f.proto.numparams..f.proto.maxstacksize { reg_tags[i] = LBC_TYPE_ANY }
+        // Namecall instruction has a hook which specifies the result of the next call instruction
+        let known_next_call_result: u8 = LBC_TYPE_ANY
+        let i = block.startpc
+        while i <= block.finishpc {
+            let at = i.to_u32()
+            let op = f.insn_op(i)
+            match op {
+                luau.bytecode.LOP_NOP => {}
+                luau.bytecode.LOP_LOADNIL => {
+                    let ra = f.insn_a(i)
+                    reg_tags[ra] = LBC_TYPE_NIL
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_LOADB => {
+                    let ra = f.insn_a(i)
+                    reg_tags[ra] = LBC_TYPE_BOOLEAN
+                    f.bc_types[at].result = reg_tags[ra]
+                    refine_reg_type(mut f.bc_type_info, ra.to_u8(), i, f.bc_types[at].result)
+                }
+                luau.bytecode.LOP_LOADN => {
+                    let ra = f.insn_a(i)
+                    reg_tags[ra] = LBC_TYPE_NUMBER
+                    f.bc_types[at].result = reg_tags[ra]
+                    refine_reg_type(mut f.bc_type_info, ra.to_u8(), i, f.bc_types[at].result)
+                }
+                luau.bytecode.LOP_LOADK => {
+                    let ra = f.insn_a(i)
+                    let kb = f.insn_d(i).to_u32()
+                    f.bc_types[at].a = get_bytecode_constant_tag(f.proto, kb)
+                    reg_tags[ra] = f.bc_types[at].a
+                    f.bc_types[at].result = reg_tags[ra]
+                    refine_reg_type(mut f.bc_type_info, ra.to_u8(), i, f.bc_types[at].result)
+                }
+                luau.bytecode.LOP_LOADKX => {
+                    let ra = f.insn_a(i)
+                    let kb = f.insn(i + 1)
+                    f.bc_types[at].a = get_bytecode_constant_tag(f.proto, kb)
+                    reg_tags[ra] = f.bc_types[at].a
+                    f.bc_types[at].result = reg_tags[ra]
+                    refine_reg_type(mut f.bc_type_info, ra.to_u8(), i, f.bc_types[at].result)
+                }
+                luau.bytecode.LOP_MOVE => {
+                    let ra = f.insn_a(i)
+                    let rb = f.insn_b(i)
+                    f.bc_types[at].a = get_reg_tag(mut reg_tags, f.bc_type_info, rb.to_u8(), i)
+                    reg_tags[ra] = f.bc_types[at].a
+                    f.bc_types[at].result = reg_tags[ra]
+                    refine_reg_type(mut f.bc_type_info, ra.to_u8(), i, f.bc_types[at].result)
+                }
+                luau.bytecode.LOP_GETTABLE => {
+                    let ra = f.insn_a(i)
+                    let rb = f.insn_b(i)
+                    let rc = f.insn_c(i)
+                    f.bc_types[at].a = get_reg_tag(mut reg_tags, f.bc_type_info, rb.to_u8(), i)
+                    f.bc_types[at].b = get_reg_tag(mut reg_tags, f.bc_type_info, rc.to_u8(), i)
+                    reg_tags[ra] = LBC_TYPE_ANY
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_SETTABLE => {
+                    let rb = f.insn_b(i)
+                    let rc = f.insn_c(i)
+                    f.bc_types[at].a = get_reg_tag(mut reg_tags, f.bc_type_info, rb.to_u8(), i)
+                    f.bc_types[at].b = get_reg_tag(mut reg_tags, f.bc_type_info, rc.to_u8(), i)
+                }
+                luau.bytecode.LOP_GETTABLEKS | luau.bytecode.LOP_GETUDATAKS => {
+                    let ra = f.insn_a(i)
+                    let rb = f.insn_b(i)
+                    let kc: u32 = if op == luau.bytecode.LOP_GETUDATAKS { luau.bytecode.insn_aux_kv16(f.insn(i + 1)) } else { f.insn(i + 1) }
+                    f.bc_types[at].a = get_reg_tag(mut reg_tags, f.bc_type_info, rb.to_u8(), i)
+                    f.bc_types[at].b = get_bytecode_constant_tag(f.proto, kc)
+                    reg_tags[ra] = LBC_TYPE_ANY
+                    let field = f.proto.string(kc)
+                    if f.bc_types[at].a == LBC_TYPE_VECTOR {
+                        if field.len() == 1 {
+                            // Same handling as LOP_GETTABLEKS block in lvmexecute.cpp - case-insensitive comparison with "X" / "Y" / "Z"
+                            let ch = field[0] | ' '
+                            if ch == 'x' || ch == 'y' || ch == 'z' { reg_tags[ra] = LBC_TYPE_NUMBER }
+                        }
+                        if reg_tags[ra] == LBC_TYPE_ANY {
+                            reg_tags[ra] = HostIrHooks.vector_access_bytecode_type(field)
+                        }
+                    } else if is_custom_userdata_bytecode_type(f.bc_types[at].a) {
+                        if reg_tags[ra] == LBC_TYPE_ANY {
+                            reg_tags[ra] = HostIrHooks.userdata_access_bytecode_type(f.bc_types[at].a, field)
+                        }
+                    }
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_SETTABLEKS | luau.bytecode.LOP_SETUDATAKS => {
+                    let rb = f.insn_b(i)
+                    f.bc_types[at].a = get_reg_tag(mut reg_tags, f.bc_type_info, rb.to_u8(), i)
+                    f.bc_types[at].b = LBC_TYPE_STRING
+                }
+                luau.bytecode.LOP_GETTABLEN => {
+                    let ra = f.insn_a(i)
+                    let rb = f.insn_b(i)
+                    reg_tags[ra] = LBC_TYPE_ANY
+                    f.bc_types[at].a = get_reg_tag(mut reg_tags, f.bc_type_info, rb.to_u8(), i)
+                    f.bc_types[at].b = LBC_TYPE_NUMBER
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_SETTABLEN => {
+                    let rb = f.insn_b(i)
+                    f.bc_types[at].a = get_reg_tag(mut reg_tags, f.bc_type_info, rb.to_u8(), i)
+                    f.bc_types[at].b = LBC_TYPE_NUMBER
+                }
+                luau.bytecode.LOP_ADD | luau.bytecode.LOP_SUB => {
+                    let ra = f.insn_a(i)
+                    let rb = f.insn_b(i)
+                    let rc = f.insn_c(i)
+                    f.bc_types[at].a = get_reg_tag(mut reg_tags, f.bc_type_info, rb.to_u8(), i)
+                    f.bc_types[at].b = get_reg_tag(mut reg_tags, f.bc_type_info, rc.to_u8(), i)
+                    reg_tags[ra] = LBC_TYPE_ANY
+                    if f.bc_types[at].a == LBC_TYPE_NUMBER && f.bc_types[at].b == LBC_TYPE_NUMBER {
+                        reg_tags[ra] = LBC_TYPE_NUMBER
+                    } else if f.bc_types[at].a == LBC_TYPE_VECTOR && f.bc_types[at].b == LBC_TYPE_VECTOR {
+                        reg_tags[ra] = LBC_TYPE_VECTOR
+                    } else if is_custom_userdata_bytecode_type(f.bc_types[at].a) || is_custom_userdata_bytecode_type(f.bc_types[at].b) {
+                        reg_tags[ra] = HostIrHooks.userdata_metamethod_bytecode_type(f.bc_types[at].a, f.bc_types[at].b, opcode_to_host_metamethod(op))
+                    }
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_MUL | luau.bytecode.LOP_DIV | luau.bytecode.LOP_IDIV => {
+                    let ra = f.insn_a(i)
+                    let rb = f.insn_b(i)
+                    let rc = f.insn_c(i)
+                    f.bc_types[at].a = get_reg_tag(mut reg_tags, f.bc_type_info, rb.to_u8(), i)
+                    f.bc_types[at].b = get_reg_tag(mut reg_tags, f.bc_type_info, rc.to_u8(), i)
+                    reg_tags[ra] = LBC_TYPE_ANY
+                    if f.bc_types[at].a == LBC_TYPE_NUMBER {
+                        if f.bc_types[at].b == LBC_TYPE_NUMBER {
+                            reg_tags[ra] = LBC_TYPE_NUMBER
+                        } else if f.bc_types[at].b == LBC_TYPE_VECTOR {
+                            reg_tags[ra] = LBC_TYPE_VECTOR
+                        }
+                    } else if f.bc_types[at].a == LBC_TYPE_VECTOR {
+                        if f.bc_types[at].b == LBC_TYPE_NUMBER || f.bc_types[at].b == LBC_TYPE_VECTOR {
+                            reg_tags[ra] = LBC_TYPE_VECTOR
+                        }
+                    } else if is_custom_userdata_bytecode_type(f.bc_types[at].a) || is_custom_userdata_bytecode_type(f.bc_types[at].b) {
+                        reg_tags[ra] = HostIrHooks.userdata_metamethod_bytecode_type(f.bc_types[at].a, f.bc_types[at].b, opcode_to_host_metamethod(op))
+                    }
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_MOD | luau.bytecode.LOP_POW => {
+                    let ra = f.insn_a(i)
+                    let rb = f.insn_b(i)
+                    let rc = f.insn_c(i)
+                    f.bc_types[at].a = get_reg_tag(mut reg_tags, f.bc_type_info, rb.to_u8(), i)
+                    f.bc_types[at].b = get_reg_tag(mut reg_tags, f.bc_type_info, rc.to_u8(), i)
+                    reg_tags[ra] = LBC_TYPE_ANY
+                    if f.bc_types[at].a == LBC_TYPE_NUMBER && f.bc_types[at].b == LBC_TYPE_NUMBER {
+                        reg_tags[ra] = LBC_TYPE_NUMBER
+                    } else if is_custom_userdata_bytecode_type(f.bc_types[at].a) || is_custom_userdata_bytecode_type(f.bc_types[at].b) {
+                        reg_tags[ra] = HostIrHooks.userdata_metamethod_bytecode_type(f.bc_types[at].a, f.bc_types[at].b, opcode_to_host_metamethod(op))
+                    }
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_ADDK | luau.bytecode.LOP_SUBK => {
+                    let ra = f.insn_a(i)
+                    let rb = f.insn_b(i)
+                    let kc = f.insn_c(i)
+                    f.bc_types[at].a = get_reg_tag(mut reg_tags, f.bc_type_info, rb.to_u8(), i)
+                    f.bc_types[at].b = get_bytecode_constant_tag(f.proto, kc)
+                    reg_tags[ra] = LBC_TYPE_ANY
+                    if f.bc_types[at].a == LBC_TYPE_NUMBER && f.bc_types[at].b == LBC_TYPE_NUMBER {
+                        reg_tags[ra] = LBC_TYPE_NUMBER
+                    } else if f.bc_types[at].a == LBC_TYPE_VECTOR && f.bc_types[at].b == LBC_TYPE_VECTOR {
+                        reg_tags[ra] = LBC_TYPE_VECTOR
+                    } else if is_custom_userdata_bytecode_type(f.bc_types[at].a) || is_custom_userdata_bytecode_type(f.bc_types[at].b) {
+                        reg_tags[ra] = HostIrHooks.userdata_metamethod_bytecode_type(f.bc_types[at].a, f.bc_types[at].b, opcode_to_host_metamethod(op))
+                    }
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_MULK | luau.bytecode.LOP_DIVK | luau.bytecode.LOP_IDIVK => {
+                    let ra = f.insn_a(i)
+                    let rb = f.insn_b(i)
+                    let kc = f.insn_c(i)
+                    f.bc_types[at].a = get_reg_tag(mut reg_tags, f.bc_type_info, rb.to_u8(), i)
+                    f.bc_types[at].b = get_bytecode_constant_tag(f.proto, kc)
+                    reg_tags[ra] = LBC_TYPE_ANY
+                    if f.bc_types[at].a == LBC_TYPE_NUMBER {
+                        if f.bc_types[at].b == LBC_TYPE_NUMBER {
+                            reg_tags[ra] = LBC_TYPE_NUMBER
+                        } else if f.bc_types[at].b == LBC_TYPE_VECTOR {
+                            reg_tags[ra] = LBC_TYPE_VECTOR
+                        }
+                    } else if f.bc_types[at].a == LBC_TYPE_VECTOR {
+                        if f.bc_types[at].b == LBC_TYPE_NUMBER || f.bc_types[at].b == LBC_TYPE_VECTOR {
+                            reg_tags[ra] = LBC_TYPE_VECTOR
+                        }
+                    } else if is_custom_userdata_bytecode_type(f.bc_types[at].a) || is_custom_userdata_bytecode_type(f.bc_types[at].b) {
+                        reg_tags[ra] = HostIrHooks.userdata_metamethod_bytecode_type(f.bc_types[at].a, f.bc_types[at].b, opcode_to_host_metamethod(op))
+                    }
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_MODK | luau.bytecode.LOP_POWK => {
+                    let ra = f.insn_a(i)
+                    let rb = f.insn_b(i)
+                    let kc = f.insn_c(i)
+                    f.bc_types[at].a = get_reg_tag(mut reg_tags, f.bc_type_info, rb.to_u8(), i)
+                    f.bc_types[at].b = get_bytecode_constant_tag(f.proto, kc)
+                    reg_tags[ra] = LBC_TYPE_ANY
+                    if f.bc_types[at].a == LBC_TYPE_NUMBER && f.bc_types[at].b == LBC_TYPE_NUMBER {
+                        reg_tags[ra] = LBC_TYPE_NUMBER
+                    } else if is_custom_userdata_bytecode_type(f.bc_types[at].a) || is_custom_userdata_bytecode_type(f.bc_types[at].b) {
+                        reg_tags[ra] = HostIrHooks.userdata_metamethod_bytecode_type(f.bc_types[at].a, f.bc_types[at].b, opcode_to_host_metamethod(op))
+                    }
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_SUBRK => {
+                    let ra = f.insn_a(i)
+                    let kb = f.insn_b(i)
+                    let rc = f.insn_c(i)
+                    f.bc_types[at].a = get_bytecode_constant_tag(f.proto, kb)
+                    f.bc_types[at].b = get_reg_tag(mut reg_tags, f.bc_type_info, rc.to_u8(), i)
+                    reg_tags[ra] = LBC_TYPE_ANY
+                    if f.bc_types[at].a == LBC_TYPE_NUMBER && f.bc_types[at].b == LBC_TYPE_NUMBER {
+                        reg_tags[ra] = LBC_TYPE_NUMBER
+                    } else if f.bc_types[at].a == LBC_TYPE_VECTOR && f.bc_types[at].b == LBC_TYPE_VECTOR {
+                        reg_tags[ra] = LBC_TYPE_VECTOR
+                    } else if is_custom_userdata_bytecode_type(f.bc_types[at].a) || is_custom_userdata_bytecode_type(f.bc_types[at].b) {
+                        reg_tags[ra] = HostIrHooks.userdata_metamethod_bytecode_type(f.bc_types[at].a, f.bc_types[at].b, opcode_to_host_metamethod(op))
+                    }
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_DIVRK => {
+                    let ra = f.insn_a(i)
+                    let kb = f.insn_b(i)
+                    let rc = f.insn_c(i)
+                    f.bc_types[at].a = get_bytecode_constant_tag(f.proto, kb)
+                    f.bc_types[at].b = get_reg_tag(mut reg_tags, f.bc_type_info, rc.to_u8(), i)
+                    reg_tags[ra] = LBC_TYPE_ANY
+                    if f.bc_types[at].a == LBC_TYPE_NUMBER {
+                        if f.bc_types[at].b == LBC_TYPE_NUMBER {
+                            reg_tags[ra] = LBC_TYPE_NUMBER
+                        } else if f.bc_types[at].b == LBC_TYPE_VECTOR {
+                            reg_tags[ra] = LBC_TYPE_VECTOR
+                        }
+                    } else if f.bc_types[at].a == LBC_TYPE_VECTOR {
+                        if f.bc_types[at].b == LBC_TYPE_NUMBER || f.bc_types[at].b == LBC_TYPE_VECTOR {
+                            reg_tags[ra] = LBC_TYPE_VECTOR
+                        }
+                    } else if is_custom_userdata_bytecode_type(f.bc_types[at].a) || is_custom_userdata_bytecode_type(f.bc_types[at].b) {
+                        reg_tags[ra] = HostIrHooks.userdata_metamethod_bytecode_type(f.bc_types[at].a, f.bc_types[at].b, opcode_to_host_metamethod(op))
+                    }
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_NOT => {
+                    let ra = f.insn_a(i)
+                    let rb = f.insn_b(i)
+                    f.bc_types[at].a = get_reg_tag(mut reg_tags, f.bc_type_info, rb.to_u8(), i)
+                    reg_tags[ra] = LBC_TYPE_BOOLEAN
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_MINUS => {
+                    let ra = f.insn_a(i)
+                    let rb = f.insn_b(i)
+                    f.bc_types[at].a = get_reg_tag(mut reg_tags, f.bc_type_info, rb.to_u8(), i)
+                    reg_tags[ra] = LBC_TYPE_ANY
+                    if f.bc_types[at].a == LBC_TYPE_NUMBER { reg_tags[ra] = LBC_TYPE_NUMBER }
+                    else if f.bc_types[at].a == LBC_TYPE_VECTOR {
+                        reg_tags[ra] = LBC_TYPE_VECTOR
+                    } else if is_custom_userdata_bytecode_type(f.bc_types[at].a) {
+                        reg_tags[ra] = HostIrHooks.userdata_metamethod_bytecode_type(f.bc_types[at].a, LBC_TYPE_ANY, .Minus)
+                    }
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_LENGTH => {
+                    let ra = f.insn_a(i)
+                    let rb = f.insn_b(i)
+                    f.bc_types[at].a = get_reg_tag(mut reg_tags, f.bc_type_info, rb.to_u8(), i)
+                    reg_tags[ra] = LBC_TYPE_NUMBER // Even if it's a custom __len, it's ok to assume a sane result
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_NEWTABLE | luau.bytecode.LOP_DUPTABLE => {
+                    let ra = f.insn_a(i)
+                    reg_tags[ra] = LBC_TYPE_TABLE
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_FASTCALL => {
+                    let bfid = f.insn_a(i)
+                    let skip = f.insn_c(i).to_i32()
+                    let call = f.insn(i + skip + 1)
+                    assert luau.bytecode.insn_op(call) == luau.bytecode.LOP_CALL
+                    let ra = luau.bytecode.insn_a(call)
+                    let nparams = luau.bytecode.insn_b(call).to_i32() - 1
+                    f.bc_types[at] = builtin_call_types(bfid)
+                    // Argument registers are not annotated for variadic number of arguments
+                    if nparams >= 1 { reg_tags[ra + 1] = f.bc_types[at].a }
+                    if nparams >= 2 { reg_tags[ra + 2] = f.bc_types[at].b }
+                    if nparams >= 3 { reg_tags[ra + 3] = f.bc_types[at].c }
+                    reg_tags[ra] = f.bc_types[at].result
+                    refine_reg_type(mut f.bc_type_info, ra.to_u8(), i, f.bc_types[at].result)
+                    // Fastcall failure fallback is skipped from result propagation
+                    i += skip
+                }
+                luau.bytecode.LOP_FASTCALL1 | luau.bytecode.LOP_FASTCALL2K => {
+                    let bfid = f.insn_a(i)
+                    let skip = f.insn_c(i).to_i32()
+                    let call = f.insn(i + skip + 1)
+                    assert luau.bytecode.insn_op(call) == luau.bytecode.LOP_CALL
+                    let ra = luau.bytecode.insn_a(call)
+                    f.bc_types[at] = builtin_call_types(bfid)
+                    reg_tags[f.insn_b(i)] = f.bc_types[at].a
+                    reg_tags[ra] = f.bc_types[at].result
+                    refine_reg_type(mut f.bc_type_info, ra.to_u8(), i, f.bc_types[at].result)
+                    // Fastcall failure fallback is skipped from result propagation
+                    i += skip
+                }
+                luau.bytecode.LOP_FASTCALL2 => {
+                    let bfid = f.insn_a(i)
+                    let skip = f.insn_c(i).to_i32()
+                    let call = f.insn(i + skip + 1)
+                    assert luau.bytecode.insn_op(call) == luau.bytecode.LOP_CALL
+                    let ra = luau.bytecode.insn_a(call)
+                    f.bc_types[at] = builtin_call_types(bfid)
+                    reg_tags[f.insn_b(i)] = f.bc_types[at].a
+                    reg_tags[f.insn(i + 1)] = f.bc_types[at].b
+                    reg_tags[ra] = f.bc_types[at].result
+                    refine_reg_type(mut f.bc_type_info, ra.to_u8(), i, f.bc_types[at].result)
+                    // Fastcall failure fallback is skipped from result propagation
+                    i += skip
+                }
+                luau.bytecode.LOP_FASTCALL3 => {
+                    let bfid = f.insn_a(i)
+                    let skip = f.insn_c(i).to_i32()
+                    let aux = f.insn(i + 1)
+                    let call = f.insn(i + skip + 1)
+                    assert luau.bytecode.insn_op(call) == luau.bytecode.LOP_CALL
+                    let ra = luau.bytecode.insn_a(call)
+                    f.bc_types[at] = builtin_call_types(bfid)
+                    reg_tags[f.insn_b(i)] = f.bc_types[at].a
+                    reg_tags[aux & 255] = f.bc_types[at].b
+                    reg_tags[(aux >> 8) & 255] = f.bc_types[at].c
+                    reg_tags[ra] = f.bc_types[at].result
+                    refine_reg_type(mut f.bc_type_info, ra.to_u8(), i, f.bc_types[at].result)
+                    // Fastcall failure fallback is skipped from result propagation
+                    i += skip
+                }
+                luau.bytecode.LOP_FORNPREP => {
+                    let ra = f.insn_a(i)
+                    reg_tags[ra] = LBC_TYPE_NUMBER
+                    reg_tags[ra + 1] = LBC_TYPE_NUMBER
+                    reg_tags[ra + 2] = LBC_TYPE_NUMBER
+                    refine_reg_type(mut f.bc_type_info, ra.to_u8(), i, reg_tags[ra])
+                    refine_reg_type(mut f.bc_type_info, (ra + 1).to_u8(), i, reg_tags[ra + 1])
+                    refine_reg_type(mut f.bc_type_info, (ra + 2).to_u8(), i, reg_tags[ra + 2])
+                }
+                luau.bytecode.LOP_FORNLOOP => {
+                    let ra = f.insn_a(i)
+                    // These types are established by LOP_FORNPREP and we reinforce that here
+                    reg_tags[ra] = LBC_TYPE_NUMBER
+                    reg_tags[ra + 1] = LBC_TYPE_NUMBER
+                    reg_tags[ra + 2] = LBC_TYPE_NUMBER
+                }
+                luau.bytecode.LOP_CONCAT => {
+                    let ra = f.insn_a(i)
+                    reg_tags[ra] = LBC_TYPE_STRING
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_NEWCLOSURE | luau.bytecode.LOP_DUPCLOSURE => {
+                    let ra = f.insn_a(i)
+                    reg_tags[ra] = LBC_TYPE_FUNCTION
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_NAMECALL | luau.bytecode.LOP_NAMECALLUDATA => {
+                    let ra = f.insn_a(i)
+                    let rb = f.insn_b(i)
+                    let kc: u32 = if op == luau.bytecode.LOP_NAMECALLUDATA { luau.bytecode.insn_aux_kv16(f.insn(i + 1)) } else { f.insn(i + 1) }
+                    f.bc_types[at].a = get_reg_tag(mut reg_tags, f.bc_type_info, rb.to_u8(), i)
+                    f.bc_types[at].b = get_bytecode_constant_tag(f.proto, kc)
+                    // While namecall might result in a callable table, we assume the function fast path
+                    reg_tags[ra] = LBC_TYPE_FUNCTION
+                    // Namecall places source register into target + 1
+                    reg_tags[ra + 1] = f.bc_types[at].a
+                    f.bc_types[at].result = LBC_TYPE_FUNCTION
+                    let field = f.proto.string(kc)
+                    if f.bc_types[at].a == LBC_TYPE_VECTOR {
+                        known_next_call_result = HostIrHooks.vector_namecall_bytecode_type(field)
+                    } else if is_custom_userdata_bytecode_type(f.bc_types[at].a) {
+                        known_next_call_result = HostIrHooks.userdata_namecall_bytecode_type(f.bc_types[at].a, field)
+                    }
+                }
+                luau.bytecode.LOP_CALLFB | luau.bytecode.LOP_CALL => {
+                    let ra = f.insn_a(i)
+                    if known_next_call_result != LBC_TYPE_ANY {
+                        f.bc_types[at].result = known_next_call_result
+                        known_next_call_result = LBC_TYPE_ANY
+                        reg_tags[ra] = f.bc_types[at].result
+                    }
+                    refine_reg_type(mut f.bc_type_info, ra.to_u8(), i, f.bc_types[at].result)
+                }
+                luau.bytecode.LOP_GETUPVAL => {
+                    let ra = f.insn_a(i)
+                    let up = f.insn_b(i)
+                    f.bc_types[at].a = LBC_TYPE_ANY
+                    if up < f.bc_type_info.upvalue_types.len() {
+                        let et = f.bc_type_info.upvalue_types[up]
+                        // TODO: if argument is optional, this might force a VM exit unnecessarily
+                        f.bc_types[at].a = et & ~LBC_TYPE_OPTIONAL_BIT
+                    }
+                    reg_tags[ra] = f.bc_types[at].a
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_SETUPVAL => {
+                    let ra = f.insn_a(i)
+                    let up = f.insn_b(i)
+                    refine_upvalue_type(mut f.bc_type_info, up, reg_tags[ra])
+                }
+                luau.bytecode.LOP_GETGLOBAL => {
+                    let ra = f.insn_a(i)
+                    reg_tags[ra] = LBC_TYPE_ANY
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_SETGLOBAL | luau.bytecode.LOP_RETURN | luau.bytecode.LOP_JUMP |
+                luau.bytecode.LOP_JUMPBACK | luau.bytecode.LOP_JUMPIF | luau.bytecode.LOP_JUMPIFNOT => {}
+                luau.bytecode.LOP_JUMPIFEQ | luau.bytecode.LOP_JUMPIFLE | luau.bytecode.LOP_JUMPIFLT |
+                luau.bytecode.LOP_JUMPIFNOTEQ | luau.bytecode.LOP_JUMPIFNOTLE | luau.bytecode.LOP_JUMPIFNOTLT => {
+                    let ra = f.insn_a(i)
+                    let rb = f.insn(i + 1)
+                    f.bc_types[at].a = get_reg_tag(mut reg_tags, f.bc_type_info, ra.to_u8(), i)
+                    f.bc_types[at].b = get_reg_tag(mut reg_tags, f.bc_type_info, rb.to_u8(), i)
+                }
+                luau.bytecode.LOP_JUMPX | luau.bytecode.LOP_JUMPXEQKNIL | luau.bytecode.LOP_JUMPXEQKB |
+                luau.bytecode.LOP_JUMPXEQKN | luau.bytecode.LOP_JUMPXEQKS | luau.bytecode.LOP_SETLIST |
+                luau.bytecode.LOP_CLOSEUPVALS | luau.bytecode.LOP_FORGLOOP | luau.bytecode.LOP_FORGPREP_NEXT |
+                luau.bytecode.LOP_FORGPREP_INEXT => {}
+                luau.bytecode.LOP_AND | luau.bytecode.LOP_OR => {
+                    let ra = f.insn_a(i)
+                    let rb = f.insn_b(i)
+                    let rc = f.insn_c(i)
+                    f.bc_types[at].a = get_reg_tag(mut reg_tags, f.bc_type_info, rb.to_u8(), i)
+                    f.bc_types[at].b = get_reg_tag(mut reg_tags, f.bc_type_info, rc.to_u8(), i)
+                    reg_tags[ra] = LBC_TYPE_ANY
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_ANDK | luau.bytecode.LOP_ORK => {
+                    let ra = f.insn_a(i)
+                    let rb = f.insn_b(i)
+                    let kc = f.insn_c(i)
+                    f.bc_types[at].a = get_reg_tag(mut reg_tags, f.bc_type_info, rb.to_u8(), i)
+                    f.bc_types[at].b = get_bytecode_constant_tag(f.proto, kc)
+                    reg_tags[ra] = LBC_TYPE_ANY
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_COVERAGE => {}
+                luau.bytecode.LOP_GETIMPORT => {
+                    let ra = f.insn_a(i)
+                    reg_tags[ra] = LBC_TYPE_ANY
+                    f.bc_types[at].result = reg_tags[ra]
+                }
+                luau.bytecode.LOP_CAPTURE | luau.bytecode.LOP_PREPVARARGS | luau.bytecode.LOP_GETVARARGS |
+                luau.bytecode.LOP_FORGPREP | luau.bytecode.LOP_NEWCLASS | luau.bytecode.LOP_NEWCLASSMEMBER |
+                luau.bytecode.LOP_FASTPCALL | luau.bytecode.LOP_GETPRIVATEFIELD | luau.bytecode.LOP_SETPRIVATEFIELD => {}
+                luau.bytecode.LOP_CONSTRUCT => {
+                    let ra = f.insn_a(i)
+                    reg_tags[ra] = LBC_TYPE_OBJECT
+                    f.bc_types[at].result = reg_tags[ra]
+                    refine_reg_type(mut f.bc_type_info, ra.to_u8(), i, f.bc_types[at].result)
+                }
+                luau.bytecode.LOP_FINCONSTRUCT => {}
+                luau.bytecode.LOP_CMPPROTO => {}
+                _ => {
+                    assert false // Unknown instruction
+                }
+            }
+            i += get_op_length(op)
+        }
+    }
+}

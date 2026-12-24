@@ -1,0 +1,2064 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// The interpreter loop (upstream `lvmexecute.cpp`).
+///
+/// The loop keeps views of the running function's code and constants, and of the stack from its first register on. Whatever
+/// takes all of the VM can change what they refer to, so the views have to be loaded again after it. That happens at the end of
+/// the loop: fast paths `continue`, and slow paths fall through to it. `break` leaves the inner loop to load the state of the
+/// current call frame.
+namespace luau.vm
+
+/// An opcode that only occurs in `Vm.debug_code`: the instruction after the one that was to be executed alone.
+const OP_RESUME: u32 = 255
+
+/// The target of a jump that is taken. The processor has to predict conditional jumps: with a conditional move in place of the
+/// branch, everything after the jump would wait for the comparison, which makes a loop take twice as long. A move can't replace a
+/// branch around `black_box`.
+@inline(always) fn jump(pc: u64, d: i32) -> u64 { std.u64.black_box(pc.wrapping_add(d.to_i64().to_u64())) }
+
+/// Whether a node has a string key and a value.
+@inline(always) fn is_hit(n: Node, key: u64) -> bool { n.kn & 15 == LUA_TSTRING && n.kbits == key && n.val.tag != LUA_TNIL }
+
+/// How two values compare without metamethods: equal, not equal, or undecided.
+@derive(Copy, Eq) @repr(u8) enum Equality { No, Yes, Ask }
+
+@inline(always)
+fn quick_equal(tables: Vec<Table>, a: Value, b: Value) -> Equality {
+    if a.tag != b.tag { return .No }
+    let same = match a.tag {
+        LUA_TNUMBER => a.as_num() == b.as_num(),
+        LUA_TNIL => true,
+        LUA_TTABLE => {
+            // a metamethod is only used if both have it
+            if tables[a.bits].metatable.raw != NONE && tables[b.bits].metatable.raw != NONE { return .Ask }
+            a.bits == b.bits
+        },
+        LUA_TLIGHTUSERDATA => a.bits == b.bits && a.extra == b.extra,
+        LUA_TVECTOR => a.vec_x() == b.vec_x() && a.vec_y() == b.vec_y() && a.vec_z() == b.vec_z(),
+        LUA_TUSERDATA | LUA_TOBJECT => return .Ask,
+        _ => a.bits == b.bits,
+    }
+    if same { .Yes } else { .No }
+}
+
+/// Runs the Luau function of the current call frame until it returns or the thread yields: `luau_execute`.
+pub fn Vm.execute(mut vm: Vm) needs { Host } fails { LuaError } {
+    if vm.debug_code.len() == 0 { return vm.run()? }
+    // the isolated instruction can belong to a function that is waiting for this call
+    let outer = std.mem.take(mut vm.debug_code)
+    vm.run() catch { e => {
+        vm.debug_code = move outer
+        fail e
+    } }
+    vm.debug_code = move outer
+    vm.debug_proto = NONE
+}
+
+@overflow(wrap)
+fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
+    if vm.cur.stack.len() < vm.cur.stacksize + STACK_SLACK { vm.add_slack() }
+    loop {
+        if Host.has_machine_code() {
+            let start = vm.machine_code_start()
+            if start != 0 {
+                let exit = vm.run_machine_code(start)?
+                if exit == .Over { return }
+                if exit == .Switched { continue }
+            }
+        }
+        let frame = vm.cur.base_ci[vm.cur.ci]
+        let p = frame.p.raw
+        let pc: u64 = frame.savedpc.to_u64()
+        let cl = vm.cur.stack[frame.func].bits.to_u32()
+        if vm.cur.singlestep { if vm.step_hook(p, pc)? { return } }
+        let isolated = vm.debug_proto == p
+        vm.debug_proto = NONE
+        let code: [u32] = if isolated { vm.debug_code } else { vm.heap.protos[p].code }
+        let k: [Value] = vm.heap.protos[p].k
+        let regs: [Value] = vm.cur.stack.slice_mut(vm.cur.base, vm.cur.base + REGISTER_WINDOW)
+        loop {
+            let insn = code[pc]
+            pc += 1
+            let a = ((insn >> 8) & 0xff).to_u64()
+            match insn & 0xff {
+                luau.bytecode.LOP_NOP => { continue },
+                luau.bytecode.LOP_LOADNIL => {
+                    regs[a] = NIL
+                    continue
+                },
+                luau.bytecode.LOP_LOADB => {
+                    regs[a] = Value { bits: insn_b(insn), extra: 0, tag: LUA_TBOOLEAN }
+                    pc += insn_c(insn)
+                    continue
+                },
+                luau.bytecode.LOP_LOADN => {
+                    regs[a] = Value.num(insn_d(insn).to_f64())
+                    continue
+                },
+                luau.bytecode.LOP_LOADK => {
+                    regs[a] = k[insn >> 16]
+                    continue
+                },
+                luau.bytecode.LOP_MOVE => {
+                    regs[a] = regs[insn_b(insn)]
+                    continue
+                },
+                luau.bytecode.LOP_GETGLOBAL => {
+                    let key = k[code[pc]].bits
+                    pc += 1
+                    let env = vm.heap.closures[cl].env.raw.to_u64()
+                    // fast-path: value is in expected slot
+                    let guess = insn_c(insn)
+                    if guess < vm.heap.tables[env].node.len() && is_hit(vm.heap.tables[env].node[guess], key) {
+                        regs[a] = vm.heap.tables[env].node[guess].val
+                        continue
+                    }
+                    // fast-path: value is somewhere else in the table, or in one that __index leads to
+                    let (owner, slot) = index_chain_str(vm.heap.tables, vm.heap.strings, vm.tmname[TM_INDEX], env, key, insn_c(insn))
+                    if slot == NO_SLOT {
+                        regs[a] = NIL
+                        continue
+                    }
+                    if slot != ASK_SLOT {
+                        regs[a] = vm.heap.tables[owner].node[slot - NODE_SLOT].val
+                        // save cachedslot to accelerate future lookups
+                        if node_of_slot(slot).to_u32() & 0xff != insn >> 24 {
+                            vm.heap.protos[p].code[pc - 2] = (insn & 0x00ffffff) | (node_of_slot(slot).to_u32() << 24)
+                            code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
+                        }
+                        continue
+                    }
+                    // slow-path, may invoke Lua calls via __index metamethod
+                    vm.op_get_global(insn, pc, cl)?
+                },
+                luau.bytecode.LOP_SETGLOBAL => {
+                    let key = k[code[pc]]
+                    pc += 1
+                    let env = vm.heap.closures[cl].env
+                    let v = regs[a]
+                    // fast-path: value is in expected slot
+                    let slot = (insn >> 24) & vm.heap.tables[env.raw].nodemask8.to_u32()
+                    if slot < vm.heap.tables[env.raw].node.len() && vm.heap.tables[env.raw].readonly == 0 && is_hit(vm.heap.tables[env.raw].node[slot], key.bits) {
+                        vm.heap.tables[env.raw].node[slot].val = v
+                        if v.tag >= LUA_TSTRING && is_black(vm.heap.table_slots.marks[env.raw]) {
+                            mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, env.raw.to_u64())
+                        }
+                        continue
+                    }
+                    // slow-path, may invoke Lua calls via __newindex metamethod
+                    vm.op_set_global(insn, pc, cl)?
+                },
+                luau.bytecode.LOP_GETUPVAL => {
+                    let ur = vm.heap.closures[cl].upvals[insn_b(insn)]
+                    if ur.tag != LUA_TUPVAL {
+                        regs[a] = ur
+                    } else if !vm.heap.upvals[ur.bits].open {
+                        regs[a] = vm.heap.upvals[ur.bits].value
+                    } else if vm.heap.upvals[ur.bits].thread.raw == vm.cur_id.raw {
+                        // the variable is still in a frame of this thread
+                        let v = vm.cur.stack[vm.heap.upvals[ur.bits].index]
+                        regs = vm.cur.stack.slice_mut(vm.cur.base, vm.cur.base + REGISTER_WINDOW)
+                        regs[a] = v
+                    } else {
+                        let v = vm.upval_value(ur.as_upval())
+                        vm.set_reg(a, v)
+                        regs = vm.cur.stack.slice_mut(vm.cur.base, vm.cur.base + REGISTER_WINDOW)
+                    }
+                    continue
+                },
+                luau.bytecode.LOP_SETUPVAL => {
+                    let id = vm.heap.closures[cl].upvals[insn_b(insn)].as_upval()
+                    if !vm.heap.upvals[id.raw].open {
+                        if regs[a].tag < LUA_TSTRING || !is_black(vm.heap.upvals[id.raw].marked) {
+                            vm.heap.upvals[id.raw].value = regs[a].by_parts()
+                            continue
+                        }
+                    } else if vm.heap.upvals[id.raw].thread.raw == vm.cur_id.raw {
+                        // the variable is still in a frame of this thread; open upvalues are never black
+                        let v = regs[a]
+                        vm.cur.stack[vm.heap.upvals[id.raw].index] = v
+                        regs = vm.cur.stack.slice_mut(vm.cur.base, vm.cur.base + REGISTER_WINDOW)
+                        continue
+                    }
+                    vm.op_set_upval(insn, id.raw)
+                },
+                luau.bytecode.LOP_CLOSEUPVALS => {
+                    let uv = vm.cur.openupval.raw
+                    if uv == NONE || vm.heap.upvals[uv].index < vm.cur.base + a { continue }
+                    vm.close_upvals(vm.cur.base + a)
+                },
+                luau.bytecode.LOP_GETIMPORT => {
+                    let kv = k[insn >> 16]
+                    // fast-path: import resolution was successful and closure environment is "safe" for import
+                    if kv.tag != LUA_TNIL && (vm.heap.safe_envs || vm.heap.tables[vm.heap.closures[cl].env.raw].safeenv) {
+                        regs[a] = kv
+                        pc += 1 // skip over AUX
+                        continue
+                    }
+                    pc += 1
+                    vm.op_get_import(insn, pc, cl)?
+                },
+                luau.bytecode.LOP_GETTABLEKS => {
+                    let ib = insn_b(insn)
+                    let key = k[code[pc]].bits
+                    pc += 1
+                    let owner = NONE.to_u64()
+                    if regs[ib].tag == LUA_TTABLE {
+                        // fast-path: value is in expected slot
+                        let t = regs[ib].bits
+                        let guess = insn_c(insn)
+                        if guess < vm.heap.tables[t].node.len() && is_hit(vm.heap.tables[t].node[guess], key) {
+                            regs[a] = vm.heap.tables[t].node[guess].val
+                            continue
+                        }
+                        // fast-path: value is somewhere else in the table, or in one that __index leads to
+                        let (last, slot) = index_chain_str(vm.heap.tables, vm.heap.strings, vm.tmname[TM_INDEX], t, key, insn_c(insn))
+                        owner = last
+                        if slot == NO_SLOT {
+                            regs[a] = NIL
+                            continue
+                        }
+                        if slot != ASK_SLOT {
+                            regs[a] = vm.heap.tables[owner].node[slot - NODE_SLOT].val
+                            // save cachedslot to accelerate future lookups
+                            if node_of_slot(slot).to_u32() & 0xff != insn >> 24 {
+                                vm.heap.protos[p].code[pc - 2] = (insn & 0x00ffffff) | (node_of_slot(slot).to_u32() << 24)
+                                code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
+                            }
+                            continue
+                        }
+                    } else if std.u32.black_box(regs[ib].tag) == LUA_TVECTOR && vm.heap.strings[key].len == 1 {
+                        // (`black_box` keeps the compiler from testing for the rarer vectors first)
+                        // fast-path: quick case-insensitive comparison with "X"/"Y"/"Z"
+                        let ic = (vm.heap.strings[key].byte(0) | 32) - 'x'
+                        if ic < 3 {
+                            let v = regs[ib]
+                            regs[a] = Value.num((if ic == 0 { v.vec_x() } else if ic == 1 { v.vec_y() } else { v.vec_z() }).to_f64())
+                            continue
+                        }
+                    }
+                    if vm.op_get_field(insn, pc, owner)? { break }
+                },
+                luau.bytecode.LOP_SETTABLEKS => {
+                    let ib = insn_b(insn)
+                    let key = k[code[pc]].bits
+                    pc += 1
+                    let owner = NONE.to_u64()
+                    if regs[ib].tag == LUA_TTABLE {
+                        // fast-path: value is in expected slot
+                        let t = regs[ib].bits
+                        let guess = insn_c(insn)
+                        if guess < vm.heap.tables[t].node.len() && vm.heap.tables[t].readonly == 0 && is_hit(vm.heap.tables[t].node[guess], key) {
+                            vm.heap.tables[t].node[guess].val = regs[a].by_parts()
+                            if regs[a].tag >= LUA_TSTRING && is_black(vm.heap.table_slots.marks[t]) { mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, t) }
+                            continue
+                        }
+                        // fast-path: a table has the key or room for it, and no metamethod has to be called
+                        let (last, slot) = newindex_chain(vm.heap.tables, vm.heap.strings, vm.tmname[TM_NEWINDEX], t, k[code[pc - 1]])
+                        owner = last
+                        t = last
+                        if slot == NO_SLOT {
+                            slot = vm.heap.tables[t].insert_key(mut vm.heap.spare, mut vm.heap.totalbytes, mut vm.heap.memcatbytes, vm.heap.strings, vm.heap.alloc_limit, k[code[pc - 1]])
+                            if is_black(vm.heap.table_slots.marks[t]) { mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, t) }
+                        }
+                        if slot < ASK_SLOT {
+                            vm.heap.tables[t].tmcache = 0
+                            vm.heap.tables[t].set_slot_value(slot, regs[a])
+                            if regs[a].tag >= LUA_TSTRING && is_black(vm.heap.table_slots.marks[t]) { mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, t) }
+                            if node_of_slot(slot).to_u32() & 0xff != insn >> 24 {
+                                vm.heap.protos[p].code[pc - 2] = (insn & 0x00ffffff) | (node_of_slot(slot).to_u32() << 24)
+                                code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
+                            }
+                            continue
+                        }
+                    }
+                    if vm.op_set_field(insn, pc, owner)? { break }
+                },
+                luau.bytecode.LOP_GETTABLE => {
+                    let ib = insn_b(insn)
+                    let ic = insn_c(insn)
+                    let owner = NONE.to_u64()
+                    if regs[ib].tag == LUA_TTABLE {
+                        let t = regs[ib].bits
+                        if regs[ic].tag == LUA_TNUMBER {
+                            // fast-path: array lookup
+                            // index has to be an exact integer and in-bounds for the array portion
+                            let n = regs[ic].as_num()
+                            let i = fast_index(n)
+                            if i - 1 < vm.heap.tables[t].array.len() && i.to_f64() == n && vm.heap.tables[t].metatable.raw == NONE {
+                                regs[a] = vm.heap.tables[t].array[i - 1]
+                                continue
+                            }
+                        }
+                        // fast-path: no metamethods to call
+                        let (last, slot) = index_chain(vm.heap.tables, vm.heap.strings, vm.tmname[TM_INDEX], t, regs[ic])
+                        owner = last
+                        if slot != ASK_SLOT {
+                            regs[a] = if slot == NO_SLOT { NIL } else { vm.heap.tables[owner].slot_value(slot) }
+                            continue
+                        }
+                    }
+                    if vm.op_get_table(insn, pc, owner)? { break }
+                },
+                luau.bytecode.LOP_SETTABLE => {
+                    let ib = insn_b(insn)
+                    let ic = insn_c(insn)
+                    let owner = NONE.to_u64()
+                    if regs[ib].tag == LUA_TTABLE {
+                        let t = regs[ib].bits
+                        if regs[ic].tag == LUA_TNUMBER {
+                            // fast-path: array assign
+                            let n = regs[ic].as_num()
+                            let i = fast_index(n)
+                            if i - 1 < vm.heap.tables[t].array.len() && i.to_f64() == n && vm.heap.tables[t].metatable.raw == NONE && vm.heap.tables[t].readonly == 0 {
+                                vm.heap.tables[t].array[i - 1] = regs[a].by_parts()
+                                if regs[a].tag >= LUA_TSTRING && is_black(vm.heap.table_slots.marks[t]) { mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, t) }
+                                continue
+                            }
+                        }
+                        // fast-path: a table has the key or room for it, and no metamethod has to be called
+                        let (last, slot) = newindex_chain(vm.heap.tables, vm.heap.strings, vm.tmname[TM_NEWINDEX], t, regs[ic])
+                        owner = last
+                        t = last
+                        if slot == NO_SLOT {
+                            slot = vm.heap.tables[t].insert_key(mut vm.heap.spare, mut vm.heap.totalbytes, mut vm.heap.memcatbytes, vm.heap.strings, vm.heap.alloc_limit, regs[ic])
+                            if regs[ic].tag >= LUA_TSTRING && is_black(vm.heap.table_slots.marks[t]) { mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, t) }
+                        }
+                        if slot < ASK_SLOT {
+                            vm.heap.tables[t].tmcache = 0
+                            vm.heap.tables[t].set_slot_value(slot, regs[a])
+                            if regs[a].tag >= LUA_TSTRING && is_black(vm.heap.table_slots.marks[t]) { mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, t) }
+                            continue
+                        }
+                    }
+                    // slow-path: handles tables that have to grow, keys that aren't allowed and __newindex MT calls
+                    if vm.op_set_table(insn, pc, owner)? { break }
+                },
+                luau.bytecode.LOP_GETTABLEN => {
+                    let ib = insn_b(insn)
+                    let i = insn_c(insn)
+                    if regs[ib].tag == LUA_TTABLE {
+                        let t = regs[ib].bits
+                        // fast-path: array lookup
+                        if i < vm.heap.tables[t].array.len() && vm.heap.tables[t].array[i].tag != LUA_TNIL {
+                            regs[a] = vm.heap.tables[t].array[i]
+                            continue
+                        }
+                        // fast-path: no metamethods to call
+                        let (owner, slot) = index_chain(vm.heap.tables, vm.heap.strings, vm.tmname[TM_INDEX], t, Value.num((i + 1).to_f64()))
+                        if slot != ASK_SLOT {
+                            regs[a] = if slot == NO_SLOT { NIL } else { vm.heap.tables[owner].slot_value(slot) }
+                            continue
+                        }
+                    }
+                    if vm.op_get_table_n(insn, pc)? { break }
+                },
+                luau.bytecode.LOP_SETTABLEN => {
+                    let ib = insn_b(insn)
+                    let i = insn_c(insn)
+                    // fast-path: array assign
+                    if regs[ib].tag == LUA_TTABLE && vm.heap.tables[regs[ib].bits].readonly == 0 {
+                        let t = regs[ib].bits
+                        let mt = vm.heap.tables[t].metatable.raw
+                        if i < vm.heap.tables[t].array.len() && (mt == NONE || vm.heap.tables[mt].tmcache & 2 != 0) {
+                            vm.heap.tables[t].array[i] = regs[a].by_parts()
+                            if regs[a].tag >= LUA_TSTRING && is_black(vm.heap.table_slots.marks[t]) { mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, t) }
+                            continue
+                        }
+                    }
+                    // slow-path: handles out of bounds array assignments
+                    if vm.op_set_table_n(insn, pc)? { break }
+                },
+                luau.bytecode.LOP_NEWCLOSURE => {
+                    pc = vm.op_new_closure(insn, pc, cl)
+                },
+                luau.bytecode.LOP_NAMECALL => {
+                    let ib = insn_b(insn)
+                    let key = k[code[pc]].bits
+                    pc += 1
+                    if regs[ib].tag == LUA_TTABLE {
+                        let t = regs[ib].bits
+                        // fast-path: the key can't be in the table, and its __index table has it in the expected slot
+                        let mt = vm.heap.tables[t].metatable.raw
+                        if mt != NONE && vm.heap.tables[mt].tmcache & 1 == 0 {
+                            let nodes: [Node] = vm.heap.tables[t].node
+                            let i = vm.heap.strings[key].hash.to_u64() & (nodes.len() - 1)
+                            if nodes.len() == 0 || (nodes[i].kn >> 4 == 0 && !(nodes[i].kbits == key && nodes[i].kn & 15 == LUA_TSTRING)) {
+                                let name = vm.tmname[TM_INDEX]
+                                let tm = vm.heap.tables[mt].get_str(name, vm.heap.strings[name.raw].hash)
+                                if tm.tag == LUA_TTABLE {
+                                    let guess = insn_c(insn)
+                                    if guess < vm.heap.tables[tm.bits].node.len() && is_hit(vm.heap.tables[tm.bits].node[guess], key) {
+                                        // note: order of copies allows us to handle when ra+1 is the object register
+                                        regs[a + 1] = regs[ib]
+                                        regs[a] = vm.heap.tables[tm.bits].node[guess].val
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                        // fast-path: the method is in the table or in one that __index leads to
+                        let (owner, slot) = index_chain_str(vm.heap.tables, vm.heap.strings, vm.tmname[TM_INDEX], t, key, insn_c(insn))
+                        if slot < ASK_SLOT {
+                            regs[a + 1] = regs[ib]
+                            regs[a] = vm.heap.tables[owner].node[slot - NODE_SLOT].val
+                            if node_of_slot(slot).to_u32() & 0xff != insn >> 24 {
+                                vm.heap.protos[p].code[pc - 2] = (insn & 0x00ffffff) | (node_of_slot(slot).to_u32() << 24)
+                                code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
+                            }
+                            continue
+                        }
+                    }
+                    vm.op_namecall(insn, pc)?
+                },
+                luau.bytecode.LOP_CALL | luau.bytecode.LOP_CALLFB => {
+                    if vm.hooks.interrupt {
+                        if vm.op_interrupt(pc)? { return }
+                        code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
+                        k = vm.heap.protos[p].k
+                        regs = vm.cur.stack.slice_mut(vm.cur.base, vm.cur.base + REGISTER_WINDOW)
+                    }
+                    // CALLFB counts calls for the inliner until its slot is sealed
+                    let feedback = false
+                    if insn & 0xff == luau.bytecode.LOP_CALLFB {
+                        feedback = code[pc] != NONE
+                        pc += 1
+                    }
+                    let ra = vm.cur.base + a
+                    let b = insn_b(insn)
+                    let nresults = (insn >> 24).to_i32() - 1
+                    let argtop = if b == 0 { vm.cur.top } else { ra + b }
+                    let ci = vm.cur.ci
+                    if regs[a].tag == LUA_TFUNCTION && !feedback {
+                        let c = regs[a].bits
+                        if !vm.heap.closures[c].is_c {
+                            let q = vm.heap.closures[c].p.raw
+                            let top = argtop + vm.heap.closures[c].stacksize.to_u64()
+                            // slow path: the stack or the call frames have to grow, or there is an optimized version of the function
+                            if top + EXTRA_STACK < vm.cur.stacksize && ci + 1 < vm.cur.base_ci.len() && !vm.cur.singlestep && vm.heap.protos[q].optimized.raw == NONE {
+                                let numparams = vm.heap.protos[q].numparams.to_u64()
+                                let vararg = vm.heap.protos[q].is_vararg
+                                if Host.has_machine_code() { vm.heap.protos[q].count_execution(1) }
+                                code = vm.heap.protos[q].code
+                                k = vm.heap.protos[q].k
+                                cl = c.to_u32()
+                                p = q
+                                let frames: [CallInfo] = vm.cur.base_ci.slice_mut(ci, ci + 2)
+                                frames[0].savedpc = pc.to_u32()
+                                frames[1] = CallInfo {
+                                    base: (ra + 1).to_u32(), func: ra.to_u32(), top: top.to_u32(), p: ProtoId { raw: q }, savedpc: 0, nresults, flags: 0,
+                                }
+                                vm.cur.ci = ci + 1
+                                vm.cur.base = ra + 1
+                                vm.cur.top = if vararg { argtop } else { top }
+                                if argtop < ra + 1 + numparams {
+                                    // fill unused parameters with nil
+                                    move_values(mut vm.cur.stack, argtop, 0, 0, ra + 1 + numparams - argtop)
+                                    if vararg { vm.cur.top = ra + 1 + numparams }
+                                }
+                                regs = vm.cur.stack.slice_mut(ra + 1, ra + 1 + REGISTER_WINDOW)
+                                pc = 0
+                                if Host.has_machine_code() && vm.heap.protos[p].exectarget != 0 { break }
+                                continue
+                            }
+                        } else if nresults <= 3 && is_quick(vm.heap.closures[c].f) {
+                            let n = quick_native(vm.heap.closures, vm.heap.tables, vm.heap.strings, mut vm.rngstate, mut vm.cur.stack, ra, argtop - ra - 1, nresults)
+                            regs = vm.cur.stack.slice_mut(vm.cur.base, vm.cur.base + REGISTER_WINDOW)
+                            if n != 0 {
+                                if nresults == LUA_MULTRET { vm.cur.top = ra + n } else if b == 0 { vm.cur.top = vm.cur.base_ci[ci].top.to_u64() }
+                                continue
+                            }
+                        }
+                    }
+                    if feedback { vm.record_hit(cl, p, vm.cur.stack[ra], vm.heap.protos[p].code[pc - 1], pc - 1) }
+                    if !vm.op_call(ra, argtop, nresults, pc)? { return }
+                    if vm.cur.ci != ci { break } // a Luau function was entered
+                },
+                luau.bytecode.LOP_RETURN => {
+                    if vm.hooks.interrupt {
+                        if vm.op_interrupt(pc)? { return }
+                        code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
+                        k = vm.heap.protos[p].k
+                        regs = vm.cur.stack.slice_mut(vm.cur.base, vm.cur.base + REGISTER_WINDOW)
+                    }
+                    let ci = vm.cur.ci
+                    let frames: [CallInfo] = vm.cur.base_ci.view_of()[ci - 1..ci + 1]
+                    // note: we assume CALL always puts func+args and expects results to start at func
+                    let res = frames[1].func.to_u64()
+                    let nresults = frames[1].nresults
+                    let flags = frames[1].flags
+                    let dest = frames[1].dest
+                    let func = frames[0].func
+                    let base = frames[0].base.to_u64()
+                    let top = frames[0].top.to_u64()
+                    pc = frames[0].savedpc.to_u64()
+                    p = frames[0].p.raw
+                    let b = insn_b(insn)
+                    // `return f()` returns whatever the call left on the stack
+                    let count = if b == 0 { vm.cur.top - vm.cur.base - a } else { b - 1 }
+                    if count == 1 && (nresults == 1 || nresults == LUA_MULTRET) {
+                        let v = regs[a]
+                        vm.cur.stack[res] = Value { bits: v.bits, extra: v.extra, tag: v.tag }
+                        res += 1
+                    } else if count != 0 || nresults > 0 {
+                        // copy as much as possible for MULTRET calls, and only as much as needed otherwise; fill the rest with nil
+                        let wanted = if nresults == LUA_MULTRET { count } else { nresults.to_u64() }
+                        move_values(mut vm.cur.stack, res, vm.cur.base + a, count, wanted)
+                        res += wanted
+                    }
+                    // pop the stack frame
+                    vm.cur.ci = ci - 1
+                    vm.cur.base = base
+                    vm.cur.top = if nresults == LUA_MULTRET { res } else { top }
+                    if flags & (LUA_CALLINFO_RETURN | LUA_CALLINFO_META) != 0 {
+                        if flags & LUA_CALLINFO_META != 0 {
+                            // the instruction that called a metamethod gets the result
+                            vm.cur.nccalls -= 1
+                            if nresults == 1 { vm.cur.stack[base + dest.to_u64()] = vm.cur.stack[res - 1] }
+                            if flags & LUA_CALLINFO_RETURN != 0 { return } // to machine code
+                            break
+                        }
+                        // we're done!
+                        if flags & LUA_CALLINFO_PROTECTED == 0 { return }
+                        // the frame below belongs to a fast protected call that succeeded
+                        vm.poscall_success()
+                        break
+                    }
+                    if vm.cur.singlestep { break }
+                    if Host.has_machine_code() && vm.cur.base_ci[vm.cur.ci].flags & LUA_CALLINFO_NATIVE != 0 { break }
+                    cl = vm.cur.stack[func].bits.to_u32()
+                    code = vm.heap.protos[p].code
+                    k = vm.heap.protos[p].k
+                    regs = vm.cur.stack.slice_mut(base, base + REGISTER_WINDOW)
+                    continue
+                },
+                luau.bytecode.LOP_JUMP => {
+                    pc = jump(pc, insn_d(insn))
+                    continue
+                },
+                luau.bytecode.LOP_JUMPIF => {
+                    if !regs[a].is_false() { pc = jump(pc, insn_d(insn)) }
+                    continue
+                },
+                luau.bytecode.LOP_JUMPIFNOT => {
+                    if regs[a].is_false() { pc = jump(pc, insn_d(insn)) }
+                    continue
+                },
+                // Note that all jumps below jump by 1 in the "false" case to skip over aux
+                luau.bytecode.LOP_JUMPIFEQ => {
+                    let l = regs[a]
+                    let r = regs[code[pc]]
+                    let eq = quick_equal(vm.heap.tables, l, r)
+                    if eq == .Ask {
+                        pc = if vm.op_equal(insn, pc)? { jump(pc, insn_d(insn)) } else { pc + 1 }
+                    } else {
+                        pc = if eq == .Yes { jump(pc, insn_d(insn)) } else { pc + 1 }
+                        continue
+                    }
+                },
+                luau.bytecode.LOP_JUMPIFNOTEQ => {
+                    let l = regs[a]
+                    let r = regs[code[pc]]
+                    let eq = quick_equal(vm.heap.tables, l, r)
+                    if eq == .Ask {
+                        pc = if vm.op_equal(insn, pc)? { pc + 1 } else { jump(pc, insn_d(insn)) }
+                    } else {
+                        pc = if eq == .Yes { pc + 1 } else { jump(pc, insn_d(insn)) }
+                        continue
+                    }
+                },
+                luau.bytecode.LOP_JUMPIFLE => {
+                    let l = regs[a]
+                    let r = regs[code[pc]]
+                    if l.tag == LUA_TNUMBER && r.tag == LUA_TNUMBER {
+                        pc = if l.as_num() <= r.as_num() { jump(pc, insn_d(insn)) } else { pc + 1 }
+                        continue
+                    }
+                    if l.tag == LUA_TSTRING && r.tag == LUA_TSTRING {
+                        pc = if !(std.bytes.cmp(vm.heap.strings[l.bits].bytes(), vm.heap.strings[r.bits].bytes()) is .Greater) { jump(pc, insn_d(insn)) } else { pc + 1 }
+                        continue
+                    }
+                    let res = vm.op_less_equal(insn, pc)?
+                    pc = if res { jump(pc, insn_d(insn)) } else { pc + 1 }
+                },
+                luau.bytecode.LOP_JUMPIFNOTLE => {
+                    let l = regs[a]
+                    let r = regs[code[pc]]
+                    if l.tag == LUA_TNUMBER && r.tag == LUA_TNUMBER {
+                        pc = if l.as_num() <= r.as_num() { pc + 1 } else { jump(pc, insn_d(insn)) }
+                        continue
+                    }
+                    if l.tag == LUA_TSTRING && r.tag == LUA_TSTRING {
+                        pc = if !(std.bytes.cmp(vm.heap.strings[l.bits].bytes(), vm.heap.strings[r.bits].bytes()) is .Greater) { pc + 1 } else { jump(pc, insn_d(insn)) }
+                        continue
+                    }
+                    let res = vm.op_less_equal(insn, pc)?
+                    pc = if res { pc + 1 } else { jump(pc, insn_d(insn)) }
+                },
+                luau.bytecode.LOP_JUMPIFLT => {
+                    let l = regs[a]
+                    let r = regs[code[pc]]
+                    if l.tag == LUA_TNUMBER && r.tag == LUA_TNUMBER {
+                        pc = if l.as_num() < r.as_num() { jump(pc, insn_d(insn)) } else { pc + 1 }
+                        continue
+                    }
+                    if l.tag == LUA_TSTRING && r.tag == LUA_TSTRING {
+                        pc = if std.bytes.cmp(vm.heap.strings[l.bits].bytes(), vm.heap.strings[r.bits].bytes()) is .Less { jump(pc, insn_d(insn)) } else { pc + 1 }
+                        continue
+                    }
+                    let res = vm.op_less_than(insn, pc)?
+                    pc = if res { jump(pc, insn_d(insn)) } else { pc + 1 }
+                },
+                luau.bytecode.LOP_JUMPIFNOTLT => {
+                    let l = regs[a]
+                    let r = regs[code[pc]]
+                    if l.tag == LUA_TNUMBER && r.tag == LUA_TNUMBER {
+                        pc = if l.as_num() < r.as_num() { pc + 1 } else { jump(pc, insn_d(insn)) }
+                        continue
+                    }
+                    if l.tag == LUA_TSTRING && r.tag == LUA_TSTRING {
+                        pc = if std.bytes.cmp(vm.heap.strings[l.bits].bytes(), vm.heap.strings[r.bits].bytes()) is .Less { pc + 1 } else { jump(pc, insn_d(insn)) }
+                        continue
+                    }
+                    let res = vm.op_less_than(insn, pc)?
+                    pc = if res { pc + 1 } else { jump(pc, insn_d(insn)) }
+                },
+                luau.bytecode.LOP_ADD => {
+                    let ib = insn_b(insn)
+                    let ic = insn_c(insn)
+                    if regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER {
+                        regs[a] = Value.num(regs[ib].as_num() + regs[ic].as_num())
+                        continue
+                    }
+                    if regs[ib].tag == LUA_TVECTOR && regs[ic].tag == LUA_TVECTOR {
+                        let l = regs[ib]
+                        let r = regs[ic]
+                        regs[a] = Value.vector(l.vec_x() + r.vec_x(), l.vec_y() + r.vec_y(), l.vec_z() + r.vec_z())
+                        continue
+                    }
+                    if vm.op_arith(TM_ADD, insn, pc)? { break }
+                },
+                luau.bytecode.LOP_SUB => {
+                    let ib = insn_b(insn)
+                    let ic = insn_c(insn)
+                    if regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER {
+                        regs[a] = Value.num(regs[ib].as_num() - regs[ic].as_num())
+                        continue
+                    }
+                    if regs[ib].tag == LUA_TVECTOR && regs[ic].tag == LUA_TVECTOR {
+                        let l = regs[ib]
+                        let r = regs[ic]
+                        regs[a] = Value.vector(l.vec_x() - r.vec_x(), l.vec_y() - r.vec_y(), l.vec_z() - r.vec_z())
+                        continue
+                    }
+                    if vm.op_arith(TM_SUB, insn, pc)? { break }
+                },
+                luau.bytecode.LOP_MUL => {
+                    let ib = insn_b(insn)
+                    let ic = insn_c(insn)
+                    if regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER {
+                        regs[a] = Value.num(regs[ib].as_num() * regs[ic].as_num())
+                        continue
+                    }
+                    if regs[ib].tag == LUA_TVECTOR && regs[ic].tag == LUA_TNUMBER {
+                        let l = regs[ib]
+                        let n = regs[ic].as_num().to_f32()
+                        regs[a] = Value.vector(l.vec_x() * n, l.vec_y() * n, l.vec_z() * n)
+                        continue
+                    }
+                    if regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TVECTOR {
+                        let n = regs[ib].as_num().to_f32()
+                        let r = regs[ic]
+                        regs[a] = Value.vector(n * r.vec_x(), n * r.vec_y(), n * r.vec_z())
+                        continue
+                    }
+                    if regs[ib].tag == LUA_TVECTOR && regs[ic].tag == LUA_TVECTOR {
+                        let l = regs[ib]
+                        let r = regs[ic]
+                        regs[a] = Value.vector(l.vec_x() * r.vec_x(), l.vec_y() * r.vec_y(), l.vec_z() * r.vec_z())
+                        continue
+                    }
+                    if vm.op_arith(TM_MUL, insn, pc)? { break }
+                },
+                luau.bytecode.LOP_DIV => {
+                    let ib = insn_b(insn)
+                    let ic = insn_c(insn)
+                    if regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER {
+                        regs[a] = Value.num(regs[ib].as_num() / regs[ic].as_num())
+                        continue
+                    }
+                    if regs[ib].tag == LUA_TVECTOR && regs[ic].tag == LUA_TNUMBER {
+                        let l = regs[ib]
+                        let n = regs[ic].as_num().to_f32()
+                        regs[a] = Value.vector(l.vec_x() / n, l.vec_y() / n, l.vec_z() / n)
+                        continue
+                    }
+                    if regs[ib].tag == LUA_TVECTOR && regs[ic].tag == LUA_TVECTOR {
+                        let l = regs[ib]
+                        let r = regs[ic]
+                        regs[a] = Value.vector(l.vec_x() / r.vec_x(), l.vec_y() / r.vec_y(), l.vec_z() / r.vec_z())
+                        continue
+                    }
+                    if regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TVECTOR {
+                        let n = regs[ib].as_num().to_f32()
+                        let r = regs[ic]
+                        regs[a] = Value.vector(n / r.vec_x(), n / r.vec_y(), n / r.vec_z())
+                        continue
+                    }
+                    if vm.op_arith(TM_DIV, insn, pc)? { break }
+                },
+                luau.bytecode.LOP_IDIV => {
+                    let ib = insn_b(insn)
+                    let ic = insn_c(insn)
+                    if regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER {
+                        regs[a] = Value.num(num_idiv(regs[ib].as_num(), regs[ic].as_num()))
+                        continue
+                    }
+                    if vm.op_arith(TM_IDIV, insn, pc)? { break }
+                },
+                luau.bytecode.LOP_MOD => {
+                    let ib = insn_b(insn)
+                    let ic = insn_c(insn)
+                    if regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER {
+                        regs[a] = Value.num(num_mod(regs[ib].as_num(), regs[ic].as_num()))
+                        continue
+                    }
+                    if vm.op_arith(TM_MOD, insn, pc)? { break }
+                },
+                luau.bytecode.LOP_POW => {
+                    let ib = insn_b(insn)
+                    let ic = insn_c(insn)
+                    if regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER {
+                        regs[a] = Value.num(num_pow(regs[ib].as_num(), regs[ic].as_num()))
+                        continue
+                    }
+                    if vm.op_arith(TM_POW, insn, pc)? { break }
+                },
+                luau.bytecode.LOP_ADDK => {
+                    let ib = insn_b(insn)
+                    if regs[ib].tag == LUA_TNUMBER {
+                        regs[a] = Value.num(regs[ib].as_num() + k[insn >> 24].as_num())
+                        continue
+                    }
+                    if vm.op_arith_k(TM_ADD, insn, pc)? { break }
+                },
+                luau.bytecode.LOP_SUBK => {
+                    let ib = insn_b(insn)
+                    if regs[ib].tag == LUA_TNUMBER {
+                        regs[a] = Value.num(regs[ib].as_num() - k[insn >> 24].as_num())
+                        continue
+                    }
+                    if vm.op_arith_k(TM_SUB, insn, pc)? { break }
+                },
+                luau.bytecode.LOP_MULK => {
+                    let ib = insn_b(insn)
+                    if regs[ib].tag == LUA_TNUMBER {
+                        regs[a] = Value.num(regs[ib].as_num() * k[insn >> 24].as_num())
+                        continue
+                    }
+                    if regs[ib].tag == LUA_TVECTOR {
+                        let l = regs[ib]
+                        let n = k[insn >> 24].as_num().to_f32()
+                        regs[a] = Value.vector(l.vec_x() * n, l.vec_y() * n, l.vec_z() * n)
+                        continue
+                    }
+                    if vm.op_arith_k(TM_MUL, insn, pc)? { break }
+                },
+                luau.bytecode.LOP_DIVK => {
+                    let ib = insn_b(insn)
+                    if regs[ib].tag == LUA_TNUMBER {
+                        regs[a] = Value.num(regs[ib].as_num() / k[insn >> 24].as_num())
+                        continue
+                    }
+                    if regs[ib].tag == LUA_TVECTOR {
+                        let l = regs[ib]
+                        let n = k[insn >> 24].as_num().to_f32()
+                        regs[a] = Value.vector(l.vec_x() / n, l.vec_y() / n, l.vec_z() / n)
+                        continue
+                    }
+                    if vm.op_arith_k(TM_DIV, insn, pc)? { break }
+                },
+                luau.bytecode.LOP_IDIVK => {
+                    let ib = insn_b(insn)
+                    if regs[ib].tag == LUA_TNUMBER {
+                        regs[a] = Value.num(num_idiv(regs[ib].as_num(), k[insn >> 24].as_num()))
+                        continue
+                    }
+                    if vm.op_arith_k(TM_IDIV, insn, pc)? { break }
+                },
+                luau.bytecode.LOP_MODK => {
+                    let ib = insn_b(insn)
+                    if regs[ib].tag == LUA_TNUMBER {
+                        regs[a] = Value.num(num_mod(regs[ib].as_num(), k[insn >> 24].as_num()))
+                        continue
+                    }
+                    if vm.op_arith_k(TM_MOD, insn, pc)? { break }
+                },
+                luau.bytecode.LOP_POWK => {
+                    let l = regs[insn_b(insn)]
+                    let r = k[insn >> 24]
+                    if l.tag == LUA_TNUMBER {
+                        let nb = l.as_num()
+                        let nk = r.as_num()
+                        // pow is very slow so we specialize this for ^2, ^0.5 and ^3
+                        regs[a] = Value.num(if nk == 2.0 { nb * nb } else if nk == 0.5 { nb.sqrt() } else if nk == 3.0 { nb * nb * nb } else { num_pow(nb, nk) })
+                        continue
+                    }
+                    if vm.op_arith_k(TM_POW, insn, pc)? { break }
+                },
+                luau.bytecode.LOP_SUBRK => {
+                    let l = k[insn_b(insn)]
+                    let r = regs[insn_c(insn)]
+                    if r.tag == LUA_TNUMBER {
+                        regs[a] = Value.num(l.as_num() - r.as_num())
+                        continue
+                    }
+                    if vm.op_arith_rk(TM_SUB, insn, pc)? { break }
+                },
+                luau.bytecode.LOP_DIVRK => {
+                    let l = k[insn_b(insn)]
+                    let r = regs[insn_c(insn)]
+                    if r.tag == LUA_TNUMBER {
+                        regs[a] = Value.num(l.as_num() / r.as_num())
+                        continue
+                    }
+                    if vm.op_arith_rk(TM_DIV, insn, pc)? { break }
+                },
+                luau.bytecode.LOP_AND => {
+                    let l = regs[insn_b(insn)]
+                    regs[a] = if l.is_false() { l } else { regs[insn_c(insn)] }
+                    continue
+                },
+                luau.bytecode.LOP_OR => {
+                    let l = regs[insn_b(insn)]
+                    regs[a] = if l.is_false() { regs[insn_c(insn)] } else { l }
+                    continue
+                },
+                luau.bytecode.LOP_ANDK => {
+                    let l = regs[insn_b(insn)]
+                    regs[a] = if l.is_false() { l } else { k[insn >> 24] }
+                    continue
+                },
+                luau.bytecode.LOP_ORK => {
+                    let l = regs[insn_b(insn)]
+                    regs[a] = if l.is_false() { k[insn >> 24] } else { l }
+                    continue
+                },
+                luau.bytecode.LOP_CONCAT => {
+                    vm.op_concat(insn, pc)?
+                },
+                luau.bytecode.LOP_NOT => {
+                    regs[a] = Value.boolean(regs[insn_b(insn)].is_false())
+                    continue
+                },
+                luau.bytecode.LOP_MINUS => {
+                    let v = regs[insn_b(insn)]
+                    if v.tag == LUA_TNUMBER {
+                        regs[a] = Value.num(-v.as_num())
+                        continue
+                    }
+                    if v.tag == LUA_TVECTOR {
+                        regs[a] = Value.vector(-v.vec_x(), -v.vec_y(), -v.vec_z())
+                        continue
+                    }
+                    if vm.op_minus(insn, pc)? { break }
+                },
+                luau.bytecode.LOP_LENGTH => {
+                    let v = regs[insn_b(insn)]
+                    // fast-path #1: tables
+                    if v.tag == LUA_TTABLE {
+                        let mt = vm.heap.tables[v.bits].metatable.raw
+                        if mt == NONE || vm.heap.tables[mt].tmcache & 64 != 0 {
+                            regs[a] = Value.num(vm.heap.tables[v.bits].length().to_f64())
+                            continue
+                        }
+                    } else if v.tag == LUA_TSTRING {
+                        // fast-path #2: strings (not very important but easy to do)
+                        regs[a] = Value.num(vm.heap.strings[v.bits].len.to_f64())
+                        continue
+                    }
+                    // slow-path, may invoke C/Lua via metamethods
+                    vm.op_len(insn, pc)?
+                },
+                luau.bytecode.LOP_NEWTABLE => {
+                    let narray = code[pc].to_u64()
+                    let b = insn_b(insn)
+                    let nhash = if b == 0 { 0 } else { 1u64 << (b - 1) }
+                    pc += 1
+                    if narray <= 1024 && nhash <= 1024 && vm.heap.alloc_limit >= 65536 {
+                        let marked = vm.heap.white()
+                        let t = make_table(mut vm.heap.tables, mut vm.heap.table_slots, mut vm.heap.spare, mut vm.heap.totalbytes, mut vm.heap.memcatbytes, marked, vm.cur.activememcat, narray, nhash)
+                        regs[a] = Value.table(TableId { raw: t })
+                        if vm.heap.totalbytes < vm.heap.gcthreshold { continue }
+                        vm.op_collect(pc)
+                    } else {
+                        vm.op_new_table(insn, pc, narray.to_u32())?
+                    }
+                },
+                luau.bytecode.LOP_DUPTABLE => {
+                    let marked = vm.heap.white()
+                    let t = copy_table(mut vm.heap.tables, mut vm.heap.table_slots, mut vm.heap.spare, mut vm.heap.totalbytes, mut vm.heap.memcatbytes, marked, vm.cur.activememcat, k[insn >> 16].bits)
+                    regs[a] = Value.table(TableId { raw: t })
+                    if vm.heap.totalbytes < vm.heap.gcthreshold { continue }
+                    vm.op_collect(pc)
+                },
+                luau.bytecode.LOP_SETLIST => {
+                    let aux = code[pc]
+                    pc += 1
+                    let ib = insn_b(insn)
+                    let c = insn_c(insn)
+                    let end = if c == 0 { vm.cur.top - vm.cur.base } else { ib + c - 1 }
+                    let t = regs[a].bits
+                    if end <= REGISTER_WINDOW && vm.heap.tables[t].set_list(mut vm.heap.spare, mut vm.heap.totalbytes, mut vm.heap.memcatbytes, vm.heap.alloc_limit, aux.to_u64() - 1, regs[ib..end]) {
+                        if c == 0 { vm.cur.top = vm.cur.base_ci[vm.cur.ci].top.to_u64() }
+                        if is_black(vm.heap.table_slots.marks[t]) { mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, t) }
+                        continue
+                    }
+                    vm.op_set_list(insn, pc, aux)?
+                },
+                luau.bytecode.LOP_FORNPREP => {
+                    if regs[a].tag != LUA_TNUMBER || regs[a + 1].tag != LUA_TNUMBER || regs[a + 2].tag != LUA_TNUMBER {
+                        // slow-path: can convert arguments to numbers and trigger Lua errors
+                        vm.save_pc(pc)
+                        vm.prepare_forn(vm.cur.base + a)?
+                        pc -= 1 // now all three are numbers
+                    } else {
+                        let limit = regs[a].as_num()
+                        let step = regs[a + 1].as_num()
+                        let idx = regs[a + 2].as_num()
+                        // Note: make sure the loop condition is exactly the same between this and luau.bytecode.LOP_FORNLOOP so that we handle NaN/etc. consistently
+                        if !(if step > 0.0 { idx <= limit } else { limit <= idx }) { pc = jump(pc, insn_d(insn)) }
+                        else if Host.has_machine_code() {
+                            vm.heap.protos[p].count_execution(loop_iterations(idx, limit, step))
+                            code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
+                            k = vm.heap.protos[p].k
+                        }
+                        continue
+                    }
+                },
+                luau.bytecode.LOP_FORNLOOP => {
+                    if vm.hooks.interrupt {
+                        if vm.op_interrupt(pc)? { return }
+                        code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
+                        k = vm.heap.protos[p].k
+                        regs = vm.cur.stack.slice_mut(vm.cur.base, vm.cur.base + REGISTER_WINDOW)
+                    }
+                    let limit = regs[a].as_num()
+                    let step = regs[a + 1].as_num()
+                    let idx = regs[a + 2].as_num() + step
+                    regs[a + 2] = Value.num(idx)
+                    if (if step > 0.0 { idx <= limit } else { limit <= idx }) { pc = jump(pc, insn_d(insn)) }
+                    continue
+                },
+                luau.bytecode.LOP_FORGPREP => {
+                    let v = regs[a]
+                    let next = jump(pc, insn_d(insn))
+                    if v.tag == LUA_TTABLE && vm.heap.tables[v.bits].metatable.raw == NONE {
+                        // set up registers for builtin iteration
+                        regs[a + 1] = v
+                        regs[a + 2] = Value.light(0, LU_TAG_ITERATOR)
+                        regs[a] = NIL
+                        pc = next
+                        if Host.has_machine_code() {
+                            vm.heap.protos[p].count_execution(vm.heap.tables[v.bits].array.len() + vm.heap.tables[v.bits].node.len())
+                            code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
+                            k = vm.heap.protos[p].k
+                        }
+                        continue
+                    }
+                    // If this is a function it will be called during FORGLOOP
+                    if v.tag != LUA_TFUNCTION { vm.op_forg_prep(insn, pc)? }
+                    pc = next
+                },
+                luau.bytecode.LOP_FORGLOOP => {
+                    if vm.hooks.interrupt {
+                        if vm.op_interrupt(pc)? { return }
+                        code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
+                        k = vm.heap.protos[p].k
+                        regs = vm.cur.stack.slice_mut(vm.cur.base, vm.cur.base + REGISTER_WINDOW)
+                    }
+                    let aux = code[pc]
+                    // fast-path: builtin table iteration
+                    // note: ra=nil guarantees ra+1=table and ra+2=userdata because of the setup by FORGPREP* opcodes
+                    let v = regs[a + 1]
+                    if regs[a].tag == LUA_TNIL && v.tag == LUA_TTABLE {
+                        let index = regs[a + 2].bits
+                        let array: [Value] = vm.heap.tables[v.bits].array
+                        let vars = aux.to_i32()
+                        // clear extra variables since we might have more than two
+                        // note: while aux encodes ipairs bit, when set we always use 2 variables, so it's safe to check this via a signed comparison
+                        if vars > 2 {
+                            move_values(mut vm.cur.stack, vm.cur.base + a + 5, 0, 0, vars.to_u64() - 2)
+                            regs = vm.cur.stack.slice_mut(vm.cur.base, vm.cur.base + REGISTER_WINDOW)
+                        }
+                        // first we advance index through the array portion
+                        if index >= array.len() || array[index].tag == LUA_TNIL {
+                            // terminate ipairs-style traversal early when encountering nil
+                            if vars < 0 {
+                                pc += 1
+                                continue
+                            }
+                            let at = index - array.len()
+                            if at >= vm.heap.tables[v.bits].node.len() || vm.heap.tables[v.bits].node[at].val.tag == LUA_TNIL { index = vm.heap.tables[v.bits].next_used(index) }
+                        }
+                        if index < array.len() {
+                            regs[a + 4] = array[index]
+                            regs[a + 3] = Value.num((index + 1).to_f64())
+                            regs[a + 2] = Value.light(index + 1, LU_TAG_ITERATOR)
+                            pc = jump(pc, insn_d(insn))
+                            continue
+                        }
+                        // then we advance index through the hash portion
+                        let nodes: [Node] = vm.heap.tables[v.bits].node
+                        let at = index - array.len()
+                        if at < nodes.len() {
+                            regs[a + 4] = nodes[at].val
+                            regs[a + 3] = nodes[at].key()
+                            regs[a + 2] = Value.light(at + array.len() + 1, LU_TAG_ITERATOR)
+                            pc = jump(pc, insn_d(insn))
+                            continue
+                        }
+                        // fallthrough to exit
+                        pc += 1
+                        continue
+                    }
+                    if Host.has_machine_code() { vm.heap.protos[p].count_execution(1) }
+                    if vm.op_forg_call(insn, pc, aux)? { return }
+                    // note that we need to increment pc by 1 to exit the loop since we need to skip over aux
+                    pc = if vm.reg(a + 3).tag == LUA_TNIL { pc + 1 } else { jump(pc, insn_d(insn)) }
+                },
+                luau.bytecode.LOP_FORGPREP_INEXT | luau.bytecode.LOP_FORGPREP_NEXT => {
+                    let v = regs[a + 1]
+                    let state = regs[a + 2]
+                    // fast-path: ipairs/inext and pairs/next
+                    let start = if insn & 0xff == luau.bytecode.LOP_FORGPREP_NEXT { state.tag == LUA_TNIL } else { state.tag == LUA_TNUMBER && state.as_num() == 0.0 }
+                    if start && v.tag == LUA_TTABLE && (vm.heap.safe_envs || vm.heap.tables[vm.heap.closures[cl].env.raw].safeenv) {
+                        regs[a] = NIL
+                        // ra+1 is already the table
+                        regs[a + 2] = Value.light(0, LU_TAG_ITERATOR)
+                        if Host.has_machine_code() {
+                            vm.heap.protos[p].count_execution(vm.heap.tables[v.bits].array.len() + vm.heap.tables[v.bits].node.len())
+                            code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
+                            k = vm.heap.protos[p].k
+                        }
+                    } else if regs[a].tag != LUA_TFUNCTION {
+                        fail vm.op_iterate_error(insn, pc)
+                    }
+                    pc = jump(pc, insn_d(insn))
+                    continue
+                },
+                luau.bytecode.LOP_NATIVECALL => {
+                    // a lazy-load stub: build the function, then enter it like CALL does
+                    vm.save_pc(pc)
+                    vm.build_lazy_proto(ProtoId { raw: p })?
+                    vm.save_pc(0)
+                    break
+                },
+                luau.bytecode.LOP_GETVARARGS => {
+                    let base = vm.cur.base
+                    let n = base - vm.cur.base_ci[vm.cur.ci].func.to_u64() - vm.heap.protos[p].numparams.to_u64() - 1
+                    let b = insn_b(insn)
+                    if b != 0 || !vm.cur.limit_reached(n) {
+                        move_values(mut vm.cur.stack, base + a, base - n, n, if b == 0 { n } else { b - 1 })
+                        if b == 0 { vm.cur.top = base + a + n }
+                        regs = vm.cur.stack.slice_mut(base, base + REGISTER_WINDOW)
+                        continue
+                    }
+                    vm.op_get_varargs(insn, pc)?
+                },
+                luau.bytecode.LOP_DUPCLOSURE => {
+                    let kcl = k[insn_d(insn).to_u32()].bits
+                    if vm.heap.closures[kcl].nupvalues == 0 && vm.heap.closures[kcl].env.raw == vm.heap.closures[cl].env.raw {
+                        // the closure of the constant can be shared
+                        vm.heap.closures[kcl].preload = false
+                        regs[a] = Value.closure(ClosureId { raw: kcl.to_u32() })
+                        continue
+                    }
+                    pc = vm.op_dup_closure(insn, pc, cl)
+                },
+                luau.bytecode.LOP_PREPVARARGS => {
+                    // final position of the first argument: all fixed parameters are copied after the variable ones
+                    let base = vm.cur.top
+                    let stacksize = vm.heap.closures[cl].stacksize.to_u64()
+                    if base + stacksize + a < vm.cur.stacksize - EXTRA_STACK {
+                        let fixed = vm.cur.base
+                        if a != 0 {
+                            move_values(mut vm.cur.stack, base, fixed, a, a)
+                            move_values(mut vm.cur.stack, fixed, 0, 0, a)
+                        }
+                        // rewire our stack frame to point to the new base
+                        let ci = vm.cur.ci
+                        vm.cur.base_ci[ci].base = base.to_u32()
+                        vm.cur.base_ci[ci].top = (base + stacksize).to_u32()
+                        vm.cur.base = base
+                        vm.cur.top = base + stacksize
+                        regs = vm.cur.stack.slice_mut(base, base + REGISTER_WINDOW)
+                        continue
+                    }
+                    vm.op_prep_varargs(insn, pc, cl)?
+                },
+                luau.bytecode.LOP_JUMPBACK => {
+                    if vm.hooks.interrupt {
+                        if vm.op_interrupt(pc)? { return }
+                        code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
+                        k = vm.heap.protos[p].k
+                        regs = vm.cur.stack.slice_mut(vm.cur.base, vm.cur.base + REGISTER_WINDOW)
+                    }
+                    if Host.has_machine_code() {
+                        vm.heap.protos[p].count_execution(1)
+                        code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
+                        k = vm.heap.protos[p].k
+                    }
+                    pc = jump(pc, insn_d(insn))
+                    continue
+                },
+                luau.bytecode.LOP_LOADKX => {
+                    regs[a] = k[code[pc]]
+                    pc += 1
+                    continue
+                },
+                luau.bytecode.LOP_JUMPX => {
+                    if vm.hooks.interrupt {
+                        if vm.op_interrupt(pc)? { return }
+                        code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
+                        k = vm.heap.protos[p].k
+                        regs = vm.cur.stack.slice_mut(vm.cur.base, vm.cur.base + REGISTER_WINDOW)
+                    }
+                    pc = jump(pc, insn.to_i32() >> 8)
+                    continue
+                },
+                luau.bytecode.LOP_FASTCALL | luau.bytecode.LOP_FASTCALL1 | luau.bytecode.LOP_FASTCALL2 | luau.bytecode.LOP_FASTCALL2K | luau.bytecode.LOP_FASTCALL3 => {
+                    pc = vm.fast_call(insn, pc, cl)?
+                },
+                // Special instructions for fast calls, see vm/fastcall.blood. Those that can't handle their arguments go on after the `match`.
+                OP1_SQRT => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        regs[a] = Value.num(x.sqrt())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP1_ABS => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        regs[a] = Value.num(x.abs())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP1_FLOOR => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        regs[a] = Value.num(x.floor())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP1_CEIL => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        regs[a] = Value.num(x.ceil())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP1_BNOT => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        regs[a] = Value.num((~num_to_unsigned(x)).to_f64())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP1_SIN | OP1_COS | OP1_TAN | OP1_ASIN | OP1_ACOS | OP1_ATAN | OP1_EXP | OP1_LOG => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        regs[a] = Value.num(transcendental(PLAIN[(insn & 0xff) - OP_SPECIAL] >> 8, x))
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP1_ASSERT | OPK_ASSERT => {
+                    if vm.heap.safe_envs && !regs[insn_b(insn)].is_false() {
+                        pc += insn_c(insn)
+                        continue
+                    }
+                },
+                OP1_TYPE => {
+                    if vm.heap.safe_envs {
+                        regs[a] = Value.str(vm.ttname[regs[insn_b(insn)].tag])
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP1_SELECT => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs {
+                        // the variable arguments are in front of the base
+                        let n = vm.cur.base - vm.cur.base_ci[vm.cur.ci].func.to_u64() - vm.heap.protos[p].numparams.to_u64() - 1
+                        if regs[ib].tag == LUA_TNUMBER {
+                            let i = num_to_int(regs[ib].as_num()).to_u32().to_u64() - 1
+                            // i >= 1 && i <= n
+                            // note: for now we don't handle negative case (wrap around) and defer to fallback
+                            if i < n {
+                                let v = vm.cur.stack[vm.cur.base - n + i]
+                                regs = vm.cur.stack.slice_mut(vm.cur.base, vm.cur.base + REGISTER_WINDOW)
+                                regs[a] = v
+                                pc += insn_c(insn)
+                                continue
+                            }
+                        } else if regs[ib].tag == LUA_TSTRING && vm.heap.strings[regs[ib].bits].len > 0 && vm.heap.strings[regs[ib].bits].byte(0) == '#' {
+                            regs[a] = Value.num(n.to_f64())
+                            pc += insn_c(insn)
+                            continue
+                        }
+                    }
+                },
+                OP1_VECTOR_MAGNITUDE => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TVECTOR {
+                        regs[a] = Value.num(vec_length(regs[ib]).to_f64())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP1_VECTOR_NORMALIZE => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TVECTOR {
+                        let inv = 1.0f32 / vec_length(regs[ib])
+                        regs[a] = Value.vector(regs[ib].vec_x() * inv, regs[ib].vec_y() * inv, regs[ib].vec_z() * inv)
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP1_LEN => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TSTRING {
+                        regs[a] = Value.num(vm.heap.strings[regs[ib].bits].len.to_f64())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP2_BAND => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        let y = regs[ic].as_num()
+                        regs[a] = Value.num((num_to_unsigned(x) & num_to_unsigned(y)).to_f64())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP2_BOR => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        let y = regs[ic].as_num()
+                        regs[a] = Value.num((num_to_unsigned(x) | num_to_unsigned(y)).to_f64())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP2_BXOR => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        let y = regs[ic].as_num()
+                        regs[a] = Value.num((num_to_unsigned(x) ^ num_to_unsigned(y)).to_f64())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP2_LSHIFT => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        let y = regs[ic].as_num()
+                        let i = num_to_int(y).to_u32()
+                        if i < 32 {
+                            regs[a] = Value.num((num_to_unsigned(x) << i).to_f64())
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP2_RSHIFT => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        let y = regs[ic].as_num()
+                        let i = num_to_int(y).to_u32()
+                        if i < 32 {
+                            regs[a] = Value.num((num_to_unsigned(x) >> i).to_f64())
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP2_LROTATE => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        let y = regs[ic].as_num()
+                        regs[a] = Value.num(num_to_unsigned(x).rotate_left(num_to_int(y).to_u32() & 31).to_f64())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP2_RROTATE => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        let y = regs[ic].as_num()
+                        regs[a] = Value.num(num_to_unsigned(x).rotate_right(num_to_int(y).to_u32() & 31).to_f64())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP2_MAX => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        let y = regs[ic].as_num()
+                        regs[a] = Value.num(if y > x { y } else { x })
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP2_MIN => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        let y = regs[ic].as_num()
+                        regs[a] = Value.num(if y < x { y } else { x })
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OPK_BAND => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        let y = k[code[pc] & 0xffff].as_num()
+                        regs[a] = Value.num((num_to_unsigned(x) & num_to_unsigned(y)).to_f64())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OPK_LOW_BITS => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        let n = code[pc] >> 16
+                        regs[a] = Value.num((num_to_unsigned(x) & (std.u32.MAX >> (32 - n))).to_f64())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OPK_BOR => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        let y = k[code[pc] & 0xffff].as_num()
+                        regs[a] = Value.num((num_to_unsigned(x) | num_to_unsigned(y)).to_f64())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OPK_BXOR => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        let y = k[code[pc] & 0xffff].as_num()
+                        regs[a] = Value.num((num_to_unsigned(x) ^ num_to_unsigned(y)).to_f64())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OPK_LSHIFT => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        let n = code[pc] >> 16
+                        regs[a] = Value.num((num_to_unsigned(x) << (n & 31)).to_f64())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OPK_RSHIFT => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        let n = code[pc] >> 16
+                        regs[a] = Value.num((num_to_unsigned(x) >> (n & 31)).to_f64())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OPK_LROTATE => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                                                regs[a] = Value.num(num_to_unsigned(x).rotate_left((code[pc] >> 16) & 31).to_f64())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OPK_RROTATE => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                                                regs[a] = Value.num(num_to_unsigned(x).rotate_right((code[pc] >> 16) & 31).to_f64())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OPK_EXTRACTK => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        let fw = code[pc] >> 16
+                        regs[a] = Value.num(((num_to_unsigned(x) >> (fw & 31)) & (std.u32.MAX >> (32 - (fw >> 8)))).to_f64())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OPK_MAX => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        let y = k[code[pc] & 0xffff].as_num()
+                        regs[a] = Value.num(if y > x { y } else { x })
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OPK_MIN => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER {
+                        let x = regs[ib].as_num()
+                        let y = k[code[pc] & 0xffff].as_num()
+                        regs[a] = Value.num(if y < x { y } else { x })
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP2_BYTE => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TSTRING && regs[ic].tag == LUA_TNUMBER {
+                        let i = num_to_int(regs[ic].as_num()).to_u32().to_u64() - 1
+                        if i < vm.heap.strings[regs[ib].bits].len.to_u64() {
+                            regs[a] = Value.num(vm.heap.strings[regs[ib].bits].byte(i).to_f64())
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OPK_BYTE => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TSTRING {
+                        let i = (code[pc] >> 16).to_u64() - 1
+                        if i < vm.heap.strings[regs[ib].bits].len.to_u64() {
+                            regs[a] = Value.num(vm.heap.strings[regs[ib].bits].byte(i).to_f64())
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP2_INSERT => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TTABLE {
+                        // growing the table and marking are left to the slow path
+                        let t = regs[ib].bits
+                        if vm.heap.tables[t].readonly == 0 && !(regs[ic].tag >= LUA_TSTRING && is_black(vm.heap.table_slots.marks[t])) {
+                            let at = vm.heap.tables[t].length()
+                            if at < vm.heap.tables[t].array.len() {
+                                vm.heap.tables[t].array[at] = regs[ic].by_parts()
+                                pc += insn_c(insn)
+                                continue
+                            }
+                        }
+                    }
+                },
+                OP2_SETMETATABLE => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TTABLE && regs[ic].tag == LUA_TTABLE {
+                        let t = regs[ib].bits
+                        // note: overwriting non-null metatable is very rare but it requires __metatable check
+                        if vm.heap.tables[t].readonly == 0 && vm.heap.tables[t].metatable.raw == NONE && !is_black(vm.heap.table_slots.marks[t]) {
+                            vm.heap.tables[t].metatable = regs[ic].as_table()
+                            regs[a] = regs[ib]
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP2_VECTOR => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER {
+                        regs[a] = Value.vector(regs[ib].as_num().to_f32(), regs[ic].as_num().to_f32(), 0.0)
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP2_VECTOR_DOT => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TVECTOR && regs[ic].tag == LUA_TVECTOR {
+                        let l = regs[ib]
+                        let r = regs[ic]
+                        regs[a] = Value.num((l.vec_x() * r.vec_x() + l.vec_y() * r.vec_y() + l.vec_z() * r.vec_z()).to_f64())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP2_VECTOR_CROSS => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TVECTOR && regs[ic].tag == LUA_TVECTOR {
+                        let (x, y, z) = (regs[ib].vec_x(), regs[ib].vec_y(), regs[ib].vec_z())
+                        let (bx, by, bz) = (regs[ic].vec_x(), regs[ic].vec_y(), regs[ic].vec_z())
+                        regs[a] = Value.vector(y * bz - z * by, z * bx - x * bz, x * by - y * bx)
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP2_READI8 => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TBUFFER && regs[ic].tag == LUA_TNUMBER {
+                        let (n, known) = buffer_read(vm.heap.buffers[regs[ib].bits].data, luau.bytecode.LBF_BUFFER_READI8, regs[ic].as_num())
+                        if known {
+                            regs[a] = Value.num(n)
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP2_READU8 => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TBUFFER && regs[ic].tag == LUA_TNUMBER {
+                        let (n, known) = buffer_read(vm.heap.buffers[regs[ib].bits].data, luau.bytecode.LBF_BUFFER_READU8, regs[ic].as_num())
+                        if known {
+                            regs[a] = Value.num(n)
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP2_READI16 => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TBUFFER && regs[ic].tag == LUA_TNUMBER {
+                        let (n, known) = buffer_read(vm.heap.buffers[regs[ib].bits].data, luau.bytecode.LBF_BUFFER_READI16, regs[ic].as_num())
+                        if known {
+                            regs[a] = Value.num(n)
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP2_READU16 => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TBUFFER && regs[ic].tag == LUA_TNUMBER {
+                        let (n, known) = buffer_read(vm.heap.buffers[regs[ib].bits].data, luau.bytecode.LBF_BUFFER_READU16, regs[ic].as_num())
+                        if known {
+                            regs[a] = Value.num(n)
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP2_READI32 => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TBUFFER && regs[ic].tag == LUA_TNUMBER {
+                        let (n, known) = buffer_read(vm.heap.buffers[regs[ib].bits].data, luau.bytecode.LBF_BUFFER_READI32, regs[ic].as_num())
+                        if known {
+                            regs[a] = Value.num(n)
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP2_READU32 => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TBUFFER && regs[ic].tag == LUA_TNUMBER {
+                        let (n, known) = buffer_read(vm.heap.buffers[regs[ib].bits].data, luau.bytecode.LBF_BUFFER_READU32, regs[ic].as_num())
+                        if known {
+                            regs[a] = Value.num(n)
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP2_READF32 => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TBUFFER && regs[ic].tag == LUA_TNUMBER {
+                        let (n, known) = buffer_read(vm.heap.buffers[regs[ib].bits].data, luau.bytecode.LBF_BUFFER_READF32, regs[ic].as_num())
+                        if known {
+                            regs[a] = Value.num(n)
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP2_READF64 => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TBUFFER && regs[ic].tag == LUA_TNUMBER {
+                        let (n, known) = buffer_read(vm.heap.buffers[regs[ib].bits].data, luau.bytecode.LBF_BUFFER_READF64, regs[ic].as_num())
+                        if known {
+                            regs[a] = Value.num(n)
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP3_BAND => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    let id = ((code[pc] >> 8) & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER && regs[id].tag == LUA_TNUMBER {
+                        let (n, known) = ternary_builtin(luau.bytecode.LBF_BIT32_BAND, regs[ib].as_num(), regs[ic].as_num(), regs[id].as_num())
+                        if known {
+                            regs[a] = Value.num(n)
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP3_BOR => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    let id = ((code[pc] >> 8) & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER && regs[id].tag == LUA_TNUMBER {
+                        let (n, known) = ternary_builtin(luau.bytecode.LBF_BIT32_BOR, regs[ib].as_num(), regs[ic].as_num(), regs[id].as_num())
+                        if known {
+                            regs[a] = Value.num(n)
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP3_BXOR => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    let id = ((code[pc] >> 8) & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER && regs[id].tag == LUA_TNUMBER {
+                        let (n, known) = ternary_builtin(luau.bytecode.LBF_BIT32_BXOR, regs[ib].as_num(), regs[ic].as_num(), regs[id].as_num())
+                        if known {
+                            regs[a] = Value.num(n)
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP3_MAX => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    let id = ((code[pc] >> 8) & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER && regs[id].tag == LUA_TNUMBER {
+                        let (n, known) = ternary_builtin(luau.bytecode.LBF_MATH_MAX, regs[ib].as_num(), regs[ic].as_num(), regs[id].as_num())
+                        if known {
+                            regs[a] = Value.num(n)
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP3_MIN => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    let id = ((code[pc] >> 8) & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER && regs[id].tag == LUA_TNUMBER {
+                        let (n, known) = ternary_builtin(luau.bytecode.LBF_MATH_MIN, regs[ib].as_num(), regs[ic].as_num(), regs[id].as_num())
+                        if known {
+                            regs[a] = Value.num(n)
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP3_CLAMP => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    let id = ((code[pc] >> 8) & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER && regs[id].tag == LUA_TNUMBER {
+                        let (n, known) = ternary_builtin(luau.bytecode.LBF_MATH_CLAMP, regs[ib].as_num(), regs[ic].as_num(), regs[id].as_num())
+                        if known {
+                            regs[a] = Value.num(n)
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP3_LERP => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    let id = ((code[pc] >> 8) & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER && regs[id].tag == LUA_TNUMBER {
+                        let (n, known) = ternary_builtin(luau.bytecode.LBF_MATH_LERP, regs[ib].as_num(), regs[ic].as_num(), regs[id].as_num())
+                        if known {
+                            regs[a] = Value.num(n)
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP3_VECTOR => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    let id = ((code[pc] >> 8) & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER && regs[ic].tag == LUA_TNUMBER && regs[id].tag == LUA_TNUMBER {
+                        regs[a] = Value.vector(regs[ib].as_num().to_f32(), regs[ic].as_num().to_f32(), regs[id].as_num().to_f32())
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP3_WRITEU8 => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    let id = ((code[pc] >> 8) & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TBUFFER && regs[ic].tag == LUA_TNUMBER && regs[id].tag == LUA_TNUMBER {
+                        if buffer_write(mut vm.heap.buffers[regs[ib].bits].data, luau.bytecode.LBF_BUFFER_WRITEU8, regs[ic].as_num(), regs[id].as_num()) {
+                            pc += insn_c(insn)
+                            continue
+                        }
+                    }
+                },
+                OP3_WRITEU16 => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    let id = ((code[pc] >> 8) & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TBUFFER && regs[ic].tag == LUA_TNUMBER && regs[id].tag == LUA_TNUMBER {
+                        if buffer_write(mut vm.heap.buffers[regs[ib].bits].data, luau.bytecode.LBF_BUFFER_WRITEU16, regs[ic].as_num(), regs[id].as_num()) {
+                            pc += insn_c(insn)
+                            continue
+                        }
+                    }
+                },
+                OP3_WRITEU32 => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    let id = ((code[pc] >> 8) & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TBUFFER && regs[ic].tag == LUA_TNUMBER && regs[id].tag == LUA_TNUMBER {
+                        if buffer_write(mut vm.heap.buffers[regs[ib].bits].data, luau.bytecode.LBF_BUFFER_WRITEU32, regs[ic].as_num(), regs[id].as_num()) {
+                            pc += insn_c(insn)
+                            continue
+                        }
+                    }
+                },
+                OP3_WRITEF32 => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    let id = ((code[pc] >> 8) & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TBUFFER && regs[ic].tag == LUA_TNUMBER && regs[id].tag == LUA_TNUMBER {
+                        if buffer_write(mut vm.heap.buffers[regs[ib].bits].data, luau.bytecode.LBF_BUFFER_WRITEF32, regs[ic].as_num(), regs[id].as_num()) {
+                            pc += insn_c(insn)
+                            continue
+                        }
+                    }
+                },
+                OP3_WRITEF64 => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    let id = ((code[pc] >> 8) & 0xff).to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TBUFFER && regs[ic].tag == LUA_TNUMBER && regs[id].tag == LUA_TNUMBER {
+                        if buffer_write(mut vm.heap.buffers[regs[ib].bits].data, luau.bytecode.LBF_BUFFER_WRITEF64, regs[ic].as_num(), regs[id].as_num()) {
+                            pc += insn_c(insn)
+                            continue
+                        }
+                    }
+                },
+                OPV_BAND => {
+                    let b = insn_b(insn)
+                    let n = if b == 0 { vm.cur.top - vm.cur.base - a - 1 } else { b - 1 }
+                    if vm.heap.safe_envs && n - 2 < 2 && regs[a + 1].tag == LUA_TNUMBER && regs[a + 2].tag == LUA_TNUMBER && (n == 2 || regs[a + 3].tag == LUA_TNUMBER) {
+                        let r = num_to_unsigned(regs[a + 1].as_num()) & num_to_unsigned(regs[a + 2].as_num())
+                        if n == 3 { r &= num_to_unsigned(regs[a + 3].as_num()) }
+                        regs[a] = Value.num(r.to_f64())
+                        // top might be pointing to the middle of the stack frame if the arguments went up to it
+                        if insn.to_i32() < 0 { vm.cur.top = vm.cur.base + a + 1 } else if b == 0 { vm.cur.top = vm.cur.base_ci[vm.cur.ci].top.to_u64() }
+                        pc += ((insn >> 24) & 127).to_u64()
+                        continue
+                    }
+                },
+                OPV_BOR => {
+                    let b = insn_b(insn)
+                    let n = if b == 0 { vm.cur.top - vm.cur.base - a - 1 } else { b - 1 }
+                    if vm.heap.safe_envs && n - 2 < 2 && regs[a + 1].tag == LUA_TNUMBER && regs[a + 2].tag == LUA_TNUMBER && (n == 2 || regs[a + 3].tag == LUA_TNUMBER) {
+                        let r = num_to_unsigned(regs[a + 1].as_num()) | num_to_unsigned(regs[a + 2].as_num())
+                        if n == 3 { r |= num_to_unsigned(regs[a + 3].as_num()) }
+                        regs[a] = Value.num(r.to_f64())
+                        // top might be pointing to the middle of the stack frame if the arguments went up to it
+                        if insn.to_i32() < 0 { vm.cur.top = vm.cur.base + a + 1 } else if b == 0 { vm.cur.top = vm.cur.base_ci[vm.cur.ci].top.to_u64() }
+                        pc += ((insn >> 24) & 127).to_u64()
+                        continue
+                    }
+                },
+                OPV_BXOR => {
+                    let b = insn_b(insn)
+                    let n = if b == 0 { vm.cur.top - vm.cur.base - a - 1 } else { b - 1 }
+                    if vm.heap.safe_envs && n - 2 < 2 && regs[a + 1].tag == LUA_TNUMBER && regs[a + 2].tag == LUA_TNUMBER && (n == 2 || regs[a + 3].tag == LUA_TNUMBER) {
+                        let r = num_to_unsigned(regs[a + 1].as_num()) ^ num_to_unsigned(regs[a + 2].as_num())
+                        if n == 3 { r ^= num_to_unsigned(regs[a + 3].as_num()) }
+                        regs[a] = Value.num(r.to_f64())
+                        // top might be pointing to the middle of the stack frame if the arguments went up to it
+                        if insn.to_i32() < 0 { vm.cur.top = vm.cur.base + a + 1 } else if b == 0 { vm.cur.top = vm.cur.base_ci[vm.cur.ci].top.to_u64() }
+                        pc += ((insn >> 24) & 127).to_u64()
+                        continue
+                    }
+                },
+                luau.bytecode.LOP_COVERAGE => {
+                    // update hits with saturated add and patch the instruction in place
+                    let hits = insn.to_i32() >> 8
+                    if hits < 8388607 { hits += 1 }
+                    vm.heap.protos[p].code[pc - 1] = (insn & 0xff) | (hits.to_u32() << 8)
+                    code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
+                    continue
+                },
+                luau.bytecode.LOP_JUMPXEQKNIL => {
+                    let aux = code[pc]
+                    pc = if (regs[a].tag == LUA_TNIL) != (aux >> 31 != 0) { jump(pc, insn_d(insn)) } else { pc + 1 }
+                    continue
+                },
+                luau.bytecode.LOP_JUMPXEQKB => {
+                    let aux = code[pc]
+                    let v = regs[a]
+                    let eq = v.tag == LUA_TBOOLEAN && v.bits == (aux & 1).to_u64()
+                    pc = if eq != (aux >> 31 != 0) { jump(pc, insn_d(insn)) } else { pc + 1 }
+                    continue
+                },
+                luau.bytecode.LOP_JUMPXEQKN => {
+                    let aux = code[pc]
+                    let v = regs[a]
+                    let eq = v.tag == LUA_TNUMBER && v.as_num() == k[aux & 0xffffff].as_num()
+                    pc = if eq != (aux >> 31 != 0) { jump(pc, insn_d(insn)) } else { pc + 1 }
+                    continue
+                },
+                luau.bytecode.LOP_JUMPXEQKS => {
+                    let aux = code[pc]
+                    let v = regs[a]
+                    let eq = v.tag == LUA_TSTRING && v.bits == k[aux & 0xffffff].bits
+                    pc = if eq != (aux >> 31 != 0) { jump(pc, insn_d(insn)) } else { pc + 1 }
+                    continue
+                },
+                luau.bytecode.LOP_GETUDATAKS => {
+                    let aux = code[pc]
+                    pc += 1
+                    if !vm.op_get_udata(insn, pc, aux)? {
+                        // Slow path - backpatch and dispatch to regular table access
+                        vm.deoptimize(pc, luau.bytecode.LOP_GETTABLEKS)
+                        pc -= 2
+                    }
+                },
+                luau.bytecode.LOP_SETUDATAKS => {
+                    let aux = code[pc]
+                    pc += 1
+                    if !vm.op_set_udata(insn, pc, aux)? {
+                        // Slow path - backpatch and dispatch to regular table access
+                        vm.deoptimize(pc, luau.bytecode.LOP_SETTABLEKS)
+                        pc -= 2
+                    }
+                },
+                luau.bytecode.LOP_NAMECALLUDATA => {
+                    let aux = code[pc]
+                    pc += 1
+                    let r = vm.op_namecall_udata(insn, pc, aux)?
+                    if r == 2 { return }
+                    if r == 0 {
+                        // Slow path - backpatch and dispatch to regular namecall
+                        vm.deoptimize(pc, luau.bytecode.LOP_NAMECALL)
+                        pc -= 2
+                    } else {
+                        pc = vm.cur.base_ci[vm.cur.ci].savedpc.to_u64()
+                    }
+                },
+                luau.bytecode.LOP_NEWCLASSMEMBER => {
+                    let aux = code[pc]
+                    pc += 1
+                    vm.op_new_class_member(insn, pc, aux)?
+                },
+                luau.bytecode.LOP_CMPPROTO => {
+                    let funid = code[pc]
+                    pc += 1
+                    let v = regs[a]
+                    if v.tag != LUA_TFUNCTION || vm.heap.closures[v.bits].is_c || vm.heap.protos[vm.heap.closures[v.bits].p.raw].funid != funid {
+                        pc = jump(pc, insn_d(insn) - 1)
+                    }
+                    continue
+                },
+                luau.bytecode.LOP_FASTPCALL => {
+                    if vm.hooks.interrupt {
+                        if vm.op_interrupt(pc)? { return }
+                        code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
+                        k = vm.heap.protos[p].k
+                        regs = vm.cur.stack.slice_mut(vm.cur.base, vm.cur.base + REGISTER_WINDOW)
+                    }
+                    let r = vm.op_fast_pcall(insn, pc, cl)?
+                    if r == 1 { break }
+                    if r == 3 { return }
+                    if r == 2 { pc += insn_c(insn) + 1 } // skip instructions that compute function as well as CALL
+                },
+                luau.bytecode.LOP_NEWCLASS => {
+                    pc += 1
+                    vm.op_new_class(insn, pc)?
+                },
+                luau.bytecode.LOP_CONSTRUCT => {
+                    pc += 1
+                    vm.op_construct(insn, pc)
+                },
+                luau.bytecode.LOP_FINCONSTRUCT => {
+                    let v = regs[a]
+                    if v.tag == LUA_TOBJECT {
+                        // Class construction from a previous CONSTRUCT was successful, so do the work of the CALL and skip it
+                        let skip = insn_c(insn)
+                        let call = code[pc + skip]
+                        let ra = insn_a(call)
+                        let nresults = insn_c(call)
+                        regs[ra] = v
+                        if nresults > 2 {
+                            move_values(mut vm.cur.stack, vm.cur.base + ra + 1, 0, 0, nresults - 2)
+                            regs = vm.cur.stack.slice_mut(vm.cur.base, vm.cur.base + REGISTER_WINDOW)
+                        }
+                        vm.cur.top = if nresults == 0 { vm.cur.base + ra + 1 } else { vm.cur.base_ci[vm.cur.ci].top.to_u64() }
+                        pc += skip + 1
+                    }
+                    continue
+                },
+                luau.bytecode.LOP_GETPRIVATEFIELD => {
+                    let aux = code[pc]
+                    pc += 1
+                    vm.op_get_private_field(insn, pc, aux, cl)?
+                },
+                luau.bytecode.LOP_SETPRIVATEFIELD => {
+                    let aux = code[pc]
+                    pc += 1
+                    vm.op_set_private_field(insn, pc, aux, cl)?
+                },
+                luau.bytecode.LOP_BREAK => {
+                    vm.save_pc(pc - 1)
+                    if vm.break_hook(p, pc - 1)? { return }
+                    break
+                },
+                // OP_RESUME: the instruction before this one was executed alone
+                _ => {
+                    vm.save_pc(pc - 1)
+                    break
+                },
+            }
+            // whatever gets here used all of the VM; everything else has continued already
+            if insn & 0xff >= OP_SPECIAL { pc = vm.fast_call(insn, pc, cl)? }
+            code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
+            k = vm.heap.protos[p].k
+            regs = vm.cur.stack.slice_mut(vm.cur.base, vm.cur.base + REGISTER_WINDOW)
+        }
+    }
+}
+
+// Debugging. Breakpoints and single steps have to execute one instruction of a function and then stop again. For that,
+// `Vm.debug_code` holds a copy of the function's code in which only that instruction is left and all others are OP_RESUME.
+
+/// Prepares for executing the instruction at `pc` alone, as if its opcode was `op`.
+fn Vm.isolate(mut vm: Vm, p: u32, pc: u64, op: u32) {
+    let copy = vm.heap.protos[p].code.clone()
+    let i: u64 = 0
+    while i < copy.len() {
+        // breakpoints replace opcodes; `debuginsn` has the original ones
+        let orig = if vm.heap.protos[p].debuginsn.len() > 0 { vm.heap.protos[p].debuginsn[i].to_u32() } else { copy[i] & 0xff }
+        copy[i] = (copy[i] & 0xffffff00) | (if i == pc { op } else { OP_RESUME })
+        i += if has_aux(orig) { 2 } else { 1 }
+    }
+    vm.debug_code = move copy
+    vm.debug_proto = p
+}
+
+/// Invoke a debugger callback at the current instruction, including on a paused thread.
+/// The callback can use the stack and capture host data (upstream lua_callhook).
+pub fn Vm.call_hook(mut vm: Vm, hook: (mut Vm, i32) -> () fails E) fails { LuaError, E } {
+    let ci = vm.cur.ci
+    let base = vm.cur.base
+    let top = vm.cur.top
+    let ci_top = vm.cur.base_ci[ci].top
+    let status = vm.cur.status
+    // if the hook is called externally on a paused thread, we need to make sure the paused thread can emit Luau calls
+    if status == LUA_YIELD || status == LUA_BREAK {
+        vm.cur.status = LUA_OK
+        vm.cur.base = vm.cur.base_ci[ci].base.to_u64()
+    }
+    // note: the pc expectations of the hook are matching the general "pc points to next instruction"
+    // however, for the hook to be able to continue execution from the same point, this is called with savedpc at the *current* instruction
+    let oldsavedpc = vm.cur.base_ci[ci].savedpc
+    let line: i32 = -1
+    if vm.cur.base_ci[ci].is_lua() {
+        let p = vm.cur.base_ci[ci].p.raw
+        if oldsavedpc.to_u64() != vm.heap.protos[p].code.len() { vm.cur.base_ci[ci].savedpc += 1 }
+        line = vm.current_line(vm.cur.base_ci[ci])
+    }
+    vm.reserve_stack(LUA_MINSTACK)? // ensure minimum stack size
+    vm.cur.base_ci[ci].top = (vm.cur.top + LUA_MINSTACK).to_u32()
+    hook(mut vm, line)?
+    vm.cur.base_ci[ci].savedpc = oldsavedpc
+    vm.cur.base_ci[ci].top = ci_top
+    vm.cur.top = top
+    // note that we only restore the paused state if the hook hasn't yielded by itself
+    if status == LUA_YIELD && vm.cur.status != LUA_YIELD {
+        vm.cur.status = LUA_YIELD
+        vm.cur.base = base
+    } else if status == LUA_BREAK {
+        vm.cur.status = LUA_BREAK
+        vm.cur.base = base
+    }
+}
+
+/// Runs the debugstep hook and prepares for one instruction. Returns whether the hook stopped the thread.
+fn Vm.step_hook(mut vm: Vm, p: u32, pc: u64) -> bool needs { Host } fails { LuaError } {
+    // a breakpoint has prepared its instruction itself
+    if vm.debug_proto == p && vm.debug_code[pc] & 0xff != OP_RESUME { return false }
+    let op = vm.heap.protos[p].code[pc] & 0xff
+    if vm.hooks.debugstep && op != luau.bytecode.LOP_PREPVARARGS && op != luau.bytecode.LOP_BREAK {
+        vm.call_hook { state, line => Host.debugstep(mut state, line)? }?
+        // allow debugstep hook to put thread into error/yield state
+        if vm.cur.status != LUA_OK { return true }
+        op = vm.heap.protos[p].code[pc] & 0xff
+    }
+    vm.isolate(p, pc, op)
+    false
+}
+
+/// Runs the debugbreak hook and prepares for the instruction that the breakpoint replaced. Returns whether the hook stopped
+/// the thread.
+fn Vm.break_hook(mut vm: Vm, p: u32, pc: u64) -> bool needs { Host } fails { LuaError } {
+    let op = vm.heap.protos[p].debuginsn[pc].to_u32()
+    if vm.hooks.debugbreak {
+        vm.call_hook { state, line => Host.debugbreak(mut state, line)? }?
+        // allow debugbreak hook to put thread into error/yield state
+        if vm.cur.status != LUA_OK { return true }
+    }
+    vm.isolate(p, pc, op)
+    false
+}

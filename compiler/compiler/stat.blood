@@ -1,0 +1,257 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.compiler
+
+priv fn compile_body(mut c: Compiler, a: luau.ast.Ast, block: luau.ast.StatId) -> bool fails { CompileAbort } {
+    let .Block { body, .. } = a.stat_kind(block) else { return false }
+    let locals = BlockLocals { first: c.stack.len(), seen: c.stack.len() }
+    for s in a.list(body) {
+        pop_stat_locals(mut c, a, block, s, mut locals)
+        if compile_stat(mut c, a, s)? { return true }
+    }
+    false
+}
+
+// The result says whether control never gets past the statement, exactly like always_terminates.
+priv fn compile_stat(mut c: Compiler, a: luau.ast.Ast, s: luau.ast.StatId) -> bool fails { CompileAbort } {
+    let node = a.stat(s)
+    let loc = node.loc
+    line(mut c, loc)
+    if c.coverage >= 1 && !skip_coverage(node.kind) {
+        c.b.emit_abc(luau.bytecode.LOP_COVERAGE, 0, 0, 0)
+    }
+    match node.kind {
+        .Block { .. } => {
+            let top = c.top
+            let old = c.stack.len()
+            c.block_depth += 1
+            let terminated = compile_body(mut c, a, s)?
+            c.block_depth -= 1
+            if !terminated { close_locals(mut c, old) }
+            pop_locals(mut c, a, old)
+            c.top = top
+            return terminated
+        }
+        .If { condition, condition_local, thenbody, elsebody, .. } =>
+            return compile_if(mut c, a, loc, condition, condition_local, thenbody, elsebody)?
+        .While { condition, condition_local, body, .. } => compile_while(mut c, a, loc, condition, condition_local, body)?
+        .Repeat { condition, body, .. } => compile_repeat(mut c, a, loc, condition, body)?
+        .For { .. } => compile_for(mut c, a, s)?
+        .ForIn { vars, values, body, .. } => compile_for_in(mut c, a, loc, a.list(vars), a.list(values), body)?
+        _ => {
+            compile_simple_stat(mut c, a, s, node)?
+            return node.kind is .Return(_) | .Break | .Continue
+        }
+    }
+    false
+}
+
+priv fn skip_coverage(kind: luau.ast.Stat) -> bool {
+    kind is .Block { .. } | .TypeAlias { .. }
+}
+
+// Keep register allocation and assignment temporaries out of each enclosing block.
+@inline(never)
+priv fn compile_simple_stat(mut c: Compiler, a: luau.ast.Ast, s: luau.ast.StatId, node: luau.ast.StatNode) fails { CompileAbort } {
+    let loc = node.loc
+    match node.kind {
+        .Break | .Continue => {
+            let is_break = a.stat_kind(s) is .Break
+            let i = c.loops.len() - 1
+            if !is_break && c.loops[i].first_continue.is_none() { c.loops[i].first_continue = .Some(s) }
+            let start = if is_break { c.loops[i].offset } else { c.loops[i].continue_offset }
+            close_locals(mut c, start)
+            let label = jump(mut c, luau.bytecode.LOP_JUMP, 0)
+            c.jumps.push(LoopJump { is_break, label })
+        }
+        .Return(list) => {
+            if !c.frames.is_empty() {
+                let i = c.frames.len() - 1
+                let target = c.frames[i].target
+                let count = c.frames[i].count
+                let offset = c.frames[i].offset
+                temp_list(mut c, a, a.list(list), target, count, false)?
+                close_locals(mut c, offset)
+                let label = jump(mut c, luau.bytecode.LOP_JUMP, 0)
+                c.frames[i].jumps.push(label)
+            } else { compile_return(mut c, a, loc, a.list(list))? }
+        }
+        .Expr(x) => {
+            if a.expr_kind(x) is .Call { .. } {
+                let target = c.top
+                compile_call(mut c, a, x, target, 0, false, false)?
+                c.top = target
+            } else { side_expr(mut c, a, x)? }
+        }
+        .Local { vars, values, .. } => {
+            for v in a.list(vars) { check_export(mut c, a, v, loc)? }
+            compile_locals(mut c, a, loc, a.list(vars), a.list(values))?
+        }
+        .Assign { vars, values } => compile_assign(mut c, a, loc, a.list(vars), a.list(values))?
+        .CompoundAssign { op, var, value } => compile_compound(mut c, a, loc, op, var, value)?
+        .Function { name, func } => compile_stat_function(mut c, a, loc, name, func)?
+        .LocalFunction { name, func, .. } => {
+            let reg = reuse_local(mut c, a, name)
+            if reg == INVALID { reg = alloc(mut c, loc, 1)? }
+            push_local(mut c, a, name, reg, DEFAULT_PC)?
+            let .Function(id) = a.expr_kind(func) else { return }
+            compile_closure(mut c, a, id, a.expr(func).loc, reg, INVALID)?
+            // Recursive functions need their register before the closure is created,
+            // but the debugger should only expose the initialized value.
+            c.locals[name.raw].debug_pc = c.b.get_debug_pc()
+        }
+        .TypeAlias { exported, .. } => { if exported && at_top_level(c) { c.type_exports = true } }
+        .Class { .. } => compile_class(mut c, a, s)?
+        .TryCatch { .. } => fail compile_error(mut c.error, loc, "try/catch is not supported yet")
+        _ => ()
+    }
+}
+
+priv fn compile_locals(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, vars: [luau.ast.LocalId], values: [luau.ast.ExprId]) fails { CompileAbort } {
+    if c.opt >= 1 && values.len() <= vars.len() {
+        let redundant = true
+        for v in vars {
+            if !c.p.variables[v.raw].constant || (a.local(v).is_exported && c.export_cid < 0) { redundant = false }
+        }
+        if redundant { return }
+    }
+    if c.opt >= 1 && vars.len() == 1 && values.len() == 1 {
+        let v = vars[0]
+        let x = values[0]
+        if a.expr_kind(unwrap_expr(a, x)) is .Local { local, .. } {
+            let reg = local_reg(c, local)
+            if reg != INVALID && !c.p.variables[v.raw].written && !c.p.variables[local.raw].written &&
+                !a.local(v).is_exported && !a.local(local).is_exported {
+                return push_local(mut c, a, v, reg, DEFAULT_PC)?
+            }
+        }
+        if !c.frames.is_empty() && c.frames[c.frames.len() - 1].result == v {
+            let target = c.frames[c.frames.len() - 1].target
+            compile_expr(mut c, a, x, target, true)?
+            return push_local(mut c, a, v, target, DEFAULT_PC)?
+        }
+        let target = reuse_local(mut c, a, v)
+        if target != INVALID {
+            let pc = c.b.get_debug_pc()
+            compile_expr(mut c, a, x, target, true)?
+            return push_local(mut c, a, v, target, pc)?
+        }
+    }
+    let base = alloc(mut c, loc, vars.len().to_u32())?
+    let pc = c.b.get_debug_pc()
+    temp_list(mut c, a, values, base, vars.len().to_u32(), true)?
+    for i in 0..vars.len() {
+        let v = vars[i]
+        let reg = base + i.to_u32()
+        if a.local(v).is_exported && (!c.p.variables[v.raw].constant || c.export_cid < 0) {
+            ensure_export_table(mut c, a, loc)?
+            let table = export_table_reg(mut c, a, loc)?
+            export_member(mut c, a, v, reg, table)?
+        } else { push_local(mut c, a, v, reg, pc)? }
+    }
+}
+
+priv fn compile_return(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, list: [luau.ast.ExprId]) fails { CompileAbort } {
+    if list.len() >= 255 { fail compile_error(mut c.error, loc, "Exceeded return count limit; simplify the code to compile") }
+    if c.main { c.module_return = true }
+    let scope = c.top
+    let base: u32 = 0
+    let mult = false
+    let consecutive = list.is_empty()
+    if !list.is_empty() {
+        base = expr_reg(c, a, list[0])
+        if base != INVALID {
+            let prefix: u64 = 1
+            while prefix < list.len() && expr_reg(c, a, list[prefix]) == base + prefix.to_u32() { prefix += 1 }
+            consecutive = prefix == list.len()
+            if !consecutive && base + prefix.to_u32() == c.top {
+                let all = true
+                for x in list { if expr_reg(c, a, x) == INVALID { all = false } }
+                if all {
+                    let _ = alloc(mut c, loc, (list.len() - prefix).to_u32())?
+                    for i in prefix..list.len() {
+                        let src = expr_reg(c, a, list[i])
+                        c.b.emit_abc(luau.bytecode.LOP_MOVE, base + i.to_u32(), src, 0)
+                    }
+                    consecutive = true
+                }
+            }
+        }
+    }
+    if !consecutive {
+        base = alloc(mut c, loc, list.len().to_u32())?
+        if list.len() == 1 && !is_mult_ret(c, a, list[0]) { base = auto_temp(mut c, a, list[0], base, INVALID)? }
+        else {
+            for i in 0..list.len() {
+                if i + 1 == list.len() { mult = temp_mult_ret(mut c, a, list[i], base + i.to_u32())? }
+                else { temp_top(mut c, a, list[i], base + i.to_u32())? }
+            }
+        }
+    }
+    close_locals(mut c, 0)
+    if mult { c.has_mult_ret = true }
+    c.b.emit_abc(luau.bytecode.LOP_RETURN, base, if mult { 0 } else { list.len().to_u32() + 1 }, 0)
+    c.top = scope
+}
+
+// A conditional break or continue can jump directly to the loop target.
+@inline(never)
+priv fn try_loop_jump(mut c: Compiler, a: luau.ast.Ast, cond: luau.ast.ExprId, yes: luau.ast.StatId) -> bool fails { CompileAbort } {
+    if a.stat_kind(yes) is .Block { body, .. } && body.len() == 1 {
+        let body = a.list(body)
+        let child = body[0]
+        let is_break = a.stat_kind(child) is .Break
+        let i = c.loops.len() - 1
+        let start = if is_break { c.loops[i].offset } else { c.loops[i].continue_offset }
+        if (is_break || a.stat_kind(child) is .Continue) && capture_reg(c, start) == INVALID {
+            if !is_break && c.loops[i].first_continue.is_none() { c.loops[i].first_continue = .Some(child) }
+            let labels: Vec<u32> = []
+            condition_value(mut c, a, cond, INVALID, mut labels, true)?
+            for label in labels { c.jumps.push(LoopJump { is_break, label }) }
+            return true
+        }
+    }
+    false
+}
+
+priv fn compile_if(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, cond: luau.ast.ExprId, var: Option<luau.ast.LocalId>, yes: luau.ast.StatId, no: Option<luau.ast.StatId>) -> bool fails { CompileAbort } {
+    let k = c.p.constants[cond.raw]
+    if falsy(k) {
+        if no is .Some(other) { return compile_stat(mut c, a, other)? }
+        return false
+    }
+    if a.expr_kind(cond) is .Binary { op: .And, left, right } && falsy(c.p.constants[right.raw]) {
+        side_expr(mut c, a, left)?
+        if no is .Some(other) { return compile_stat(mut c, a, other)? && always_terminates(c.p, a, yes) }
+        return false
+    }
+    let labels: Vec<u32> = []
+    let terminates = false
+    if var is .Some(v) {
+        let old = c.stack.len()
+        let top = c.top
+        let reg = bind_condition(mut c, a, loc, v, cond)?
+        if !truthful(k) { labels.push(jump(mut c, luau.bytecode.LOP_JUMPIFNOT, reg)) }
+        terminates = compile_stat(mut c, a, yes)?
+        if !terminates { close_locals(mut c, old) }
+        pop_locals(mut c, a, old)
+        c.top = top
+    } else {
+        if no.is_none() && !c.loops.is_empty() && try_loop_jump(mut c, a, cond, yes)? { return truthful(k) }
+        condition_value(mut c, a, cond, INVALID, mut labels, false)?
+        terminates = compile_stat(mut c, a, yes)?
+    }
+    if truthful(k) { return terminates }
+    if no is .Some(other) && !labels.is_empty() {
+        let skip = if terminates { DEFAULT_PC } else { jump(mut c, luau.bytecode.LOP_JUMP, 0) }
+        let start = c.b.emit_label()
+        let other_terminates = compile_stat(mut c, a, other)?
+        patch_all(mut c, loc, labels, start)?
+        let end = c.b.emit_label()
+        if !terminates { patch(mut c, loc, skip, end)? }
+        return terminates && other_terminates
+    }
+    let end = c.b.emit_label()
+    patch_all(mut c, loc, labels, end)?
+    // The other branch is left out if the condition can't fail, but upstream asks about it all the same.
+    terminates && no is .Some(other) && always_terminates(c.p, a, other)
+}

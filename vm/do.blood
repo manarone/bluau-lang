@@ -1,0 +1,674 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// Stack and call structure: calls, errors, yields and coroutines (upstream `ldo.cpp`).
+namespace luau.vm
+
+/// Keeps the largest stack allocation request under 1GB.
+const MAX_STACK_SIZE: u64 = 67108864
+
+// Results from `precall`.
+/// Initiated a call to a Luau function.
+pub const PCRLUA: u32 = 0
+/// Did a call to a native function.
+pub const PCRC: u32 = 1
+/// The native function yielded.
+pub const PCRYIELD: u32 = 2
+
+/// What a native function returns to yield.
+pub const C_CALL_YIELD: i32 = -1
+
+/// Whether the current thread has stopped executing.
+@inline(always)
+pub fn Thread.is_yielded(th: Thread) -> bool { th.status == LUA_YIELD || th.status == LUA_BREAK || th.status == SCHEDULED_REENTRY }
+
+/// How many registers the interpreter loop can see from the base of a function on. Operands are smaller than 256, and a constant
+/// length lets the compiler drop the bounds checks on them.
+pub const REGISTER_WINDOW: u64 = 264
+/// Slots behind the stack of a thread that executes Luau code, so that every function has a full window.
+const STACK_SLACK: u64 = 264
+
+/// Gives the current thread the slots that the interpreter loop needs behind the stack.
+@cold
+fn Vm.add_slack(mut vm: Vm) { vm.cur.reallocate(vm.cur.stacksize + STACK_SLACK) }
+
+/// Gives the memory of these slots back.
+fn Thread.drop_slack(mut th: Thread) { th.reallocate(th.stacksize) }
+
+/// Moves the stack to a new allocation of another size.
+fn Thread.reallocate(mut th: Thread, size: u64) {
+    let stack = Vec.filled(size, NIL)
+    let kept = if size < th.stack.len() { size } else { th.stack.len() }
+    let copied = std.slice.copy_from(mut stack.slice_mut(0, kept), th.stack.view_of()[..kept])
+    assert copied == kept
+    th.stack = move stack
+}
+
+/// Reallocates the stack of the current thread for `newsize` usable slots: `luaD_reallocstack`.
+pub fn Vm.resize_stack(mut vm: Vm, newsize: u64) {
+    let memcat = vm.heap.threads[vm.cur_id.raw].memcat
+    let realsize = newsize + EXTRA_STACK
+    vm.heap.discharge(vm.cur.stacksize * 16, memcat)
+    vm.heap.charge(realsize * 16, memcat)
+    let size = realsize + (vm.cur.stack.len() - vm.cur.stacksize)
+    vm.cur.stacksize = realsize
+    vm.cur.reallocate(size)
+}
+
+/// Reallocates the call frames: `luaD_reallocCI`.
+pub fn Vm.realloc_ci(mut vm: Vm, newsize: u64) {
+    let memcat = vm.heap.threads[vm.cur_id.raw].memcat
+    let old = vm.cur.base_ci.len()
+    vm.heap.discharge(old * SIZEOF_CALLINFO, memcat)
+    vm.heap.charge(newsize * SIZEOF_CALLINFO, memcat)
+    if newsize > old {
+        vm.cur.base_ci.reserve(newsize - old)
+        for _ in old..newsize { vm.cur.base_ci.push(NO_CALL) }
+    } else {
+        vm.cur.base_ci.truncate(newsize)
+    }
+}
+
+/// The size for `n` extra elements; if possible, stack size growth factor is 2x.
+fn Thread.grown_size(th: Thread, n: u64) -> u64 { if n <= th.stacksize { 2 * th.stacksize } else { th.stacksize + n } }
+
+/// Whether the stack is too small for `n` more elements.
+@inline(always) @overflow(wrap)
+fn Thread.limit_reached(th: Thread, n: u64) -> bool { th.stacksize - EXTRA_STACK <= th.top + n }
+
+@cold
+fn Vm.grow_stack(mut vm: Vm, n: u64) fails { LuaError } {
+    let size = vm.cur.grown_size(n)
+    // 'out of memory' error because space for a custom error message cannot be guaranteed here
+    if size > MAX_STACK_SIZE { fail LuaError { status: LUA_ERRMEM } }
+    vm.check_alloc(size * 16)?
+    vm.resize_stack(size)
+}
+
+/// Makes sure the stack has room for `n` more elements: `luaD_checkstack`.
+@inline(always)
+pub fn Vm.reserve_stack(mut vm: Vm, n: u64) fails { LuaError } { if vm.cur.limit_reached(n) { vm.grow_stack(n)? } }
+
+/// The same for a call frame that was just set up: `luaD_checkstackfornewci`.
+@inline(always)
+fn Vm.reserve_stack_for_call(mut vm: Vm, n: u64) fails { LuaError } { if vm.cur.limit_reached(n) { vm.grow_stack_for_call(n)? } }
+
+@cold
+fn Vm.grow_stack_for_call(mut vm: Vm, n: u64) fails { LuaError } {
+    let size = vm.cur.grown_size(n)
+    if size > MAX_STACK_SIZE || size * 16 > vm.heap.alloc_limit {
+        // reallocation was performed to setup a new CallInfo frame, which we have to remove
+        vm.cur.ci -= 1
+        vm.cur.base = vm.cur.base_ci[vm.cur.ci].base.to_u64()
+        vm.cur.top = vm.cur.base_ci[vm.cur.ci].top.to_u64()
+        fail LuaError { status: LUA_ERRMEM }
+    }
+    vm.resize_stack(size)
+}
+
+/// Adds a call frame: `incr_ci`.
+@inline(always)
+pub fn Vm.push_ci(mut vm: Vm, ci: CallInfo) fails { LuaError } {
+    if vm.cur.ci + 1 == vm.cur.base_ci.len() { vm.grow_ci()? }
+    vm.cur.ci += 1
+    vm.cur.base_ci[vm.cur.ci] = ci
+}
+
+@cold
+fn Vm.grow_ci(mut vm: Vm) fails { LuaError } {
+    // allow extra stack space to handle stack overflow in xpcall
+    let hardlimit = LUAI_MAXCALLS + (LUAI_MAXCALLS >> 3)
+    let size = vm.cur.base_ci.len()
+    if size >= hardlimit { fail LuaError { status: LUA_ERRERR } } // error while handling stack error
+    let request = size * 2
+    vm.realloc_ci(if size >= LUAI_MAXCALLS { hardlimit } else if request < LUAI_MAXCALLS { request } else { LUAI_MAXCALLS })
+    if vm.cur.base_ci.len() > LUAI_MAXCALLS { fail vm.run_error("stack overflow") }
+}
+
+/// Checks a depth of native calls that has reached the limit: `luaD_checkCstack`.
+@cold
+fn Vm.check_cstack(mut vm: Vm) fails { LuaError } {
+    // allow extra stack space to handle stack overflow in xpcall
+    let hardlimit = LUAI_MAXCCALLS + (LUAI_MAXCCALLS >> 3)
+    if vm.cur.nccalls == LUAI_MAXCCALLS {
+        fail vm.run_error("C stack overflow")
+    } else if vm.cur.nccalls >= hardlimit {
+        fail LuaError { status: LUA_ERRERR } // error while handling stack error
+    }
+}
+
+@inline(always)
+fn Vm.enter_ccall(mut vm: Vm) fails { LuaError } {
+    vm.cur.nccalls += 1
+    if vm.cur.nccalls >= LUAI_MAXCCALLS { vm.check_cstack()? }
+}
+
+fn Vm.perform_call(mut vm: Vm, func: u64, nresults: i32, preparereentry: bool) needs { Host } fails { LuaError } {
+    if vm.precall(func, nresults)? == PCRLUA {
+        // is a Luau function? execute will stop after returning from the stack frame
+        vm.cur.base_ci[vm.cur.ci].flags |= LUA_CALLINFO_RETURN
+        let oldactive = vm.cur.isactive
+        vm.cur.isactive = true
+        vm.thread_barrier()
+        if preparereentry {
+            vm.cur.status = SCHEDULED_REENTRY
+        } else {
+            let baseci = vm.cur.ci - 1
+            vm.execute()?
+            // process continuations up to the caller frame
+            // this is needed because even when 'preparereentry' is false, current thread might be yieldable
+            // in that case, execute might exit with unfinished native continuation frames (e.g. pcall)
+            vm.resume_continue(baseci)?
+        }
+        if !oldactive { vm.cur.isactive = false }
+    }
+}
+
+/// Performs yieldable calls from non-call opcodes like FORGLOOP: `luaD_performcally`. Returns whether the
+/// thread yielded.
+pub fn Vm.perform_cally(mut vm: Vm, func: u64, nresults: i32) -> bool needs { Host } fails { LuaError } {
+    vm.enter_ccall()?
+    vm.cur.baseccalls += 1 // Allow yielding across this native call
+    vm.cur.base_ci[vm.cur.ci].flags |= LUA_CALLINFO_OPYIELD
+    vm.perform_call(func, nresults, false)?
+    if vm.cur.status != LUA_OK { return true }
+    vm.cur.base_ci[vm.cur.ci].flags &= ~LUA_CALLINFO_OPYIELD
+    vm.cur.baseccalls -= 1
+    vm.cur.nccalls -= 1
+    vm.check_gc()
+    false
+}
+
+/// Calls a function (native or Luau): `luaD_callint`. The function to be called is at `func`; the arguments
+/// are on the stack, right after the function. When it returns, all the results are on the stack, starting at
+/// the original function position.
+pub fn Vm.call_int(mut vm: Vm, func: u64, nresults: i32, preparereentry: bool) needs { Host } fails { LuaError } {
+    vm.enter_ccall()?
+    // when called from a yieldable native function, maintain yieldable invariant (baseCcalls <= nCcalls)
+    let fromyieldable = false
+    if vm.cur.ci != 0 {
+        let ccl = vm.cur.stack[vm.cur.base_ci[vm.cur.ci].func].as_closure()
+        if vm.heap.closures[ccl.raw].is_c && vm.heap.closures[ccl.raw].cont != 0 {
+            fromyieldable = true
+            vm.cur.baseccalls += 1
+        }
+    }
+    let ci = vm.cur.ci
+    vm.perform_call(func, nresults, preparereentry)?
+    let yielded = vm.cur.is_yielded()
+    let kept: u64 = if nresults != LUA_MULTRET { nresults.to_u64() } else { 0 }
+    if fromyieldable {
+        // restore original yieldable invariant
+        // in case of an error, this would either be restored by pcall or the thread would no longer be
+        // resumable
+        vm.cur.baseccalls -= 1
+        // on yield, we have to set the CallInfo top of the native function including slots for expected
+        // results, to restore later
+        if yielded { vm.cur.base_ci[ci].top = (func + kept).to_u32() }
+    }
+    if nresults != LUA_MULTRET && !yielded { vm.cur.top = func + kept }
+    vm.cur.nccalls -= 1
+    vm.check_gc()
+}
+
+/// `luaD_call`.
+@inline
+pub fn Vm.call_at(mut vm: Vm, func: u64, nresults: i32) needs { Host } fails { LuaError } { vm.call_int(func, nresults, false)? }
+
+/// Non-yieldable version of `call_at`, used primarily to call an error handler which cannot yield:
+/// `luaD_callny`.
+fn Vm.call_ny(mut vm: Vm, func: u64, nresults: i32) needs { Host } fails { LuaError } {
+    vm.enter_ccall()?
+    vm.perform_call(func, nresults, false)?
+    if nresults != LUA_MULTRET { vm.cur.top = func + nresults.to_u64() }
+    vm.cur.nccalls -= 1
+    vm.check_gc()
+}
+
+/// Puts the error object of a failure at `oldtop`: `luaD_seterrorobj`.
+pub fn Vm.set_error_object(mut vm: Vm, status: u8, oldtop: u64) {
+    let v = match status {
+        LUA_ERRMEM => Value.str(vm.intern(LUA_MEMERRMSG)),
+        LUA_ERRERR => Value.str(vm.intern(LUA_ERRERRMSG)),
+        _ => vm.cur.stack[vm.cur.top - 1], // error message on current top
+    }
+    vm.cur.stack[oldtop] = v
+    vm.cur.top = oldtop + 1
+}
+
+// FinallyResult
+pub const FINALLY_FINISHED: i32 = 0
+pub const FINALLY_ERROR: i32 = 1
+pub const FINALLY_CANCELLED: i32 = 2
+
+fn Vm.push_unchecked(mut vm: Vm, v: Value) {
+    vm.cur.stack[vm.cur.top] = v
+    vm.cur.top += 1
+}
+
+/// Pushes the state for `run_finalizers`: the finalizers of `co`, how many there are and why they run:
+/// `luaD_preparefinalizestate`.
+pub fn Vm.prepare_finalize_state(mut vm: Vm, co: ThreadId, result: i32) {
+    let list = vm.thread(co).finalizers
+    vm.push_unchecked(Value.table(list))
+    let n = vm.heap.tables[list.raw].length()
+    vm.push_unchecked(Value.num(n.to_f64()))
+    vm.push_unchecked(Value.num(result.to_f64()))
+    // we have taken the list for processing
+    if co.raw == vm.cur_id.raw { vm.cur.finalizers = NO_TABLE } else { vm.heap.threads[co.raw].state.finalizers = NO_TABLE }
+}
+
+/// The same, followed by the results of `co`: `luaD_preparefinalize`.
+pub fn Vm.prepare_finalize(mut vm: Vm, co: ThreadId, result: i32) fails { LuaError } {
+    let nres: i32 = if result == FINALLY_FINISHED { (vm.thread(co).top - vm.thread(co).base).to_i32() } else { 1 }
+    if !vm.check_stack(nres + 3) { fail vm.run_error("too many results to invoke finalizer") }
+    vm.prepare_finalize_state(co, result)
+    vm.move_from(co, nres)?
+}
+
+/// Runs the finalizers of a coroutine, last one first: `luaD_runfinalizers`. The stack holds the thread, the
+/// state that `prepare_finalize` pushed and the coroutine's results.
+pub fn Vm.run_finalizers(mut vm: Vm, returnstatus: bool) -> i32 needs { Host } fails { LuaError } {
+    let results = vm.get_top() - 4
+    let position = vm.to_integer(3) ?? 0
+    let status = vm.to_integer(4) ?? 0
+    if position != 0 {
+        if !vm.check_stack(results + 2) {
+            vm.push_string("too many results to invoke finalizer")?
+            fail vm.raise()
+        }
+        // decrement the position
+        vm.push_integer(position - 1)?
+        vm.replace(3)
+        // take the finalizer from the end of the table
+        vm.raw_geti(2, position)?
+        // push status string
+        vm.push_string(if status == FINALLY_CANCELLED { "cancelled" } else if status == FINALLY_FINISHED { "finished" } else { "error" })?
+        // copy results over
+        for i in 0..results { vm.push_value(5 + i)? }
+        // pcall with no errfunc makes ourselves the handler for any errors
+        return vm.pcall_yieldable(results + 1, 0, 0)?
+    }
+    if returnstatus {
+        vm.cur.stack[vm.cur.base + 3] = Value.boolean(status != FINALLY_ERROR) // Replace numerical status with a boolean
+        return results + 1
+    }
+    if status == FINALLY_ERROR { fail vm.raise() }
+    results
+}
+
+/// Unrolls the combined stack of Luau and native calls, processing continuations.
+fn Vm.resume_continue(mut vm: Vm, baseci: u64) needs { Host } fails { LuaError } {
+    while (vm.cur.status == LUA_OK || vm.cur.status == SCHEDULED_REENTRY) && vm.cur.ci > baseci {
+        vm.cur.status = LUA_OK
+        let ci = vm.cur.ci
+        let cl = vm.cur.stack[vm.cur.base_ci[ci].func].as_closure()
+        if vm.heap.closures[cl.raw].is_c {
+            // fast continuation path for the synthetic pcall/xpcall frame
+            if vm.cur.base_ci[ci].flags & LUA_CALLINFO_PCALL != 0 {
+                vm.poscall_success()
+                continue
+            }
+            // continuation can use non-protected calls again
+            vm.cur.base_ci[ci].flags &= ~LUA_CALLINFO_HANDLE
+            // native continuation; we expect this to be followed by Luau continuations
+            let n = vm.run_continuation(vm.heap.closures[cl.raw].cont, LUA_OK)?
+            // continuation can break or yield again
+            if vm.cur.status == LUA_BREAK || vm.cur.status == LUA_YIELD { break }
+            if vm.cur.status == SCHEDULED_REENTRY { continue }
+            vm.poscall(vm.cur.top - n.to_u64())
+        } else {
+            if vm.cur.base_ci[ci].flags & LUA_CALLINFO_OPYIELD != 0 { vm.finish_op() }
+            // Luau continuation; it terminates at the end of the stack or at another native continuation
+            vm.execute()?
+        }
+    }
+}
+
+fn Vm.resume_body(mut vm: Vm, first: u64) needs { Host } fails { LuaError } {
+    let firstarg = first
+    if vm.cur.status == LUA_OK {
+        // start coroutine
+        if firstarg == vm.cur.base { fail vm.run_error("cannot resume dead coroutine") }
+        let result = vm.precall(firstarg - 1, LUA_MULTRET)?
+        // on scheduled reentry, we will continue into the yield-continue block below
+        if vm.cur.status == SCHEDULED_REENTRY {
+            firstarg = vm.cur.base
+        } else {
+            // native function is either completed or yielded, exit
+            if result != PCRLUA { return }
+            // mark to not return past the current Luau function frame
+            vm.cur.base_ci[vm.cur.ci].flags |= LUA_CALLINFO_RETURN
+        }
+    }
+    // restore from yield or reentry
+    if vm.cur.status != LUA_OK {
+        // resume from previous yield or break
+        vm.cur.status = LUA_OK
+        let cl = vm.cur.stack[vm.cur.base_ci[vm.cur.ci].func].as_closure()
+        // if the top stack frame is a native call continuation, resume_continue will handle that case
+        if vm.heap.closures[cl.raw].is_c && vm.heap.closures[cl.raw].cont == 0 {
+            // finish interrupted execution of `OP_CALL'
+            vm.poscall(firstarg)
+        } else {
+            // restore arguments we have protected for native continuation, or, if yielded inside a hook, just
+            // continue its execution
+            vm.cur.base = vm.cur.base_ci[vm.cur.ci].base.to_u64()
+        }
+    }
+    // run continuations from the stack; typically resumes Luau code and pcalls
+    vm.resume_continue(0)?
+}
+
+fn Vm.find_handler(vm: Vm) -> Option<u64> {
+    let ci = vm.cur.ci
+    while ci > 0 {
+        if vm.cur.base_ci[ci].flags & LUA_CALLINFO_HANDLE != 0 { return .Some(ci) }
+        ci -= 1
+    }
+    .None
+}
+
+/// Undoes the overflow that `grow_ci` allows for error handlers.
+fn Vm.restore_stack_limit(mut vm: Vm) {
+    if vm.cur.base_ci.len() > LUAI_MAXCALLS && vm.cur.ci + 1 < LUAI_MAXCALLS { vm.realloc_ci(LUAI_MAXCALLS) }
+}
+
+/// Calls an error handler with the error object on top of the stack. Returns the status of the call.
+fn Vm.call_errfunc(mut vm: Vm, errfunc: u64) -> u8 needs { Host } {
+    try {
+        vm.cur.stack[vm.cur.top] = vm.cur.stack[vm.cur.top - 1]
+        vm.cur.stack[vm.cur.top - 1] = vm.cur.stack[errfunc]
+        vm.reserve_stack(1)?
+        vm.cur.top += 1
+        vm.call_ny(vm.cur.top - 2, 1)?
+        LUA_OK
+    } catch { LuaError { status } => status }
+}
+
+/// Runs the debugger's hook for errors. Returns the status of the hook.
+fn Vm.call_error_hook(mut vm: Vm) -> u8 needs { Host } {
+    try {
+        Host.debugprotectederror(mut vm)?
+        LUA_OK
+    } catch { LuaError { status } => status }
+}
+
+fn Vm.resume_handle(mut vm: Vm, handler: u64) needs { Host } fails { LuaError } {
+    let cl = vm.cur.stack[vm.cur.base_ci[handler].func].as_closure()
+    // make sure we don't run the handler the second time
+    vm.cur.base_ci[handler].flags &= ~LUA_CALLINFO_HANDLE
+    // restore thread status to LUA_OK since we're handling the error
+    let status = vm.cur.status
+    vm.cur.status = LUA_OK
+    // call user-defined error function
+    let errfunc = vm.cur.base_ci[handler].savedpc
+    if errfunc != 0 {
+        // if errfunc fails, we fail with "error in error handling" or "not enough memory"
+        let err = vm.call_errfunc((vm.cur.base_ci[handler].base + errfunc - 1).to_u64())
+        // in general we preserve the status, except for cases when the error handler fails
+        // out of memory is treated specially because it's common for it to be cascading, in which case we
+        // preserve the code
+        status = if err == LUA_OK { LUA_ERRRUN } else if status == LUA_ERRMEM && err == LUA_ERRMEM { LUA_ERRMEM } else { LUA_ERRERR }
+        vm.set_error_object(status, vm.cur.top - 1)
+        vm.cur.base_ci[handler].savedpc = 0
+    }
+    // restore nCcalls to base for the continuation
+    vm.cur.nccalls = vm.cur.baseccalls
+    // restore the stack frame to the frame with continuation
+    vm.cur.ci = handler
+    // close eventual pending closures; this means it's now safe to restore stack
+    vm.close_upvals(vm.cur.base_ci[handler].base.to_u64())
+    // adjust the stack frame for ci to prepare for cont call
+    vm.cur.base = vm.cur.base_ci[handler].base.to_u64()
+    vm.cur.base_ci[handler].top = vm.cur.top.to_u32()
+    vm.restore_stack_limit()
+    let n = vm.run_continuation(vm.heap.closures[cl.raw].cont, status)?
+    if vm.cur.status == SCHEDULED_REENTRY {
+        // continuation scheduled a reentry into a nested call
+        vm.resume_continue(0)?
+        return
+    }
+    if vm.cur.status != LUA_OK { return }
+    // finish cont call and restore stack to previous ci top
+    vm.poscall(vm.cur.top - n.to_u64())
+    // run remaining continuations from the stack; typically resumes pcalls
+    vm.resume_continue(0)?
+}
+
+fn Vm.resume_error(mut vm: Vm, msg: str, narg: u64) -> u8 {
+    vm.cur.top -= narg
+    let s = vm.intern(msg)
+    vm.push_unchecked(Value.str(s))
+    LUA_ERRRUN
+}
+
+fn Vm.resume_start(mut vm: Vm, ccalls: u32, nargs: u64) -> u8 {
+    if vm.cur.status != LUA_YIELD && vm.cur.status != LUA_BREAK && (vm.cur.status != LUA_OK || vm.cur.ci != 0) {
+        return vm.resume_error("cannot resume non-suspended coroutine", nargs)
+    }
+    vm.cur.nccalls = ccalls
+    if vm.cur.nccalls >= LUAI_MAXCCALLS { return vm.resume_error("C stack overflow", nargs) }
+    vm.cur.nccalls += 1
+    vm.cur.baseccalls = vm.cur.nccalls
+    vm.cur.isactive = true
+    vm.thread_barrier()
+    LUA_OK
+}
+
+fn Vm.resume_finish(mut vm: Vm, from: u8, oldccalls: u32) -> u8 needs { Host } {
+    let status = from
+    while status != LUA_OK {
+        let .Some(ch) = vm.find_handler() else { break }
+        if status != LUA_ERRRUN { vm.set_error_object(status, vm.cur.top) }
+        if vm.is_yieldable() && vm.hooks.debugprotectederror {
+            // debug hook error causes an error in error handling
+            if vm.call_error_hook() != LUA_OK {
+                status = LUA_ERRERR
+                vm.cur.base_ci[ch].savedpc = 0
+                vm.set_error_object(status, vm.cur.top)
+            } else if vm.cur.status == LUA_BREAK {
+                // debug hook is only allowed to break
+                status = LUA_OK
+                break
+            }
+        }
+        // restore the baseline we established in resume_start
+        vm.cur.baseccalls = oldccalls
+        vm.cur.status = status
+        status = try {
+            vm.resume_handle(ch)?
+            LUA_OK
+        } catch { LuaError { status: s } => s }
+    }
+    // C call count base was set to an incremented value of C call count in resume, so we decrement here
+    vm.cur.nccalls = oldccalls - 1
+    // make execution context non-yieldable as we are leaving the resume
+    vm.cur.baseccalls = vm.cur.nccalls
+    vm.cur.isactive = false
+    if status != LUA_OK {
+        vm.cur.status = status
+        vm.set_error_object(status, vm.cur.top)
+        vm.cur.base_ci[vm.cur.ci].top = vm.cur.top.to_u32()
+    } else if vm.cur.status == LUA_OK {
+        vm.expand_stack_limit(vm.cur.top)
+    }
+    vm.cur.status
+}
+
+/// Raises the top of the current call frame: `expandstacklimit`.
+@inline(always)
+pub fn Vm.expand_stack_limit(mut vm: Vm, top: u64) {
+    if vm.cur.base_ci[vm.cur.ci].top.to_u64() < top { vm.cur.base_ci[vm.cur.ci].top = top.to_u32() }
+}
+
+/// Starts or continues a coroutine that has a function and `nargs` arguments on its stack, or whose yield
+/// returns the arguments: `lua_resume`. `nested` tells whether the current thread's native calls count.
+/// Returns the status of the coroutine, which has its results or the error object on top of its stack.
+pub fn Vm.resume(mut vm: Vm, co: ThreadId, nested: bool, nargs: u64) -> u8 needs { Host } {
+    let ccalls: u32 = if nested { vm.cur.nccalls } else { 0 }
+    let old = vm.enter_thread(co)
+    let starterror = vm.resume_start(ccalls, nargs)
+    if starterror != LUA_OK {
+        vm.enter_thread(old)
+        return starterror
+    }
+    if vm.hooks.preresume { Host.preresume(mut vm) }
+    let oldccalls = vm.cur.nccalls
+    let first = vm.cur.top - nargs
+    let status = try {
+        vm.resume_body(first)?
+        LUA_OK
+    } catch { LuaError { status: s } => s }
+    let result = vm.resume_finish(status, oldccalls)
+    if vm.hooks.postresume { Host.postresume(mut vm) }
+    vm.enter_thread(old)
+    result
+}
+
+/// Makes this suspended thread ready to run by returning the arguments from the `coroutine.yield` that it waits in. Gives false
+/// if it waits for something else, or if there may not be enough space. `ccalls` is the number of native calls so far.
+@overflow(wrap)
+fn Thread.finish_yield(mut th: Thread, closures: Vec<Closure>, args: [Value], ccalls: u32) -> bool {
+    let n = args.len()
+    let ci = th.ci
+    if th.status != LUA_YIELD || ci == 0 || ccalls + 1 >= LUAI_MAXCCALLS || n > LUA_MINSTACK || th.top != th.base || th.limit_reached(n) { return false }
+    let frames: [CallInfo] = th.base_ci.view_of()[ci - 1..ci + 1]
+    let res = frames[1].func.to_u64()
+    let nresults = frames[1].nresults
+    if frames[1].is_lua() || closures[th.stack[res].bits].cont != 0 { return false }
+    // the frame of the call has more slots than arguments, except when a caller wants many results: `poscall`
+    let wanted = if nresults == LUA_MULTRET { n } else { nresults.to_u64() }
+    for i in 0..wanted { th.stack[res + i] = if i < n { args[i] } else { NIL } }
+    th.base = frames[0].base.to_u64()
+    th.top = if nresults == LUA_MULTRET { res + n } else { frames[0].top.to_u64() }
+    th.ci = ci - 1
+    th.status = LUA_OK
+    th.nccalls = ccalls + 1
+    th.baseccalls = ccalls + 1
+    th.isactive = true
+    true
+}
+
+/// Whether `n` more values fit the current call frame.
+@inline(always) @overflow(wrap)
+fn Thread.has_room(th: Thread, n: u64) -> bool { th.top + n <= th.base_ci[th.ci].top.to_u64() }
+
+/// Moves the top `n` values of another thread to this one, which has room for them.
+@inline(always) @overflow(wrap)
+fn Thread.take_top(mut th: Thread, mut from: Thread, n: u64) {
+    let first = from.top - n
+    if n == 1 {
+        th.stack[th.top] = from.stack[first]
+    } else {
+        for i in 0..n { th.stack[th.top + i] = from.stack[first + i] }
+    }
+    from.top = first
+    th.top += n
+}
+
+/// Continues a coroutine with an error, whose object is on top of its stack: `lua_resumeerror`.
+pub fn Vm.resume_with_error(mut vm: Vm, co: ThreadId, nested: bool) -> u8 needs { Host } {
+    let ccalls: u32 = if nested { vm.cur.nccalls } else { 0 }
+    let old = vm.enter_thread(co)
+    let starterror = vm.resume_start(ccalls, 1)
+    if starterror != LUA_OK {
+        vm.enter_thread(old)
+        return starterror
+    }
+    if vm.hooks.preresume { Host.preresume(mut vm) }
+    let oldccalls = vm.cur.nccalls
+    let status = LUA_ERRRUN
+    if vm.find_handler() is .Some(ch) {
+        vm.cur.status = status
+        status = try {
+            vm.resume_handle(ch)?
+            LUA_OK
+        } catch { LuaError { status: s } => s }
+    }
+    let result = vm.resume_finish(status, oldccalls)
+    if vm.hooks.postresume { Host.postresume(mut vm) }
+    vm.enter_thread(old)
+    result
+}
+
+/// Yields `nresults` values from a native function, which returns the result of this: `lua_yield`.
+pub fn Vm.yield_results(mut vm: Vm, nresults: u64) -> i32 fails { LuaError } {
+    if vm.cur.nccalls > vm.cur.baseccalls { fail vm.run_error("attempt to yield across metamethod/C-call boundary") }
+    vm.cur.base = vm.cur.top - nresults // protect stack slots below
+    vm.cur.status = LUA_YIELD
+    C_CALL_YIELD
+}
+
+/// Stops the thread for a debugger: `lua_break`.
+pub fn Vm.break_thread(mut vm: Vm) -> i32 fails { LuaError } {
+    if vm.cur.nccalls > vm.cur.baseccalls { fail vm.run_error("attempt to break across metamethod/C-call boundary") }
+    vm.cur.status = LUA_BREAK
+    C_CALL_YIELD
+}
+
+/// `lua_isyieldable`.
+@inline(always) pub fn Vm.is_yieldable(vm: Vm) -> bool { vm.cur.nccalls == vm.cur.baseccalls }
+
+/// What a protected call restores after an error.
+@derive(Copy)
+pub struct SavePoint { pub nccalls: u32, pub baseccalls: u32, pub ci: u64, pub isactive: bool }
+
+pub fn Vm.save_point(vm: Vm) -> SavePoint {
+    SavePoint { nccalls: vm.cur.nccalls, baseccalls: vm.cur.baseccalls, ci: vm.cur.ci, isactive: vm.cur.isactive }
+}
+
+/// Calls the function at `func` and catches its errors: `luaD_pcall`. On an error, everything from `func` on is
+/// replaced by the error object. `errfunc` is the stack slot of an error handler, or 0. Returns the status.
+pub fn Vm.pcall_at(mut vm: Vm, func: u64, nresults: i32, preparereentry: bool, errfunc: u64) -> u8 needs { Host } {
+    let saved = vm.save_point()
+    let status = try {
+        vm.call_int(func, nresults, preparereentry)?
+        LUA_OK
+    } catch { LuaError { status: s } => s }
+    if status == LUA_OK { LUA_OK } else { vm.recover(saved, status, func, errfunc) }
+}
+
+/// Brings the thread back to a save point after an error and leaves the error object at `oldtop`. Returns the status
+/// of the protected call.
+@cold
+pub fn Vm.recover(mut vm: Vm, saved: SavePoint, failure: u8, oldtop: u64, errfunc: u64) -> u8 needs { Host } {
+    let status = failure
+    let ef = errfunc
+    let errstatus = status
+    if status != LUA_ERRRUN { vm.set_error_object(status, vm.cur.top) }
+    if vm.is_yieldable() && vm.hooks.debugprotectederror {
+        // debug hook error causes an error in error handling
+        if vm.call_error_hook() != LUA_OK {
+            status = LUA_ERRERR
+            errstatus = LUA_ERRERR
+            ef = 0
+        } else if vm.cur.status == LUA_BREAK {
+            return LUA_OK // debug hook is only allowed to break
+        }
+    }
+    // call user-defined error function (used in xpcall)
+    if ef != 0 {
+        // if errfunc fails, we fail with "error in error handling" or "not enough memory"
+        let err = vm.call_errfunc(ef)
+        // in general we preserve the status, except for cases when the error handler fails
+        // out of memory is treated specially because it's common for it to be cascading, in which case we
+        // preserve the code
+        if err == LUA_OK {
+            errstatus = LUA_ERRRUN
+        } else if status == LUA_ERRMEM && err == LUA_ERRMEM {
+            errstatus = LUA_ERRMEM
+        } else {
+            errstatus = LUA_ERRERR
+            status = LUA_ERRERR
+        }
+    }
+    // since the call failed with an error, we might have to reset the 'active' thread state
+    if !saved.isactive { vm.cur.isactive = false }
+    vm.cur.nccalls = saved.nccalls
+    vm.cur.baseccalls = saved.baseccalls
+    vm.close_upvals(oldtop) // close eventual pending closures
+    vm.set_error_object(errstatus, oldtop)
+    vm.cur.ci = saved.ci
+    vm.cur.base = vm.cur.base_ci[saved.ci].base.to_u64()
+    vm.restore_stack_limit()
+    status
+}

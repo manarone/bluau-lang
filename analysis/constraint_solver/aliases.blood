@@ -1,0 +1,383 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// The arguments of an alias, one for each of its parameters.
+pub struct SaturatedArguments { pub types: Vec<TypeId> = [], pub packs: Vec<TypePackId> = [] }
+
+pub fn TypeStore.saturate_arguments(mut types: TypeStore, arena: ArenaId, f: TypeFun, raw_types: [TypeId], raw_packs: [TypePackId]) -> SaturatedArguments {
+    let types_required = f.type_params.len()
+    let packs_required = f.type_pack_params.len()
+    let args = SaturatedArguments {}
+    let extra_types: Vec<TypeId> = []
+    for ty in raw_types { if args.types.len() < types_required { args.types.push(ty) } else { extra_types.push(ty) } }
+
+    // If we collected extra types, put them in a type pack now. This case is
+    // mutually exclusive with the type pack -> type conversion we do below:
+    // extra_types will only have elements in it if we have more types than we
+    // have parameter slots for them to go into.
+    let has_extra_types = !extra_types.is_empty()
+    if has_extra_types && packs_required > 0 { args.packs.push(types.add_type_pack(arena, move extra_types, .None)) }
+
+    for tp in raw_packs {
+        // If we are short on regular type arguments and we have a single
+        // element type pack, we can decompose that to the type it contains and
+        // use that as a type parameter.
+        if args.types.len() < types_required && args.packs.is_empty() && types.pack_size(tp) == 1 && types.is_finite_pack(tp) && types.first_of_pack(tp, true) is .Some(ty) {
+            args.types.push(ty)
+        } else if args.packs.len() < packs_required {
+            args.packs.push(tp)
+        }
+    }
+
+    // Extra types should be accumulated in extra_types, not the arguments. Extra
+    // packs will be accumulated in the arguments.
+    let types_provided = args.types.len()
+    let packs_provided = args.packs.len()
+
+    // If we didn't provide enough types, but we did provide a type pack, we
+    // don't want to use defaults. The rationale for this is that if the user
+    // provides a pack but doesn't provide enough types, we want to report an
+    // error, rather than simply using the default arguments, if they exist. If
+    // they did provide enough types, but not enough packs, we of course want to
+    // use the default packs.
+    let needs_defaults = types_provided < types_required && packs_provided == 0 || types_provided == types_required && packs_provided < packs_required
+    if needs_defaults { add_default_arguments(mut types, arena, f, mut args) }
+
+    // If we didn't create an extra type pack from overflowing parameter packs,
+    // and we're still missing a type pack, plug in an empty type pack as the
+    // value of the empty packs.
+    if !has_extra_types && args.packs.len() + 1 == packs_required { args.packs.push(EMPTY_TYPE_PACK) }
+
+    // We need to have _something_ when we substitute the generic arguments,
+    // even if they're missing, so we use the error type as a filler.
+    for _ in args.types.len()..types_required { args.types.push(ERROR_TYPE) }
+    for _ in args.packs.len()..packs_required { args.packs.push(ERROR_TYPE_PACK) }
+    for ty in mut args.types { ty = types.follow(ty) }
+    for tp in mut args.packs { tp = types.follow_pack(tp) }
+    args
+}
+
+/// Default types can reference earlier types. It's legal to write
+/// something like
+/// type T<A, B = A> = (A, B) -> number
+/// and we need to respect that. We use an ApplyTypeFunction for this.
+priv fn add_default_arguments(mut types: TypeStore, arena: ArenaId, f: TypeFun, mut args: SaturatedArguments) {
+    let apply = ApplyTypeFunction {}
+    let s = Substitution.new(NO_LOG, arena)
+    for i in 0..args.types.len() { apply.type_arguments.insert(f.type_params[i].ty, args.types[i]) }
+    for i in args.types.len()..f.type_params.len() {
+        // We will fill this in with the error type later.
+        let .Some(default) = f.type_params[i].default_value else { break }
+        let instantiated = s.substitute(mut types, mut apply, default) ?? ERROR_TYPE
+        apply.type_arguments.insert(f.type_params[i].ty, instantiated)
+        args.types.push(instantiated)
+    }
+    for i in 0..args.packs.len() { apply.type_pack_arguments.insert(f.type_pack_params[i].tp, args.packs[i]) }
+    for i in args.packs.len()..f.type_pack_params.len() {
+        // We will fill this in with the error type pack later.
+        let .Some(default) = f.type_pack_params[i].default_value else { break }
+        let instantiated = s.substitute_pack(mut types, mut apply, default) ?? ERROR_TYPE_PACK
+        apply.type_pack_arguments.insert(f.type_pack_params[i].tp, instantiated)
+        args.packs.push(instantiated)
+    }
+}
+
+/// `InstantiationSignature`, flattened to be the key of a map. The lengths keep different signatures apart.
+priv fn instantiation_signature(f: TypeFun, arguments: SaturatedArguments) -> Vec<u32> {
+    let key: Vec<u32> = [f.ty.raw, f.type_params.len().to_u32(), f.type_pack_params.len().to_u32()]
+    for p in f.type_params {
+        key.push(p.ty.raw)
+        key.push((p.default_value ?? NO_TYPE).raw)
+    }
+    for p in f.type_pack_params {
+        key.push(p.tp.raw)
+        key.push((p.default_value ?? NO_TYPE_PACK).raw)
+    }
+    for ty in arguments.types { key.push(ty.raw) }
+    for tp in arguments.packs { key.push(tp.raw) }
+    key
+}
+
+/// Collects what `InstantiationQueuer` makes constraints for: a visitor can't change the solver.
+priv struct InstantiationSearch { found: Vec<TypeId> = [] }
+
+impl TypeVisitor for InstantiationSearch {
+    fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit {
+        match types.get(ty) {
+            .PendingExpansion(_) => {
+                v.found.push(ty)
+                .Skip
+            }
+            .TypeFunctionInstance(_) => {
+                v.found.push(ty)
+                .Children
+            }
+            .Extern(_) => .Skip
+            _ => .Children
+        }
+    }
+}
+
+/// `InstantiationQueuer`: makes constraints that expand the aliases, and reduce the type functions, in all these types.
+pub fn ConstraintSolver.queue_instantiations(mut s: ConstraintSolver, types: TypeStore, at: Dispatch, roots: [TypeOrPack]) {
+    let search = InstantiationSearch {}
+    let walk = TypeWalk.once("InstantiationQueuer", true)
+    for root in roots { types.run_visitor(mut walk, mut search, root) }
+    for ty in search.found {
+        if types.get(ty) is .PendingExpansion(_) {
+            if s.type_aliases_to_expand.contains(ty) { continue }
+            let id = s.push_constraint(at.scope, at.location, .TypeAliasExpansion(TypeAliasExpansionConstraint { target: ty }), at.module_name)
+            s.type_aliases_to_expand.insert(ty, id)
+        } else {
+            if s.type_functions_to_finalize.contains(ty) { continue }
+            let id = s.push_constraint(at.scope, at.location, .Reduce(ReduceConstraint { ty }), at.module_name)
+            s.type_functions_to_finalize.insert(ty, id)
+        }
+    }
+}
+
+/// Collects the uses of one alias inside of a type.
+priv struct AliasUseFinder { ty: TypeId, scope: ScopeId, uses: Vec<PendingExpansionId> = [] }
+
+impl TypeVisitor for AliasUseFinder {
+    fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit {
+        let .PendingExpansion(p) = types.get(ty) else { return .Children }
+        let .Some(f) = lookup_pending_alias(types, v.scope, p) else { return .Children }
+        // If the types are different then we
+        // have two different type aliases.
+        if types.follow(f.ty) != v.ty { return .Children }
+        v.uses.push(p)
+        .Skip
+    }
+}
+
+priv fn lookup_pending_alias(types: TypeStore, scope: ScopeId, p: PendingExpansionId) -> Option<TypeFun> {
+    let name = types.pending_expansions[p.raw].name
+    if types.pending_expansions[p.raw].prefix is .Some(prefix) { scope.lookup_imported_type(types, prefix, name) } else { scope.lookup_type(types, name) }
+}
+
+/// `InfiniteTypeFinder`: whether the type uses the alias `f` with arguments other than the parameters of `f`.
+priv fn has_infinite_type(mut types: TypeStore, arena: ArenaId, scope: ScopeId, f: TypeFun, root: TypeId) -> bool {
+    let finder = AliasUseFinder { ty: types.follow(f.ty), scope }
+    let walk = TypeWalk.once("InfiniteTypeFinder", true)
+    types.run_visitor(mut walk, mut finder, .Type(root))
+    for p in finder.uses {
+        let .Some(tf) = lookup_pending_alias(types, scope, p) else { continue }
+        let raw_types = types.pending_expansions[p.raw].type_arguments.clone()
+        let raw_packs = types.pending_expansions[p.raw].pack_arguments.clone()
+        let args = types.saturate_arguments(arena, tf, raw_types, raw_packs)
+        for i in 0..std.num.min(args.types.len(), tf.type_params.len()) {
+            let arg = types.follow(args.types[i])
+            let param = types.follow(tf.type_params[i].ty)
+            // If either the argument or the parameter are the error type, let it slide.
+            if types.get(arg) is .Error(_) || types.get(param) is .Error(_) { continue }
+            // If the argument is *pointer identical* to the parameter, we're not infinite.
+            if arg == param { continue }
+            // Also allow for the argument to be pointer identical to the default parameter, so one can
+            // write:
+            //
+            //  type HeterogenousList<A, B = A> = { x: HeterogenousList<A>?, b: B }
+            //
+            // ... here `HeterogenousList<A>` is equivalent to
+            // `HeterogenousList<A, B>`, so we let it slide.
+            if tf.type_params[i].default_value is .Some(default) && types.follow(default) == arg { continue }
+            return true
+        }
+        for i in 0..std.num.min(args.packs.len(), tf.type_pack_params.len()) {
+            let arg = types.follow_pack(args.packs[i])
+            if arg == types.follow_pack(tf.type_pack_params[i].tp) || arg == EMPTY_TYPE_PACK { continue }
+            // If we have been given, functionally, the empty pack, also
+            // accept that.
+            let (head, tail) = types.flatten(arg)
+            if !head.is_empty() || tail.is_some() { return true }
+        }
+    }
+    false
+}
+
+priv fn dispatch_name(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, c: NameConstraint) -> bool {
+    if s.is_blocked(types, c.named_type) { return s.block(types, at, c.named_type) }
+    let target = types.follow(c.named_type)
+    if types.nodes[target.raw].persistent || types.arena_of(target) != s.arena { return true }
+
+    // We check to see if this type alias violates the recursion restriction
+    if at.scope.lookup_type(types, c.name) is .Some(f) && has_infinite_type(mut types, s.arena, at.scope, f, target) {
+        types.scopes[at.scope.raw].invalid_type_aliases.insert(c.name, at.location)
+        if types.get(target) is .Blocked(_) | .Free(_) | .PendingExpansion(_) { s.bind(mut types, at, target, ERROR_TYPE) }
+        return true
+    }
+
+    match types.get(target) {
+        .Table(t) => {
+            if c.synthetic && types.tables[t.raw].name.is_none() {
+                types.tables[t.raw].synthetic_name = .Some(c.name)
+            } else {
+                types.tables[t.raw].name = .Some(c.name)
+                types.tables[t.raw].instantiated_type_params = c.type_parameters.clone()
+                types.tables[t.raw].instantiated_type_pack_params = c.type_pack_parameters.clone()
+            }
+        }
+        .Metatable(m) => types.set(target, .Metatable(MetatableType { synthetic_name: .Some(c.name), ..m }))
+        // Nothing (yet) for intersections and unions.
+        _ => ()
+    }
+    true
+}
+
+/// Binds the pending expansion that `start` is to what it stands for.
+priv fn bind_expansion(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, start: TypeId, result: TypeId) {
+    let target = types.follow(start)
+    let bound_to = result
+    // We do this check here to ensure that we don't bind an alias to itself
+    if types.occurs_in_type(target, result) {
+        s.report(.OccursCheckFailed, at.location, at.module_name)
+        bound_to = ERROR_TYPE
+    }
+    s.bind(mut types, at, target, bound_to)
+}
+
+priv fn dispatch_type_alias_expansion(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, target: TypeId) -> bool {
+    let .PendingExpansion(p) = types.followed(target) else {
+        s.unblock(types, target) // TODO: do we need this? any re-entrancy?
+        return true
+    }
+    let name = types.pending_expansions[p.raw].name
+    let .Some(f) = lookup_pending_alias(types, at.scope, p) else {
+        s.report(.UnknownSymbol { name, context: .Type }, at.location, at.module_name)
+        bind_expansion(mut s, mut types, at, target, ERROR_TYPE)
+        return true
+    }
+    let has_parameters = !f.type_params.is_empty() || !f.type_pack_params.is_empty()
+
+    // If the type function itself is still blocked, we have to wait for it
+    // Not using 'is_blocked' as this constraint has special handling of pending and TypeFunctionInstanceType
+    let alias = types.follow(f.ty)
+    if types.get(alias) is .Blocked(_) { return s.block(types, at, f.ty) }
+
+    // Adding ReduceConstraint on type function for the constraint solver
+    if types.get(alias) is .TypeFunctionInstance(t) {
+        // If the type function instance belongs to a different arena (e.g. imported
+        // from another module), we must create a fresh copy in our arena so that
+        // the reducer can mutate it during reduction.
+        let is_foreign = types.arena_of(alias) != s.arena
+        let to_reduce = if is_foreign {
+            let copy = TypeFunctionInstanceType { state: .Unsolved, ..types.instances[t.raw].clone() }
+            types.add_type(s.arena, types.make_instance(move copy))
+        } else { alias }
+        let _ = s.push_constraint(at.scope, at.location, .Reduce(ReduceConstraint { ty: to_reduce }), at.module_name)
+        if is_foreign && !has_parameters {
+            bind_expansion(mut s, mut types, at, target, to_reduce)
+            return true
+        }
+    }
+
+    // Due to how pending expansion types and TypeFun's are created
+    // If this check passes, we have created a cyclic / corecursive type alias
+    // of size 0
+    if types.occurs_in_type(types.follow(target), f.ty) {
+        s.report(.OccursCheckFailed, at.location, at.module_name)
+        bind_expansion(mut s, mut types, at, target, ERROR_TYPE)
+        return true
+    }
+
+    // If there are no parameters to the type function we can just use the type directly
+    if !has_parameters {
+        bind_expansion(mut s, mut types, at, target, f.ty)
+        return true
+    }
+
+    let raw_types = types.pending_expansions[p.raw].type_arguments.clone()
+    let raw_packs = types.pending_expansions[p.raw].pack_arguments.clone()
+    let args = types.saturate_arguments(s.arena, f, raw_types, raw_packs)
+
+    // If we're instantiating the type with its generic arguments we are
+    // performing the identity substitution. We can just short-circuit and bind
+    // to the TypeFun's type.
+    if is_identity(f, args) {
+        bind_expansion(mut s, mut types, at, target, f.ty)
+        return true
+    }
+
+    // If we use the same signature, we don't need to bother trying to
+    // instantiate the alias again, since the instantiation should be
+    // deterministic.
+    let signature = instantiation_signature(f, args)
+    if s.instantiated_aliases.get_cloned(signature) is .Some(cached) {
+        bind_expansion(mut s, mut types, at, target, cached)
+        return true
+    }
+
+    // In order to prevent infinite types from being expanded and causing us to
+    // cycle infinitely, we need to scan the type function for cases where we
+    // expand the same alias with different type arguments. See
+    // https://github.com/luau-lang/luau/pull/68 for the RFC responsible for
+    // this. This is a little nicer than using a recursion limit because we can
+    // catch the infinite expansion before actually trying to expand it.
+    if has_infinite_type(mut types, s.arena, at.scope, f, f.ty) {
+        bind_expansion(mut s, mut types, at, target, ERROR_TYPE)
+        types.scopes[at.scope.raw].invalid_type_aliases.insert(name, at.location)
+        return true
+    }
+
+    let result = instantiate_alias(mut s, mut types, at, f, args)
+    bind_expansion(mut s, mut types, at, target, result ?? ERROR_TYPE)
+    if result is .Some(ty) && !types.nodes[ty.raw].persistent && types.arena_of(ty) == s.arena { s.instantiated_aliases.insert(move signature, ty) }
+    true
+}
+
+priv fn is_identity(f: TypeFun, args: SaturatedArguments) -> bool {
+    for i in 0..args.types.len() { if args.types[i] != f.type_params[i].ty { return false } }
+    for i in 0..args.packs.len() { if args.packs[i] != f.type_pack_params[i].tp { return false } }
+    true
+}
+
+/// Replaces the parameters of the alias by the arguments.
+priv fn instantiate_alias(mut s: ConstraintSolver, mut types: TypeStore, at: Dispatch, f: TypeFun, args: SaturatedArguments) -> Option<TypeId> {
+    // FIXME: this does not actually implement instantiation properly, it puts
+    // the values into the _binders_ as well, which is a mess.
+    // e.g. `<T...>(T...) -> T...` instantiated with `any` for `T...` becomes
+    // `<any>(any) -> any`, where none of these things are _generics_.
+    let apply = ApplyTypeFunction {}
+    for i in 0..args.types.len() { apply.type_arguments.insert(f.type_params[i].ty, args.types[i]) }
+    for i in 0..args.packs.len() { apply.type_pack_arguments.insert(f.type_pack_params[i].tp, args.packs[i]) }
+    // Note that ApplyTypeFunction.encountered_forwarded_type is never set in
+    // DCR, because we do not use free types for forward-declared generic
+    // aliases.
+    let substitution = Substitution.new(NO_LOG, s.arena)
+    // TODO (CLI-56761): Report an error.
+    let target = types.follow(substitution.substitute(mut types, mut apply, f.ty)?)
+
+    // The application is not recursive, so we need to queue up application of
+    // any child type function instantiations within the result in order for it
+    // to be complete.
+    //
+    // Instantiation arguments might contain pending expansion types as well
+    let roots: Vec<TypeOrPack> = [.Type(target)]
+    for ty in args.types { roots.push(.Type(ty)) }
+    for tp in args.packs { roots.push(.Pack(tp)) }
+    s.queue_instantiations(types, at, roots)
+    if types.nodes[target.raw].persistent || types.arena_of(target) != s.arena { return .Some(target) }
+
+    // Only tables have the properties we're trying to set.
+    let .Some(table) = types.get_table_type(target) else { return .Some(target) }
+
+    // Type function application will happily give us the exact same type if
+    // there are e.g. generic arguments that go unused.
+    let needs_clone = types.follow(f.ty) == target || types.get_table_type(f.ty) == .Some(table) || args.types.contains(target)
+    if needs_clone {
+        let state = CloneState {}
+        target = types.shallow_clone(s.arena, mut state, target, true)
+        if types.get(target) is .Metatable(m) {
+            let copy = types.shallow_clone(s.arena, mut state, m.table, true)
+            types.set(target, .Metatable(MetatableType { table: copy, ..m }))
+        }
+        table = types.get_table_type(target) ?? table
+    }
+
+    // This is a new type - redefine the location.
+    types.tables[table.raw].definition_location = at.location
+    types.tables[table.raw].definition_module_name = at.module_name
+    types.tables[table.raw].instantiated_type_params = args.types.clone()
+    types.tables[table.raw].instantiated_type_pack_params = args.packs.clone()
+    .Some(target)
+}

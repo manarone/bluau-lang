@@ -1,0 +1,333 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+fn emit_inst_call(mut l: IrLoweringX64, ra: i32, nparams: i32, nresults: i32) {
+    let call_wrapper = IrCallWrapperX64.new(l.build.abi)
+    call_wrapper.add_argument(.Qword, R_STATE_X64)
+    call_wrapper.add_argument(.Qword, luau_reg_address(ra))
+    if nparams == -1 { call_wrapper.add_argument(.Qword, qword(R_STATE_X64, LUA_STATE_TOP)) }
+    else { call_wrapper.add_argument(.Qword, luau_reg_address(ra + 1 + nparams)) }
+    call_wrapper.add_argument(.Dword, nresults)
+    call_wrapper.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_CALL_PROLOG))
+    let ccl = RAX // Returned from callProlog
+    emit_update_base(mut l.build)
+    let c_func_call = Label {}
+    l.build.test_(byte_ptr(ccl, CLOSURE_IS_C), 1i32)
+    l.build.jcc(.NotZero, mut c_func_call)
+    let proto = RCX // Sync with emitContinueCallInVm
+    let ci = RDX
+    let argi = RSI
+    let argend = RDI
+
+    // Switch current Closure
+    l.build.mov(S_CLOSURE, ccl) // Last use of 'ccl'
+    l.build.mov(ci, qword(R_STATE_X64, LUA_STATE_CI))
+    l.build.mov(proto, qword(ci, CALL_INFO_P))
+    let fillnil = Label {}
+    let exitfillnil = Label {}
+    // argi = L->top
+    l.build.mov(argi, qword(R_STATE_X64, LUA_STATE_TOP))
+
+    // argend = L->base + p->numparams
+    l.build.movzx(EAX, byte_ptr(proto, PROTO_NUMPARAMS))
+    l.build.shl(EAX, TVALUE_SIZE_LOG2)
+    l.build.lea(argend, addr(R_BASE_X64, 0, RAX))
+
+    // while (argi < argend) setnilvalue(argi++);
+    l.build.set_label(mut fillnil)
+    l.build.cmp(argi, argend)
+    l.build.jcc(.NotBelow, mut exitfillnil)
+    l.build.mov(dword(argi, TVALUE_TT), LUA_TNIL.to_i32())
+    l.build.add(argi, SIZEOF_TVALUE)
+    l.build.jmp(mut fillnil) // This loop rarely runs so it's not worth repeating cmp/jcc
+    l.build.set_label(mut exitfillnil)
+
+    // Set L->top to ci->top as most function expect (no vararg)
+    l.build.mov(RAX, qword(ci, CALL_INFO_TOP))
+
+    // But if it is vararg, update it to 'argi'
+    let skip_vararg = Label {}
+    l.build.test_(byte_ptr(proto, PROTO_IS_VARARG), 1i32)
+    l.build.jcc(.Zero, mut skip_vararg)
+    l.build.mov(RAX, argi)
+    l.build.set_label(mut skip_vararg)
+    l.build.mov(qword(R_STATE_X64, LUA_STATE_TOP), RAX)
+
+    // Switch current code
+    // ci->savedpc = p->code;
+    l.build.mov(RAX, qword(proto, PROTO_CODE))
+    l.build.mov(S_CODE, RAX) // note: this needs to be before the next store for optimal performance
+    l.build.mov(qword(ci, CALL_INFO_SAVEDPC), RAX)
+
+    // Switch current constants
+    l.build.mov(R_CONSTANTS_X64, qword(proto, PROTO_K))
+
+    // Get native function entry
+    l.build.mov(RAX, qword(proto, PROTO_EXECTARGET))
+    l.build.test_(RAX, RAX)
+    l.build.jcc(.Zero, mut l.helpers.exit_continue_vm)
+
+    // Mark call frame as native
+    l.build.mov(dword(ci, CALL_INFO_FLAGS), LUA_CALLINFO_NATIVE)
+    l.build.jmp_to(RAX)
+    l.build.set_label(mut c_func_call)
+
+    // results = ccl->c.f(L);
+    let _ = l.take_reg(ccl, INVALID_INST_IDX) // ccl = rax, returned from callProlog, have to take ownership so the wrapper can free it
+    let call_wrapper = IrCallWrapperX64.new(l.build.abi)
+    call_wrapper.add_argument(.Qword, R_STATE_X64)
+    call_wrapper.call(mut l, qword(ccl, CLOSURE_C_F)) // Last use of 'ccl'
+    let results = EAX
+    l.build.test_(results, results) // test here will set SF=1 for a negative number and it always sets OF to 0
+    l.build.jcc(.Less, mut l.helpers.exit_no_continue_vm) // jl jumps if SF != OF
+    // We have special handling for small number of expected results below
+    if nresults != 0 && nresults != 1 {
+        let _ = l.take_reg(results, INVALID_INST_IDX) // results = eax, returned from c.f, have to take ownership so the wrapper can free it
+        let call_wrapper = IrCallWrapperX64.new(l.build.abi)
+        call_wrapper.add_argument(.Qword, R_STATE_X64)
+        call_wrapper.add_argument(.Dword, nresults)
+        call_wrapper.add_argument(.Dword, results)
+        call_wrapper.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_CALL_EPILOG_C))
+        emit_update_base(mut l.build)
+        return
+    }
+    let ci = RDX
+    let cip = RCX
+    let vali = RSI
+    l.build.mov(ci, qword(R_STATE_X64, LUA_STATE_CI))
+    l.build.lea(cip, addr(ci, -SIZEOF_CALL_INFO))
+
+    // L->base = cip->base
+    l.build.mov(R_BASE_X64, qword(cip, CALL_INFO_BASE))
+    l.build.mov(qword(R_STATE_X64, LUA_STATE_BASE), R_BASE_X64)
+    if nresults == 1 {
+        // Opportunistically copy the result we expected from (L->top - results)
+        l.build.mov(vali, qword(R_STATE_X64, LUA_STATE_TOP))
+        l.build.shl(results, TVALUE_SIZE_LOG2)
+        l.build.sub(vali, qword_reg(results))
+        l.build.vmovups(XMM0, xmmword(vali))
+        l.build.vmovups(luau_reg(ra), XMM0)
+        let skipnil = Label {}
+        // If there was no result, override the value with 'nil'
+        l.build.test_(results, results)
+        l.build.jcc(.NotZero, mut skipnil)
+        l.build.mov(luau_reg_tag(ra), LUA_TNIL.to_i32())
+        l.build.set_label(mut skipnil)
+    }
+
+    // L->ci = cip
+    l.build.mov(qword(R_STATE_X64, LUA_STATE_CI), cip)
+
+    // L->top = cip->top
+    l.build.mov(RAX, qword(cip, CALL_INFO_TOP))
+    l.build.mov(qword(R_STATE_X64, LUA_STATE_TOP), RAX)
+}
+
+fn emit_inst_return(
+    mut build: AssemblyBuilderX64,
+    mut helpers: ModuleHelpers,
+    ra: i32,
+    actual_results: i32,
+    function_variadic: bool
+) {
+    let res = RDI
+    let written = ECX
+    if function_variadic {
+        build.mov(res, qword(R_STATE_X64, LUA_STATE_CI))
+        build.mov(res, qword(res, CALL_INFO_FUNC))
+    } else if actual_results != 1 {
+        build.lea(res, addr(R_BASE_X64, -SIZEOF_TVALUE)) // invariant: ci->func + 1 == ci->base for non-variadic frames
+    }
+    if actual_results == 0 {
+        build.xor_(written, written)
+        build.jmp(mut helpers.return_)
+    } else if actual_results == 1 && !function_variadic {
+        // fast path: minimizes res adjustments
+        // note that we skipped res computation for this specific case above
+        build.vmovups(XMM0, luau_reg(ra))
+        build.vmovups(xmmword(R_BASE_X64, -SIZEOF_TVALUE), XMM0)
+        build.mov(res, R_BASE_X64)
+        build.mov(written, 1i32)
+        build.jmp(mut helpers.return_)
+    } else if actual_results >= 1 && actual_results <= 3 {
+        for r in 0..actual_results {
+            build.vmovups(XMM0, luau_reg(ra + r))
+            build.vmovups(xmmword(res, r * SIZEOF_TVALUE), XMM0)
+        }
+        build.add(res, actual_results * SIZEOF_TVALUE)
+        build.mov(written, actual_results)
+        build.jmp(mut helpers.return_)
+    } else {
+        let vali = RAX
+        let valend = RDX
+
+        // vali = ra
+        build.lea(vali, luau_reg_address(ra))
+
+        // Copy as much as possible for MULTRET calls, and only as much as needed otherwise
+        if actual_results == -1 { build.mov(valend, qword(R_STATE_X64, LUA_STATE_TOP)) }
+        else {
+            // valend = L->top
+            build.lea(valend, luau_reg_address(ra + actual_results))
+        } // valend = ra + actualResults
+        build.xor_(written, written)
+        let repeat_value_loop = Label {}
+        let exit_value_loop = Label {}
+        if actual_results == -1 {
+            build.cmp(vali, valend)
+            build.jcc(.NotBelow, mut exit_value_loop)
+        }
+        build.set_label(mut repeat_value_loop)
+        build.vmovups(XMM0, xmmword(vali))
+        build.vmovups(xmmword(res), XMM0)
+        build.add(vali, SIZEOF_TVALUE)
+        build.add(res, SIZEOF_TVALUE)
+        build.inc(written)
+        build.cmp(vali, valend)
+        build.jcc(.Below, mut repeat_value_loop)
+        build.set_label(mut exit_value_loop)
+        build.jmp(mut helpers.return_)
+    }
+}
+
+fn emit_inst_set_list(mut l: IrLoweringX64, ra: i32, rb: i32, count: i32, index: u32, known_size: i32) {
+    let last = (index.to_i32() + count - 1).operand()
+
+    // Using non-volatile 'rbx' for dynamic 'count' value (for LUA_MULTRET) to skip later recomputation
+    // We also keep 'count' scaled by sizeof(TValue) here as it helps in the loop below
+    let cscaled = RBX
+    if count == -1 {
+        let tmp = RAX
+
+        // count = L->top - rb
+        l.build.mov(cscaled, qword(R_STATE_X64, LUA_STATE_TOP))
+        l.build.lea(tmp, luau_reg_address(rb))
+        l.build.sub(cscaled, tmp) // Using byte difference
+        // L->top = L->ci->top
+        l.build.mov(tmp, qword(R_STATE_X64, LUA_STATE_CI))
+        l.build.mov(tmp, qword(tmp, CALL_INFO_TOP))
+        l.build.mov(qword(R_STATE_X64, LUA_STATE_TOP), tmp)
+
+        // last = index + count - 1;
+        last = EDX.operand()
+        l.build.mov(last, dword_reg(cscaled))
+        l.build.shr(last, TVALUE_SIZE_LOG2)
+        l.build.add(last, index.to_i32() - 1)
+    }
+    let table = l.take_reg(RAX, INVALID_INST_IDX)
+    l.build.mov(table, luau_reg_value(ra))
+    if count == -1 || known_size < 0 || known_size < index.to_i32() + count - 1 {
+        let skip_resize = Label {}
+        // Resize if h->sizearray < last
+        l.build.cmp(dword(table, LUA_TABLE_SIZEARRAY), last)
+        l.build.jcc(.NotBelow, mut skip_resize)
+        if count == -1 { l.take_reg(last.base(), INVALID_INST_IDX) } // last = edx, preloaded above, have to take ownership so the wrapper can free it
+        let call_wrapper = IrCallWrapperX64.new(l.build.abi)
+        call_wrapper.add_argument(.Qword, R_STATE_X64)
+        call_wrapper.add_argument(.Qword, table)
+        call_wrapper.add_argument(.Dword, last)
+        call_wrapper.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_LUA_H_RESIZEARRAY))
+
+        // InstCallWrapperX64 freed table's register (rax) as a consumed source
+        // we need to retake it so that the subsequent build.mov reload and callBarrierTableFast can track ownership correctly
+        table = l.take_reg(RAX, INVALID_INST_IDX)
+        l.build.mov(table, luau_reg_value(ra)) // Reload clobbered register value
+        l.build.set_label(mut skip_resize)
+    }
+    let array_dst = RDX
+    let offset = RCX
+    l.build.mov(array_dst, qword(table, LUA_TABLE_ARRAY))
+    let k_unroll_set_list_limit: i32 = 4
+    if count != -1 && count <= k_unroll_set_list_limit {
+        for i in 0..count {
+            // setobj2t(L, &array[index + i - 1], rb + i);
+            l.build.vmovups(XMM0, luau_reg_value(rb + i))
+            l.build.vmovups(xmmword(array_dst, (index.to_i32() + i - 1) * SIZEOF_TVALUE), XMM0)
+        }
+    } else {
+        assert count != 0
+        l.build.xor_(offset, offset)
+        if index != 1 { l.build.add(array_dst, ((index - 1).to_u64() * SIZEOF_TVALUE.to_u64()).to_i32()) }
+        let repeat_loop = Label {}
+        let end_loop = Label {}
+        let limit: OperandX64 = if count == -1 { cscaled.operand() } else { (count * SIZEOF_TVALUE).operand() }
+        // If c is static, we will always do at least one iteration
+        if count == -1 {
+            l.build.cmp(offset, limit)
+            l.build.jcc(.NotBelow, mut end_loop)
+        }
+        l.build.set_label(mut repeat_loop)
+
+        // setobj2t(L, &array[index + i - 1], rb + i);
+        l.build.vmovups(XMM0, xmmword(offset, rb * SIZEOF_TVALUE, R_BASE_X64)) // luauReg(rb) unwrapped to add offset
+        l.build.vmovups(xmmword(offset, 0, array_dst), XMM0)
+        l.build.add(offset, SIZEOF_TVALUE)
+        l.build.cmp(offset, limit)
+        l.build.jcc(.Below, mut repeat_loop)
+        l.build.set_label(mut end_loop)
+    }
+    call_barrier_table_fast(mut l, table, IrOp {})
+}
+
+fn emit_inst_for_g_loop(mut l: IrLoweringX64, ra: i32, aux: i32, loop_repeat: u32) {
+    // ipairs-style traversal is handled in IR
+    assert aux >= 0
+
+    // This is a fast-path for builtin table iteration, tag check for 'ra' has to be performed before emitting this instruction
+    // Registers are chosen in this way to simplify fallback code for the node part
+    let table = suggest_argument_register(l.build.abi, 1, .Qword)
+    let index = suggest_argument_register(l.build.abi, 2, .Qword)
+    let elem_ptr = RAX
+    l.build.mov(table, luau_reg_value(ra + 1))
+    l.build.mov(index, luau_reg_value(ra + 2))
+
+    // &array[index]
+    l.build.mov(dword_reg(elem_ptr), dword_reg(index))
+    l.build.shl(dword_reg(elem_ptr), TVALUE_SIZE_LOG2)
+    l.build.add(elem_ptr, qword(table, LUA_TABLE_ARRAY))
+
+    // Clear extra variables since we might have more than two
+    for i in 2..aux { l.build.mov(luau_reg_tag(ra + 3 + i), LUA_TNIL.to_i32()) }
+    let skip_array = Label {}
+    let skip_array_nil = Label {}
+    // First we advance index through the array portion
+    // while (unsigned(index) < unsigned(sizearray))
+    let array_loop = l.build.new_label()
+    l.build.cmp(dword_reg(index), dword(table, LUA_TABLE_SIZEARRAY))
+    l.build.jcc(.NotBelow, mut skip_array)
+
+    // If element is nil, we increment the index; if it's not, we still need 'index + 1' inside
+    l.build.inc(index)
+    l.build.cmp(dword(elem_ptr, TVALUE_TT), LUA_TNIL.to_i32())
+    l.build.jcc(.Equal, mut skip_array_nil)
+
+    // setpvalue(ra + 2, reinterpret_cast<void*>(uintptr_t(index + 1)), LU_TAG_ITERATOR);
+    l.build.mov(luau_reg_value(ra + 2), index)
+
+    // Extra should already be set to LU_TAG_ITERATOR
+    // Tag should already be set to lightuserdata
+    // setnvalue(ra + 3, double(index + 1));
+    l.build.vcvtsi2sd(XMM0, XMM0, dword_reg(index))
+    l.build.vmovsd(luau_reg_value(ra + 3), XMM0)
+    l.build.mov(luau_reg_tag(ra + 3), LUA_TNUMBER.to_i32())
+
+    // setobj2s(L, ra + 4, e);
+    set_luau_reg(mut l.build, XMM2, ra + 4, xmmword(elem_ptr))
+    l.build.jmp(mut l.function.blocks[loop_repeat].label)
+    l.build.set_label(mut skip_array_nil)
+
+    // Index already incremented, advance to next array element
+    l.build.add(elem_ptr, SIZEOF_TVALUE)
+    l.build.jmp(mut array_loop)
+    l.build.set_label(mut skip_array)
+    let _ = l.take_reg(table, INVALID_INST_IDX) // table/index are preloaded above, have to take ownership so the wrapper can free them
+    let _ = l.take_reg(index, INVALID_INST_IDX)
+    let call_wrapper = IrCallWrapperX64.new(l.build.abi)
+    call_wrapper.add_argument(.Qword, R_STATE_X64)
+    call_wrapper.add_argument(.Qword, table)
+    call_wrapper.add_argument(.Qword, index)
+    call_wrapper.add_argument(.Qword, luau_reg_address(ra))
+    call_wrapper.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_FORG_LOOP_NODE_ITER))
+    l.build.test_(AL, AL)
+    l.build.jcc(.NotZero, mut l.function.blocks[loop_repeat].label)
+}

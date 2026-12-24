@@ -1,0 +1,173 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+@derive(Copy)
+priv enum DeserializeTask {
+    Visit(RuntimeId, TypeOrPack)
+    Leave(u64)
+}
+
+priv struct RuntimeDeserializer {
+    ctx: TypeFunctionContext
+    seen: Map<RuntimeId, TypeOrPack> = Map.new()
+    queue: Vec<DeserializeTask> = []
+    bindings: Vec<(RuntimeGeneric, TypeOrPack)> = []
+}
+
+priv fn rt_primitive(prim: Primitive) -> TypeId {
+    match prim {
+        .Nil => NIL_TYPE
+        .Boolean => BOOLEAN_TYPE
+        .Number => NUMBER_TYPE
+        .String => STRING_TYPE
+        .Thread => THREAD_TYPE
+        .Buffer => BUFFER_TYPE
+        .Function => FUNCTION_TYPE
+        .Table => TABLE_TYPE
+    }
+}
+
+priv fn deserialize_type(mut d: RuntimeDeserializer, mut types: TypeStore, p: RuntimePool, id: RuntimeId) -> TypeId fails { TypeFunctionError } {
+    if d.seen.lookup(id) is .Some(.Type(t)) { return t }
+    let ty = match p.nodes[id.raw].kind {
+        .Primitive(prim) => rt_primitive(prim)
+        .Any => ANY_TYPE
+        .Never => NEVER_TYPE
+        .Unknown => UNKNOWN_TYPE
+        .Singleton(value) => types.add_type(d.ctx.arena, .Singleton(value))
+        .Extern(_, t) => t
+        .Generic(g, pack) => {
+            if pack { fail rt_error("Generic type pack '${rt_generic_name(types, g)}...' cannot be placed in a type position") }
+            let mapping: Option<TypeId> = .None
+            let i = d.bindings.len()
+            while i != 0 {
+                i -= 1
+                if d.bindings[i].0 == g && d.bindings[i].1 is .Type(t) { mapping = .Some(t); break }
+            }
+            let .Some(t) = mapping else { fail rt_error("Generic type '${rt_generic_name(types, g)}' is not in a scope of the active generic function") }
+            t
+        }
+        .Pack(_) | .Variadic(_) | .GenericPack(_) => fail rt_error("Encountered unexpected generic type pack")
+        _ => types.add_type(d.ctx.arena, .Unknown)
+    }
+    d.seen.insert(id, .Type(ty))
+    d.queue.push(.Visit(id, .Type(ty)))
+    ty
+}
+
+priv fn deserialize_pack(mut d: RuntimeDeserializer, mut types: TypeStore, p: RuntimePool, id: RuntimeId) -> TypePackId fails { TypeFunctionError } {
+    if d.seen.lookup(id) is .Some(.Pack(tp)) { return tp }
+    let tp = if p.nodes[id.raw].kind is .GenericPack(g) {
+        let mapping: Option<TypePackId> = .None
+        let i = d.bindings.len()
+        while i != 0 {
+            i -= 1
+            if d.bindings[i].0 == g && d.bindings[i].1 is .Pack(t) { mapping = .Some(t); break }
+        }
+        let .Some(t) = mapping else { fail rt_error("Generic type pack '${rt_generic_name(types, g)}...' is not in a scope of the active generic function") }
+        t
+    } else { types.add_pack(d.ctx.arena, .Variadic(VariadicTypePack { ty: UNKNOWN_TYPE })) }
+    d.seen.insert(id, .Pack(tp))
+    d.queue.push(.Visit(id, .Pack(tp)))
+    tp
+}
+
+priv fn deserialize_list(mut d: RuntimeDeserializer, mut types: TypeStore, p: RuntimePool, ids: [RuntimeId]) -> Vec<TypeId> fails { TypeFunctionError } {
+    let out: Vec<TypeId> = []
+    for id in ids { out.push(deserialize_type(mut d, mut types, p, id)?) }
+    out
+}
+
+priv fn deserialize_function(mut d: RuntimeDeserializer, mut types: TypeStore, p: RuntimePool, f: RuntimeFunction) -> Type fails { TypeFunctionError } {
+    // Bind by name, not by the identity of the generic userdata. A nested function
+    // inherits these bindings until all its children have been deserialized.
+    d.queue.push(.Leave(d.bindings.len()))
+    let seen: Set<RuntimeGeneric> = Set.new()
+    for id in f.generics {
+        let .Generic(g, false) = p.nodes[id.raw].kind else { fail rt_error("Encountered unexpected generic") }
+        if !seen.insert(g) { fail rt_error("Duplicate type parameter '${rt_generic_name(types, g)}'") }
+        let typ = if g.named { types.make_named_generic(.Some(d.ctx.scope), g.name, Polarity.UNKNOWN) }
+            else { types.make_synthetic_generic(TypeLevel {}) }
+        d.bindings.push((g, .Type(types.add_type(d.ctx.arena, typ))))
+    }
+    for id in f.generic_packs {
+        let .GenericPack(g) = p.nodes[id.raw].kind else { fail rt_error("Encountered unexpected generic type pack") }
+        if !seen.insert(g) { fail rt_error("Duplicate type parameter '${rt_generic_name(types, g)}'") }
+        let pack = if g.named { types.make_named_generic_pack(.Some(d.ctx.scope), g.name, Polarity.UNKNOWN) }
+            else { types.make_synthetic_generic_pack(TypeLevel {}, Polarity.UNKNOWN) }
+        d.bindings.push((g, .Pack(types.add_pack(d.ctx.arena, pack))))
+    }
+    let generics = deserialize_list(mut d, mut types, p, f.generics)?
+    let generic_packs: Vec<TypePackId> = []
+    for id in f.generic_packs { generic_packs.push(deserialize_pack(mut d, mut types, p, id)?) }
+    let arg_types = deserialize_pack(mut d, mut types, p, f.params)?
+    let ret_types = deserialize_pack(mut d, mut types, p, f.returns)?
+    let arg_names: Vec<Option<FunctionArgument>> = []
+    for name in f.names { arg_names.push(if name is .Some(n) { .Some(FunctionArgument { name: n }) } else { .None }) }
+    types.make_function(FunctionType { generics: move generics, generic_packs: move generic_packs, arg_types, ret_types, arg_names: move arg_names })
+}
+
+priv fn deserialize_table(mut d: RuntimeDeserializer, mut types: TypeStore, p: RuntimePool, t: RuntimeTable) -> Type fails { TypeFunctionError } {
+    let out = TableType { state: .Sealed }
+    for prop in t.props {
+        let x = Property {}
+        // also the last argument first
+        if prop.write is .Some(w) { x.write_ty = .Some(deserialize_type(mut d, mut types, p, w)?) }
+        if prop.read is .Some(r) { x.read_ty = .Some(deserialize_type(mut d, mut types, p, r)?) }
+        out.props.insert(types.names, prop.name, x)
+    }
+    if t.indexer is .Some(idx) {
+        // The value comes first: that is the order in which upstream's compiler evaluates these arguments.
+        let value = deserialize_type(mut d, mut types, p, idx.value)?
+        let key = deserialize_type(mut d, mut types, p, idx.key)?
+        out.indexer = .Some(TableIndexer { index_type: key, index_result_type: value, is_read_only: idx.read_only })
+    }
+    if t.metatable is .Some(mt) {
+        let table = types.add_table(d.ctx.arena, move out)
+        let metatable = deserialize_type(mut d, mut types, p, mt)?
+        return .Metatable(MetatableType { table, metatable })
+    }
+    types.make_table(move out)
+}
+
+priv fn rt_deserialize(mut types: TypeStore, ctx: TypeFunctionContext, p: RuntimePool, input: RuntimeId) -> TypeId fails { TypeFunctionError } {
+    let d = RuntimeDeserializer { ctx }
+    let root = deserialize_type(mut d, mut types, p, input)?
+    while (try d.queue.pop()).ok() is .Some(task) {
+        if d.seen.len() + 1 >= TYPE_FUNCTION_SERDE_LIMIT { return ERROR_TYPE }
+        match task {
+            .Leave(n) => d.bindings.truncate(n)
+            .Visit(id, .Type(ty)) => {
+                let kind = match p.nodes[id.raw].kind {
+                    .Union => {
+                        let parts = deserialize_list(mut d, mut types, p, p.nodes[id.raw].parts)?
+                        types.make_union(move parts)
+                    }
+                    .Intersection => {
+                        let parts = deserialize_list(mut d, mut types, p, p.nodes[id.raw].parts)?
+                        types.make_intersection(move parts)
+                    }
+                    .Negation(t) => Type.Negation(deserialize_type(mut d, mut types, p, t)?)
+                    .Table(i) => deserialize_table(mut d, mut types, p, p.tables[i])?
+                    .Function(i) => deserialize_function(mut d, mut types, p, p.functions[i])?
+                    _ => continue
+                }
+                types.set(ty, kind)
+            }
+            .Visit(id, .Pack(tp)) => match p.nodes[id.raw].kind {
+                .Pack(tail) => {
+                    let head = deserialize_list(mut d, mut types, p, p.nodes[id.raw].parts)?
+                    let rest: Option<TypePackId> = if tail is .Some(x) { .Some(deserialize_pack(mut d, mut types, p, x)?) } else { .None }
+                    let pack = types.make_pack(move head, rest)
+                    types.set_pack(tp, pack)
+                }
+                .Variadic(v) => {
+                    let ty = deserialize_type(mut d, mut types, p, v)?
+                    types.set_pack(tp, .Variadic(VariadicTypePack { ty }))
+                }
+                _ => ()
+            }
+        }
+    }
+    root
+}

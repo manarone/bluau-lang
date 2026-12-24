@@ -1,0 +1,193 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// Which keys a table literal or another list has had. It is cheap to start again.
+priv struct LintKeys {
+    slots: Vec<LintKeySlot> = []
+    /// Slots with another number are empty.
+    generation: u32 = 0
+    /// The size that is in use, less 1
+    mask: u64 = 0
+}
+
+@derive(Copy) priv struct LintKeySlot { key: u64 = 0, generation: u32 = 0 }
+
+/// Starts a new list that will have at most `count` keys.
+priv fn start_keys(mut k: LintKeys, count: u64) {
+    let size: u64 = 16
+    while size < count * 2 { size *= 2 }
+    if size > k.slots.len() {
+        k.slots = Vec.filled(size, LintKeySlot {})
+        k.generation = 0
+    }
+    k.mask = size - 1
+    k.generation += 1
+}
+
+/// Answers false if the key is there already.
+@overflow(wrap)
+priv fn insert_key(mut k: LintKeys, key: u64) -> bool {
+    let i = ((key * 0x9e3779b97f4a7c15) >> 32) & k.mask
+    while k.slots[i].generation == k.generation {
+        if k.slots[i].key == key { return false }
+        i = (i + 1) & k.mask
+    }
+    k.slots[i] = LintKeySlot { key, generation: k.generation }
+    true
+}
+
+/// Whether all keys of a literal are different. It can answer false if they are.
+priv fn has_distinct_keys(mut keys: LintKeys, tree: luau.ast.Ast, items: [luau.ast.TableItem]) -> bool {
+    let count: u64 = 0
+    for item in items { if item.key.is_some() { count += 1 } }
+    if count == 0 { return true }
+    start_keys(mut keys, count)
+    for item in items {
+        let .Some(key) = item.key else { continue }
+        match tree.expr_kind(key) {
+            .ConstantString { value, .. } => if !insert_key(mut keys, tree.bytes(value).hash()) { return false }
+            // A number can also be the index of an item without a key.
+            .ConstantNumber { value, .. } => if count != items.len() || !insert_key(mut keys, value.to_bits()) { return false }
+            _ => ()
+        }
+    }
+    true
+}
+
+/// LintTableLiteral for a literal
+priv fn lint_literal(mut l: Linter, tree: luau.ast.Ast, items: [luau.ast.TableItem]) {
+    if !has_distinct_keys(mut l.keys, tree, items) { lint_literal_keys(mut l.c, tree, items) }
+}
+
+priv fn lint_literal_keys(mut c: LintContext, tree: luau.ast.Ast, items: [luau.ast.TableItem]) {
+    let count: u32 = 0
+    for item in items { if item.kind == .List { count += 1 } }
+    let names: Map<Vec<u8>, u32> = Map.new()
+    let indices: Map<u32, u32> = Map.new()
+    for item in items {
+        let .Some(key) = item.key else { continue }
+        let expr = tree.expr(key)
+        match expr.kind {
+            .ConstantString { value: text, .. } => {
+                let value = tree.bytes(text)
+                if names.index_of_slice_opt(value) is .Some(at) {
+                    let line = names.values_view()[at]
+                    lint_warn_quoting(mut c, .TableLiteral, expr.loc, "Table field '", value, "' is a duplicate; previously defined at line $line")
+                } else { names.insert(value.to_vec(), expr.loc.begin.line + 1) }
+            }
+            .ConstantNumber { value, .. } if value >= 0.0 && value <= 2147483647.0 => {
+                if std.f64.floor(value) != value { continue }
+                let index = value.to_u32()
+                if index >= 1 && index <= count {
+                    lint_warn(mut c, .TableLiteral, expr.loc, "Table index $index is a duplicate; previously defined as a list entry")
+                } else if indices.lookup(index) is .Some(line) {
+                    lint_warn(mut c, .TableLiteral, expr.loc, "Table index $index is a duplicate; previously defined at line $line")
+                } else { indices.insert(index, expr.loc.begin.line + 1) }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// LintTableLiteral for a table type
+priv fn lint_table_type(mut l: Linter, tree: luau.ast.Ast, props: [luau.ast.TableProp]) {
+    start_keys(mut l.keys, props.len())
+    for item in props {
+        if !item.quoted && !insert_key(mut l.keys, item.name.raw.to_u64()) {
+            lint_table_type_fields(mut l.c, tree, props, l.rules.new_solver)
+            return
+        }
+    }
+}
+
+priv fn lint_table_type_fields(mut c: LintContext, tree: luau.ast.Ast, props: [luau.ast.TableProp], new_solver: bool) {
+    let seen: Map<luau.ast.Name, luau.ast.TableProp> = Map.new()
+    for item in props {
+        if item.quoted { continue }
+        let .Some(previous) = seen.lookup(item.name) else {
+            seen.insert(item.name, item)
+            continue
+        }
+        let line = previous.loc.begin.line + 1
+        let name = tree.names.text(item.name)
+        if !new_solver || previous.access == item.access {
+            lint_warn(mut c, .TableLiteral, item.loc, "Table type field '$name' is a duplicate; previously defined at line $line")
+        } else if previous.access == .ReadWrite {
+            lint_warn(mut c, .TableLiteral, item.loc, "Table type field '$name' is already read-write; previously defined at line $line")
+        } else if item.access == .ReadWrite {
+            let part = if previous.access == .Read { "read" } else { "write" }
+            lint_warn(mut c, .TableLiteral, previous.loc, "Table type field '$name' already has a $part type defined at line $line")
+        } else {
+            let both = previous
+            both.access = .ReadWrite
+            seen.insert(item.name, both)
+        }
+    }
+}
+
+priv fn lint_check_indexer(mut c: LintContext, loc: luau.ast.Location, expr: luau.ast.ExprId, op: str) needs { LintTypes } {
+    let .Some(ty) = LintTypes.expression_type(expr) else { return }
+    let .Table { indexer, .. } = LintTypes.describe(ty) else { return }
+    match indexer {
+        .Missing => lint_warn(mut c, .TableOperations, loc, "Using '$op' on a table without an array part is likely a bug")
+        .String => lint_warn(mut c, .TableOperations, loc, "Using '$op' on a table with string keys is likely a bug")
+        .Other => ()
+    }
+}
+
+priv fn lint_return_count(ty: TypeId) -> u64 needs { LintTypes } {
+    match LintTypes.describe(ty) {
+        .Function { returns, .. } => returns
+        .Intersection(parts) => {
+            let n: u64 = 0
+            // Look at direct function members only. Intersections can be recursive.
+            for part in parts {
+                if LintTypes.describe(part) is .Function { returns, .. } { n = std.num.max(n, returns) }
+            }
+            n
+        }
+        _ => 0
+    }
+}
+
+priv fn lint_constant(tree: luau.ast.Ast, id: luau.ast.ExprId, expected: f64) -> bool {
+    tree.expr_kind(id) is .ConstantNumber { value, .. } && value == expected
+}
+
+priv fn lint_length(tree: luau.ast.Ast, id: luau.ast.ExprId, table: luau.ast.ExprId) -> bool {
+    tree.expr_kind(id) is .Unary { op: .Len, expr } && similar(tree, expr, table)
+}
+
+/// LintTableOperations for a call of a function of `table` with two arguments or more
+priv fn lint_table_call(mut c: LintContext, tree: luau.ast.Ast, func: luau.ast.ExprId, args: [luau.ast.ExprId]) needs { LintTypes } {
+    let .IndexName { index, .. } = tree.expr_kind(func) else { return }
+    let name = tree.names.text(index)
+    let arg = tree.expr(args[1])
+    if name == "insert" && args.len() == 2 {
+        if arg.kind is .Call { func: f, .. } && LintTypes.expression_type(f) is .Some(ty) && lint_return_count(ty) > 1 {
+            lint_warn(mut c, .TableOperations, arg.loc, "table.insert may change behavior if the call returns more than one result; consider adding parentheses around second argument")
+        }
+    } else if name == "create" && args.len() == 2 {
+        let value = if arg.kind is .TypeAssertion { expr: x, .. } { x } else { args[1] }
+        if tree.expr_kind(value) is .Table(_) {
+            lint_warn(mut c, .TableOperations, tree.expr(value).loc, "table.create with a table literal will reuse the same object for all elements; consider using a for loop instead")
+        }
+    } else if name == "insert" || name == "remove" || (name == "move" && args.len() >= 4) {
+        if lint_constant(tree, args[1], 0.0) {
+            lint_warn(mut c, .TableOperations, arg.loc, "table.$name uses index 0 but arrays are 1-based; did you mean 1 instead?")
+        } else if name == "move" && lint_constant(tree, args[3], 0.0) {
+            lint_warn(mut c, .TableOperations, tree.expr(args[3]).loc, "table.move uses index 0 but arrays are 1-based; did you mean 1 instead?")
+        }
+        let before = name == "insert" && lint_length(tree, args[1], args[0])
+        if arg.kind is .Binary { op, left, right } && lint_length(tree, left, args[0]) && lint_constant(tree, right, 1.0) {
+            if name == "insert" && op == .Add {
+                lint_warn(mut c, .TableOperations, arg.loc, "table.insert will append the value to the table; consider removing the second argument for efficiency")
+            }
+            if name == "remove" && op == .Sub { before = true }
+        }
+        if before {
+            lint_warn(mut c, .TableOperations, arg.loc,
+                "table.$name will $name the value before the last element, which is likely a bug; consider removing the second argument or wrap it in parentheses to silence")
+        }
+    }
+}

@@ -1,0 +1,369 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+@derive(Copy)
+pub struct FrontendOptions {
+    pub retain_full_type_graphs: bool = false
+    pub for_autocomplete: bool = false
+    pub run_lint_checks: bool = false
+    pub randomize_constraint_resolution_seed: Option<u32> = .None
+    pub enabled_lint_warnings: Option<luau.config.LintOptions> = .None
+    pub module_time_limit_sec: Option<f64> = .None
+    pub apply_internal_limit_scaling: bool = false
+    pub collect_type_allocation_stats: bool = false
+    pub fragment_error_limit: u64 = luau.ast.ERROR_LIMIT
+    pub solver_constraint_limit: u32 = SOLVER_CONSTRAINT_LIMIT
+}
+
+pub struct FrontendStats {
+    pub files: u64 = 0
+    pub lines: u64 = 0
+    pub files_strict: u64 = 0
+    pub files_nonstrict: u64 = 0
+    pub types_allocated: u64 = 0
+    pub type_packs_allocated: u64 = 0
+    pub bool_singletons_minted: u64 = 0
+    pub str_singletons_minted: u64 = 0
+    pub unique_str_singletons_minted: u64 = 0
+    pub time_read: f64 = 0.0
+    pub time_parse: f64 = 0.0
+    pub time_check: f64 = 0.0
+    pub time_lint: f64 = 0.0
+    pub dynamic_constraints_created: u64 = 0
+}
+
+pub struct CheckResult {
+    pub errors: Vec<TypeError> = []
+    pub lint_result: LintResult = LintResult {}
+    pub timeout_hits: Vec<str> = []
+}
+
+pub service ConfigResolver default ConfigResolver.Default {
+    fn get_config(name: str, limits: TypeCheckLimits) -> luau.config.Config
+}
+
+pub layer ConfigResolver.Default: ConfigResolver {
+    fn get_config(name: str, limits: TypeCheckLimits) -> luau.config.Config { luau.config.Config {} }
+}
+
+/// Several threads can call it at once.
+pub shareable service FrontendCallbacks default FrontendCallbacks.Default {
+    fn prepare_module_scope(mut types: TypeStore, name: Name, scope: ScopeId, for_autocomplete: bool) {}
+    fn custom_module_check(types: TypeStore, source: SourceModule, checked: Module) {}
+    fn apply_builtin_definition(mut types: TypeStore, globals: GlobalTypes, scope: ScopeId, definition: str) {}
+    fn on_internal_error(error: InternalCompilerError) {}
+    fn cancelled() -> bool { false }
+    fn progress(done: u64, total: u64) -> bool { true }
+}
+
+pub layer FrontendCallbacks.Default: FrontendCallbacks {}
+
+pub struct CheckedModule {
+    pub dfg: Option<DataFlowGraph> = .None
+    pub module: Module
+    pub lint: LintResult = LintResult {}
+}
+
+pub struct SourceNode {
+    pub id: ModuleId
+    pub name: Name
+    pub source: SourceModule
+    pub trace: RequireTraceResult
+    pub user_defined_classes: bool = false
+    pub require_set: Set<str> = Set.new()
+    pub dependents: Set<str> = Set.new()
+    pub dirty_source: bool = false
+    pub dirty: [bool; 2] = [true, true]
+    pub invalid_dependency: [bool; 2] = [true, true]
+    // Both cache slots contain all the type maps and the data flow graph.
+    // Keep them out of the node that moves between the frontend and solver.
+    pub checked: Vec<Option<CheckedModule>> = [.None, .None]
+    pub autocomplete_limits_mult: f64 = 1.0
+}
+
+pub struct Frontend {
+    pub runtime: TypeFunctionRuntime = TypeFunctionRuntime {}
+    pub types: TypeStore
+    pub globals: GlobalTypes
+    pub globals_for_autocomplete: GlobalTypes
+    pub solver: SolverMode
+    pub type_infer: TypeInferOptions = TypeInferOptions {}
+    pub options: FrontendOptions
+    pub stats: FrontendStats = FrontendStats {}
+    pub environments: Map<str, ScopeId> = Map.new()
+    pub builtin_definitions: Set<str> = Set.new()
+    pub nodes: Map<str, ModuleId> = Map.new()
+    pub modules: Vec<Option<SourceNode>> = []
+    pub module_queue: Vec<str> = []
+    /// What `load_sources` read ahead, until the walk through the graph gets there.
+    priv loaded: Map<str, LoadedSource> = Map.new()
+    pub next_def: u32 = 0
+}
+
+pub fn Frontend.new(solver: SolverMode, options: FrontendOptions) -> Frontend {
+    let types = TypeStore.new()
+    let globals = GlobalTypes.new(mut types, solver)
+    let globals_for_autocomplete = GlobalTypes.new(mut types, solver)
+    Frontend { types: move types, globals, globals_for_autocomplete, solver, options }
+}
+
+pub fn Frontend.add_environment(mut f: Frontend, name: str) -> ScopeId {
+    if f.environments.lookup(name) is .Some(scope) { return scope }
+    let scope = f.types.new_child_scope(f.globals.global_scope, 0)
+    f.environments.insert(name.clone(), scope)
+    scope
+}
+
+pub fn Frontend.register_builtin_definition(mut f: Frontend, name: str) { let _ = f.builtin_definitions.insert(name.clone()) }
+
+pub fn Frontend.apply_builtin_definition_to_environment(mut f: Frontend, env: str, definition: str) needs { FrontendCallbacks } {
+    if f.builtin_definitions.contains(definition) && f.environments.lookup(env) is .Some(scope) {
+        FrontendCallbacks.apply_builtin_definition(mut f.types, f.globals, scope, definition)
+    }
+}
+
+pub fn Frontend.clear_builtin_environments(mut f: Frontend) {
+    f.environments.clear()
+    f.builtin_definitions.clear()
+}
+
+pub fn Frontend.clear_stats(mut f: Frontend) { f.stats = FrontendStats {} }
+
+pub fn Frontend.clear(mut f: Frontend) {
+    f.runtime = TypeFunctionRuntime {}
+    f.nodes.clear()
+    f.modules.clear()
+}
+
+priv fn check_slot(ac: bool) -> u64 { if ac { 1 } else { 0 } }
+
+pub fn Frontend.node(f: Frontend, name: str) -> Option<view SourceNode> from f {
+    let id = f.nodes.lookup(name)?
+    let entry = f.modules.get_view(id.raw.to_u64())?
+    if entry is .Some(node) { .Some(node) } else { .None }
+}
+
+pub fn Frontend.get_source_module(f: Frontend, name: str) -> Option<view SourceModule> from f {
+    let node = f.node(name)?
+    .Some(node.source)
+}
+
+pub fn Frontend.get_module(f: Frontend, name: str, ac: bool) -> Option<view Module> from f {
+    let node = f.node(name)?
+    checked_view(node.checked[check_slot(ac)])
+}
+
+priv fn checked_view(entry: view Option<CheckedModule>) -> Option<view Module> {
+    if entry is .Some(checked) { .Some(checked.module) } else { .None }
+}
+
+pub fn Frontend.is_dirty(f: Frontend, name: str, ac: bool) -> bool {
+    if f.node(name) is .Some(node) { node.dirty[check_slot(ac)] } else { true }
+}
+
+pub fn Frontend.all_module_dependencies_valid(f: Frontend, name: str, ac: bool) -> bool {
+    if f.node(name) is .Some(node) { !node.invalid_dependency[check_slot(ac)] } else { false }
+}
+
+pub fn Frontend.traverse_dependents(mut f: Frontend, name: str, visit: (mut SourceNode) -> bool) {
+    let stack: Vec<str> = [name.clone()]
+    while (try stack.pop()).ok() is .Some(next) {
+        let .Some(id) = f.nodes.lookup(next) else { continue }
+        let .Some(node) = std.mem.take(mut f.modules[id.raw]) else { continue }
+        if visit(mut node) { for dep in node.dependents.items_view() { stack.push(dep.clone()) } }
+        f.modules[id.raw] = .Some(move node)
+    }
+}
+
+pub fn Frontend.mark_dirty(mut f: Frontend, name: str) -> Vec<str> {
+    let marked: Vec<str> = []
+    f.traverse_dependents(name) { node =>
+        marked.push(node.source.name.clone())
+        if node.dirty_source && node.dirty[0] && node.dirty[1] { return false }
+        node.dirty_source = true
+        node.dirty = [true, true]
+        true
+    }
+    marked
+}
+
+priv fn unlink_dependencies(mut f: Frontend, name: str, deps: Set<str>) {
+    for dep in deps.items_view() {
+        let .Some(id) = f.nodes.lookup(dep) else { continue }
+        let .Some(node) = std.mem.take(mut f.modules[id.raw]) else { continue }
+        let _ = node.dependents.remove(name)
+        f.modules[id.raw] = .Some(move node)
+    }
+}
+
+priv fn erase_source(mut f: Frontend, name: str) {
+    let .Some(id) = f.nodes.remove(name) else { return }
+    if std.mem.take(mut f.modules[id.raw]) is .Some(old) { unlink_dependencies(mut f, name, old.require_set) }
+}
+
+pub fn Frontend.clear_modules(mut f: Frontend, names: [str]) {
+    for name in names { let _ = f.mark_dirty(name) }
+    for name in names { erase_source(mut f, name) }
+}
+
+priv fn frontend_clock() -> f64 { std.perf.now_ns().to_f64() / 1000000000.0 }
+
+priv fn parse_source(mut stats: FrontendStats, name: str, code: SourceCode, options: luau.ast.ParseOptions) -> SourceModule needs { FileResolver } {
+    let start = frontend_clock()
+    let parsed = luau.ast.parse(code.source, luau.ast.ParseOptions { capture_comments: true, ..options.clone() })
+    stats.time_parse += frontend_clock() - start
+    stats.files += 1
+    stats.lines += parsed.lines.to_u64()
+    let mode = parse_mode(parsed.hotcomments)
+    if parsed.root.is_none() {
+        parsed.root = .Some(parsed.ast.add_stat(luau.ast.Location {}, .Block { body: luau.ast.List {}, has_end: true }))
+        mode = .Some(.NoCheck)
+    }
+    SourceModule { name: name.clone(), human_readable_name: FileResolver.human_readable_module_name(name), kind: code.kind, parsed: move parsed, mode }
+}
+
+/// A module on its way into the graph. What is missing gets done there.
+priv struct LoadedSource {
+    /// Nothing if there is no such module, or once it is parsed.
+    code: Option<SourceCode> = .None
+    environment: Option<str> = .None
+    source: Option<SourceModule> = .None
+    trace: Option<RequireTraceResult> = .None
+    stats: FrontendStats = FrontendStats {}
+}
+
+priv fn read_module(name: str) -> LoadedSource needs { FileResolver } {
+    let start = frontend_clock()
+    let loaded = LoadedSource { code: FileResolver.read_source(name), environment: FileResolver.environment_for_module(name) }
+    loaded.stats.time_read = frontend_clock() - start
+    loaded
+}
+
+priv fn parse_loaded(mut l: LoadedSource, name: str, options: luau.ast.ParseOptions) needs { FileResolver } {
+    let .Some(code) = std.mem.take(mut l.code) else { return }
+    let source = parse_source(mut l.stats, name, code, options)
+    source.environment_name = std.mem.take(mut l.environment)
+    l.source = .Some(move source)
+}
+
+/// Whether a configuration leaves the parser as it is without one.
+priv fn has_plain_syntax(o: luau.ast.ParseOptions) -> bool {
+    !o.allow_declaration_syntax && !o.user_defined_classes && o.parse_fragment.is_none() && !o.store_cst_data && !o.no_error_limit
+}
+
+priv fn source_trace(source: SourceModule) -> RequireTraceResult needs { FileResolver } {
+    let .Some(root) = source.parsed.root else { return RequireTraceResult {} }
+    trace_requires(source.parsed.ast, root, source.name)
+}
+
+pub fn Frontend.get_required_scripts(mut f: Frontend, name: str, limits: TypeCheckLimits) -> Vec<str> needs { FileResolver, ConfigResolver } {
+    let result: Vec<str> = []
+    if f.is_dirty(name, false) {
+        let .Some(code) = FileResolver.read_source(name) else { return [] }
+        let source = parse_source(mut f.stats, name, code, ConfigResolver.get_config(name, limits).parse_options)
+        for edge in source_trace(source).require_list { result.push(edge.0.clone()) }
+    } else if f.node(name) is .Some(node) {
+        for edge in node.trace.require_list { result.push(edge.0.clone()) }
+    }
+    result
+}
+
+priv fn get_source_node(mut f: Frontend, name: str, limits: TypeCheckLimits) -> Option<ModuleId> needs { FileResolver, ConfigResolver } {
+    if f.node(name) is .Some(node) && !node.dirty_source { return .Some(node.id) }
+    let loaded = f.loaded.remove(name) ?? read_module(name)
+    if loaded.code.is_none() && loaded.source.is_none() {
+        f.stats.add(loaded.stats)
+        erase_source(mut f, name)
+        return .None
+    }
+    let config = ConfigResolver.get_config(name, limits)
+    if loaded.source.is_some() && !has_plain_syntax(config.parse_options) { loaded = read_module(name) }
+    parse_loaded(mut loaded, name, config.parse_options)
+    f.stats.add(loaded.stats)
+    let .Some(source) = std.mem.take(mut loaded.source) else { return .None }
+    let trace = std.mem.take(mut loaded.trace) ?? source_trace(source)
+    let id = f.nodes.lookup(name) ?? ModuleId { raw: f.modules.len().to_u32() }
+    let node = SourceNode { id, name: f.types.names.intern(name), source: move source, trace: move trace,
+        user_defined_classes: config.parse_options.user_defined_classes }
+    node.require_set = ordered_dependencies(mut f.types.names, node.trace)
+    if id.raw == f.modules.len() {
+        f.nodes.insert(name.clone(), id)
+        f.modules.push(.None)
+    } else if std.mem.take(mut f.modules[id.raw]) is .Some(old) {
+        unlink_dependencies(mut f, name, old.require_set)
+        node.dependents = move old.dependents
+        node.checked = move old.checked
+        node.dirty = old.dirty
+        node.invalid_dependency = old.invalid_dependency
+        node.autocomplete_limits_mult = old.autocomplete_limits_mult
+    }
+    f.modules[id.raw] = .Some(move node)
+    .Some(id)
+}
+
+/// Iterative DFS. Dirtying walks reverse edges, so a clean dependency's entire subtree can be skipped.
+priv fn parse_graph(mut f: Frontend, name: str, limits: TypeCheckLimits, ac: bool, mut seen: Set<ModuleId>) -> Vec<ModuleId>
+    needs { FileResolver, ConfigResolver } {
+    let .Some(root) = get_source_node(mut f, name, limits) else { return [] }
+    let stack: Vec<(ModuleId, bool)> = [(root, false)]
+    let queue: Vec<ModuleId> = []
+    while (try stack.pop()).ok() is .Some(frame) {
+        let (id, post) = frame
+        if !post && !seen.insert(id) { continue }
+        let .Some(node) = f.modules[id.raw] else { continue }
+        let deps = node.require_set.items_view().to_vec()
+        if post {
+            queue.push(id)
+            let parent = node.source.name.clone()
+            for dep in deps {
+                let .Some(idx) = f.nodes.lookup(dep) else { continue }
+                let .Some(child) = std.mem.take(mut f.modules[idx.raw]) else { continue }
+                let _ = child.dependents.insert(parent.clone())
+                f.modules[idx.raw] = .Some(move child)
+            }
+        } else {
+            stack.push((id, true))
+            for dep in deps {
+                if !f.is_dirty(dep, ac) { continue }
+                if get_source_node(mut f, dep, limits) is .Some(child) { stack.push((child, false)) }
+            }
+        }
+    }
+    queue
+}
+
+pub fn Frontend.parse(mut f: Frontend, name: str) needs { FileResolver, ConfigResolver } {
+    if !f.is_dirty(name, false) { return }
+    let seen: Set<ModuleId> = Set.new()
+    let _ = parse_graph(mut f, name, TypeCheckLimits {}, false, mut seen)
+}
+
+pub fn Frontend.parse_modules(mut f: Frontend, names: [str]) needs { FileResolver, ConfigResolver } {
+    let seen: Set<ModuleId> = Set.new()
+    for name in names {
+        if f.node(name) is .Some(node) && !node.dirty_source { continue }
+        let _ = parse_graph(mut f, name, TypeCheckLimits {}, false, mut seen)
+    }
+}
+
+pub fn Frontend.parse_type(mut f: Frontend, text: [u8], arena: ArenaId) -> TypeId fails { InternalCompilerError } {
+    let p = luau.ast.parse_type(text, luau.ast.ParseOptions {})
+    let .Some(root) = p.root else { fail InternalCompilerError { message: "Frontend::parseType was given an unparseable type" } }
+    if !p.errors.is_empty() { fail InternalCompilerError { message: "Frontend::parseType error: ${p.errors[0].message}" } }
+    let s = f.globals.global_scope
+    let cg = ConstraintGenerator.new(mut f.types, arena, ModuleId { raw: 0 }, EMPTY_NAME, s, s, DataFlowGraph {})
+    let ty = cg_annotation(mut cg, mut f.types, p.ast, s, root)?
+    if !cg.graph.constraints.is_empty() { fail InternalCompilerError { message: "Not yet implemented: parseType cannot reduce other type aliases" } }
+    ty
+}
+pub fn Frontend.decorate_with_types(mut f: Frontend, name: str) -> Option<Vec<u8>> {
+    let id = f.nodes.lookup(name)?
+    let .Some(node) = std.mem.take(mut f.modules[id.raw]) else { return .None }
+    let output: Option<Vec<u8>> = .None
+    if node.checked[0] is .Some(result) && node.source.parsed.root is .Some(root) {
+        attach_type_data(mut f.types, mut node.source.parsed.ast, root, result.module)
+        output = .Some(luau.ast.pretty_print_with_types(node.source.parsed.ast, root, luau.ast.Cst {}))
+    }
+    f.modules[id.raw] = .Some(move node)
+    output
+}

@@ -1,0 +1,156 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv struct RefinementPartition {
+    discriminants: Vec<TypeId> = []
+    append_nil: bool = false
+}
+
+priv struct RefinementContext { partitions: Map<DefId, RefinementPartition> = Map.new() }
+
+priv fn cg_partition(mut ctx: RefinementContext, def: DefId, ty: TypeId) {
+    if !(ctx.partitions.modify(def) { p => p.discriminants.push(ty) }) {
+        ctx.partitions.insert(def, RefinementPartition { discriminants: [ty] })
+    }
+}
+
+priv fn cg_intersect(mut c: ConstraintGenerator, mut types: TypeStore, s: ScopeId, loc: luau.ast.Location, parts: [TypeId]) -> TypeId {
+    if parts.len() == 1 { return parts[0] }
+    if parts.len() == 2 { return cg_instance(mut c, mut types, s, loc, .Intersect, parts.to_vec()) }
+    types.add_intersection(c.arena, parts.to_vec())
+}
+
+priv fn cg_union_refinements(mut c: ConstraintGenerator, mut types: TypeStore, s: ScopeId, loc: luau.ast.Location, left: RefinementContext, right: RefinementContext, mut dest: RefinementContext) fails { InternalCompilerError } {
+    for i in 0..left.partitions.len() {
+        let def = left.partitions.keys_view()[i]
+        let lhs = left.partitions.values_view()[i]
+        let .Some(rhs) = right.partitions.get_view(def) else { continue }
+        let a = cg_intersect(mut c, mut types, s, loc, lhs.discriminants)
+        let b = cg_intersect(mut c, mut types, s, loc, rhs.discriminants)
+        cg_partition(mut dest, def, cg_union(mut c, mut types, a, b)?)
+        if lhs.append_nil || rhs.append_nil {
+            let _ = dest.partitions.modify(def) { p => p.append_nil = true }
+        }
+    }
+}
+
+priv fn cg_compute(mut c: ConstraintGenerator, mut types: TypeStore, s: ScopeId, loc: luau.ast.Location, id: Option<RefinementId>, mut ctx: RefinementContext, sense: bool, eq: bool) fails { InternalCompilerError } {
+    let .Some(idx) = id else { return }
+    match c.refinement_arena.nodes[idx.raw] {
+        .Variadic(items) => {
+            for i in 0..items.len() {
+                let .Variadic(refs) = c.refinement_arena.nodes[idx.raw] else { return }
+                let item = refs[i]
+                cg_compute(mut c, mut types, s, loc, item, mut ctx, sense, eq)?
+            }
+        }
+        .Negation(r) => cg_compute(mut c, mut types, s, loc, .Some(r), mut ctx, !sense, eq)?
+        .Conjunction(a, b) => cg_logical(mut c, mut types, s, loc, a, b, mut ctx, sense, eq, !sense)?
+        .Disjunction(a, b) => cg_logical(mut c, mut types, s, loc, a, b, mut ctx, sense, eq, sense)?
+        .Equivalence(a, b) => cg_logical(mut c, mut types, s, loc, a, b, mut ctx, sense, true, false)?
+        .Proposition { key, discriminant_ty, implicit_from_call } => {
+            let ty = discriminant_ty
+            if !sense {
+                ty = if types.followed(ty) is .Negation(inner) { inner } else { types.add_type(c.arena, .Negation(ty)) }
+            }
+            if eq { ty = cg_instance(mut c, mut types, s, loc, .Singleton, [ty]) }
+            let cursor = Option.Some(key)
+            while cursor is .Some(k) {
+                let entry = c.dfg.key_arena.get(k)
+                cg_partition(mut ctx, entry.def, ty)
+                let .Some(bytes) = entry.prop_name else { break }
+                let name = types.names.intern(bytes)
+                let table = TableType { scope: .Some(s), state: .Sealed }
+                table.props.insert(types.names, name, Property.readonly(ty))
+                ty = types.add_table(c.arena, move table)
+                cursor = entry.parent
+            }
+            // A subscripted expression may be nil instead of never.
+            let def = c.dfg.key_arena.get(key).def
+            let append = (sense || !eq) && c.dfg.arena.contains_subscripted_definition(def) && !implicit_from_call
+            let _ = ctx.partitions.modify(def) { p => p.append_nil = append }
+        }
+    }
+}
+
+priv fn cg_logical(mut c: ConstraintGenerator, mut types: TypeStore, s: ScopeId, loc: luau.ast.Location, a: Option<RefinementId>, b: Option<RefinementId>, mut ctx: RefinementContext,
+    sense: bool, eq: bool, combine: bool) fails { InternalCompilerError } {
+    if combine {
+        let left = RefinementContext {}
+        let right = RefinementContext {}
+        cg_compute(mut c, mut types, s, loc, a, mut left, sense, eq)?
+        cg_compute(mut c, mut types, s, loc, b, mut right, sense, eq)?
+        cg_union_refinements(mut c, mut types, s, loc, left, right, mut ctx)?
+    } else {
+        cg_compute(mut c, mut types, s, loc, a, mut ctx, sense, eq)?
+        cg_compute(mut c, mut types, s, loc, b, mut ctx, sense, eq)?
+    }
+}
+
+@derive(Copy)
+priv struct FindSimplificationBlockers { found: bool = false }
+
+impl TypeVisitor for FindSimplificationBlockers {
+    fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit {
+        if v.found { return .Skip }
+        match types.get(ty) {
+            .Blocked(_) | .Free(_) | .PendingExpansion(_) => {
+                v.found = true
+                .Skip
+            }
+            // Function arguments and results don't affect how the function simplifies.
+            .Function(_) | .Extern(_) => .Skip
+            _ => .Children
+        }
+    }
+}
+
+priv fn cg_must_defer(types: TypeStore, ty: TypeId) -> bool {
+    let walk = TypeWalk.once("FindSimplificationBlockers", true)
+    let v = FindSimplificationBlockers {}
+    types.run_visitor(mut walk, mut v, .Type(ty))
+    v.found
+}
+
+priv fn cg_flush(mut c: ConstraintGenerator, mut types: TypeStore, s: ScopeId, loc: luau.ast.Location, op: TypeFunction, ty: TypeId, mut discriminants: Vec<TypeId>) -> TypeId {
+    if discriminants.is_empty() { return ty }
+    let args: Vec<TypeId> = [ty]
+    args.append_copy(discriminants)
+    discriminants.clear()
+    cg_instance(mut c, mut types, s, loc, op, move args)
+}
+
+priv fn cg_apply(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, loc: luau.ast.Location, refinement: Option<RefinementId>) fails { InternalCompilerError } {
+    if refinement.is_none() { return }
+    let ctx = RefinementContext {}
+    cg_compute(mut c, mut types, s, loc, refinement, mut ctx, true, false)?
+    for i in 0..ctx.partitions.len() {
+        let def = ctx.partitions.keys_view()[i]
+        let partition = ctx.partitions.values_view()[i]
+        let .Some(initial) = cg_lookup(mut c, mut types, s, def, true)? else { continue }
+        let ty = initial
+        let op = TypeFunction.Intersect
+        let pending: Vec<TypeId> = []
+        // Batch consecutive discriminants to avoid repeatedly traversing
+        // growing chains of refine instances.
+        let must_defer = cg_must_defer(types, ty)
+        for dt in partition.discriminants {
+            must_defer = must_defer || cg_must_defer(types, dt)
+            if must_defer {
+                if op is .Intersect { ty = cg_flush(mut c, mut types, s, loc, op, ty, mut pending) }
+                op = .Refine
+                pending.push(dt)
+            } else {
+                let suppress = cg_suppresses(mut c, mut types, loc, ty)?
+                pending.push(dt)
+                if suppress {
+                    ty = cg_flush(mut c, mut types, s, loc, op, ty, mut pending)
+                    ty = cg_union(mut c, mut types, ty, ERROR_TYPE)?
+                }
+            }
+        }
+        ty = cg_flush(mut c, mut types, s, loc, op, ty, mut pending)
+        if partition.append_nil { ty = cg_instance(mut c, mut types, s, loc, .Weakoptional, [ty]) }
+        cg_update(c, mut types, tree, s, def, ty)
+    }
+}

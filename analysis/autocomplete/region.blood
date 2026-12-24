@@ -1,0 +1,255 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+@derive(Copy)
+pub struct FragmentRegion {
+    pub fragment_location: luau.ast.Location
+    pub nearest_statement: Option<luau.ast.StatId> = .None
+    pub parent_block: luau.ast.StatId
+}
+
+priv fn function_extent(tree: luau.ast.Ast, e: luau.ast.ExprId, name_end: luau.ast.Position) -> luau.ast.Location {
+    let loc = tree.expr(e).loc
+    let .Function(id) = tree.expr_kind(e) else { return loc }
+    let f: view luau.ast.Function = tree.function(id)
+    if f.return_annotation is .Some(ret) { loc.end = tree.type_pack(ret).loc.end }
+    else if !f.args.is_empty() {
+        let arg = tree.local(tree.list(f.args)[f.args.len() - 1])
+        loc.end = if arg.annotation is .Some(ann) { tree.ty(ann).loc.end } else { arg.loc.end }
+    } else if !f.generic_packs.is_empty() { loc.end = tree.location(.GenericTypePack(tree.list(f.generic_packs)[f.generic_packs.len()-1])).end }
+    else if !f.generics.is_empty() { loc.end = tree.location(.GenericType(tree.list(f.generics)[f.generics.len()-1])).end }
+    else { loc.end = name_end }
+    loc
+}
+
+priv fn fragment_in_function(tree: luau.ast.Ast, func: luau.ast.ExprId, name_end: luau.ast.Position, extents: luau.ast.Location, pos: luau.ast.Position) -> bool {
+    let .Function(id) = tree.expr_kind(func) else { return false }
+    if function_extent(tree, func, name_end).contains_closed(pos) { return true }
+    !tree.stat(tree.function(id).body).loc.contains_closed(pos) && extents.end > pos
+}
+
+priv fn fragment_in_if(tree: luau.ast.Ast, start: luau.ast.StatId, pos: luau.ast.Position) -> luau.ast.Location {
+    let empty = luau.ast.Location { begin: pos, end: pos }
+    let current = start
+    while tree.stat_kind(current) is .If { condition, thenbody, elsebody, then_position, .. } {
+        if elsebody is .Some(other) && tree.stat(other).loc.contains_closed(pos) && tree.stat_kind(other) is .If { .. } {
+            current = other
+            continue
+        }
+        let loc = tree.expr(condition).loc
+        if loc.contains_closed(pos) || !then_position.has_value() {
+            if loc.begin > pos { return empty }
+            if then_position.has_value() {
+                let begin = tree.stat(current).loc.begin
+                if current != start { begin.column += 4 }
+                return luau.ast.Location { begin, end: luau.ast.Location.span(then_position, 4).end }
+            }
+            return luau.ast.Location { begin: loc.begin, end: pos }
+        }
+        if tree.stat(thenbody).loc.contains_closed(pos) { return empty }
+        if elsebody is .Some(other) {
+            let branch: view luau.ast.StatNode = tree.stat(other)
+            if branch.kind is .If { condition: next, thenbody: body, .. } {
+                let extent = luau.ast.Location { begin: branch.loc.begin, end: tree.expr(next).loc.end }
+                if extent.contains_closed(pos) { return luau.ast.Location { begin: tree.expr(next).loc.begin, end: pos } }
+                if tree.stat_kind(body) is .Block { has_end: false, .. } { return luau.ast.Location { begin: branch.loc.begin, end: pos } }
+            }
+            return empty
+        }
+        break
+    }
+    luau.ast.Location { begin: tree.stat(start).loc.begin, end: pos }
+}
+
+priv fn fragment_location(tree: luau.ast.Ast, nearest: Option<luau.ast.StatId>, pos: luau.ast.Position) -> luau.ast.Location {
+    let empty = luau.ast.Location { begin: pos, end: pos }
+    let .Some(id) = nearest else { return empty }
+    let stat: view luau.ast.StatNode = tree.stat(id)
+    let full = luau.ast.Location { begin: stat.loc.begin, end: pos }
+    match stat.kind {
+        .Block { .. } => empty
+        .Function { name, func } => if fragment_in_function(tree, func, tree.expr(name).loc.end, stat.loc, pos) { full } else { empty }
+        .LocalFunction { name, func, .. } => if fragment_in_function(tree, func, tree.local(name).loc.end, stat.loc, pos) { full } else { empty }
+        .While { has_do, .. } => if has_do { empty } else { full }
+        .For { r#from, to, step, has_do, do_position, .. } => {
+            let exprs: Vec<Option<luau.ast.ExprId>> = [step, .Some(to), .Some(r#from)]
+            for expr in exprs {
+                if expr is .Some(e) && tree.expr(e).loc.contains_closed(pos) { return luau.ast.Location { begin: tree.expr(e).loc.begin, end: pos } }
+            }
+            if !has_do || (stat.loc.begin <= pos && pos <= do_position) { full } else { empty }
+        }
+        .ForIn { has_in, in_position, has_do, do_position, .. } => {
+            if !has_do { return full }
+            if pos < stat.loc.begin || pos > do_position { return empty }
+            if !has_in || pos < in_position { full } else { luau.ast.Location { begin: in_position, end: pos } }
+        }
+        .If { .. } => fragment_in_if(tree, id, pos)
+        _ => full
+    }
+}
+
+pub fn get_fragment_region(tree: luau.ast.Ast, root: luau.ast.StatId, pos: luau.ast.Position) -> FragmentRegion {
+    let found = FragmentRegion { fragment_location: luau.ast.Location {}, parent_block: root }
+    find_blocks_around(tree, .Stat(root), pos, mut found)
+    found.fragment_location = fragment_location(tree, found.nearest_statement, pos)
+    found
+}
+
+/// The last block that holds the position counts, and the last statement in one that begins before it.
+priv fn find_blocks_around(tree: luau.ast.Ast, node: luau.ast.NodeId, pos: luau.ast.Position, mut found: FragmentRegion) {
+    // Like upstream's visitors, unless they ask for types. What is in a node doesn't begin before it.
+    if node is .Type(_) | .TypePack(_) || tree.location(node).begin > pos { return }
+    if node is .Stat(id) && tree.stat_kind(id) is .Block { body, .. } {
+        let body = tree.list(body)
+        if !tree.stat(id).loc.contains_closed(pos) { return }
+        found.parent_block = id
+        let (start, end) = statements_around(tree, body, pos)
+        if end > 0 { found.nearest_statement = .Some(body[end - 1]) }
+        for i in start..end { find_blocks_around(tree, .Stat(body[i]), pos, mut found) }
+        return
+    }
+    let children: Vec<luau.ast.NodeId> = []
+    tree.children(node, mut children)
+    for child in children { find_blocks_around(tree, child, pos, mut found) }
+}
+
+pub fn block_diff_start(old: luau.ast.Ast, old_id: luau.ast.StatId, fresh: luau.ast.Ast, new_id: luau.ast.StatId, nearest: luau.ast.StatId) -> Option<luau.ast.Position> {
+    let .Block { body: before, .. } = old.stat_kind(old_id) else { return .None }
+    let before = old.list(before)
+    let .Block { body: after, .. } = fresh.stat_kind(new_id) else { return .None }
+    let after = fresh.list(after)
+    if after.len() < before.len() { return .None }
+    let index: u64 = 0
+    while index < after.len() && after[index] != nearest { index += 1 }
+    if index == after.len() { return .None }
+    for i in 0..std.num.min(before.len(), index+1) {
+        let a: view luau.ast.StatNode = old.stat(before[i])
+        let b: view luau.ast.StatNode = fresh.stat(after[i])
+        if a.loc != b.loc || fragment_statement_name(a.kind) != fragment_statement_name(b.kind) {
+            return .Some(if a.loc.begin < b.loc.begin { a.loc.begin } else { b.loc.begin })
+        }
+    }
+    if before.len() <= index { return .Some(fresh.stat(after[before.len()]).loc.begin) }
+    .None
+}
+
+/// The block that begins last at or before `target`, and the outermost of several that begin there.
+priv fn last_block_before(tree: luau.ast.Ast, root: luau.ast.StatId, target: luau.ast.Position) -> Option<luau.ast.StatId> {
+    let best: Option<luau.ast.StatId> = .None
+    find_last_block(tree, .Stat(root), target, target, mut best)
+    best
+}
+
+/// Goes backwards, because nodes begin in the order of the text. Nothing in this one begins after `bound`, where the next
+/// one does.
+priv fn find_last_block(tree: luau.ast.Ast, node: luau.ast.NodeId, target: luau.ast.Position, bound: luau.ast.Position, mut best: Option<luau.ast.StatId>) {
+    // like upstream's visitors, unless they ask for types
+    if node is .Type(_) | .TypePack(_) || tree.location(node).begin > target { return }
+    if best is .Some(b) && bound < tree.stat(b).loc.begin { return }
+    if node is .Stat(id) && tree.stat_kind(id) is .Block { body, .. } {
+        let body = tree.list(body)
+        let (_, i) = statements_around(tree, body, target)
+        let next = bound
+        while i > 0 {
+            i -= 1
+            if best is .Some(b) && next < tree.stat(b).loc.begin { break }
+            find_last_block(tree, .Stat(body[i]), target, next, mut best)
+            next = tree.stat(body[i]).loc.begin
+        }
+        if !(best is .Some(b) && tree.stat(b).loc.begin > tree.stat(id).loc.begin) { best = .Some(id) }
+        return
+    }
+    let children: Vec<luau.ast.NodeId> = []
+    tree.children(node, mut children)
+    children.reverse()
+    for child in children { find_last_block(tree, child, target, bound, mut best) }
+}
+
+priv fn fragment_region_diff(stale: luau.ast.Ast, old: luau.ast.StatId, fresh: luau.ast.Ast, root: luau.ast.StatId, pos: luau.ast.Position) -> FragmentRegion {
+    let fragment_range = get_fragment_region(fresh, root, pos)
+    let target = fresh.stat(fragment_range.parent_block).loc.begin
+    let best = last_block_before(stale, old, target)
+    let nearest = fragment_range.nearest_statement ?? root
+    if best is .Some(b) && block_diff_start(stale, b, fresh, fragment_range.parent_block, nearest) is .Some(start) {
+        fragment_range.fragment_location = luau.ast.Location { begin: start, end: pos }
+    }
+    fragment_range.nearest_statement = .Some(nearest)
+    fragment_range
+}
+
+pub fn fragment_statement_name(kind: luau.ast.Stat) -> str {
+    match kind {
+        .Block { .. } => "AstStatBlock"
+        .If { .. } => "AstStatIf"
+        .While { .. } => "AstStatWhile"
+        .TryCatch { .. } => "AstStatTryCatch"
+        .Repeat { .. } => "AstStatRepeat"
+        .Break => "AstStatBreak"
+        .Continue => "AstStatContinue"
+        .Return { .. } => "AstStatReturn"
+        .Expr { .. } => "AstStatExpr"
+        .Local { .. } => "AstStatLocal"
+        .For { .. } => "AstStatFor"
+        .ForIn { .. } => "AstStatForIn"
+        .Assign { .. } => "AstStatAssign"
+        .CompoundAssign { .. } => "AstStatCompoundAssign"
+        .Function { .. } => "AstStatFunction"
+        .LocalFunction { .. } => "AstStatLocalFunction"
+        .TypeAlias { .. } => "AstStatTypeAlias"
+        .TypeFunction { .. } => "AstStatTypeFunction"
+        .DeclareGlobal { .. } => "AstStatDeclareGlobal"
+        .DeclareFunction(_) => "AstStatDeclareFunction"
+        .Class { .. } => "AstStatClass"
+        .DeclareExternType { .. } => "AstStatDeclareExternType"
+        .Error { .. } => "AstStatError"
+    }
+}
+
+priv fn fragment_expr_name(kind: luau.ast.Expr) -> str {
+    match kind {
+        .Group { .. } => "AstExprGroup"
+        .ConstantNil => "AstExprConstantNil"
+        .ConstantBool { .. } => "AstExprConstantBool"
+        .ConstantNumber { .. } => "AstExprConstantNumber"
+        .ConstantString { .. } => "AstExprConstantString"
+        .Local { .. } => "AstExprLocal"
+        .Global { .. } => "AstExprGlobal"
+        .Varargs => "AstExprVarargs"
+        .Call { .. } => "AstExprCall"
+        .IndexName { .. } => "AstExprIndexName"
+        .IndexExpr { .. } => "AstExprIndexExpr"
+        .Function(_) => "AstExprFunction"
+        .Table { .. } => "AstExprTable"
+        .Unary { .. } => "AstExprUnary"
+        .Binary { .. } => "AstExprBinary"
+        .TypeAssertion { .. } => "AstExprTypeAssertion"
+        .IfElse { .. } => "AstExprIfElse"
+        .InterpString { .. } => "AstExprInterpString"
+        .Instantiate { .. } => "AstExprInstantiate"
+        .Error { .. } => "AstExprError"
+    }
+}
+
+priv fn fragment_type_name(kind: luau.ast.Type) -> str {
+    match kind {
+        .Reference { .. } => "AstTypeReference"
+        .Table { .. } => "AstTypeTable"
+        .Function { .. } => "AstTypeFunction"
+        .Typeof { .. } => "AstTypeTypeof"
+        .Optional => "AstTypeOptional"
+        .Union { .. } => "AstTypeUnion"
+        .Intersection { .. } => "AstTypeIntersection"
+        .SingletonBool { .. } => "AstTypeSingletonBool"
+        .SingletonString { .. } => "AstTypeSingletonString"
+        .Group { .. } => "AstTypeGroup"
+        .Error { .. } => "AstTypeError"
+    }
+}
+
+priv fn fragment_typepack_name(kind: luau.ast.TypePack) -> str {
+    match kind {
+        .Explicit { .. } => "AstTypePackExplicit"
+        .Variadic { .. } => "AstTypePackVariadic"
+        .Generic { .. } => "AstTypePackGeneric"
+    }
+}

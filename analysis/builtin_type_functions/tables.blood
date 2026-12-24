@@ -1,0 +1,243 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn only_tables_or_externs(types: TypeStore, norm: NormalizedType) -> bool {
+    norm.has_tables(types) != norm.has_extern_types() && !norm.has_tops() && !norm.has_booleans() && !norm.has_errors()
+        && !norm.has_nils() && !norm.has_numbers() && !norm.has_strings() && !norm.has_threads() && !norm.has_buffers()
+        && !norm.has_functions() && !norm.has_tyvars()
+}
+
+// False means all strings. Metatables inherit the keys of __index unless this is rawkeyof.
+priv fn compute_type_keys(types: TypeStore, ty: TypeId, raw: bool, mut result: Set<Name>, mut seen: TypeIds) -> bool {
+    if types.get(ty) is .Primitive(_) { return false }
+    if !seen.insert_raw(ty) { return true }
+    match types.get(ty) {
+        .Table(t) => {
+            if types.tables[t.raw].indexer is .Some(i) && types.is_string(i.index_type) { return false }
+            for prop in types.tables[t.raw].props.entries { let _ = result.insert(prop.name) }
+        }
+        .Metatable(m) => {
+            if !raw && type_function_method(types, ty, META_INDEX) is .Some(index) && !compute_type_keys(types, index, raw, mut result, mut seen) { return false }
+            return compute_type_keys(types, m.table, raw, mut result, mut seen)
+        }
+        .Extern(e) => {
+            for prop in types.externs[e.raw].props.entries { let _ = result.insert(prop.name) }
+            if !raw && type_function_method(types, ty, META_INDEX) is .Some(index) && !compute_type_keys(types, index, raw, mut result, mut seen) { return false }
+            if types.externs[e.raw].parent is .Some(parent) { return compute_type_keys(types, types.follow(parent), raw, mut result, mut seen) }
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn keyof_type_function(mut types: TypeStore, arena: ArenaId, parts: [TypeId], raw: bool) -> TypeFunctionReductionResult {
+    let keys: Vec<Name> = []
+    for i in 0..parts.len() {
+        let current: Set<Name> = Set.new()
+        let seen = TypeIds {}
+        if !compute_type_keys(types, parts[i], raw, mut current, mut seen) {
+            if i == 0 { return reduced(STRING_TYPE) }
+            continue
+        }
+        if i == 0 { keys = current.items_view().to_vec() }
+        else { keys.retain { name => current.contains(name) } }
+    }
+    if keys.is_empty() { return reduced(NEVER_TYPE) }
+    keys.sort_by { a, b => types.names.cmp(a, b) }
+    let singletons: Vec<TypeId> = []
+    for name in keys { singletons.push(types.add_type(arena, .Singleton(.String(name)))) }
+    if singletons.len() == 1 { return reduced(singletons[0]) }
+    reduced(types.add_union(arena, move singletons))
+}
+
+priv fn add_index_result(types: TypeStore, mut result: TypeIds, value: TypeId) {
+    let ty = types.follow(value)
+    if types.get(ty) is .Union(u) { result.insert_all(types, types.unions[u.raw].options) }
+    else { result.insert(types, ty) }
+}
+
+priv fn search_props_and_indexer(
+    mut types: TypeStore, mut n: Normalizer, mut runtime: TypeFunctionRuntime, ctx: TypeFunctionContext,
+    key: TypeId, receiver: TypeId, mut result: TypeIds
+) -> bool fails { InternalCompilerError } {
+    let name: Option<Name> = if types.get(key) is .Singleton(.String(x)) { .Some(x) } else { .None }
+    let prop: Option<Property> = .None
+    let indexer: Option<TableIndexer> = .None
+    match types.get(receiver) {
+        .Table(t) => {
+            if name is .Some(x) { prop = types.tables[t.raw].props.get(types.names, x) }
+            indexer = types.tables[t.raw].indexer
+        }
+        .Extern(e) => {
+            if name is .Some(x) { prop = types.externs[e.raw].props.get(types.names, x) }
+            indexer = types.externs[e.raw].indexer
+        }
+        _ => return false
+    }
+    if prop is .Some(p) {
+        let value = if p.read_ty.is_some() { p.read_ty } else { p.write_ty }
+        let .Some(t) = value else { return false }
+        add_index_result(types, mut result, t)
+        return true
+    }
+    let .Some(idx) = indexer else { return false }
+    let index = types.follow(idx.index_type)
+    if types.get(index) is .TypeFunctionInstance(i) && types.instances[i.raw].function == .Index {
+        index = types.follow(idx.index_result_type)
+    }
+    // The answer for a generic depends on the scope, so none from another scope will do.
+    let s = Subtyping { arena: ctx.arena, limits: ctx.limits }
+    if !s.is_subtype(mut types, mut n, mut runtime, key, index, ctx.scope)?.is_subtype { return false }
+    add_index_result(types, mut result, idx.index_result_type)
+    true
+}
+
+priv fn table_index_into(
+    mut types: TypeStore, mut n: Normalizer, mut s: Subtyping, mut runtime: TypeFunctionRuntime, ctx: TypeFunctionContext,
+    key: TypeId, receiver: TypeId, raw: bool, mut result: TypeIds, mut seen: TypeIds
+) -> bool fails { InternalCompilerError } {
+    let ty = types.follow(receiver)
+    if !seen.insert_raw(ty) { return false }
+    match types.get(ty) {
+        .Union(u) => {
+            for part in types.union_options(u) {
+                if part != ty && seen.contains_raw(part) { continue }
+                if !table_index_into(mut types, mut n, mut s, mut runtime, ctx, key, part, raw, mut result, mut seen)? { return false }
+            }
+            true
+        }
+        .Function(_) => {
+            let loc = types.scopes[ctx.scope.raw].location
+            let .Some(pack) = solve_type_function_call(mut types, mut n, mut s, mut runtime, ctx, loc, ty, [key])? else { return false }
+            let extracted = types.extend_type_pack(ctx.arena, pack, 1)
+            if extracted.head.is_empty() { return false }
+            result.insert(types, extracted.head[0])
+            true
+        }
+        .Table(_) => search_props_and_indexer(mut types, mut n, mut runtime, ctx, key, ty, mut result)?
+        .Metatable(m) => {
+            let table = types.follow(m.table)
+            if search_props_and_indexer(mut types, mut n, mut runtime, ctx, key, table, mut result)? { return true }
+            if raw { return false }
+            let .Some(index) = type_function_method(types, ty, META_INDEX) else { return false }
+            table_index_into(mut types, mut n, mut s, mut runtime, ctx, key, index, raw, mut result, mut seen)?
+        }
+        _ => false
+    }
+}
+
+priv fn table_type_function(
+    mut types: TypeStore, mut n: Normalizer, mut s: Subtyping, mut runtime: TypeFunctionRuntime, graph: ConstraintGraph,
+    ctx: TypeFunctionContext, op: TypeFunction, args: [TypeId]
+) -> TypeFunctionReductionResult fails { InternalCompilerError } {
+    let target = types.follow(args[0])
+    let keys = op is .Keyof | .Rawkeyof
+    let raw = op is .Rawkeyof | .Rawget
+    if !keys && graph.is_pending(types, target) && !(op == .Setmetatable && types.get(target) is .Table(_)) { return reduction_blocked(target) }
+    if op == .Getmetatable { return getmetatable_type_function(mut types, ctx.arena, target) }
+
+    let .Some(id) = n.normalize(mut types, target)? else { return TypeFunctionReductionResult {} }
+    defer { n.release(id) }
+    if op is .Index | .Rawget && n.normal(id).should_suppress_errors(types) { return reduced(ANY_TYPE) }
+    if !only_tables_or_externs(types, n.normal(id)) { return reduction_error() }
+    let external = n.normal(id).has_extern_types()
+    let parts: Vec<TypeId> = []
+    // Looping over a field of n.normal(id) would clone it: bind the view first.
+    let norm: view NormalizedType = n.normal(id)
+    if external {
+        for part in norm.extern_types.parts { parts.push(part.ty) }
+    } else { for part in norm.tables.items() { parts.push(part) } }
+    if keys { return keyof_type_function(mut types, ctx.arena, parts, raw) }
+
+    let index = types.follow(args[1])
+    if op == .Setmetatable {
+        if external { return reduction_error() }
+        if graph.is_pending(types, index) && !(types.get(index) is .Table(_)) { return reduction_blocked(index) }
+        return setmetatable_type_function(mut types, ctx.arena, parts, index)?
+    }
+    if graph.is_pending(types, index) { return reduction_blocked(index) }
+    let .Some(key_norm) = n.normalize(mut types, index)? else { return TypeFunctionReductionResult {} }
+    defer { n.release(key_norm) }
+    if n.normal(key_norm).has_tops() || n.normal(key_norm).has_errors() || (external && raw) { return reduction_error() }
+    let indices: Vec<TypeId> = if types.get(index) is .Union(u) { types.unions[u.raw].options.clone() } else { [index] }
+    let result = TypeIds {}
+    for part in parts {
+        for k in indices {
+            let key = types.follow(k)
+            let seen = TypeIds {}
+            let receiver = part
+            if external {
+                let parent = part
+                let found = false
+                while types.get(parent) is .Extern(e) && seen.insert_raw(parent) {
+                    if search_props_and_indexer(mut types, mut n, mut runtime, ctx, key, parent, mut result)? {
+                        found = true
+                        break
+                    }
+                    let .Some(next) = types.externs[e.raw].parent else { break }
+                    parent = types.follow(next)
+                }
+                if found { continue }
+                let .Some(method) = type_function_method(types, part, META_INDEX) else { return reduction_error() }
+                receiver = method
+                seen.clear()
+            }
+            if !table_index_into(mut types, mut n, mut s, mut runtime, ctx, key, receiver, raw, mut result, mut seen)? {
+                if !raw { return reduction_error() }
+                result.insert(types, NIL_TYPE)
+            }
+        }
+    }
+    if result.len() == 1 { return reduced(result.front()) }
+    reduced(types.add_union(ctx.arena, result.take()))
+}
+
+priv fn setmetatable_type_function(mut types: TypeStore, arena: ArenaId, parts: [TypeId], meta: TypeId) -> TypeFunctionReductionResult fails { InternalCompilerError } {
+    if !(types.get(meta) is .Table(_) | .Metatable(_)) { return reduction_error() }
+    let result = NEVER_TYPE
+    for part in parts {
+        if type_function_method(types, part, META_METATABLE).is_some() { return reduction_error() }
+        let table = if types.get(part) is .Metatable(m) { m.table } else { part }
+        let ty = types.add_type(arena, .Metatable(MetatableType { table, metatable: meta }))
+        if parts.len() == 1 { return reduced(ty) }
+        let next = types.simplify_union(arena, result, ty)?
+        if !next.blocked_types.is_empty() { return TypeFunctionReductionResult { blocked_types: move next.blocked_types } }
+        result = next.result
+    }
+    reduced(result)
+}
+
+priv fn getmetatable_component(mut types: TypeStore, arena: ArenaId, target: TypeId) -> Option<TypeId> {
+    let ty = types.follow(target)
+    let result = match types.get(ty) {
+        .Table(_) => NIL_TYPE
+        .Metatable(m) => m.metatable
+        .Extern(e) => types.externs[e.raw].metatable ?? NIL_TYPE
+        .Primitive(p) => if p.kind == .Table { types.add_union(arena, [TABLE_TYPE, NIL_TYPE]) } else { p.metatable ?? NIL_TYPE }
+        .Singleton(_) => types.get_metatable(ty) ?? NIL_TYPE
+        .Any | .Error(_) => ty
+        _ => return .None
+    }
+    .Some(type_function_method(types, ty, META_METATABLE) ?? result)
+}
+
+priv fn getmetatable_type_function(mut types: TypeStore, arena: ArenaId, target: TypeId) -> TypeFunctionReductionResult {
+    let parts = match types.get(target) {
+        .Union(u) => types.unions[u.raw].options.clone()
+        .Intersection(i) => types.intersections[i.raw].parts.clone()
+        _ => {
+            if getmetatable_component(mut types, arena, target) is .Some(t) { return reduced(t) }
+            return reduction_error()
+        }
+    }
+    let intersection = types.get(target) is .Intersection(_)
+    let results: Vec<TypeId> = []
+    for part in parts {
+        if getmetatable_component(mut types, arena, part) is .Some(t) { results.push(t) }
+        else if !intersection || !(types.followed(part) is .Unknown) { return reduction_error() }
+    }
+    if !intersection { return reduced(types.add_union(arena, move results)) }
+    if results.is_empty() && !parts.is_empty() { return reduction_error() }
+    if results.len() == 1 { return reduced(results[0]) }
+    reduced(types.add_intersection(arena, move results))
+}

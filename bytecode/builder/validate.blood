@@ -1,0 +1,190 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.bytecode
+
+// Like upstream's assertion-enabled check, this runs on the original words, before encoding.
+// Kept separately callable since graph clients can serialize without a complete prototype table.
+pub fn BytecodeBuilder.validate(b: BytecodeBuilder, maxstacksize: u32, numupvalues: u32) -> bool {
+    let code = b.body.insns.view_of()
+    if code.is_empty() { return false }
+    let valid = Vec.filled<bool>(code.len(), false)
+    let targets = Vec.filled<bool>(code.len(), false)
+    let pc: u32 = 0
+    while pc < code.len() {
+        valid[pc] = true
+        pc += get_op_length(insn_op(code[pc]))
+    }
+    if pc != code.len() { return false }
+    pc = 0
+    while pc < code.len() {
+        let word = code[pc]
+        let op = insn_op(word)
+        let len = get_op_length(op)
+        if is_jump_d(op) || op == LOP_JUMPX || op == LOP_LOADB || is_fast_call(op) {
+            let target = if is_fast_call(op) || op == LOP_LOADB { pc + 1 + insn_c(word) }
+                else { get_jump_target(word, pc).to_u32() }
+            if target >= code.len() || !valid[target] { return false }
+            if is_fast_call(op) {
+                if insn_op(code[target]) != LOP_CALL { return false }
+            } else if op != LOP_LOADB || insn_c(word) != 0 { targets[target] = true }
+        }
+        let aux: u32 = if len == 2 { code[pc + 1] } else { 0 }
+        if !valid_instruction(b, pc, aux, maxstacksize, numupvalues) { return false }
+        pc += len
+    }
+    validate_variadic(code, targets) && validate_captures(code)
+}
+
+priv fn valid_closure(b: BytecodeBuilder, pc: u32, index: u32, dup: bool) -> bool {
+    let fid = if dup {
+        if index >= b.body.constants.len() { return false }
+        let .Closure(id) = b.body.constants[index] else { return false }
+        id
+    } else {
+        if index >= b.body.protos.len() { return false }
+        b.body.protos[index]
+    }
+    if fid >= b.functions.len() { return false }
+    for i in 0..b.functions[fid].numupvalues {
+        if pc + 1 + i >= b.body.insns.len() { return false }
+        let word = b.body.insns[pc + 1 + i]
+        if insn_op(word) != LOP_CAPTURE || (dup && insn_a(word) == LCT_REF) { return false }
+    }
+    true
+}
+
+priv fn valid_import(k: [Constant], id: u32) -> bool {
+    if id >> 30 == 0 { return false }
+    for i in BytecodeBuilder.decompose_import_id(id) {
+        if i >= k.len() || !(k[i] is .String(_)) { return false }
+    }
+    true
+}
+
+priv fn valid_instruction(builder: BytecodeBuilder, pc: u32, aux: u32, stack: u32, nups: u32) -> bool {
+    let f: view FunctionBody = builder.body
+    let k = f.constants.view_of()
+    let i = f.insns[pc]
+    let op = insn_op(i)
+    let a = insn_a(i)
+    let b = insn_b(i)
+    let c = insn_c(i)
+    let d = insn_d(i).to_u32()
+    let call_next = pc + 2 < f.insns.len() && (insn_op(f.insns[pc + 2]) is LOP_CALL | LOP_CALLFB)
+    let ab = a < stack && b < stack
+    let key = insn_aux_kv16(aux)
+    let kv = insn_aux_kv(aux)
+    match op {
+        LOP_LOADNIL | LOP_LOADN | LOP_CLOSEUPVALS | LOP_JUMPIF | LOP_JUMPIFNOT | LOP_JUMPXEQKNIL |
+        LOP_JUMPXEQKB | LOP_NEWTABLE | LOP_CMPPROTO | LOP_FINCONSTRUCT => a < stack
+        LOP_LOADB => a < stack && b <= 1
+        LOP_LOADK => a < stack && d < k.len()
+        LOP_LOADKX => a < stack && aux < k.len()
+        LOP_MOVE | LOP_GETTABLEN | LOP_SETTABLEN | LOP_NOT | LOP_MINUS | LOP_LENGTH => ab
+        LOP_GETGLOBAL | LOP_SETGLOBAL => a < stack && aux < k.len() && k[aux] is .String(_)
+        LOP_GETUPVAL | LOP_SETUPVAL => a < stack && b < nups
+        LOP_GETIMPORT => a < stack && d < k.len() && k[d] is .Import(_) && valid_import(k, aux)
+        LOP_GETTABLE | LOP_SETTABLE | LOP_ADD | LOP_SUB | LOP_MUL | LOP_DIV | LOP_IDIV |
+        LOP_MOD | LOP_POW | LOP_AND | LOP_OR => ab && c < stack
+        LOP_GETTABLEKS | LOP_SETTABLEKS | LOP_NAMECALL =>
+            ab && aux < k.len() && k[aux] is .String(_) && (op != LOP_NAMECALL || call_next)
+        LOP_GETUDATAKS | LOP_SETUDATAKS | LOP_NAMECALLUDATA =>
+            ab && key < k.len() && k[key] is .String(_) && (op != LOP_NAMECALLUDATA || call_next)
+        LOP_NEWCLOSURE | LOP_DUPCLOSURE => a < stack && valid_closure(builder, pc, d, op == LOP_DUPCLOSURE)
+        LOP_CALL | LOP_CALLFB => a < stack && a + b <= stack && a + c <= stack + 1 &&
+            (op == LOP_CALL || aux == INSN_FBSLOT_SEALED || (aux < f.fb_slots.len() && f.fb_slots[aux] is .CallTarget(_)))
+        LOP_RETURN | LOP_GETVARARGS => a <= stack && a + b <= stack + 1
+        LOP_JUMP | LOP_JUMPBACK | LOP_JUMPX | LOP_BREAK | LOP_COVERAGE | LOP_FASTCALL => true
+        LOP_JUMPIFEQ | LOP_JUMPIFLE | LOP_JUMPIFLT | LOP_JUMPIFNOTEQ |
+        LOP_JUMPIFNOTLE | LOP_JUMPIFNOTLT => a < stack && aux < stack
+        LOP_JUMPXEQKN => a < stack && kv < k.len() && k[kv] is .Number(_)
+        LOP_JUMPXEQKS => a < stack && kv < k.len() && k[kv] is .String(_)
+        LOP_ADDK | LOP_SUBK | LOP_MULK | LOP_DIVK | LOP_IDIVK | LOP_MODK |
+        LOP_POWK => ab && c < k.len() && k[c] is .Number(_)
+        LOP_SUBRK | LOP_DIVRK => a < stack && b < k.len() && k[b] is .Number(_) && c < stack
+        LOP_ANDK | LOP_ORK => ab && c < k.len()
+        LOP_CONCAT => ab && b <= c && c < stack
+        LOP_DUPTABLE => a < stack && d < k.len() && k[d] is .Table(_)
+        LOP_SETLIST => a < stack && b <= stack && b + c <= stack + 1
+        LOP_FORNPREP | LOP_FORNLOOP => a + 2 < stack
+        LOP_FORGPREP => a + 3 < stack
+        LOP_FORGLOOP => a + 2 + (aux & 255) < stack && aux & 255 != 0
+        LOP_FORGPREP_INEXT | LOP_FORGPREP_NEXT => a + 4 < stack
+        LOP_PREPVARARGS => a == f.numparams && f.isvararg
+        LOP_FASTCALL1 => b < stack
+        LOP_FASTCALL2 => b < stack && aux < stack
+        LOP_FASTCALL2K => b < stack && aux < k.len()
+        LOP_FASTCALL3 => b < stack && insn_aux_a(aux) < stack && insn_aux_b(aux) < stack
+        LOP_CAPTURE => (a == LCT_UPVAL && b < nups) || ((a == LCT_VAL || a == LCT_REF) && b < stack)
+        LOP_NEWCLASSMEMBER => a < stack && c < stack &&
+            (b == LCMV_PRIVATE || (b == LCMV_PUBLIC && aux < k.len() && k[aux] is .String(_)))
+        LOP_FASTPCALL => a <= 1
+        LOP_NEWCLASS => a < stack && (b == 255 || b < stack) && c <= 1 && aux < k.len() && k[aux] is .ClassShape(_)
+        LOP_CONSTRUCT => ab && aux < f.fb_slots.len() && f.fb_slots[aux] is .Construct(_)
+        LOP_GETPRIVATEFIELD => ab && c < nups && aux >> 10 == 0 &&
+            (insn_aux_namecall(aux) == 0 || (a + 1 < stack && call_next))
+        LOP_SETPRIVATEFIELD => ab && c < nups && aux >> 8 == 0
+        _ => false
+    }
+}
+
+// A MULTRET producer must reach a consumer with no intervening change to the stack top.
+priv fn validate_variadic(code: [u32], targets: [bool]) -> bool {
+    let active = false
+    let pc: u32 = 0
+    while pc < code.len() {
+        if active && targets[pc] { return false }
+        let i = code[pc]
+        let op = insn_op(i)
+        match op {
+            LOP_CALL | LOP_CALLFB => {
+                if active != (insn_b(i) == 0) { return false }
+                active = insn_c(i) == 0
+            }
+            LOP_GETVARARGS if insn_b(i) == 0 => {
+                if active { return false }
+                active = true
+            }
+            LOP_RETURN | LOP_SETLIST => {
+                let n = if op == LOP_RETURN { insn_b(i) } else { insn_c(i) }
+                if active != (n == 0) { return false }
+                active = false
+            }
+            LOP_FASTCALL | LOP_FASTPCALL => {
+                // Defer consuming the sequence until we reach the fallback CALL.
+                if active != (insn_b(code[pc + insn_c(i) + 1]) == 0) { return false }
+            }
+            LOP_CLOSEUPVALS | LOP_NAMECALL | LOP_NAMECALLUDATA | LOP_GETIMPORT | LOP_MOVE |
+            LOP_GETUPVAL | LOP_GETGLOBAL | LOP_GETTABLEKS | LOP_COVERAGE => ()
+            _ => { if active { return false } }
+        }
+        pc += get_op_length(op)
+    }
+    !active
+}
+
+// Only the lowest possibly open register matters. CLOSEUPVALS closes a suffix,
+// so if it removes the lowest capture, it removes all of them. A join takes min.
+priv fn validate_captures(code: [u32]) -> bool {
+    let incoming = Vec.filled<u32>(code.len(), std.u32.MAX)
+    let work: Vec<u32> = [0]
+    incoming[0] = INVALID_REG
+    while (try work.pop()).ok() is .Some(pc) {
+        let i = code[pc]
+        let op = insn_op(i)
+        let low = incoming[pc]
+        if op == LOP_CAPTURE && insn_a(i) == LCT_REF { low = std.num.min(low, insn_b(i)) }
+        if op == LOP_CLOSEUPVALS && insn_a(i) <= low { low = INVALID_REG }
+        if op == LOP_RETURN && low != INVALID_REG { return false }
+        let target = get_jump_target(i, pc).to_u32()
+        if !is_fast_call(op) && target < code.len() && low < incoming[target] {
+            incoming[target] = low
+            work.push(target)
+        }
+        let next = pc + get_op_length(op)
+        if is_fallthrough(op, insn_c(i)) && next < code.len() && low < incoming[next] {
+            incoming[next] = low
+            work.push(next)
+        }
+    }
+    true
+}

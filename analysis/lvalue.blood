@@ -1,0 +1,269 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// Look for the longest refined prefix in each scope before considering
+/// its parent. A binding in this scope shadows all outer paths.
+priv fn ti_resolve(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, place: LValue) -> Option<TypeId> {
+    let current = Option.Some(s)
+    while current is .Some(scope) {
+        let prefix = place.clone()
+        let found = types.scopes[scope.raw].refinements.lookup(prefix)
+        while found.is_none() && !prefix.keys.is_empty() {
+            prefix.keys.truncate(prefix.keys.len() - 1)
+            found = types.scopes[scope.raw].refinements.lookup(prefix)
+        }
+        if found.is_none() && types.scopes[scope.raw].bindings.get_cloned(place.base) is .Some(binding) {
+            found = .Some(binding.type_id)
+        }
+        if found is .Some(ty) {
+            for i in prefix.keys.len()..place.keys.len() { ty = ti_index(mut c, mut types, s, ty, place.keys[i], luau.ast.Location {}, false)? }
+            return .Some(ty)
+        }
+        current = scope.parent(types)
+    }
+    .None
+}
+
+priv fn ti_strip(mut c: TypeChecker, mut types: TypeStore, id: TypeId, loc: luau.ast.Location) -> TypeId {
+    let ty = types.follow(id)
+    if types.get(ty) is .Union(u) {
+        let options = types.union_options(u)
+        let old_len = options.len()
+        options.retain { t => !types.is_nil(t) }
+        if options.len() != old_len && !options.is_empty() {
+            ti_error(mut c, loc, .OptionalValueAccess(ty))
+            return types.follow(ti_union(mut types, c.arena, move options))
+        }
+    }
+    ty
+}
+
+priv fn ti_meta(mut c: TypeChecker, types: TypeStore, ty: TypeId, key: Name, loc: luau.ast.Location, report: bool) -> Option<TypeId> {
+    let errors: Vec<TypeError> = []
+    let result = types.find_metatable_entry(mut errors, ty, key, loc)
+    if report { ti_report(mut c, move errors) }
+    result
+}
+
+priv fn ti_property(mut c: TypeChecker, types: TypeStore, ty: TypeId, key: Name, loc: luau.ast.Location, report: bool) -> Option<TypeId> {
+    let errors: Vec<TypeError> = []
+    let result = types.find_table_property_respecting_meta(mut errors, ty, key, .RValue, loc, false) ?? .None
+    if report { ti_report(mut c, move errors) }
+    result
+}
+
+priv fn ti_index(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, id: TypeId, key: Name, loc: luau.ast.Location, report: bool) -> Option<TypeId> {
+    if c.options.recursion_limit > 0 && c.depth >= c.options.recursion_limit {
+        c.unifier.recursion_exceeded = true
+        return .None
+    }
+    c.depth += 1
+    let result = ti_index_inner(mut c, mut types, s, id, key, loc, report)
+    c.depth -= 1
+    result
+}
+
+priv fn ti_index_inner(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, id: TypeId, key: Name, loc: luau.ast.Location, report: bool) -> Option<TypeId> {
+    let ty = types.follow(id)
+    if types.get(ty) is .Error(_) | .Any | .Never { return .Some(ty) }
+    ti_tablify(mut types, ty)
+    if types.is_string(ty) { ty = ti_meta(mut c, types, STRING_TYPE, META_INDEX, loc, report)? }
+    let indexer: Option<TableIndexer> = .None
+    if types.get_table_type(ty) is .Some(t) {
+        if types.tables[t.raw].props.get(types.names, key) is .Some(prop) { return .Some(old_prop_type(prop)) }
+        indexer = types.tables[t.raw].indexer
+        if indexer.is_none() {
+            if types.tables[t.raw].state == .Free {
+                let field = types.fresh_type_at(c.arena, .None, types.tables[t.raw].level)
+                types.tables[t.raw].props.insert(types.names, key, Property.rw(field))
+                return .Some(field)
+            }
+            if ti_property(mut c, types, ty, key, loc, report) is .Some(prop) { return .Some(prop) }
+        }
+    } else if types.get(ty) is .Extern(e) {
+        if types.lookup_extern_type_prop(e, key) is .Some(prop) { return .Some(old_prop_type(prop)) }
+        indexer = types.externs[e.raw].indexer
+    } else if types.get(ty) is .Union(u) {
+        let good: Vec<TypeId> = []
+        let missing: Vec<TypeId> = []
+        for option in types.union_options(u) {
+            if types.followed(option) is .Any { return .Some(option) }
+            if ti_index(mut c, mut types, s, option, key, loc, false) is .Some(field) { good.push(field) }
+            else { missing.push(option) }
+        }
+        if missing.is_empty() { return .Some(ti_reduce(mut types, c.arena, good)) }
+        if !good.is_empty() {
+            if report { ti_error(mut c, loc, .MissingUnionProperty { ty, missing, key }) }
+            return .None
+        }
+    } else if types.get(ty) is .Intersection(i) {
+        let parts: Vec<TypeId> = []
+        for part in types.intersections[i.raw].parts.clone() { // an intersection in it stays one
+            if ti_index(mut c, mut types, s, part, key, loc, false) is .Some(field) { parts.push(field) }
+        }
+        if parts.len() == 1 { return .Some(parts[0]) }
+        if !parts.is_empty() { return .Some(types.add_intersection(c.arena, move parts)) }
+    }
+    if indexer is .Some(idx) && ti_attempt(mut c, mut types, s, STRING_TYPE, idx.index_type, loc, .Success, false).is_empty() {
+        return .Some(idx.index_result_type)
+    }
+    if report { ti_error(mut c, loc, .UnknownProperty { table: ty, key }) }
+    .None
+}
+
+priv fn ti_lvalue(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.ExprId) -> TypeId needs { TypeCheckInterrupt } {
+    let loc = tree.expr(id).loc
+    match tree.expr_kind(id) {
+        .Local { local, .. } => {
+            let sym = types.symbol_of_local(tree, local)
+            if s.lookup(types, sym) is .Some(ty) { return ti_writable(types, ty) }
+            ti_error(mut c, loc, .UnknownSymbol { name: sym.name, context: .Binding })
+            ERROR_TYPE
+        }
+        .Global(n) => {
+            let sym = types.symbol_of_global(tree, n)
+            if types.scopes[c.root_scope.raw].bindings.get_cloned(sym) is .Some(b) { return ti_writable(types, b.type_id) }
+            let ty = ti_fresh(c, mut types, s)
+            types.scopes[c.root_scope.raw].bindings.insert(sym, Binding { type_id: ty, location: loc })
+            if !c.nonstrict { ti_error(mut c, loc, .UnknownSymbol { name: sym.name, context: .Binding }) }
+            ty
+        }
+        .IndexName { expr, index, .. } => {
+            let index_location = tree.index_location(id)
+            let base = ti_expr(mut c, mut types, tree, s, expr).ty
+            if types.get(base) is .Error(_) | .Any | .Never { return ti_writable(types, base) }
+            ti_tablify(mut types, base)
+            let lhs = ti_strip(mut c, mut types, base, tree.expr(expr).loc)
+            let key = types.name_of(tree, index)
+            if types.get_table_type(lhs) is .Some(t) {
+                if ti_field(mut c, mut types, s, t, key, index_location, true) is .Some(ty) { return ty }
+                if types.tables[t.raw].indexer is .Some(idx) {
+                    if !ti_attempt(mut c, mut types, s, STRING_TYPE, idx.index_type, loc, .Success, false).is_empty() {
+                        ti_error(mut c, loc, .UnknownProperty { table: lhs, key })
+                    }
+                    return idx.index_result_type
+                }
+                if types.tables[t.raw].state == .Sealed {
+                    ti_error(mut c, loc, .CannotExtendTable { table_type: lhs, context: .Property, prop: key })
+                } else { ti_message(mut c, loc, "Internal error: generic tables are not lvalues") }
+            } else if types.get(lhs) is .Extern(_) {
+                return ti_index(mut c, mut types, s, lhs, key, loc, true) ?? ERROR_TYPE
+            } else if types.get(lhs) is .Intersection(_) && ti_intersection_field(mut c, mut types, s, lhs, key, loc) is .Some(value) {
+                return value
+            } else { ti_error(mut c, loc, .NotATable(lhs)) }
+            ERROR_TYPE
+        }
+        .IndexExpr { expr, index } => ti_subscript_type(mut c, mut types, tree, s, loc, expr, index, true)
+        .Error { expressions, .. } => {
+            for e in tree.list(expressions) { let _ = ti_expr(mut c, mut types, tree, s, e) }
+            ERROR_TYPE
+        }
+        _ => ERROR_TYPE
+    }
+}
+
+priv fn ti_writable(types: TypeStore, id: TypeId) -> TypeId {
+    let ty = types.follow(id)
+    if types.get(ty) is .Never { UNKNOWN_TYPE } else { ty }
+}
+
+priv fn ti_field(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, t: TableId, key: Name, loc: luau.ast.Location, write: bool) -> Option<TypeId> {
+    if types.tables[t.raw].props.get(types.names, key) is .Some(p) { return .Some(old_prop_type(p)) }
+    let state = types.tables[t.raw].state
+    if (write && state == .Unsealed) || state == .Free {
+        let ty = ti_fresh(c, mut types, s)
+        types.tables[t.raw].props.insert(types.names, key, Property { location: .Some(loc), ..Property.rw(ty) })
+        return .Some(ty)
+    }
+    .None
+}
+
+priv fn ti_intersection_field(mut c: TypeChecker, mut types: TypeStore, s: ScopeId, ty: TypeId, key: Name, loc: luau.ast.Location) -> Option<TypeId> {
+    if ti_index(mut c, mut types, s, ty, key, loc, false) is .Some(result) { return .Some(result) }
+    if types.is_table_intersection(ty) {
+        ti_error(mut c, loc, .CannotExtendTable { table_type: ty, context: .Property, prop: key })
+        return .Some(ERROR_TYPE)
+    }
+    .None
+}
+
+priv fn ti_subscript(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.ExprId, expr: luau.ast.ExprId, index: luau.ast.ExprId) -> WithPredicate<TypeId> needs { TypeCheckInterrupt } {
+    let location = tree.expr(id).loc
+    let ty = ti_subscript_type(mut c, mut types, tree, s, location, expr, index, false)
+    if types.try_get_lvalue(tree, id) is .Some(lvalue) && ti_resolve(mut c, mut types, s, lvalue) is .Some(field) {
+        return WithPredicate { ty: field, predicates: [.Truthy { lvalue, location }] }
+    }
+    WithPredicate { ty }
+}
+
+priv fn ti_subscript_type(mut c: TypeChecker, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, loc: luau.ast.Location, expr: luau.ast.ExprId, index: luau.ast.ExprId, write: bool) -> TypeId needs { TypeCheckInterrupt } {
+    let base = ti_expr(mut c, mut types, tree, s, expr).ty
+    ti_tablify(mut types, base)
+    let lhs = ti_strip(mut c, mut types, base, tree.expr(expr).loc)
+    let sub = ti_expr(mut c, mut types, tree, s, index).ty
+    let ty = types.follow(lhs)
+    if types.get(ty) is .Any | .Error(_) | .Never { return ti_writable(types, ty) }
+    let at = tree.expr(index).loc
+    // Upstream looks up most keys as C strings, but the whole string in an intersection.
+    let name: Option<Name> = .None
+    let whole: Option<Name> = .None
+    if tree.expr_kind(index) is .ConstantString { value, .. } {
+        name = .Some(types.names.intern(until_zero(tree.bytes(value))))
+        whole = .Some(types.names.intern(tree.bytes(value)))
+    }
+    if types.get(ty) is .Extern(e) {
+        if name is .Some(key) && types.lookup_extern_type_prop(e, key) is .Some(prop) { return old_prop_type(prop) }
+        if types.externs[e.raw].indexer is .Some(idx) {
+            ti_unify(mut c, mut types, s, sub, idx.index_type, at)
+            return idx.index_result_type
+        }
+        if name is .Some(key) { ti_error(mut c, loc, .UnknownProperty { table: ty, key }) }
+        else if c.nonstrict { return UNKNOWN_TYPE }
+        else { ti_error(mut c, loc, .DynamicPropertyLookupOnExternTypesUnsafe(ty)) }
+        return ERROR_TYPE
+    }
+    if whole is .Some(key) && types.get(ty) is .Intersection(_) && ti_intersection_field(mut c, mut types, s, ty, key, loc) is .Some(field) {
+        return field
+    }
+    let parts: Vec<TypeId> = match types.get(ty) {
+        .Union(u) => types.union_options(u)
+        .Intersection(i) => types.intersection_parts(i)
+        _ => [ty]
+    }
+    let union = !(types.get(ty) is .Intersection(_))
+    let tables: Vec<TableId> = []
+    for part in parts {
+        let .Some(t) = types.get_table_type(part) else {
+            ti_error(mut c, tree.expr(expr).loc, .NotATable(ty))
+            return ERROR_TYPE
+        }
+        tables.push(t)
+    }
+    let results: Vec<TypeId> = []
+    if name is .Some(key) {
+        for t in tables {
+            if ti_field(mut c, mut types, s, t, key, at, write) is .Some(field) && !results.any({ r => r == field }) { results.push(field) }
+        }
+    }
+    if results.is_empty() {
+        for t in tables {
+            let state = types.tables[t.raw].state
+            let field = if types.tables[t.raw].indexer is .Some(idx) {
+                ti_unify(mut c, mut types, s, sub, idx.index_type, at)
+                idx.index_result_type
+            } else if (write && state == .Unsealed) || state == .Free {
+                let level = types.tables[t.raw].level
+                let k = types.fresh_type_at(c.arena, .None, level)
+                ti_unify(mut c, mut types, s, sub, k, loc)
+                let v = types.fresh_type_at(c.arena, .None, level)
+                types.tables[t.raw].indexer = .Some(TableIndexer {
+                    index_type: if c.nonstrict { ANY_TYPE } else { k }, index_result_type: if c.nonstrict { ANY_TYPE } else { v }
+                })
+                v
+            } else if union { return ANY_TYPE } else { ANY_TYPE }
+            if !results.any({ r => r == field }) { results.push(field) }
+        }
+    }
+    if results.len() == 1 { return results[0] }
+    if union { ti_reduce(mut types, c.arena, results) } else { types.add_intersection(c.arena, move results) }
+}

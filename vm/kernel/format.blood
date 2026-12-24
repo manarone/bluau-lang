@@ -1,0 +1,374 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+// This code is based on Lua 5.x implementation licensed under MIT License; see LICENSE-lua.txt for details
+/// `string.format` (upstream `lstrlib.cpp`), with exactly the output of glibc's `printf` for each conversion.
+///
+/// The binding feeds the arguments one at a time, so that errors come in upstream's order:
+///
+/// ```blood
+/// let at: u64 = 0
+/// loop {
+///     let step = next_format(fmt, mut at, mut out)
+///     if step is .End { break }
+///     arg += 1
+///     if arg > top { fail missing_argument(arg) }
+///     if step is .Any {
+///         // append the argument as `tostring` gives it (upstream `luaL_addvalueany`)
+///     } else {
+///         let spec = scan_format(fmt, mut at)?
+///         match spec.kind {
+///             .Char => spec.push_char(num, mut out), .Integer => spec.push_integer(num, mut out), ..
+///         }
+///     }
+/// }
+/// ```
+namespace luau.vm.kernel
+
+/// What `next_format` found after the literal text.
+@derive(Copy, Eq) pub enum FormatStep {
+    /// The end of the format.
+    End
+    /// `%*`, which takes any value.
+    Any
+    /// Another conversion; `scan_format` reads it.
+    Item
+}
+
+/// Appends the literal text at `at` to `out` and moves `at` to the next conversion, after its `%`.
+@overflow(wrap)
+pub fn next_format(fmt: [u8], mut at: u64, mut out: std.bytes.Bytes) -> FormatStep {
+    loop {
+        let esc: u64 = std.bytes.find_byte(fmt, at, fmt.len(), ESC)
+        out.push_bytes(fmt[at..esc])
+        if esc == fmt.len() {
+            at = esc
+            return .End
+        }
+        at = esc + 1
+        let c: u8 = byte_or_nul(fmt, at)
+        if c == '*' {
+            at += 1
+            return .Any
+        }
+        if c != ESC { return .Item }
+        out.push_byte(ESC) // %%
+        at += 1
+    }
+}
+
+/// `luaL_error(L, "missing argument #%d", arg)`
+@cold
+pub fn missing_argument(arg: u32) -> Fault { Fault.error("missing argument #$arg") }
+
+/// What a conversion does with its argument.
+@derive(Copy, Eq) pub enum FormatKind {
+    /// `%c`: a number, `push_char`
+    Char
+    /// `%d %i %o %u %x %X`: a number, `push_integer`
+    Integer
+    /// `%e %E %f %g %G`: a number, `push_float`
+    Float
+    /// `%q`: a string, `push_quoted`
+    Quoted
+    /// `%s`: a string, `push_string`
+    Text
+}
+
+/// One conversion, such as `%-08.3f`.
+@derive(Copy) pub struct FormatSpec {
+    pub kind: FormatKind
+    priv conversion: u8
+    priv left: bool
+    priv plus: bool
+    priv blank: bool
+    priv alternate: bool
+    priv zero: bool
+    /// Nothing between the `%` and the letter.
+    priv plain: bool
+    priv has_precision: bool
+    priv width: u64
+    priv precision: u64
+}
+
+/// Reads the conversion at `at` and moves `at` after it (upstream `scanformat`).
+@overflow(wrap)
+pub fn scan_format(fmt: [u8], mut at: u64) -> FormatSpec fails { Fault } {
+    let from: u64 = at
+    let i: u64 = from
+    let left: bool = false
+    let plus: bool = false
+    let blank: bool = false
+    let alternate: bool = false
+    let zero: bool = false
+    loop {
+        match byte_or_nul(fmt, i) {
+            '-' => { left = true }
+            '+' => { plus = true }
+            ' ' => { blank = true }
+            '#' => { alternate = true }
+            '0' => { zero = true }
+            _ => break
+        }
+        i += 1
+    }
+    if i - from >= 6 { fail Fault.error("invalid format (repeated flags)") }
+    let width: u64 = two_digits(fmt, mut i)
+    let precision: u64 = 0
+    let has_precision: bool = byte_or_nul(fmt, i) == '.'
+    if has_precision {
+        i += 1
+        precision = two_digits(fmt, mut i)
+    }
+    let conversion: u8 = byte_or_nul(fmt, i)
+    if conversion - '0' < 10 { fail Fault.error("invalid format (width or precision too long)") }
+    let kind: FormatKind = match conversion {
+        'c' => .Char
+        'd' | 'i' | 'o' | 'u' | 'x' | 'X' => .Integer
+        'e' | 'E' | 'f' | 'g' | 'G' => .Float
+        'q' => .Quoted
+        's' => .Text
+        '*' => fail Fault.error("'%*' does not take a form") // %* is parsed before, so this is %...*
+        _ => fail fault_quoting("invalid option '%", conversion, "' to 'format'")
+    }
+    at = i + 1
+    FormatSpec {
+        kind, conversion, left, plus, blank, alternate, zero, plain: i == from, has_precision, width, precision,
+    }
+}
+
+/// Up to two digits.
+@inline
+@overflow(wrap)
+priv fn two_digits(fmt: [u8], mut at: u64) -> u64 {
+    let n: u64 = 0
+    for k in 0..2u64 {
+        let d: u8 = byte_or_nul(fmt, at) - '0'
+        if d > 9 { break }
+        n = n * 10 + d.to_u64()
+        at += 1
+    }
+    n
+}
+
+/// `%c` of `n`. The width and `-` apply.
+pub fn FormatSpec.push_char(f: FormatSpec, n: f64, mut out: std.bytes.Bytes) {
+    let c: [u8; 1] = [num_to_int(n).to_u8()]
+    f.push_padded(c, mut out)
+}
+
+/// `%s` of `s`.
+pub fn FormatSpec.push_string(f: FormatSpec, s: [u8], mut out: std.bytes.Bytes) {
+    // no precision and string is too long to be formatted, or no format necessary to begin with
+    if f.plain || (!f.has_precision && s.len() >= 100) {
+        out.push_bytes(s)
+        return
+    }
+    // what is left is a C string
+    let len: u64 = c_strlen(s)
+    if f.has_precision && f.precision < len { len = f.precision }
+    f.push_padded(s[..len], mut out)
+}
+
+@overflow(wrap)
+priv fn FormatSpec.push_padded(f: FormatSpec, s: [u8], mut out: std.bytes.Bytes) {
+    let pad: u64 = f.width.saturating_sub(s.len())
+    if !f.left { push_fill(' ', pad, mut out) }
+    out.push_bytes(s)
+    if f.left { push_fill(' ', pad, mut out) }
+}
+
+@inline
+priv fn push_fill(c: u8, count: u64, mut out: std.bytes.Bytes) {
+    if count > 0 { out.resize(out.len() + count, c) }
+}
+
+/// `%q` of `s` (upstream `addquoted`).
+pub fn FormatSpec.push_quoted(f: FormatSpec, s: [u8], mut out: std.bytes.Bytes) {
+    out.reserve(s.len() + 2)
+    out.push_byte('"')
+    for c in s {
+        match c {
+            '"' | '\\' | '\n' => {
+                out.push_byte('\\')
+                out.push_byte(c)
+            }
+            '\r' => out.push_str("\\r")
+            '\0' => out.push_str("\\000")
+            _ => out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// The sign character of a signed conversion, or 0.
+@inline
+priv fn FormatSpec.sign(f: FormatSpec, negative: bool) -> u8 {
+    if negative { '-' } else if f.plus { '+' } else if f.blank { ' ' } else { 0 }
+}
+
+/// `%d %i %o %u %x %X` of `n`, converted to a 64-bit integer as upstream does.
+@overflow(wrap)
+pub fn FormatSpec.push_integer(f: FormatSpec, n: f64, mut out: std.bytes.Bytes) {
+    let c: u8 = f.conversion
+    let signed: bool = c == 'd' || c == 'i'
+    let prefix: [u8; 2] = [0, 0]
+    let prefix_len: u64 = 0
+    let value: u64 = if signed || n < 0.0 { num_to_long(n).to_u64() } else { num_to_ulong(n) }
+    if signed {
+        let negative: bool = value >> 63 == 1
+        if negative { value = 0 - value }
+        prefix[0] = f.sign(negative)
+        if prefix[0] != 0 { prefix_len = 1 }
+    }
+    if signed && f.plain {
+        // most common case
+        if prefix_len != 0 { out.push_byte('-') }
+        out.push_u64(value)
+        return
+    }
+
+    // the digits end at 32
+    let buf: [u8; 32] = [0; 32]
+    let from: u64 = 32
+    if c == 'x' || c == 'X' {
+        let letter: u8 = if c == 'x' { 'a' - 10 } else { 'A' - 10 }
+        if f.alternate && value != 0 {
+            prefix[0] = '0'
+            prefix[1] = c
+            prefix_len = 2
+        }
+        while value != 0 {
+            from -= 1
+            let d: u8 = (value & 15).to_u8()
+            buf[from] = d + (if d < 10 { '0' } else { letter })
+            value = value >> 4
+        }
+    } else if c == 'o' {
+        while value != 0 {
+            from -= 1
+            buf[from] = '0' + (value & 7).to_u8()
+            value = value >> 3
+        }
+    } else {
+        from = print_unsigned_rev(mut buf, 32, value)
+    }
+
+    // zeros in front, for the precision or else for the width
+    let digits: u64 = 32 - from
+    let zeros: u64 = (if f.has_precision { f.precision } else { 1 }).saturating_sub(digits)
+    if c == 'o' && f.alternate && zeros == 0 && (digits == 0 || buf[from] != '0') { zeros = 1 }
+    if f.zero && !f.left && !f.has_precision { zeros = std.num.max(zeros, f.width.saturating_sub(digits + prefix_len)) }
+    let pad: u64 = f.width.saturating_sub(digits + zeros + prefix_len)
+    if !f.left { push_fill(' ', pad, mut out) }
+    out.push_bytes(prefix[..prefix_len])
+    push_fill('0', zeros, mut out)
+    out.push_bytes(buf[from..])
+    if f.left { push_fill(' ', pad, mut out) }
+}
+
+/// `%e %E %f %g %G` of `n`.
+@overflow(wrap)
+pub fn FormatSpec.push_float(f: FormatSpec, n: f64, mut out: std.bytes.Bytes) {
+    let sign: u8 = f.sign(n.to_bits() >> 63 == 1)
+    let x: f64 = n.abs()
+    if x.is_nan() || x.is_infinite() {
+        let upper: bool = f.conversion == 'E' || f.conversion == 'G'
+        let text: str = if x.is_nan() { if upper { "NAN" } else { "nan" } } else if upper { "INF" } else { "inf" }
+        let pad: u64 = f.width.saturating_sub(3 + bit(sign != 0))
+        if !f.left { push_fill(' ', pad, mut out) }
+        if sign != 0 { out.push_byte(sign) }
+        out.push_str(text)
+        if f.left { push_fill(' ', pad, mut out) }
+        return
+    }
+
+    let c: u8 = f.conversion | 0x20
+    let precision: u64 = if f.has_precision { f.precision } else { 6 }
+    let short: [u8; 48] = [0; 48]
+    if c == 'f' {
+        if fixed_digits(mut short, x, precision) is .Some(d) {
+            f.push_fixed(sign, short, d, precision, mut out)
+        } else {
+            let long: [u8; 448] = [0; 448]
+            let d = long_digits(mut long, x, precision, true)
+            f.push_fixed(sign, long, d, precision, mut out)
+        }
+        return
+    }
+
+    let count: u64 = if c == 'e' { precision + 1 } else { std.num.max(precision, 1) }
+    if x == 0.0 {
+        let zeros: [u8; 100] = [48; 100]
+        f.push_scaled(sign, x, zeros, DigitSpan { from: 0, to: count, exp: 0 }, mut out)
+    } else if scaled_digits(mut short, x, count) is .Some(d) {
+        f.push_scaled(sign, x, short, d, mut out)
+    } else {
+        let long: [u8; 448] = [0; 448]
+        let d = long_digits(mut long, x, count, false)
+        f.push_scaled(sign, x, long, d, mut out)
+    }
+}
+
+/// `%e` and `%g` of `x`, given its significant digits.
+@overflow(wrap)
+priv fn FormatSpec.push_scaled(f: FormatSpec, sign: u8, x: f64, buf: [u8], digits: DigitSpan, mut out: std.bytes.Bytes) {
+    let d: DigitSpan = digits
+    if f.conversion | 0x20 == 'g' {
+        let count: i64 = (d.to - d.from).to_i64()
+        if !f.alternate {
+            while d.to > d.from + 1 && buf[d.to - 1] == '0' { d.to -= 1 }
+        }
+        if d.exp >= -4 && d.exp < count {
+            let decimals: i64 = (d.to - d.from).to_i64() - 1 - d.exp
+            f.push_fixed(sign, buf, d, if decimals > 0 { decimals.to_u64() } else { 0 }, mut out)
+            return
+        }
+        // When only rounding made the number too large for `%f`, glibc loses the zeros that `#` keeps: `%#.3g` of
+        // 999.5 is `1.e+03`.
+        if d.exp == count && count <= 16 && x < POW10_U64[count.to_u64()].to_f64() { d.to = d.from + 1 }
+    }
+    let len: u64 = d.to - d.from
+    let point: u64 = bit(len > 1 || f.alternate)
+    let exp: u64 = d.exp.abs().to_u64()
+    let exp_len: u64 = if exp >= 100 { 5 } else { 4 }
+    let pad: u64 = f.begin_number(sign, len + point + exp_len, mut out)
+    out.push_byte(buf[d.from])
+    if point == 1 { out.push_byte('.') }
+    out.push_bytes(buf[d.from + 1..d.to])
+    let tail: [u8; 5] = [f.conversion & 0x20 | 'E', if d.exp < 0 { '-' } else { '+' }, 0, 0, 0]
+    if exp >= 100 { tail[2] = '0' + (exp / 100).to_u8() }
+    tail[exp_len - 2] = '0' + (exp / 10 % 10).to_u8()
+    tail[exp_len - 1] = '0' + (exp % 10).to_u8()
+    out.push_bytes(tail[..exp_len])
+    push_fill(' ', pad, mut out)
+}
+
+/// Writes digits without an exponent and with `decimals` places. Digits that are missing at either end are zeros.
+@overflow(wrap)
+priv fn FormatSpec.push_fixed(f: FormatSpec, sign: u8, buf: [u8], d: DigitSpan, decimals: u64, mut out: std.bytes.Bytes) {
+    let len: u64 = d.to - d.from
+    let point: u64 = bit(decimals > 0 || f.alternate)
+    // digits before the point, zeros between them and the point, zeros after the point
+    let whole: u64 = if d.exp < 0 { 0 } else { std.num.min(d.exp.to_u64() + 1, len) }
+    let zeros: u64 = if d.exp < 0 { 1 } else { d.exp.to_u64() + 1 - whole }
+    let lead: u64 = if d.exp < -1 { std.num.min((-1 - d.exp).to_u64(), decimals) } else { 0 }
+    let pad: u64 = f.begin_number(sign, whole + zeros + point + decimals, mut out)
+    out.push_bytes(buf[d.from..d.from + whole])
+    push_fill('0', zeros, mut out)
+    if point == 1 { out.push_byte('.') }
+    push_fill('0', lead, mut out)
+    out.push_bytes(buf[d.from + whole..d.from + whole + decimals - lead])
+    push_fill(' ', pad, mut out)
+}
+
+/// Writes the padding and the sign in front of a number of `len` characters, and returns how many spaces go
+/// after it.
+@inline
+@overflow(wrap)
+priv fn FormatSpec.begin_number(f: FormatSpec, sign: u8, len: u64, mut out: std.bytes.Bytes) -> u64 {
+    let pad: u64 = f.width.saturating_sub(len + bit(sign != 0))
+    if !f.left && !f.zero { push_fill(' ', pad, mut out) }
+    if sign != 0 { out.push_byte(sign) }
+    if f.left { return pad }
+    if f.zero { push_fill('0', pad, mut out) }
+    0
+}

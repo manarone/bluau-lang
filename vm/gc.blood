@@ -1,0 +1,1250 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// The garbage collector (upstream `lgc.cpp`).
+///
+/// Luau uses an incremental non-generational non-moving mark&sweep garbage collector.
+///
+/// The collector runs in three stages: mark, atomic and sweep. Mark and sweep are incremental and try to
+/// do a limited amount of work every GC step; atomic is ran once per the GC cycle and is indivisible. In
+/// either case, the work happens during GC steps that are "scheduled" by the GC pacing algorithm - the
+/// steps happen either from explicit calls to gc, or after the mutator (aka application) allocates some
+/// amount of memory, which is known as "GC assist".
+///
+/// GC pacer is an algorithm that tries to ensure that GC can always catch up to the application allocating
+/// garbage, but do this with minimal amount of effort. To configure the pacer Luau provides control over
+/// three variables: GC goal, defined as the target heap size during atomic phase in relation to live heap
+/// size (e.g. 200% goal means the heap's worst case size is double the total size of alive objects), step
+/// size (how many kilobytes should the application allocate for GC step to trigger), and GC multiplier (how
+/// much should the GC try to mark relative to how much the application allocated).
+///
+/// Every collectable object has one of three colors at any given point in time: white, gray or black.
+/// White objects have not been marked and may be unreachable, black objects have been marked and will not be
+/// marked again if they stay black, and gray objects have been marked but may contain unmarked references.
+/// There are two whites: during sweeping, objects that have the white color from the previous mark may be
+/// deleted, and all other objects will be changed to the current white color.
+///
+/// Crucially, the coloring scheme comes with what's known as a tri-color invariant: a black object may never
+/// point to a white object. To uphold it, every modification of an object needs to check if the object is
+/// black and the new referent is white; if so, we need to either mark the referent, making it non-white
+/// (known as a forward barrier), or mark the object as gray and queue it for additional marking (known as a
+/// backward barrier). Table writes usually use backward barriers (but switch to forward barriers during
+/// second-phase mark), whereas upvalue writes and setmetatable use forward barriers.
+///
+/// The gray set is a stack of handles. When a black object is modified, it needs to become gray again;
+/// objects like this are placed on a separate `grayagain` list. After the mark stage finishes traversing
+/// `gray`, we move `grayagain` to `gray` once and incrementally mark it again, and then we finish the mark
+/// stage and do final marking of `grayagain` during atomic phase.
+///
+/// Sweeping works at a granularity of a run of pool slots, freeing objects that aren't reachable (old white)
+/// and recoloring all other objects with the new white to prepare them for next mark.
+///
+/// Weak tables are handled in the atomic phase: after all objects are marked, we traverse all weak tables and
+/// remove all entries that have white keys or values.
+///
+/// Threads are hard to deal with because stack writes are very common. To get around this problem, threads
+/// have an "active" state which means that a thread is actively executing code. When GC reaches an active
+/// thread, it keeps it as gray, and rescans it during atomic phase. When a thread is inactive, GC instead
+/// paints the thread black. All operations that can write to thread stacks outside of execution use a thread
+/// barrier.
+///
+/// Open upvalues are never marked as black, and they are kept in a special global list which is traversed
+/// during atomic phase. This is needed because an open upvalue might point to a stack location in a dead
+/// thread that never marked the stack slot - upvalues like this are identified since they don't have
+/// `markedopen` set during thread traversal and closed in `clear_upvals`.
+namespace luau.vm
+
+/// 200% (allow heap to double compared to live heap size)
+pub const LUAI_GCGOAL: u64 = 200
+/// GC runs 'twice the speed' of memory allocation
+pub const LUAI_GCSTEPMUL: u64 = 200
+/// GC runs every KB of memory allocation
+pub const LUAI_GCSTEPSIZE: u64 = 1
+
+// Possible states of the garbage collector.
+pub const GCS_PAUSE: u8 = 0
+pub const GCS_PROPAGATE: u8 = 1
+pub const GCS_PROPAGATEAGAIN: u8 = 2
+pub const GCS_ATOMIC: u8 = 3
+pub const GCS_SWEEP: u8 = 4
+
+const GC_SWEEPPAGESTEPCOST: u64 = 16
+/// The number of slots that are swept in one go.
+const SWEEP_PAGE: u64 = 256
+const SWEEP_POOLS: u32 = 10
+
+pub struct GcStats {
+    // data for proportional-integral controller of heap trigger value
+    pub triggerterms: [i32; 32] = [0i32; 32],
+    pub triggertermpos: u32 = 0,
+    pub triggerintegral: i32 = 0,
+    pub atomicstarttotalsizebytes: u64 = 0,
+    pub endtotalsizebytes: u64 = 0,
+    pub heapgoalsizebytes: u64 = 0,
+    // seconds
+    pub starttimestamp: f64 = 0.0,
+    pub atomicstarttimestamp: f64 = 0.0,
+    pub endtimestamp: f64 = 0.0,
+}
+
+/// Seconds on a steady clock: `lua_clock`.
+pub fn clock() -> f64 { std.perf.now_ns().to_f64() / 1e9 }
+
+/// The main invariant of the garbage collector, while marking objects, is that a black object can never
+/// point to a white one. This invariant is not being enforced during a sweep phase, and is restored when
+/// sweep ends.
+@inline(always) pub fn Heap.keep_invariant(h: Heap) -> bool { h.gcstate >= GCS_PROPAGATE && h.gcstate <= GCS_ATOMIC }
+
+// Marking
+
+@inline(always)
+fn stringmark(mut h: Heap, s: StrId) {
+    if s.raw == NONE { return }
+    let marked = h.string_slots.marks[s.raw]
+    if is_white(marked) { h.string_slots.marks[s.raw] = (marked & (255 - WHITEBITS)) | BLACKBIT }
+}
+
+/// Marks a table or closure that has been found to be white: it turns gray.
+@inline(always)
+fn Heap.gray_table(mut h: Heap, raw: u32) {
+    h.table_slots.marks[raw] &= 255 - WHITEBITS
+    h.gray.push(GcRef { tag: LUA_TTABLE, raw })
+}
+
+@inline(always)
+fn Heap.gray_closure(mut h: Heap, raw: u32) {
+    h.closure_slots.marks[raw] &= 255 - WHITEBITS
+    h.gray.push(GcRef { tag: LUA_TFUNCTION, raw })
+}
+
+@inline(always)
+fn Vm.mark_value(mut vm: Vm, v: Value) needs { Host } {
+    if v.tag < LUA_TSTRING { return }
+    // strings, tables and functions are most of the heap
+    let raw = v.bits.to_u32()
+    if v.tag == LUA_TSTRING {
+        stringmark(mut vm.heap, v.as_str())
+    } else if v.tag == LUA_TTABLE {
+        if is_white(vm.heap.table_slots.marks[raw]) { vm.heap.gray_table(raw) }
+    } else if v.tag == LUA_TFUNCTION {
+        if is_white(vm.heap.closure_slots.marks[raw]) { vm.heap.gray_closure(raw) }
+    } else if is_white(vm.heap.marked_of(v.tag, v.bits)) {
+        vm.really_mark(v.tag, raw)
+    }
+}
+
+@inline
+fn Vm.mark_table(mut vm: Vm, t: TableId) { if t.raw != NONE && is_white(vm.heap.table_slots.marks[t.raw]) { vm.heap.gray_table(t.raw) } }
+
+@inline
+fn Vm.mark_closure(mut vm: Vm, c: ClosureId) { if c.raw != NONE && is_white(vm.heap.closure_slots.marks[c.raw]) { vm.heap.gray_closure(c.raw) } }
+
+@inline
+fn Vm.mark_proto(mut vm: Vm, p: ProtoId) needs { Host } {
+    if p.raw != NONE && is_white(vm.heap.protos[p.raw].marked) { vm.really_mark(LUA_TPROTO, p.raw) }
+}
+
+/// Turns a white object gray or black: `reallymarkobject`.
+fn Vm.really_mark(mut vm: Vm, tag: u32, raw: u32) needs { Host } {
+    let clear: u8 = 255 - WHITEBITS
+    match tag {
+        LUA_TSTRING => stringmark(mut vm.heap, StrId { raw }), // strings are never gray
+        LUA_TUSERDATA => {
+            // udata are never gray
+            vm.heap.udata[raw].marked = (vm.heap.udata[raw].marked & clear) | BLACKBIT
+            let utag = vm.heap.udata[raw].tag.to_u32()
+            if utag < LUA_UTAG_LIMIT && vm.udatamark[utag] != 0 { Host.mark_userdata(vm, vm.udatamark[utag], vm.heap.udata[raw].data) }
+            vm.mark_table(vm.heap.udata[raw].metatable)
+        },
+        LUA_TUPVAL => {
+            vm.heap.upvals[raw].marked &= clear
+            vm.mark_value(vm.upval_value(UpvalId { raw }))
+            // open upvalues are never black
+            if !vm.heap.upvals[raw].open { vm.heap.upvals[raw].marked |= BLACKBIT }
+        },
+        LUA_TBUFFER => { vm.heap.buffers[raw].marked = (vm.heap.buffers[raw].marked & clear) | BLACKBIT }, // buffers are never gray
+        _ => {
+            vm.heap.set_marked(tag, raw.to_u64(), vm.heap.marked_of(tag, raw.to_u64()) & clear)
+            vm.heap.gray.push(GcRef { tag, raw })
+        },
+    }
+}
+
+fn has_byte(s: [u8], c: u8) -> bool {
+    for b in s { if b == c { return true } }
+    false
+}
+
+/// The `__mode` of a table: which of k, v and s it contains.
+fn Vm.table_mode(mut vm: Vm, mt: TableId) -> (bool, bool, bool) {
+    let mode = vm.fast_tm(mt, TM_MODE)
+    if !mode.is_str() { return (false, false, false) }
+    let s = vm.str_bytes(mode.as_str())
+    (has_byte(s, 'k'), has_byte(s, 'v'), has_byte(s, 's'))
+}
+
+/// Drops the reference to the key of an empty entry: `removeentry`.
+@inline
+fn dead_key(n: Node) -> Node {
+    // the type stays in `kextra` so that traversals can tell handles of different pools apart
+    if n.ktag() >= LUA_TSTRING && n.ktag() != LUA_TDEADKEY {
+        Node { kextra: n.ktag(), kn: (n.kn & 0xfffffff0) | LUA_TDEADKEY, ..n }
+    } else {
+        n
+    }
+}
+
+/// Removes the keys of empty entries.
+@inline(never)
+fn Table.drop_empty_keys(mut t: Table) { for n in mut t.node { if n.val.is_nil() { n = dead_key(n) } } }
+
+/// Marks a string, table or function. Objects of other types go to `rare` if they are white.
+@inline(always)
+fn mark_quickly(mut strings: [u8], mut tables: [u8], mut closures: [u8], mut gray: Vec<GcRef>, mut rare: Vec<GcRef>, tag: u32, raw: u64) {
+    if tag == LUA_TSTRING {
+        let m = strings[raw]
+        if is_white(m) { strings[raw] = (m & (255 - WHITEBITS)) | BLACKBIT }
+    } else if tag == LUA_TTABLE {
+        let m = tables[raw]
+        if is_white(m) {
+            tables[raw] = m & (255 - WHITEBITS)
+            gray.push(GcRef { tag: LUA_TTABLE, raw: raw.to_u32() })
+        }
+    } else if tag == LUA_TFUNCTION {
+        let m = closures[raw]
+        if is_white(m) {
+            closures[raw] = m & (255 - WHITEBITS)
+            gray.push(GcRef { tag: LUA_TFUNCTION, raw: raw.to_u32() })
+        }
+    } else {
+        rare.push(GcRef { tag, raw: raw.to_u32() })
+    }
+}
+
+/// Traverses the tables and functions on top of the gray list, turning them black, until something else is on top or enough work is
+/// done. Leaves tables that may be weak. Returns the quantity traversed.
+///
+/// They are most of what there is to traverse. This gets just the parts of the heap that it needs, as slices whose length nothing
+/// changes meanwhile. What it can't do by itself goes to `rare`: objects of other types to mark, and tables that have keys without
+/// a value.
+@inline(never) @overflow(wrap)
+fn propagate_quickly(
+    all: [Table], functions: [Closure], protos: [Proto], mut strings: [u8], mut tables: [u8], mut closures: [u8], mut gray: Vec<GcRef>, mut rare: Vec<GcRef>,
+    limit: u64,
+) -> u64 {
+    let work: u64 = 0
+    while work < limit && gray.len() != 0 {
+        let top = gray[gray.len() - 1]
+        let t = top.raw.to_u64()
+        if top.tag == LUA_TTABLE {
+            let mt = all[t].metatable.raw
+            if mt != NONE {
+                if all[mt].tmcache & 4 == 0 { break } // TM_MODE may be there
+                gray.truncate(gray.len() - 1)
+                mark_quickly(mut strings, mut tables, mut closures, mut gray, mut rare, LUA_TTABLE, mt.to_u64())
+            } else {
+                gray.truncate(gray.len() - 1)
+            }
+            tables[t] |= BLACKBIT
+            let array: [Value] = all[t].array
+            let nodes: [Node] = all[t].node
+            work += SIZEOF_TABLE + 16 * array.len() + 32 * nodes.len()
+            for i in 0..array.len() {
+                if array[i].tag >= LUA_TSTRING { mark_quickly(mut strings, mut tables, mut closures, mut gray, mut rare, array[i].tag, array[i].bits) }
+            }
+            let clean = true
+            for i in 0..nodes.len() {
+                let key = nodes[i].kn & 15
+                let tag = nodes[i].val.tag
+                if tag != LUA_TNIL {
+                    if key >= LUA_TSTRING { mark_quickly(mut strings, mut tables, mut closures, mut gray, mut rare, key, nodes[i].kbits) }
+                    if tag >= LUA_TSTRING { mark_quickly(mut strings, mut tables, mut closures, mut gray, mut rare, tag, nodes[i].val.bits) }
+                } else if key >= LUA_TSTRING && key != LUA_TDEADKEY {
+                    clean = false
+                }
+            }
+            if !clean { rare.push(GcRef { tag: LUA_TDEADKEY, raw: top.raw }) }
+        } else if top.tag == LUA_TFUNCTION {
+            gray.truncate(gray.len() - 1)
+            closures[t] |= BLACKBIT
+            let env = functions[t].env.raw
+            if env != NONE { mark_quickly(mut strings, mut tables, mut closures, mut gray, mut rare, LUA_TTABLE, env.to_u64()) }
+            let name = functions[t].debugname.raw
+            if name != NONE { mark_quickly(mut strings, mut tables, mut closures, mut gray, mut rare, LUA_TSTRING, name.to_u64()) }
+            let p = functions[t].p.raw
+            if p != NONE && is_white(protos[p].marked) { rare.push(GcRef { tag: LUA_TPROTO, raw: p }) }
+            let upvals: [Value] = functions[t].upvals
+            work += (if functions[t].is_c { 48u64 } else { 32u64 }) + 16 * upvals.len()
+            for i in 0..upvals.len() {
+                if upvals[i].tag >= LUA_TSTRING { mark_quickly(mut strings, mut tables, mut closures, mut gray, mut rare, upvals[i].tag, upvals[i].bits) }
+            }
+        } else {
+            break
+        }
+    }
+    work
+}
+
+/// Marks what a table that may be weak refers to. Returns whether the table is weak.
+fn Vm.traverse_table(mut vm: Vm, t: u32) -> bool needs { Host } {
+    let mt = vm.heap.tables[t].metatable
+    vm.mark_table(mt)
+    let weakkey = false
+    let weakvalue = false
+    // is there a weak mode?
+    if mt.raw != NONE && vm.heap.tables[mt.raw].tmcache & 4 == 0 {
+        let (k, v, _) = vm.table_mode(mt)
+        weakkey = k
+        weakvalue = v
+        // must be cleared after GC, so put in the appropriate list
+        if weakkey || weakvalue { vm.heap.weak.push(TableId { raw: t }) }
+    }
+    if weakkey && weakvalue { return true }
+    // the parts are taken out of the table while marking, which only touches mark bits
+    if !weakvalue && vm.heap.tables[t].array.len() > 0 {
+        let array = std.mem.take(mut vm.heap.tables[t].array)
+        for v in array { vm.mark_value(v) }
+        vm.heap.tables[t].array = move array
+    }
+    if vm.heap.tables[t].node.len() > 0 {
+        let node = std.mem.take(mut vm.heap.tables[t].node)
+        let i = node.len()
+        while i > 0 {
+            i -= 1
+            let n = node[i]
+            if n.val.is_nil() {
+                if n.ktag() >= LUA_TSTRING { node[i] = dead_key(n) } // remove empty entries
+            } else {
+                if !weakkey { vm.mark_value(n.key()) }
+                if !weakvalue { vm.mark_value(n.val) }
+            }
+        }
+        vm.heap.tables[t].node = move node
+    }
+    weakkey || weakvalue
+}
+
+fn Vm.traverse_proto(mut vm: Vm, p: u32) needs { Host } {
+    stringmark(mut vm.heap, vm.heap.protos[p].source)
+    stringmark(mut vm.heap, vm.heap.protos[p].debugname)
+    for i in 0..vm.heap.protos[p].k.len() { vm.mark_value(vm.heap.protos[p].k[i]) } // mark literals
+    for i in 0..vm.heap.protos[p].upvalues.len() { stringmark(mut vm.heap, vm.heap.protos[p].upvalues[i]) } // mark upvalue names
+    for i in 0..vm.heap.protos[p].p.len() { vm.mark_proto(vm.heap.protos[p].p[i]) } // mark nested protos
+    for i in 0..vm.heap.protos[p].locvars.len() { stringmark(mut vm.heap, vm.heap.protos[p].locvars[i].varname) } // mark local-variable names
+    vm.mark_proto(vm.heap.protos[p].optimized)
+    vm.mark_proto(vm.heap.protos[p].deoptimized)
+    if Host.has_machine_code() && vm.heap.protos[p].execflags & PEF_EXECLOCKED == 0 && vm.heap.protos[p].lazychunk == NONE {
+        Host.examine_function(mut vm, ProtoId { raw: p })
+    }
+    let lazy = vm.heap.protos[p].lazychunk
+    if lazy != NONE {
+        vm.mark_table(vm.heap.lazychunks[lazy].envt)
+        vm.mark_table(vm.heap.lazychunks[lazy].importenv)
+    }
+}
+
+fn Vm.traverse_class(mut vm: Vm, c: u32) needs { Host } {
+    stringmark(mut vm.heap, vm.heap.classes[c].name)
+    let super = vm.heap.classes[c].super
+    if !super.is_none() && is_white(vm.heap.classes[super.raw].marked) { vm.really_mark(LUA_TCLASS, super.raw) }
+    vm.mark_table(vm.heap.classes[c].memberstooffset)
+    for i in 0..vm.heap.classes[c].offsettomember.len() { stringmark(mut vm.heap, vm.heap.classes[c].offsettomember[i]) }
+    // Includes this class's private static members, which live at the tail of staticmembers.
+    for i in 0..vm.heap.classes[c].staticmembers.len() { vm.mark_value(vm.heap.classes[c].staticmembers[i]) }
+    vm.mark_table(vm.heap.classes[c].metatable)
+    vm.mark_table(vm.heap.classes[c].instancemetatable)
+}
+
+fn Vm.traverse_object(mut vm: Vm, o: u32) needs { Host } {
+    let class = vm.heap.objects[o].class
+    if is_white(vm.heap.classes[class.raw].marked) { vm.really_mark(LUA_TCLASS, class.raw) }
+    for i in 0..vm.heap.objects[o].members.len() { vm.mark_value(vm.heap.objects[o].members[i]) }
+}
+
+/// Marks what a thread refers to. The state is out of the VM meanwhile.
+fn Vm.traverse_stack(mut vm: Vm, id: ThreadId) needs { Host } {
+    let gt = vm.thread(id).gt
+    vm.mark_table(gt)
+    let namecall = vm.thread(id).namecall
+    stringmark(mut vm.heap, namecall)
+    let finalizers = vm.thread(id).finalizers
+    vm.mark_table(finalizers)
+    let top = vm.thread(id).top
+    for i in 0..top {
+        let v = vm.thread(id).stack[i]
+        vm.mark_value(v)
+    }
+    let uv = vm.thread(id).openupval
+    while !uv.is_none() {
+        vm.heap.upvals[uv.raw].markedopen = true
+        if is_white(vm.heap.upvals[uv.raw].marked) { vm.really_mark(LUA_TUPVAL, uv.raw) }
+        uv = vm.heap.upvals[uv.raw].threadnext
+    }
+}
+
+/// Clears the unused part of the stack, which is not marked.
+fn Thread.clear_stack(mut th: Thread) { for i in th.top..th.stack.len() { th.stack[i] = NIL } }
+
+/// Shrinks stack and callinfo arrays if we aren't using most of the space.
+fn Vm.shrink_stack(mut vm: Vm, id: ThreadId) {
+    // compute used stack - note that we can't use th->top if we're in the middle of vararg call
+    let lim = vm.thread(id).top
+    let ci_used = vm.thread(id).ci // number of `ci' in use
+    for i in 0..=ci_used {
+        let top = vm.thread(id).base_ci[i].top.to_u64()
+        if lim < top { lim = top }
+    }
+    let size_ci = vm.thread(id).base_ci.len()
+    let stacksize = vm.thread(id).stacksize
+    if size_ci > LUAI_MAXCALLS { return } // handling overflow? do not touch the stacks
+    let old = vm.enter_thread(id)
+    if 3 * ci_used < size_ci && 2 * BASIC_CI_SIZE < size_ci { vm.realloc_ci(size_ci / 2) } // still big enough...
+    if 3 * lim < stacksize && 2 * (BASIC_STACK_SIZE + EXTRA_STACK) < stacksize && stacksize * 8 <= vm.heap.alloc_limit { vm.resize_stack(stacksize / 2) } // still big enough...
+    let _ = vm.enter_thread(old)
+}
+
+/// Traverses one gray object that `propagate_quickly` doesn't, turning it to black. Returns the quantity traversed.
+fn Vm.propagate_mark(mut vm: Vm) -> u64 needs { Host } {
+    let .Some(o) = vm.heap.gray.try_pop() else { return 0 }
+    let raw = o.raw
+    match o.tag {
+        LUA_TTABLE => {
+            vm.heap.table_slots.marks[raw] |= BLACKBIT
+            // table is weak? keep it gray
+            if vm.traverse_table(raw) { vm.heap.table_slots.marks[raw] &= 255 - BLACKBIT }
+            SIZEOF_TABLE + 16 * vm.heap.tables[raw].array.len() + 32 * vm.heap.tables[raw].node.len()
+        },
+        LUA_TTHREAD => {
+            let id = ThreadId { raw }
+            let active = vm.thread(id).isactive || raw == vm.mainthread.raw
+            vm.heap.threads[raw].marked |= BLACKBIT
+            vm.traverse_stack(id)
+            // active threads will need to be rescanned later to mark new stack writes so we mark them gray
+            // again
+            if active {
+                vm.heap.grayagain.push(o)
+                vm.heap.threads[raw].marked &= 255 - BLACKBIT
+            }
+            // the stack needs to be cleared after the last modification of the thread state before sweep
+            // begins; if the thread is inactive, we might not see the thread in this cycle so we must clear
+            // it now
+            if !active || vm.heap.gcstate == GCS_ATOMIC {
+                if raw == vm.cur_id.raw { vm.cur.clear_stack() } else { vm.heap.threads[raw].state.clear_stack() }
+            }
+            // we could shrink stack at any time but we opt to do it during initial mark to do that just once
+            // per cycle
+            if vm.heap.gcstate == GCS_PROPAGATE { vm.shrink_stack(id) }
+            // a suspended thread doesn't need the slots behind its stack
+            if !active && vm.heap.threads[raw].state.stack.len() > vm.heap.threads[raw].state.stacksize { vm.heap.threads[raw].state.drop_slack() }
+            SIZEOF_THREAD + 16 * vm.thread(id).stacksize + SIZEOF_CALLINFO * vm.thread(id).base_ci.len()
+        },
+        LUA_TPROTO => {
+            vm.heap.protos[raw].marked |= BLACKBIT
+            vm.traverse_proto(raw)
+            let p = vm.heap.protos[raw]
+            SIZEOF_PROTO + 4 * p.code.len() + 8 * p.p.len() + 16 * p.k.len() + p.sizelineinfo + SIZEOF_LOCVAR * p.locvars.len()
+                + 8 * p.upvalues.len() + p.typeinfo.len()
+        },
+        LUA_TCLASS => {
+            vm.heap.classes[raw].marked |= BLACKBIT
+            vm.traverse_class(raw)
+            // We've traversed the "object" itself, plus the method closures, plus a string pointer for each
+            // method or property except for private static members.
+            SIZEOF_CLASS + vm.heap.classes[raw].staticmembers.len() * 16 + vm.heap.classes[raw].offsettomember.len() * 8
+        },
+        _ => {
+            vm.heap.objects[raw].marked |= BLACKBIT
+            vm.traverse_object(raw)
+            SIZEOF_OBJECT + vm.heap.objects[raw].members.len() * 16
+        },
+    }
+}
+
+/// Traverses gray objects until this much work is done, or there are none. Returns the quantity traversed.
+fn Vm.propagate(mut vm: Vm, limit: u64) -> u64 needs { Host } {
+    let work: u64 = 0
+    while work < limit && vm.heap.gray.len() > 0 {
+        let done = propagate_quickly(
+            vm.heap.tables, vm.heap.closures, vm.heap.protos, mut vm.heap.string_slots.marks, mut vm.heap.table_slots.marks, mut vm.heap.closure_slots.marks,
+            mut vm.heap.gray, mut vm.heap.rare, limit - work,
+        )
+        work += done
+        if vm.heap.rare.len() > 0 {
+            vm.mark_rare()
+        } else if work < limit {
+            work += vm.propagate_mark()
+        }
+    }
+    work
+}
+
+/// Does what `propagate_quickly` left.
+fn Vm.mark_rare(mut vm: Vm) needs { Host } {
+    while vm.heap.rare.try_pop() is .Some(o) {
+        if o.tag == LUA_TDEADKEY {
+            vm.heap.tables[o.raw].drop_empty_keys()
+        } else if is_white(vm.heap.marked_of(o.tag, o.raw.to_u64())) {
+            vm.really_mark(o.tag, o.raw)
+        }
+    }
+}
+
+fn Vm.propagate_all(mut vm: Vm) -> u64 needs { Host } { vm.propagate(std.u64.MAX) }
+
+/// Whether a key or value can be cleared from a weak table. Non-collectable objects are never removed from
+/// weak tables. Strings behave as `values', so are never removed too. For other objects: if really collected,
+/// cannot keep them.
+@inline
+fn Heap.is_cleared(mut h: Heap, tag: u32, raw: u64) -> bool {
+    if tag < LUA_TSTRING { return false }
+    if tag == LUA_TSTRING {
+        stringmark(mut h, StrId { raw: raw.to_u32() })
+        return false
+    }
+    is_white(h.marked_of(tag, raw))
+}
+
+/// Clears collected entries from weak tables.
+fn Vm.clear_weak_tables(mut vm: Vm) -> u64 {
+    let work: u64 = 0
+    let list = std.mem.take(mut vm.heap.weak)
+    for id in list {
+        let t = id.raw
+        work += SIZEOF_TABLE + 16 * vm.heap.tables[t].array.len() + 32 * vm.heap.tables[t].node.len()
+        let array = std.mem.take(mut vm.heap.tables[t].array)
+        for i in 0..array.len() {
+            if vm.heap.is_cleared(array[i].tag, array[i].bits) { array[i] = NIL } // value was collected? remove value
+        }
+        vm.heap.tables[t].array = move array
+        let node = std.mem.take(mut vm.heap.tables[t].node)
+        let activevalues: u64 = 0
+        for i in 0..node.len() {
+            let n = node[i]
+            // non-empty entry?
+            if !n.val.is_nil() {
+                // can we clear key or value?
+                if vm.heap.is_cleared(n.ktag(), n.kbits) || vm.heap.is_cleared(n.val.tag, n.val.bits) {
+                    node[i] = dead_key(Node { val: NIL, ..n }) // remove value and entry from table
+                } else {
+                    activevalues += 1
+                }
+            }
+        }
+        vm.heap.tables[t].node = move node
+        if vm.heap.tables[t].readonly & 2 != 0 { vm.rebuild_tm_cache(id) }
+        // frozen tables do not shrink
+        if vm.heap.tables[t].readonly == 0 {
+            // are we allowed to shrink this weak table?
+            let (_, _, shrink) = vm.table_mode(vm.heap.tables[t].metatable)
+            // shrink at 37.5% occupancy
+            if shrink && activevalues < vm.heap.tables[t].size_node() * 3 / 8 {
+                let before = vm.heap.tables[t].mem_bytes()
+                vm.heap.tables[t].resize_hash(mut vm.heap.spare, vm.heap.strings, vm.heap.alloc_limit, activevalues) ?? {}
+                let memcat = vm.heap.tables[t].memcat
+                vm.heap.discharge(before, memcat)
+                vm.heap.charge(vm.heap.tables[t].mem_bytes(), memcat)
+            }
+        }
+    }
+    work
+}
+
+/// Finds out again which fast tag methods a frozen table has.
+fn Vm.rebuild_tm_cache(mut vm: Vm, t: TableId) {
+    vm.heap.tables[t.raw].tmcache = 0
+    for event in 0..=TM_EQ { vm.get_tm(t, event) }
+}
+
+/// Marks the root set.
+fn Vm.mark_root(mut vm: Vm) needs { Host } {
+    vm.heap.gray.clear()
+    vm.heap.grayagain.clear()
+    vm.heap.weak.clear()
+    if is_white(vm.heap.threads[vm.mainthread.raw].marked) { vm.really_mark(LUA_TTHREAD, vm.mainthread.raw) }
+    // make global table be traversed before main stack
+    let gt = vm.thread(vm.mainthread).gt
+    vm.mark_table(gt)
+    vm.mark_table(vm.registry)
+    vm.mark_table(vm.weakregistry)
+    if vm.hooks.embeddergc { let _ = Host.embedder_gc(vm, false) }
+    vm.mark_global_refs()
+    vm.heap.gcstate = GCS_PROPAGATE
+}
+
+/// Marks what the global state refers to besides the registry.
+fn Vm.mark_global_refs(mut vm: Vm) needs { Host } {
+    for i in 0..vm.udatadirect.len() {
+        let d = vm.udatadirect[i]
+        vm.mark_value(d.indextm)
+        vm.mark_value(d.newindextm)
+        vm.mark_value(d.namecalltm)
+    }
+    for i in 0..vm.udatadirectfields.len() { vm.mark_table(vm.udatadirectfields[i]) }
+    vm.mark_closure(vm.builtin_pcall)
+    vm.mark_closure(vm.builtin_xpcall)
+    for i in 0..LUA_T_COUNT { vm.mark_table(vm.mt[i]) }
+    for i in 0..vm.udatamt.len() { vm.mark_table(vm.udatamt[i]) }
+}
+
+/// Marks the values of upvalues that are reachable while their thread may not be.
+fn Vm.remark_upvals(mut vm: Vm) -> u64 needs { Host } {
+    let work: u64 = 0
+    let uv = vm.heap.uvhead
+    while !uv.is_none() {
+        work += SIZEOF_UPVAL
+        if is_gray(vm.heap.upvals[uv.raw].marked) { vm.mark_value(vm.upval_value(uv)) }
+        uv = vm.heap.upvals[uv.raw].next
+    }
+    work
+}
+
+/// Closes orphaned live upvalues of dead threads and unlinks dead upvalues.
+fn Vm.clear_upvals(mut vm: Vm) -> u64 needs { Host } {
+    let work: u64 = 0
+    let uv = vm.heap.uvhead
+    while !uv.is_none() {
+        work += SIZEOF_UPVAL
+        let next = vm.heap.upvals[uv.raw].next
+        if vm.heap.upvals[uv.raw].markedopen {
+            // upvalue is still open (belongs to alive thread)
+            vm.heap.upvals[uv.raw].markedopen = false // for next cycle
+        } else {
+            // upvalue is either dead, or alive but the thread is dead; unlink and close
+            vm.close_upval(uv, is_white(vm.heap.upvals[uv.raw].marked))
+        }
+        uv = next
+    }
+    work
+}
+
+fn Vm.atomic(mut vm: Vm) -> u64 needs { Host } {
+    // remark occasional upvalues of (maybe) dead threads
+    let work = vm.remark_upvals()
+    // traverse objects caught by write barrier and by 'remark_upvals'
+    work += vm.propagate_all()
+    // remark weak tables
+    for t in std.mem.take(mut vm.heap.weak) { vm.heap.gray.push(GcRef { tag: LUA_TTABLE, raw: t.raw }) }
+    let cur = vm.cur_id.raw
+    if is_white(vm.heap.threads[cur].marked) { vm.really_mark(LUA_TTHREAD, cur) } // mark running thread
+    vm.mark_global_refs() // mark basic metatables and the like (again)
+    work += vm.propagate_all()
+    // remark gray again
+    vm.heap.gray = std.mem.take(mut vm.heap.grayagain)
+    work += vm.propagate_all()
+    // fixed-point algorithm for embedder references
+    if vm.hooks.embeddergc {
+        loop {
+            let refs = Host.embedder_gc(vm, true)
+            if refs.len() == 0 { break }
+            for r in refs { if r > 0 { vm.mark_value(vm.heap.tables[vm.weakregistry.raw].get_num(r)) } }
+            work += vm.propagate_all()
+        }
+    }
+    // remove collected objects from weak tables
+    work += vm.clear_weak_tables()
+    // close orphaned live upvalues of dead threads and clear dead upvalues
+    work += vm.clear_upvals()
+    // flip current white
+    vm.heap.currentwhite ^= WHITEBITS
+    vm.heap.start_sweep()
+    work
+}
+
+fn Heap.start_sweep(mut h: Heap) {
+    h.spare.limit = std.num.max(h.tables.len() / 4, MIN_SPARE_PARTS)
+    h.sweeppool = 0
+    h.sweepat = 0
+    h.sweepend = h.pool_len(0)
+    h.gcstate = GCS_SWEEP
+}
+
+fn Heap.pool_len(h: Heap, pool: u32) -> u64 {
+    match pool {
+        0 => h.strings.len(),
+        1 => h.tables.len(),
+        2 => h.closures.len(),
+        3 => h.upvals.len(),
+        4 => h.protos.len(),
+        5 => h.threads.len(),
+        6 => h.udata.len(),
+        7 => h.buffers.len(),
+        8 => h.classes.len(),
+        _ => h.objects.len(),
+    }
+}
+
+// Freeing
+
+/// Frees the tables of a run of slots that aren't marked, and turns the others white. Returns how many tables there are and the bytes
+/// of the freed ones: `luaH_free`.
+@inline(never) @overflow(wrap)
+fn sweep_tables(mut tables: Vec<Table>, mut slots: Slots, mut spare: SpareParts, mut memcats: Vec<u64>, start: u64, end: u64, deadmask: u8, white: u8) -> (u64, u64) {
+    let freed: u64 = 0
+    let busy: u64 = 0
+    let stocked: u32 = 0
+    let run: [Table] = tables.slice_mut(start, end)
+    let at = end
+    // backwards, so that new tables get the slots in ascending order
+    while at > start {
+        let n = std.num.min(at - start, 32)
+        at -= n
+        let (used, dead) = sweep_run(mut slots.marks, at, n, deadmask, white)
+        busy += used
+        while dead != 0 {
+            let bit = 31 - dead.leading_zeros()
+            dead ^= 1u32 << bit
+            let i = at - start + bit.to_u64()
+            let narray = run[i].array.len()
+            let nhash = run[i].node.len()
+            let bytes = SIZEOF_TABLE + narray * 16 + nhash * 32
+            if run[i].readonly & 2 != 0 { bytes += 21 * 16 }
+            freed += bytes
+            if run[i].memcat != 0 { memcats[run[i].memcat] -= bytes }
+            let shape = table_shape(narray, nhash)
+            if shape >= SHAPES {
+                spare.strip(mut run[i])
+                shape = 0
+            }
+            spare.slots[shape].push((start + i).to_u32())
+            stocked |= 1u32 << shape.to_u32()
+        }
+    }
+    spare.stocked |= stocked
+    (busy, freed)
+}
+
+/// Turns the marked objects of up to 32 slots white and makes the slots of the others free. Returns how many slots had objects,
+/// and a bit for each that became free.
+@inline(always) @overflow(wrap)
+fn sweep_run(mut marks: Vec<u8>, start: u64, n: u64, deadmask: u8, white: u8) -> (u64, u32) {
+    let keep: u8 = 255 - (WHITEBITS | BLACKBIT)
+    if n == 32 {
+        let run: [u8] = marks.slice_mut(start, start + 32)
+        let m = std.simd.u8x32.load(run, 0)
+        let zero = std.simd.u8x32.splat(0)
+        let unused = (m & std.simd.u8x32.splat(FREEBIT)) != zero
+        let doomed = ((m ^ std.simd.u8x32.splat(WHITEBITS)) & std.simd.u8x32.splat(deadmask | FREEBIT)) == zero
+        let swept = (m & std.simd.u8x32.splat(keep)) | std.simd.u8x32.splat(white)
+        let free = std.simd.u8x32.splat(FREEBIT)
+        std.simd.u8x32.store(std.simd.u8x32.select(unused, free, std.simd.u8x32.select(doomed, free, swept)), mut run, 0)
+        return ((32 - unused.bitmask().popcount()).to_u64(), doomed.bitmask())
+    }
+    let busy: u64 = 0
+    let dead: u32 = 0
+    for i in 0..n {
+        let m = marks[start + i]
+        if m & FREEBIT != 0 { continue }
+        busy += 1
+        if sweep_survives(m, deadmask) {
+            marks[start + i] = (m & keep) | white
+        } else {
+            marks[start + i] = FREEBIT
+            dead |= 1u32 << i.to_u32()
+        }
+    }
+    (busy, dead)
+}
+
+fn Heap.free_closure(mut h: Heap, i: u64) {
+    let memcat = h.closures[i].memcat
+    h.discharge(h.closures[i].mem_bytes(), memcat)
+    if h.closures[i].upvals.len() > 16 { h.closures[i].upvals = [] }
+    h.closure_slots.marks[i] = FREEBIT
+    h.closure_slots.free.push(i.to_u32())
+}
+
+fn Heap.free_upval(mut h: Heap, i: u64) {
+    let memcat = h.upvals[i].memcat
+    h.discharge(SIZEOF_UPVAL, memcat)
+    h.upvals[i].marked = FREEBIT
+    h.upvals[i].value = NIL
+    h.free_upvals.push(i.to_u32())
+}
+
+fn Heap.free_proto(mut h: Heap, i: u64) needs { Host } {
+    let memcat = h.protos[i].memcat
+    h.discharge(SIZEOF_PROTO + h.protos[i].array_bytes(), memcat)
+    let lazy = h.protos[i].lazychunk
+    if lazy != NONE { h.release_lazy_chunk(lazy) }
+    if h.protos[i].exectarget != 0 { h.unused_code.push(h.protos[i].execblock) }
+    h.protos[i] = Proto.vacant()
+    h.free_protos.push(i.to_u32())
+}
+
+/// Frees a thread: `luaE_freethread`.
+fn Vm.free_thread(mut vm: Vm, i: u64) needs { Host } {
+    if vm.hooks.userthread { Host.userthread(mut vm, .None, ThreadId { raw: i.to_u32() }) }
+    let memcat = vm.heap.threads[i].memcat
+    let th = std.mem.replace(mut vm.heap.threads[i].state, Thread.vacant())
+    vm.heap.discharge(SIZEOF_THREAD + th.base_ci.len() * SIZEOF_CALLINFO + th.stacksize * 16, memcat)
+    if th.stack.len() == BASIC_STACK_SIZE + EXTRA_STACK + STACK_SLACK && vm.heap.spare_stacks.len() < MAX_SPARE_STACKS {
+        vm.heap.spare_stacks.push(std.mem.take(mut th.stack))
+    }
+    if th.base_ci.len() == BASIC_CI_SIZE && vm.heap.spare_frames.len() < MAX_SPARE_STACKS { vm.heap.spare_frames.push(std.mem.take(mut th.base_ci)) }
+    vm.heap.threads[i].marked = FREEBIT
+    vm.heap.free_threads.push(i.to_u32())
+}
+
+/// Frees userdata, running its destructor: `luaU_freeudata`.
+fn Vm.free_udata(mut vm: Vm, i: u64) needs { Host } {
+    let memcat = vm.heap.udata[i].memcat
+    let tag = vm.heap.udata[i].tag.to_u32()
+    vm.heap.discharge(size_udata(vm.heap.udata[i].data.len()), memcat)
+    let data = std.mem.take(mut vm.heap.udata[i].data)
+    vm.heap.udata[i].marked = FREEBIT
+    vm.heap.free_udata.push(i.to_u32())
+    if tag < LUA_UTAG_LIMIT {
+        if vm.udatagc[tag] != 0 { Host.destroy_userdata(mut vm, vm.udatagc[tag], move data) }
+    } else if tag == UTAG_IDTOR && data.len() >= 8 {
+        // the destructor's id follows the payload
+        let id = std.bytes.load_u64_le(data, data.len() - 8).to_u32()
+        data.truncate(data.len() - 8)
+        Host.destroy_userdata(mut vm, id, move data)
+    }
+}
+
+/// Runs userdata destructors and releases outstanding lazy bytecode owners, as `lua_close` does.
+pub fn Vm.close(move vm: Vm) needs { Host } {
+    for i in 0..vm.heap.udata.len() { if vm.heap.udata[i].marked & FREEBIT == 0 { vm.free_udata(i) } }
+    for chunk in vm.heap.lazychunks { if chunk.owner is .Some(owner) { Host.release_bytecode(owner) } }
+}
+
+fn Heap.free_buffer(mut h: Heap, i: u64) {
+    let memcat = h.buffers[i].memcat
+    h.discharge(size_buffer(h.buffers[i].data.len()), memcat)
+    h.buffers[i].data = []
+    h.buffers[i].marked = FREEBIT
+    h.free_buffers.push(i.to_u32())
+}
+
+fn Heap.free_class(mut h: Heap, i: u64) {
+    let memcat = h.classes[i].memcat
+    h.discharge(SIZEOF_CLASS + h.classes[i].staticmembers.len() * 16 + h.classes[i].offsettomember.len() * 8, memcat)
+    h.classes[i].staticmembers = []
+    h.classes[i].offsettomember = []
+    h.classes[i].marked = FREEBIT
+    h.free_classes.push(i.to_u32())
+}
+
+fn Heap.free_object(mut h: Heap, i: u64) {
+    let memcat = h.objects[i].memcat
+    h.discharge(SIZEOF_OBJECT + h.objects[i].members.len() * 16, memcat)
+    h.objects[i].members = []
+    h.objects[i].marked = FREEBIT
+    h.free_objects.push(i.to_u32())
+}
+
+/// Whether the sweeper keeps an object with these mark bits.
+@inline(always)
+fn sweep_survives(marked: u8, deadmask: u8) -> bool { (marked ^ WHITEBITS) & deadmask != 0 }
+
+/// Turns the objects of a run of slots white and puts those that aren't marked on a list. Returns how many objects there are.
+@inline(never)
+fn sweep_marks(mut marks: Vec<u8>, mut dead: Vec<u32>, start: u64, end: u64, deadmask: u8, white: u8) -> u64 {
+    let run: [u8] = marks.slice_mut(start, end)
+    let keep: u8 = 255 - (WHITEBITS | BLACKBIT)
+    let busy: u64 = 0
+    for i in 0..run.len() {
+        let m = run[i]
+        if m & FREEBIT != 0 { continue }
+        busy += 1
+        if sweep_survives(m, deadmask) { run[i] = (m & keep) | white } else { dead.push((start + i).to_u32()) }
+    }
+    busy
+}
+
+/// Sweeps the next run of slots of the current pool. Returns the number of objects in it, or 1 if there is none.
+fn Vm.sweep_page(mut vm: Vm) -> u64 needs { Host } {
+    let deadmask = vm.heap.currentwhite ^ WHITEBITS
+    let white = vm.heap.white()
+    let keep: u8 = 255 - (WHITEBITS | BLACKBIT)
+    let start = vm.heap.sweepat
+    let end = start + SWEEP_PAGE
+    if end > vm.heap.sweepend { end = vm.heap.sweepend }
+    let busy: u64 = 0
+    match vm.heap.sweeppool {
+        0 => {
+            busy = sweep_marks(mut vm.heap.string_slots.marks, mut vm.heap.dead, start, end, deadmask, white)
+            while vm.heap.dead.try_pop() is .Some(i) { vm.heap.free_string(i) }
+        },
+        1 => {
+            let (used, freed) = sweep_tables(mut vm.heap.tables, mut vm.heap.table_slots, mut vm.heap.spare, mut vm.heap.memcatbytes, start, end, deadmask, white)
+            busy = used
+            vm.heap.totalbytes -= freed
+        },
+        2 => {
+            busy = sweep_marks(mut vm.heap.closure_slots.marks, mut vm.heap.dead, start, end, deadmask, white)
+            while vm.heap.dead.try_pop() is .Some(i) { vm.heap.free_closure(i.to_u64()) }
+        },
+        3 => {
+            for i in start..end {
+                let m = vm.heap.upvals[i].marked
+                if m & FREEBIT != 0 { continue }
+                busy += 1
+                if sweep_survives(m, deadmask) { vm.heap.upvals[i].marked = (m & keep) | white } else { vm.heap.free_upval(i) }
+            }
+        },
+        4 => {
+            for i in start..end {
+                let m = vm.heap.protos[i].marked
+                if m & FREEBIT != 0 { continue }
+                busy += 1
+                if sweep_survives(m, deadmask) { vm.heap.protos[i].marked = (m & keep) | white } else { vm.heap.free_proto(i) }
+            }
+        },
+        5 => {
+            for i in start..end {
+                let m = vm.heap.threads[i].marked
+                if m & FREEBIT != 0 { continue }
+                busy += 1
+                if sweep_survives(m, deadmask) { vm.heap.threads[i].marked = (m & keep) | white } else { vm.free_thread(i) }
+            }
+        },
+        6 => {
+            for i in start..end {
+                let m = vm.heap.udata[i].marked
+                if m & FREEBIT != 0 { continue }
+                busy += 1
+                if sweep_survives(m, deadmask) { vm.heap.udata[i].marked = (m & keep) | white } else { vm.free_udata(i) }
+            }
+        },
+        7 => {
+            for i in start..end {
+                let m = vm.heap.buffers[i].marked
+                if m & FREEBIT != 0 { continue }
+                busy += 1
+                if sweep_survives(m, deadmask) { vm.heap.buffers[i].marked = (m & keep) | white } else { vm.heap.free_buffer(i) }
+            }
+        },
+        8 => {
+            for i in start..end {
+                let m = vm.heap.classes[i].marked
+                if m & FREEBIT != 0 { continue }
+                busy += 1
+                if sweep_survives(m, deadmask) { vm.heap.classes[i].marked = (m & keep) | white } else { vm.heap.free_class(i) }
+            }
+        },
+        _ => {
+            for i in start..end {
+                let m = vm.heap.objects[i].marked
+                if m & FREEBIT != 0 { continue }
+                busy += 1
+                if sweep_survives(m, deadmask) { vm.heap.objects[i].marked = (m & keep) | white } else { vm.heap.free_object(i) }
+            }
+        },
+    }
+    vm.heap.sweepat = end
+    if busy > 0 { busy } else { 1 }
+}
+
+fn Vm.shrink_buffers(mut vm: Vm, full: bool) {
+    // check size of string hash
+    let size = vm.heap.strt.len()
+    while vm.heap.strt_nuse < size / 4 && size > LUA_MINSTRTABSIZE * 2 {
+        size /= 2
+        if !full { break }
+    }
+    if size != vm.heap.strt.len() { vm.heap.resize_strings(size) } // table is too big
+}
+
+fn Vm.gc_step(mut vm: Vm, limit: u64) -> u64 needs { Host } {
+    let cost: u64 = 0
+    match vm.heap.gcstate {
+        GCS_PAUSE => vm.mark_root(), // start a new collection
+        GCS_PROPAGATE => {
+            cost = vm.propagate(limit)
+            if vm.heap.gray.len() == 0 {
+                // perform one iteration over 'gray again' list
+                vm.heap.gray = std.mem.take(mut vm.heap.grayagain)
+                vm.heap.gcstate = GCS_PROPAGATEAGAIN
+            }
+        },
+        GCS_PROPAGATEAGAIN => {
+            cost = vm.propagate(limit)
+            // no more `gray' objects
+            if vm.heap.gray.len() == 0 { vm.heap.gcstate = GCS_ATOMIC }
+        },
+        GCS_ATOMIC => {
+            vm.heap.gcstats.atomicstarttimestamp = clock()
+            vm.heap.gcstats.atomicstarttotalsizebytes = vm.heap.totalbytes
+            cost = vm.atomic() // finish mark phase
+        },
+        _ => {
+            while cost < limit {
+                if vm.heap.sweepat < vm.heap.sweepend {
+                    cost += vm.sweep_page() * GC_SWEEPPAGESTEPCOST
+                } else if vm.heap.sweeppool + 1 < SWEEP_POOLS {
+                    vm.heap.sweeppool += 1
+                    vm.heap.sweepat = 0
+                    vm.heap.sweepend = vm.heap.pool_len(vm.heap.sweeppool)
+                } else {
+                    // nothing more to sweep
+                    vm.shrink_buffers(false)
+                    vm.heap.gcstate = GCS_PAUSE // end collection
+                    if Host.has_machine_code() { Host.commit_functions(mut vm) }
+                    break
+                }
+            }
+        },
+    }
+    cost
+}
+
+@overflow(wrap)
+fn Heap.trigger_error_offset(mut h: Heap) -> i64 {
+    // adjust for error using Proportional-Integral controller
+    // https://en.wikipedia.org/wiki/PID_controller
+    let error_kb = ((h.gcstats.atomicstarttotalsizebytes - h.gcstats.heapgoalsizebytes) / 1024).to_i32()
+    // we use sliding window for the error integral to avoid error sum 'windup' when the desired target
+    // cannot be reached
+    let slot = h.gcstats.triggertermpos % 32
+    let prev = h.gcstats.triggerterms[slot]
+    h.gcstats.triggerterms[slot] = error_kb
+    h.gcstats.triggerintegral += error_kb - prev
+    h.gcstats.triggertermpos += 1
+    // controller tuning
+    // https://en.wikipedia.org/wiki/Ziegler%E2%80%93Nichols_method
+    let ku = 0.9 // ultimate gain (measured)
+    let tu = 2.5 // oscillation period (measured)
+    let kp = 0.45 * ku // proportional gain
+    let ti = 0.8 * tu
+    let ki = 0.54 * ku / ti // integral gain
+    let total = kp * error_kb.to_f64() + ki * h.gcstats.triggerintegral.to_f64()
+    (total * 1024.0).to_i64()
+}
+
+@overflow(wrap)
+fn Heap.heap_trigger(mut h: Heap, heapgoal: u64) -> u64 {
+    // adjust threshold based on a guess of how many bytes will be allocated between the cycle start and sweep
+    // phase; our goal is to begin the sweep when used memory has reached the heap goal
+    let allocationduration = h.gcstats.atomicstarttimestamp - h.gcstats.endtimestamp
+    // avoid measuring intervals smaller than 1ms
+    if allocationduration < 1e-3 { return heapgoal }
+    let allocationrate = (h.gcstats.atomicstarttotalsizebytes - h.gcstats.endtotalsizebytes).to_f64() / allocationduration
+    let markduration = h.gcstats.atomicstarttimestamp - h.gcstats.starttimestamp
+    let expectedgrowth = (markduration * allocationrate).to_i64()
+    let offset = h.trigger_error_offset()
+    let heaptrigger = heapgoal.to_i64() - (expectedgrowth + offset)
+    // clamp the trigger between memory use at the end of the cycle and the heap goal
+    if heaptrigger < h.totalbytes.to_i64() { h.totalbytes } else if heaptrigger > heapgoal.to_i64() { heapgoal } else { heaptrigger.to_u64() }
+}
+
+fn Vm.gc_interrupt(mut vm: Vm, state: i32) needs { Host } {
+    if vm.hooks.interrupt { Host.interrupt(mut vm, state) ?? {} }
+}
+
+/// Does some work, more when the application has to catch up with what it allocated: `luaC_step`.
+@cold
+pub fn Vm.gc_advance(mut vm: Vm, assist: bool) -> u64 needs { Host } {
+    if vm.heap.gcdisabled != 0 { return 0 }
+    let lim = vm.heap.gcstepsize * vm.heap.gcstepmul / 100 // how much to work
+    let debt = if vm.heap.totalbytes > vm.heap.gcthreshold { vm.heap.totalbytes - vm.heap.gcthreshold } else { 0 }
+    vm.gc_interrupt(0)
+    // at the start of the new cycle
+    if vm.heap.gcstate == GCS_PAUSE { vm.heap.gcstats.starttimestamp = clock() }
+    // if allocations outpace the GC to require an assist, adjust step size to cover the difference
+    if assist && vm.heap.stress is .Off {
+        let need = debt * vm.heap.gcstepmul / 100
+        if need > lim { lim = need }
+    }
+    let lastgcstate = vm.heap.gcstate
+    let work = vm.gc_step(lim)
+    let actualstepsize = work * 100 / vm.heap.gcstepmul
+    // at the end of the last cycle
+    if vm.heap.gcstate == GCS_PAUSE {
+        // at the end of a collection cycle, set goal based on gcgoal setting
+        let heapgoal = (vm.heap.totalbytes / 100) * vm.heap.gcgoal
+        vm.heap.gcthreshold = vm.heap.heap_trigger(heapgoal)
+        vm.heap.gcstats.heapgoalsizebytes = heapgoal
+        vm.heap.gcstats.endtimestamp = clock()
+        vm.heap.gcstats.endtotalsizebytes = vm.heap.totalbytes
+    } else {
+        vm.heap.gcthreshold = vm.heap.totalbytes + actualstepsize
+        // compensate if GC is "behind schedule" (has some debt to pay)
+        if vm.heap.gcthreshold >= debt { vm.heap.gcthreshold -= debt }
+    }
+    vm.gc_interrupt(lastgcstate.to_i32())
+    actualstepsize
+}
+
+/// Runs a full collection: `luaC_fullgc`.
+pub fn Vm.full_gc(mut vm: Vm) needs { Host } {
+    if vm.heap.keep_invariant() {
+        // reset sweep marks to sweep all elements (returning them to white)
+        vm.heap.start_sweep()
+        // reset other collector lists
+        vm.heap.gray.clear()
+        vm.heap.grayagain.clear()
+        vm.heap.weak.clear()
+    }
+    // finish any pending sweep phase
+    while vm.heap.gcstate != GCS_PAUSE { vm.gc_step(std.u64.MAX) }
+    // clear markedopen bits for all open upvalues; these might be stuck from half-finished mark prior to full
+    // gc
+    let uv = vm.heap.uvhead
+    while !uv.is_none() {
+        vm.heap.upvals[uv.raw].markedopen = false
+        uv = vm.heap.upvals[uv.raw].next
+    }
+    // run a full collection cycle
+    vm.mark_root()
+    while vm.heap.gcstate != GCS_PAUSE { vm.gc_step(std.u64.MAX) }
+    // reclaim as much buffer memory as possible (shrink_buffers called during sweep is incremental)
+    vm.shrink_buffers(true)
+    let h = vm.heap.totalbytes
+    // trigger cannot be correctly adjusted after a forced full GC.
+    // we will try to place it so that we can reach the goal based on
+    // the rate at which we run the GC relative to allocation rate
+    // and on amount of bytes we need to traverse in propagation stage.
+    // goal and stepmul are defined in percents
+    let factor = vm.heap.gcgoal * vm.heap.gcstepmul / 100
+    vm.heap.gcthreshold = if factor > 100 { h * (factor - 100) / vm.heap.gcstepmul } else { 0 }
+    // but it might be impossible to satisfy that directly
+    if vm.heap.gcthreshold < h { vm.heap.gcthreshold = h }
+    vm.heap.gcstats.heapgoalsizebytes = (h / 100) * vm.heap.gcgoal
+    if !(vm.heap.stress is .Off) { vm.heap.gcthreshold = 0 }
+}
+
+/// How many bytes of the heap a safe point checks in stress mode, on average.
+const STRESS_BYTES: u64 = 262144
+
+/// What the collector does at every safe point, to find mistakes in barriers and roots.
+@derive(Copy, Eq) pub enum Stress {
+    /// Nothing unusual.
+    Off
+    /// Validates the heap and does a small step of a collection.
+    Steps
+    /// Runs a full collection.
+    Full
+}
+
+pub fn Vm.set_stress(mut vm: Vm, stress: Stress) {
+    vm.heap.stress = stress
+    vm.heap.gcthreshold = if stress is .Off { vm.heap.totalbytes } else { 0 }
+}
+
+/// Runs a step if enough was allocated: `luaC_checkGC`. Every object that isn't reachable from the roots, a
+/// stack included, may be gone afterwards.
+@inline(always)
+pub fn Vm.check_gc(mut vm: Vm) needs { Host } {
+    if vm.heap.totalbytes >= vm.heap.gcthreshold { vm.gc_assist() }
+}
+
+@cold
+fn Vm.gc_assist(mut vm: Vm) needs { Host } {
+    if vm.heap.stress is .Off {
+        vm.gc_advance(true)
+        return
+    }
+    // going through a large heap every time would take forever
+    vm.heap.stressdebt += STRESS_BYTES
+    let due = vm.heap.stressdebt >= vm.heap.totalbytes
+    if due { vm.heap.stressdebt = 0 }
+    if vm.heap.stress is .Steps {
+        if due { vm.validate_heap() }
+        vm.gc_advance(true)
+        vm.heap.gcthreshold = 0
+    } else if due && vm.heap.gcdisabled == 0 {
+        vm.full_gc()
+    }
+}
+
+// Barriers. Every write of a reference into an object that may be black needs one.
+
+/// A write of `v` into an object other than a table: `luaC_barrier`. `marked` are the mark bits of the object.
+@inline(always)
+pub fn Vm.barrier(mut vm: Vm, tag: u32, raw: u32, v: Value) needs { Host } {
+    if v.tag >= LUA_TSTRING && is_black(vm.heap.marked_of(tag, raw.to_u64())) { vm.barrier_forward(tag, raw, v) }
+}
+
+/// Restores the invariant by marking the value.
+@cold
+pub fn Vm.barrier_forward(mut vm: Vm, tag: u32, raw: u32, v: Value) needs { Host } {
+    if !is_white(vm.heap.marked_of(v.tag, v.bits)) { return }
+    // must keep invariant?
+    if vm.heap.keep_invariant() {
+        vm.really_mark(v.tag, v.bits.to_u32()) // restore invariant
+    } else {
+        // don't mind; mark as white just to avoid other barriers
+        let m = vm.heap.marked_of(tag, raw.to_u64())
+        vm.heap.set_marked(tag, raw.to_u64(), (m & (255 - (WHITEBITS | BLACKBIT))) | vm.heap.white())
+    }
+}
+
+/// A write of `v` into a table: `luaC_barriert`.
+@inline(always)
+pub fn Vm.barrier_table(mut vm: Vm, t: TableId, v: Value) needs { Host } {
+    if v.tag >= LUA_TSTRING && is_black(vm.heap.table_slots.marks[t.raw]) { vm.barrier_table_slow(t, v) }
+}
+
+@cold
+fn Vm.barrier_table_slow(mut vm: Vm, t: TableId, v: Value) needs { Host } {
+    if !is_white(vm.heap.marked_of(v.tag, v.bits)) { return }
+    // in the second propagation stage, table assignment barrier works as a forward barrier
+    if vm.heap.gcstate == GCS_PROPAGATEAGAIN {
+        vm.really_mark(v.tag, v.bits.to_u32())
+    } else {
+        vm.heap.barrier_back(LUA_TTABLE, t.raw)
+    }
+}
+
+/// Many writes into a table: `luaC_barrierfast`.
+@inline(always)
+pub fn Heap.barrier_fast(mut h: Heap, t: TableId) { if is_black(h.table_slots.marks[t.raw]) { h.barrier_back(LUA_TTABLE, t.raw) } }
+
+/// The backward barrier for a black table that got a new reference, for code that holds views of other parts of the heap.
+/// Unlike `barrier_table`, this also applies during the second-phase mark, which leaves a bit more work to the atomic phase.
+@cold
+fn mark_table_again(mut slots: Slots, mut grayagain: Vec<GcRef>, t: u64) {
+    slots.marks[t] &= 255 - BLACKBIT
+    grayagain.push(GcRef { tag: LUA_TTABLE, raw: t.to_u32() })
+}
+
+/// Writes to the stack of a thread that isn't executing: `luaC_threadbarrier`.
+@inline(always)
+pub fn Vm.thread_barrier(mut vm: Vm) {
+    if is_black(vm.heap.threads[vm.cur_id.raw].marked) { vm.heap.barrier_back(LUA_TTHREAD, vm.cur_id.raw) }
+}
+
+/// Makes a black object gray again: `luaC_barrierback`.
+@cold
+fn Heap.barrier_back(mut h: Heap, tag: u32, raw: u32) {
+    let m = h.marked_of(tag, raw.to_u64())
+    h.set_marked(tag, raw.to_u64(), m & (255 - BLACKBIT))
+    h.grayagain.push(GcRef { tag, raw })
+}
+
+/// Fixes up the color of an upvalue that was closed: `luaC_upvalclosed`.
+fn Vm.upval_closed(mut vm: Vm, id: UpvalId) needs { Host } {
+    if is_gray(vm.heap.upvals[id.raw].marked) {
+        if vm.heap.keep_invariant() {
+            vm.heap.upvals[id.raw].marked |= BLACKBIT // closed upvalues need barrier
+            vm.barrier(LUA_TUPVAL, id.raw, vm.heap.upvals[id.raw].value)
+        } else {
+            // sweep phase: sweep it (turning it into white)
+            vm.heap.upvals[id.raw].marked |= vm.heap.white()
+        }
+    }
+}
+
+/// The allocation rate in bytes/sec, -1 if it cannot be measured: `luaC_allocationrate`.
+@overflow(wrap)
+pub fn Vm.allocation_rate(vm: Vm) -> i64 {
+    let s = vm.heap.gcstats
+    let ending = vm.heap.gcstate <= GCS_ATOMIC
+    // totalbytes is unstable during the sweep, use the rate measured at the end of mark phase
+    let duration = (if ending { clock() } else { s.atomicstarttimestamp }) - s.endtimestamp
+    if duration < 1e-3 { return -1 }
+    let bytes = if ending { vm.heap.totalbytes } else { s.atomicstarttotalsizebytes }
+    ((bytes - s.endtotalsizebytes).to_f64() / duration).to_i64()
+}
+
+/// The name of a collector state: `luaC_statename`.
+pub fn gc_state_name(state: i32) -> str {
+    match state {
+        0 => "pause",
+        1 => "mark",
+        2 => "remark",
+        3 => "atomic",
+        4 => "sweep",
+        _ => "",
+    }
+}

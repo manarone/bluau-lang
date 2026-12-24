@@ -1,0 +1,1255 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+// TODO: more assertions on operand sizes
+
+pub const FEATURE_X64_FMA3: u32 = 1 << 0
+pub const FEATURE_X64_AVX: u32 = 1 << 1
+
+/// The values are the `imm8` bits of `vround*`.
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum RoundingModeX64 { RoundToNearestEven, RoundToNegativeInfinity, RoundToPositiveInfinity, RoundToZero }
+
+@derive(Copy, Eq)
+pub enum AlignmentDataX64 {
+    Nop
+    Int3
+    /// int3 will be used as a fall-back if it doesn't fit
+    Ud2
+}
+
+@derive(Copy, Eq)
+pub enum ABIX64 { Windows, SystemV }
+
+pub struct AssemblyBuilderX64 {
+    /// Resulting data and code that need to be copied over one after the other.
+    /// The *end* of `data` has to be aligned to 16 bytes, this will also align `code`.
+    pub data: DataSection = DataSection {}
+    /// Until `finalize`, only the first `get_code_size` bytes are code, and the others are room for more.
+    pub code: Vec<u8> = []
+    priv pos: u64 = 0
+    pub abi: ABIX64 = .SystemV
+    pub features: u32 = 0
+    /// The text goes to `logger` whether or not this is set; it only says if instructions are logged.
+    pub log_text: bool = false
+    pub logger: LogBuilder = LogBuilder {}
+    priv pending_labels: Vec<Label> = []
+    priv label_locations: Vec<u32> = []
+    priv const_cache32: Map<u32, i32> = Map.new()
+    priv const_cache64: Map<u64, i32> = Map.new()
+    priv instruction_count: u32 = 0
+}
+
+const CODE_FOR_CONDITION: [u8; 26] = [0x0, 0x1, 0x2, 0x3, 0x2, 0x6, 0x7, 0x3, 0x4, 0xc, 0xe, 0xf, 0xd,
+    0x3, 0x7, 0x6, 0x2, 0x5, 0xd, 0xf, 0xe, 0xc, 0x4, 0x5, 0xa, 0xb]
+
+/// What a condition is called in the names of instructions, by its number.
+const CONDITION_SUFFIXES: [ShortText; 27] = short_texts27(["o", "no", "c", "nc", "b", "be", "a", "ae", "e", "l", "le", "g", "ge",
+    "nb", "nbe", "na", "nae", "ne", "nl", "nle", "ng", "nge", "z", "nz", "p", "np", ""])
+
+priv fn short_texts27(names: [str; 27]) -> [ShortText; 27] {
+    let texts = [NO_TEXT; 27]
+    for i in 0..texts.len() { texts[i] = short_text(names[i]) }
+    texts
+}
+
+const AVX_0F: u8 = 0b0001
+const AVX_0F38: u8 = 0b0010
+const AVX_0F3A: u8 = 0b0011
+
+const AVX_NP: u8 = 0b00
+const AVX_66: u8 = 0b01
+const AVX_F3: u8 = 0b10
+const AVX_F2: u8 = 0b11
+
+const ROUNDING_PRECISION_INEXACT: u8 = 0b1000
+
+priv fn inexact(mode: RoundingModeX64) -> u8 { mode.index().to_u8() | ROUNDING_PRECISION_INEXACT }
+
+/// A builder that writes text to `logger` when `log_text` is set.
+pub fn AssemblyBuilderX64.new(log_text: bool, abi: ABIX64, features: u32) -> AssemblyBuilderX64 {
+    AssemblyBuilderX64 { abi, features, log_text, code: Vec.zeroed_u8(4096) }
+}
+
+pub fn AssemblyBuilderX64.add<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, lhs: A, rhs: B) {
+    a.place_binary("add", lhs.operand(), rhs.operand(), 0)
+}
+pub fn AssemblyBuilderX64.sub<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, lhs: A, rhs: B) {
+    a.place_binary("sub", lhs.operand(), rhs.operand(), 5)
+}
+pub fn AssemblyBuilderX64.cmp<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, lhs: A, rhs: B) {
+    a.place_binary("cmp", lhs.operand(), rhs.operand(), 7)
+}
+pub fn AssemblyBuilderX64.and_<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, lhs: A, rhs: B) {
+    a.place_binary("and", lhs.operand(), rhs.operand(), 4)
+}
+pub fn AssemblyBuilderX64.or_<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, lhs: A, rhs: B) {
+    a.place_binary("or", lhs.operand(), rhs.operand(), 1)
+}
+pub fn AssemblyBuilderX64.xor_<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, lhs: A, rhs: B) {
+    a.place_binary("xor", lhs.operand(), rhs.operand(), 6)
+}
+pub fn AssemblyBuilderX64.sal<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, lhs: A, rhs: B) {
+    a.place_shift("sal", lhs.operand(), rhs.operand(), 4)
+}
+pub fn AssemblyBuilderX64.sar<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, lhs: A, rhs: B) {
+    a.place_shift("sar", lhs.operand(), rhs.operand(), 7)
+}
+pub fn AssemblyBuilderX64.shl<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, lhs: A, rhs: B) {
+    a.place_shift("shl", lhs.operand(), rhs.operand(), 4) // same as sal
+}
+pub fn AssemblyBuilderX64.shr<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, lhs: A, rhs: B) {
+    a.place_shift("shr", lhs.operand(), rhs.operand(), 5)
+}
+pub fn AssemblyBuilderX64.rol<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, lhs: A, rhs: B) {
+    a.place_shift("rol", lhs.operand(), rhs.operand(), 0)
+}
+pub fn AssemblyBuilderX64.ror<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, lhs: A, rhs: B) {
+    a.place_shift("ror", lhs.operand(), rhs.operand(), 1)
+}
+
+pub fn AssemblyBuilderX64.mov<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, lhs: A, rhs: B) {
+    let lhs_op = lhs.operand()
+    let rhs_op = rhs.operand()
+    if a.log_text { a.log2("mov", lhs_op, rhs_op) }
+    if rhs_op.is_imm() {
+        if lhs_op.is_reg() { a.place_mov_reg_imm(lhs_op.base(), rhs_op.imm()) } else { a.place_mov_mem_imm(lhs_op, rhs_op.imm()) }
+        return
+    }
+    if lhs_op.is_reg() {
+        a.place_reg_rm(lhs_op.base(), rhs_op, 0x8a, 0x8b)
+    } else {
+        assert rhs_op.is_reg() // No encoding for this operand combination
+        a.place_reg_rm(rhs_op.base(), lhs_op, 0x88, 0x89)
+    }
+    a.count_twice()
+}
+
+priv fn AssemblyBuilderX64.place_mov_reg_imm(mut a: AssemblyBuilderX64, dst: RegisterX64, imm: i32) {
+    let size = dst.size()
+    let low = dst.index() & 7
+    if size == .Dword {
+        a.put(code1(0xb8 + low).with_rex(rex_reg(dst)))
+        a.put_bytes(imm.to_u32().to_u64(), 4)
+    } else if size == .Qword {
+        a.put(code1(0xb8 + low).with_rex(rex_reg(dst)))
+        a.put_bytes(imm.to_i64().to_u64(), 8)
+    } else if size == .Byte {
+        a.put(code1(0xb0 + low).with_rex(rex_reg(dst)))
+        a.put_bytes(imm.to_u8().to_u64(), 1)
+    } else {
+        assert size == .Word
+        a.put(code1(0xb8 + low).with_rex(rex_reg(dst)).with_prefix(0x66))
+        a.put_bytes(imm.to_u32().to_u64(), 2)
+    }
+    a.commit()
+}
+
+priv fn AssemblyBuilderX64.place_mov_mem_imm(mut a: AssemblyBuilderX64, dst: OperandX64, imm: i32) {
+    let size = dst.size()
+    let wide = code1(0xc7).with_rex(rex_mem(dst))
+    if size == .Dword || size == .Qword { a.place_rm_imm(wide, 0, dst, imm, 4) }
+    else if size == .Byte { a.place_rm_imm(code1(0xc6).with_rex(rex_mem(dst)), 0, dst, imm, 1) }
+    else {
+        assert size == .Word
+        a.place_rm_imm(wide.with_prefix(0x66), 0, dst, imm, 2)
+    }
+}
+
+pub fn AssemblyBuilderX64.mov64(mut a: AssemblyBuilderX64, lhs: RegisterX64, imm: i64) {
+    if a.log_text {
+        a.logger.start_line("mov")
+        a.logger.put_operand(lhs.operand())
+        a.logger.put_byte(',')
+        a.logger.put_hex(imm.to_u64())
+        a.logger.put_byte('h')
+        a.logger.end_line()
+    }
+    assert lhs.size() == .Qword
+    a.put(code1(0xb8 + (lhs.index() & 7)).with_rex(rex_reg(lhs)))
+    a.put_bytes(imm.to_u64(), 8)
+    a.commit()
+}
+
+pub fn AssemblyBuilderX64.movsx<A: ToOperandX64>(mut a: AssemblyBuilderX64, lhs: RegisterX64, rhs: A) {
+    let rhs_op = rhs.operand()
+    if a.log_text { a.log2("movsx", lhs.operand(), rhs_op) }
+    let size = rhs_op.size()
+    assert size == .Byte || size == .Word
+    a.place_reg_rm_0f(lhs, rhs_op, if size == .Byte { 0xbe } else { 0xbf })
+}
+
+pub fn AssemblyBuilderX64.movzx<A: ToOperandX64>(mut a: AssemblyBuilderX64, lhs: RegisterX64, rhs: A) {
+    let rhs_op = rhs.operand()
+    if a.log_text { a.log2("movzx", lhs.operand(), rhs_op) }
+    let size = rhs_op.size()
+    assert size == .Byte || size == .Word
+    a.place_reg_rm_0f(lhs, rhs_op, if size == .Byte { 0xb6 } else { 0xb7 })
+}
+
+pub fn AssemblyBuilderX64.div<A: ToOperandX64>(mut a: AssemblyBuilderX64, op: A) {
+    a.place_unary("div", op.operand(), 0xf6, 6)
+}
+pub fn AssemblyBuilderX64.idiv<A: ToOperandX64>(mut a: AssemblyBuilderX64, op: A) {
+    a.place_unary("idiv", op.operand(), 0xf6, 7)
+}
+pub fn AssemblyBuilderX64.mul<A: ToOperandX64>(mut a: AssemblyBuilderX64, op: A) {
+    a.place_unary("mul", op.operand(), 0xf6, 4)
+}
+pub fn AssemblyBuilderX64.imul_wide<A: ToOperandX64>(mut a: AssemblyBuilderX64, op: A) {
+    a.place_unary("imul", op.operand(), 0xf6, 5)
+}
+pub fn AssemblyBuilderX64.neg<A: ToOperandX64>(mut a: AssemblyBuilderX64, op: A) {
+    a.place_unary("neg", op.operand(), 0xf6, 3)
+}
+pub fn AssemblyBuilderX64.not_<A: ToOperandX64>(mut a: AssemblyBuilderX64, op: A) {
+    a.place_unary("not", op.operand(), 0xf6, 2)
+}
+pub fn AssemblyBuilderX64.dec<A: ToOperandX64>(mut a: AssemblyBuilderX64, op: A) {
+    a.place_unary("dec", op.operand(), 0xfe, 1)
+}
+pub fn AssemblyBuilderX64.inc<A: ToOperandX64>(mut a: AssemblyBuilderX64, op: A) {
+    a.place_unary("inc", op.operand(), 0xfe, 0)
+}
+
+pub fn AssemblyBuilderX64.imul<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, lhs: A, rhs: B) {
+    let lhs_op = lhs.operand()
+    let rhs_op = rhs.operand()
+    if a.log_text { a.log2("imul", lhs_op, rhs_op) }
+    a.place_reg_rm_0f(lhs_op.base(), rhs_op, 0xaf)
+}
+
+pub fn AssemblyBuilderX64.imul_imm<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, dst: A, lhs: B, rhs: i32) {
+    let reg = dst.operand().base()
+    let lhs_op = lhs.operand()
+    if a.log_text { a.log3("imul", dst.operand(), lhs_op, rhs.operand()) }
+    let rex = rex_reg_rm(reg, lhs_op)
+    if fits_i8(rhs) { a.place_rm_imm(code1(0x6b).with_rex(rex), reg.index(), lhs_op, rhs, 1) }
+    else { a.place_rm_imm(code1(0x69).with_rex(rex), reg.index(), lhs_op, rhs, 4) }
+}
+
+pub fn AssemblyBuilderX64.test_<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, lhs: A, rhs: B) {
+    let lhs_op = lhs.operand()
+    let rhs_op = rhs.operand()
+    if a.log_text { a.log2("test", lhs_op, rhs_op) }
+    // No forms for r/m*, imm8 and reg, r/m*
+    if rhs_op.is_imm() { a.place_rm_wide_imm(lhs_op, rhs_op.imm(), 0xf6, 0) }
+    else if lhs_op.is_reg() { a.place_reg_rm(lhs_op.base(), rhs_op, 0x84, 0x85) }
+    else {
+        assert rhs_op.is_reg() // No encoding for this operand combination
+        a.place_reg_rm(rhs_op.base(), lhs_op, 0x84, 0x85)
+    }
+}
+
+pub fn AssemblyBuilderX64.lea<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, lhs: A, rhs: B) {
+    let lhs_op = lhs.operand()
+    let rhs_op = rhs.operand()
+    if a.log_text { a.log2("lea", lhs_op, rhs_op) }
+    let size = lhs_op.base().size()
+    assert lhs_op.is_reg() && rhs_op.is_mem() && rhs_op.size() == .None
+    assert rhs_op.base() == RIP || rhs_op.base().size() == size
+    assert rhs_op.index() == NOREG_X64 || rhs_op.index().size() == size
+    a.place_reg_rm(lhs_op.base(), rhs_op.with_size(size), 0x8d, 0x8d)
+}
+
+pub fn AssemblyBuilderX64.push<A: ToOperandX64>(mut a: AssemblyBuilderX64, op: A) {
+    let reg = op.operand().base()
+    if a.log_text { a.log1("push", op.operand()) }
+    assert op.operand().is_reg() && reg.size() == .Qword
+    a.put(code1(0x50 + (reg.index() & 7)).with_rex(rex_reg(reg)))
+    a.commit()
+}
+
+pub fn AssemblyBuilderX64.pop<A: ToOperandX64>(mut a: AssemblyBuilderX64, op: A) {
+    let reg = op.operand().base()
+    if a.log_text { a.log1("pop", op.operand()) }
+    assert op.operand().is_reg() && reg.size() == .Qword
+    a.put(code1(0x58 + (reg.index() & 7)).with_rex(rex_reg(reg)))
+    a.commit()
+}
+
+pub fn AssemblyBuilderX64.ret(mut a: AssemblyBuilderX64) {
+    if a.log_text { a.logger.push_plain("ret") }
+    a.put(code1(0xc3))
+    a.commit()
+}
+
+pub fn AssemblyBuilderX64.setcc<A: ToOperandX64>(mut a: AssemblyBuilderX64, cond: ConditionX64, op: A) {
+    let op_op = op.operand()
+    assert op_op.size() == .Byte
+    if a.log_text { a.log1("set", op_op, cond) }
+    a.place_rm(code2(0x0f, 0x90 | CODE_FOR_CONDITION[cond.index()]).with_rex(rex_rm(op_op)), 0, op_op)
+}
+
+pub fn AssemblyBuilderX64.cmov<A: ToOperandX64>(mut a: AssemblyBuilderX64, cond: ConditionX64, lhs: RegisterX64, rhs: A) {
+    let rhs_op = rhs.operand()
+    assert rhs_op.size() != .Byte && rhs_op.size() == lhs.size()
+    if a.log_text { a.log2("cmov", lhs.operand(), rhs_op, cond) }
+    a.place_reg_rm_0f(lhs, rhs_op, 0x40 | CODE_FOR_CONDITION[cond.index()])
+}
+
+pub fn AssemblyBuilderX64.jcc(mut a: AssemblyBuilderX64, cond: ConditionX64, mut label: Label) {
+    a.place_label(code2(0x0f, 0x80 | CODE_FOR_CONDITION[cond.index()]), mut label)
+    if a.log_text { a.log_jump("j", label, cond) }
+}
+
+pub fn AssemblyBuilderX64.jmp(mut a: AssemblyBuilderX64, mut label: Label) {
+    a.place_label(code1(0xe9), mut label)
+    if a.log_text { a.log_jump("jmp", label) }
+}
+
+pub fn AssemblyBuilderX64.jmp_to<A: ToOperandX64>(mut a: AssemblyBuilderX64, op: A) {
+    let op_op = op.operand()
+    assert op_op.size() == .Qword
+    if a.log_text { a.log1("jmp", op_op) }
+    // Indirect absolute calls always work in 64 bit width mode, so REX.W is optional
+    // While we could keep an optional prefix, in Windows x64 ABI it signals a tail call return statement to the unwinder
+    a.place_rm(code1(0xff).with_rex(rex_rm(op_op) & ~REX_W), 4, op_op)
+}
+
+pub fn AssemblyBuilderX64.call_label(mut a: AssemblyBuilderX64, mut label: Label) {
+    a.place_label(code1(0xe8), mut label)
+    if a.log_text { a.log_jump("call", label) }
+}
+
+pub fn AssemblyBuilderX64.call<A: ToOperandX64>(mut a: AssemblyBuilderX64, op: A) {
+    let op_op = op.operand()
+    assert op_op.size() == .Qword
+    if a.log_text { a.log1("call", op_op) }
+    // Indirect absolute calls always work in 64 bit width mode, so REX.W is optional
+    a.place_rm(code1(0xff).with_rex(rex_rm(op_op) & ~REX_W), 2, op_op)
+}
+
+pub fn AssemblyBuilderX64.lea_label(mut a: AssemblyBuilderX64, lhs: RegisterX64, mut label: Label) {
+    assert lhs.size() == .Qword
+    a.place_label(code2(0x8d, (lhs.index() & 0x7) << 3 | 0b101).with_rex(REX_W | rex_r(lhs)), mut label)
+    a.count_twice()
+    if a.log_text { a.log_lea("lea", lhs, label) }
+}
+
+pub fn AssemblyBuilderX64.int3(mut a: AssemblyBuilderX64) {
+    if a.log_text { a.logger.push_plain("int3") }
+    a.put(code1(0xcc))
+    a.commit()
+}
+
+pub fn AssemblyBuilderX64.ud2(mut a: AssemblyBuilderX64) {
+    if a.log_text { a.logger.push_plain("ud2") }
+    a.ud2_bytes()
+}
+
+priv fn AssemblyBuilderX64.ud2_bytes(mut a: AssemblyBuilderX64) {
+    a.put(code2(0x0f, 0x0b))
+    a.make_room()
+}
+
+pub fn AssemblyBuilderX64.cqo(mut a: AssemblyBuilderX64) {
+    if a.log_text { a.logger.push_plain("cqo") }
+    a.put(code1(0x99).with_rex(REX_W))
+    a.commit()
+}
+
+pub fn AssemblyBuilderX64.cdq(mut a: AssemblyBuilderX64) {
+    if a.log_text { a.logger.push_plain("cdq") }
+    a.put(code1(0x99))
+    a.commit()
+}
+
+pub fn AssemblyBuilderX64.bsr<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src: A) {
+    let src_op = src.operand()
+    if a.log_text { a.log2("bsr", dst.operand(), src_op) }
+    assert dst.size() == .Dword || dst.size() == .Qword
+    a.place_reg_rm_0f(dst, src_op, 0xbd)
+}
+
+pub fn AssemblyBuilderX64.bsf<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src: A) {
+    let src_op = src.operand()
+    if a.log_text { a.log2("bsf", dst.operand(), src_op) }
+    assert dst.size() == .Dword || dst.size() == .Qword
+    a.place_reg_rm_0f(dst, src_op, 0xbc)
+}
+
+pub fn AssemblyBuilderX64.bts<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: A, src: RegisterX64) {
+    let dst_op = dst.operand()
+    if a.log_text { a.log2("bts", dst_op, src.operand()) }
+    assert src.size() == .Dword || src.size() == .Qword
+    assert dst_op.size() == src.size()
+    a.place_reg_rm_0f(src, dst_op, 0xab)
+}
+
+pub fn AssemblyBuilderX64.bswap(mut a: AssemblyBuilderX64, dst: RegisterX64) {
+    if a.log_text { a.log1("bswap", dst.operand()) }
+    assert dst.size() == .Dword || dst.size() == .Qword
+    a.put(code2(0x0f, 0xc8 + (dst.index() & 7)).with_rex(rex_reg(dst)))
+    a.commit()
+}
+
+pub fn AssemblyBuilderX64.nop(mut a: AssemblyBuilderX64, length: u32 = 1) {
+    let cur_length = length
+    while cur_length != 0 {
+        let step: u32 = if cur_length > 9 { 9 } else { cur_length }
+        cur_length -= step
+        if a.log_text {
+            a.logger.text.push_str(match step {
+                1 => " nop\n"
+                2 => " xchg        ax, ax ; 2-byte nop\n"
+                3 => " nop         dword ptr[rax] ; 3-byte nop\n"
+                4 => " nop         dword ptr[rax] ; 4-byte nop\n"
+                5 => " nop         dword ptr[rax+rax] ; 5-byte nop\n"
+                6 => " nop         word ptr[rax+rax] ; 6-byte nop\n"
+                7 => " nop         dword ptr[rax] ; 7-byte nop\n"
+                8 => " nop         dword ptr[rax+rax] ; 8-byte nop\n"
+                _ => " nop         word ptr[rax+rax] ; 9-byte nop\n"
+            })
+        }
+        // Bytes after the first eight are zero
+        let bytes: u64 = match step {
+            1 => 0x90
+            2 => 0x9066
+            3 => 0x001f0f
+            4 => 0x00401f0f
+            5 => 0x00441f0f
+            6 => 0x00441f0f66
+            7 => 0x00801f0f
+            8 => 0x00841f0f
+            _ => 0x00841f0f66
+        }
+        a.put_bytes(bytes, std.num.min(step, 8).to_u64())
+        if step == 9 { a.put_bytes(0, 1) }
+        a.commit()
+    }
+}
+
+pub fn AssemblyBuilderX64.align(mut a: AssemblyBuilderX64, alignment: u32, data: AlignmentDataX64 = .Nop) {
+    assert (alignment & (alignment - 1)) == 0
+    let size = a.get_code_size()
+    let pad = ((size + alignment - 1) & ~(alignment - 1)) - size
+    match data {
+        .Nop => {
+            if a.log_text { a.logger.text.push_str("; align ${alignment}\n") }
+            a.nop(pad)
+        }
+        .Int3 => {
+            if a.log_text { a.logger.text.push_str("; align ${alignment} using int3\n") }
+            for _ in 0..pad {
+                a.put(code1(0xcc))
+                a.make_room()
+            }
+            a.commit()
+        }
+        .Ud2 => {
+            if a.log_text { a.logger.text.push_str("; align ${alignment} using ud2\n") }
+            let i: u32 = 0
+            while i + 1 < pad {
+                a.ud2_bytes()
+                i += 2
+            }
+            if i < pad { a.put(code1(0xcc)) }
+            a.commit()
+        }
+    }
+}
+
+pub fn AssemblyBuilderX64.vaddpd<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vaddpd", dst, src1, src2.operand(), vex(0x58, false, AVX_0F, AVX_66))
+}
+pub fn AssemblyBuilderX64.vaddps<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vaddps", dst, src1, src2.operand(), vex(0x58, false, AVX_0F, AVX_NP))
+}
+pub fn AssemblyBuilderX64.vaddsd<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vaddsd", dst, src1, src2.operand(), vex(0x58, false, AVX_0F, AVX_F2))
+}
+pub fn AssemblyBuilderX64.vaddss<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vaddss", dst, src1, src2.operand(), vex(0x58, false, AVX_0F, AVX_F3))
+}
+pub fn AssemblyBuilderX64.vsubsd<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vsubsd", dst, src1, src2.operand(), vex(0x5c, false, AVX_0F, AVX_F2))
+}
+pub fn AssemblyBuilderX64.vsubss<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vsubss", dst, src1, src2.operand(), vex(0x5c, false, AVX_0F, AVX_F3))
+}
+pub fn AssemblyBuilderX64.vsubps<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vsubps", dst, src1, src2.operand(), vex(0x5c, false, AVX_0F, AVX_NP))
+}
+pub fn AssemblyBuilderX64.vmulsd<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vmulsd", dst, src1, src2.operand(), vex(0x59, false, AVX_0F, AVX_F2))
+}
+pub fn AssemblyBuilderX64.vmulss<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vmulss", dst, src1, src2.operand(), vex(0x59, false, AVX_0F, AVX_F3))
+}
+pub fn AssemblyBuilderX64.vmulps<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vmulps", dst, src1, src2.operand(), vex(0x59, false, AVX_0F, AVX_NP))
+}
+pub fn AssemblyBuilderX64.vdivsd<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vdivsd", dst, src1, src2.operand(), vex(0x5e, false, AVX_0F, AVX_F2))
+}
+pub fn AssemblyBuilderX64.vdivss<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vdivss", dst, src1, src2.operand(), vex(0x5e, false, AVX_0F, AVX_F3))
+}
+pub fn AssemblyBuilderX64.vdivps<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vdivps", dst, src1, src2.operand(), vex(0x5e, false, AVX_0F, AVX_NP))
+}
+pub fn AssemblyBuilderX64.vandps<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vandps", dst, src1, src2.operand(), vex(0x54, false, AVX_0F, AVX_NP))
+}
+pub fn AssemblyBuilderX64.vandpd<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vandpd", dst, src1, src2.operand(), vex(0x54, false, AVX_0F, AVX_66))
+}
+pub fn AssemblyBuilderX64.vandnpd<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vandnpd", dst, src1, src2.operand(), vex(0x55, false, AVX_0F, AVX_66))
+}
+pub fn AssemblyBuilderX64.vxorps<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vxorps", dst, src1, src2.operand(), vex(0x57, false, AVX_0F, AVX_NP))
+}
+pub fn AssemblyBuilderX64.vxorpd<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vxorpd", dst, src1, src2.operand(), vex(0x57, false, AVX_0F, AVX_66))
+}
+pub fn AssemblyBuilderX64.vorps<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vorps", dst, src1, src2.operand(), vex(0x56, false, AVX_0F, AVX_NP))
+}
+pub fn AssemblyBuilderX64.vorpd<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vorpd", dst, src1, src2.operand(), vex(0x56, false, AVX_0F, AVX_66))
+}
+pub fn AssemblyBuilderX64.vucomisd<A: ToOperandX64>(mut a: AssemblyBuilderX64, src1: RegisterX64, src2: A) {
+    a.place_avx("vucomisd", src1, src2.operand(), vex(0x2e, false, AVX_0F, AVX_66))
+}
+pub fn AssemblyBuilderX64.vucomiss<A: ToOperandX64>(mut a: AssemblyBuilderX64, src1: RegisterX64, src2: A) {
+    a.place_avx("vucomiss", src1, src2.operand(), vex(0x2e, false, AVX_0F, AVX_NP))
+}
+pub fn AssemblyBuilderX64.vcvttsd2si<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src: A) {
+    a.place_avx("vcvttsd2si", dst, src.operand(), vex(0x2c, dst.size() == .Qword, AVX_0F, AVX_F2))
+}
+pub fn AssemblyBuilderX64.vcvtsi2sd<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vcvtsi2sd", dst, src1, src2.operand(), vex(0x2a, src2.operand().size() == .Qword, AVX_0F, AVX_F2))
+}
+pub fn AssemblyBuilderX64.vcvtsi2ss<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vcvtsi2ss", dst, src1, src2.operand(), vex(0x2a, src2.operand().size() == .Qword, AVX_0F, AVX_F3))
+}
+
+pub fn AssemblyBuilderX64.vcvtsd2ss<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    let src2_op = src2.operand()
+    assert src2_op.size() == (if src2_op.is_reg() { SizeX64.Xmmword } else { .Qword })
+    a.place_avx3("vcvtsd2ss", dst, src1, src2_op, vex(0x5a, src2_op.size() == .Qword, AVX_0F, AVX_F2))
+}
+
+pub fn AssemblyBuilderX64.vcvtss2sd<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    let src2_op = src2.operand()
+    assert src2_op.size() == (if src2_op.is_reg() { SizeX64.Xmmword } else { .Dword })
+    a.place_avx3("vcvtss2sd", dst, src1, src2_op, vex(0x5a, false, AVX_0F, AVX_F3))
+}
+
+pub fn AssemblyBuilderX64.vroundsd<A: ToOperandX64>(
+    mut a: AssemblyBuilderX64,
+    dst: RegisterX64,
+    src1: RegisterX64,
+    src2: A,
+    rounding_mode: RoundingModeX64
+) {
+    a.place_avx3_imm("vroundsd", dst, src1, src2.operand(), inexact(rounding_mode), vex(0x0b, false, AVX_0F3A, AVX_66))
+}
+
+pub fn AssemblyBuilderX64.vroundss<A: ToOperandX64>(
+    mut a: AssemblyBuilderX64,
+    dst: RegisterX64,
+    src1: RegisterX64,
+    src2: A,
+    rounding_mode: RoundingModeX64
+) {
+    a.place_avx3_imm("vroundss", dst, src1, src2.operand(), inexact(rounding_mode), vex(0x0a, false, AVX_0F3A, AVX_66))
+}
+
+pub fn AssemblyBuilderX64.vroundps<A: ToOperandX64>(
+    mut a: AssemblyBuilderX64,
+    dst: RegisterX64,
+    src: A,
+    rounding_mode: RoundingModeX64
+) {
+    let src_op = src.operand()
+    // 'placeAvx' wrapper doesn't have an overload for this archetype (opcode r/m, reg, imm8)
+    if a.log_text {
+        a.log3("vroundps", dst.operand(), src_op, inexact(rounding_mode).to_i32().operand())
+    }
+    a.place_rm_imm(vex_code(vex(0x08, false, AVX_0F3A, AVX_66), dst, NOREG_X64, src_op), dst.index(), src_op, inexact(rounding_mode).to_i32(), 1)
+}
+
+pub fn AssemblyBuilderX64.vsqrtpd<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src: A) {
+    a.place_avx("vsqrtpd", dst, src.operand(), vex(0x51, false, AVX_0F, AVX_66))
+}
+pub fn AssemblyBuilderX64.vsqrtps<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src: A) {
+    a.place_avx("vsqrtps", dst, src.operand(), vex(0x51, false, AVX_0F, AVX_NP))
+}
+pub fn AssemblyBuilderX64.vsqrtsd<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vsqrtsd", dst, src1, src2.operand(), vex(0x51, false, AVX_0F, AVX_F2))
+}
+pub fn AssemblyBuilderX64.vsqrtss<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vsqrtss", dst, src1, src2.operand(), vex(0x51, false, AVX_0F, AVX_F3))
+}
+pub fn AssemblyBuilderX64.vmovsd<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, dst: A, src: B) {
+    a.place_avx_rev("vmovsd", dst.operand(), src.operand(), vex(0x10, false, AVX_0F, AVX_F2))
+}
+pub fn AssemblyBuilderX64.vmovsd_merge<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vmovsd", dst, src1, src2.operand(), vex(0x10, false, AVX_0F, AVX_F2))
+}
+pub fn AssemblyBuilderX64.vmovss<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, dst: A, src: B) {
+    a.place_avx_rev("vmovss", dst.operand(), src.operand(), vex(0x10, false, AVX_0F, AVX_F3))
+}
+pub fn AssemblyBuilderX64.vmovss_merge<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vmovss", dst, src1, src2.operand(), vex(0x10, false, AVX_0F, AVX_F3))
+}
+pub fn AssemblyBuilderX64.vmovapd<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, dst: A, src: B) {
+    a.place_avx_rev("vmovapd", dst.operand(), src.operand(), vex(0x28, false, AVX_0F, AVX_66))
+}
+pub fn AssemblyBuilderX64.vmovaps<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, dst: A, src: B) {
+    a.place_avx_rev("vmovaps", dst.operand(), src.operand(), vex(0x28, false, AVX_0F, AVX_NP))
+}
+pub fn AssemblyBuilderX64.vmovupd<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, dst: A, src: B) {
+    a.place_avx_rev("vmovupd", dst.operand(), src.operand(), vex(0x10, false, AVX_0F, AVX_66))
+}
+pub fn AssemblyBuilderX64.vmovups<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, dst: A, src: B) {
+    a.place_avx_rev("vmovups", dst.operand(), src.operand(), vex(0x10, false, AVX_0F, AVX_NP))
+}
+
+pub fn AssemblyBuilderX64.vmovq<A: ToOperandX64, B: ToOperandX64>(mut a: AssemblyBuilderX64, dst: A, src: B) {
+    let dst_op = dst.operand()
+    let src_op = src.operand()
+    if dst_op.base().is_xmm() {
+        assert dst_op.is_reg()
+        assert src_op.base().size() == .Qword
+        a.place_avx("vmovq", dst_op.base(), src_op, vex(0x6e, true, AVX_0F, AVX_66))
+    } else {
+        assert dst_op.base().size() == .Qword // No encoding for left operand of this category
+        assert src_op.is_reg()
+        assert src_op.base().is_xmm()
+        a.place_avx("vmovq", src_op.base(), dst_op, vex(0x7e, true, AVX_0F, AVX_66))
+    }
+}
+
+pub fn AssemblyBuilderX64.vmaxps<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vmaxps", dst, src1, src2.operand(), vex(0x5f, false, AVX_0F, AVX_NP))
+}
+pub fn AssemblyBuilderX64.vmaxsd<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vmaxsd", dst, src1, src2.operand(), vex(0x5f, false, AVX_0F, AVX_F2))
+}
+pub fn AssemblyBuilderX64.vmaxss<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vmaxss", dst, src1, src2.operand(), vex(0x5f, false, AVX_0F, AVX_F3))
+}
+pub fn AssemblyBuilderX64.vminps<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vminps", dst, src1, src2.operand(), vex(0x5d, false, AVX_0F, AVX_NP))
+}
+pub fn AssemblyBuilderX64.vminsd<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vminsd", dst, src1, src2.operand(), vex(0x5d, false, AVX_0F, AVX_F2))
+}
+pub fn AssemblyBuilderX64.vminss<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vminss", dst, src1, src2.operand(), vex(0x5d, false, AVX_0F, AVX_F3))
+}
+pub fn AssemblyBuilderX64.vcmpeqsd<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3_imm("vcmpeqsd", dst, src1, src2.operand(), 0x00, vex(0xc2, false, AVX_0F, AVX_F2))
+}
+pub fn AssemblyBuilderX64.vcmpltsd<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3_imm("vcmpltsd", dst, src1, src2.operand(), 0x01, vex(0xc2, false, AVX_0F, AVX_F2))
+}
+pub fn AssemblyBuilderX64.vcmpltss<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3_imm("vcmpltss", dst, src1, src2.operand(), 0x01, vex(0xc2, false, AVX_0F, AVX_F3))
+}
+pub fn AssemblyBuilderX64.vcmpeqps<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3_imm("vcmpeqps", dst, src1, src2.operand(), 0x00, vex(0xc2, false, AVX_0F, AVX_NP))
+}
+
+pub fn AssemblyBuilderX64.vblendvps<A: ToOperandX64>(
+    mut a: AssemblyBuilderX64,
+    dst: RegisterX64,
+    src1: RegisterX64,
+    src2: A,
+    mask: RegisterX64
+) {
+    // bits [7:4] of imm8 are used to select register for operand 4
+    a.place_avx3_imm("vblendvps", dst, src1, src2.operand(), mask.index() << 4, vex(0x4a, false, AVX_0F3A, AVX_66))
+}
+
+pub fn AssemblyBuilderX64.vblendvpd<A: ToOperandX64>(
+    mut a: AssemblyBuilderX64,
+    dst: RegisterX64,
+    src1: RegisterX64,
+    src2: A,
+    mask: RegisterX64
+) {
+    // bits [7:4] of imm8 are used to select register for operand 4
+    a.place_avx3_imm("vblendvpd", dst, src1, src2.operand(), mask.index() << 4, vex(0x4b, false, AVX_0F3A, AVX_66))
+}
+
+pub fn AssemblyBuilderX64.vpshufps<A: ToOperandX64>(
+    mut a: AssemblyBuilderX64,
+    dst: RegisterX64,
+    src1: RegisterX64,
+    src2: A,
+    shuffle: u8
+) {
+    a.place_avx3_imm("vpshufps", dst, src1, src2.operand(), shuffle, vex(0xc6, false, AVX_0F, AVX_NP))
+}
+
+pub fn AssemblyBuilderX64.vpinsrd<A: ToOperandX64>(
+    mut a: AssemblyBuilderX64,
+    dst: RegisterX64,
+    src1: RegisterX64,
+    src2: A,
+    offset: u8
+) {
+    a.place_avx3_imm("vpinsrd", dst, src1, src2.operand(), offset, vex(0x22, false, AVX_0F3A, AVX_66))
+}
+
+pub fn AssemblyBuilderX64.vpextrd(mut a: AssemblyBuilderX64, dst: RegisterX64, src: RegisterX64, offset: u8) {
+    // 'placeAvx' wrapper doesn't have an overload for this archetype (opcode r/m, reg, imm8)
+    if a.log_text { a.log3("vpextrd", dst.operand(), src.operand(), offset.to_i32().operand()) }
+    a.place_rm_imm(vex_code(vex(0x16, false, AVX_0F3A, AVX_66), src, NOREG_X64, dst.operand()), src.index(), dst.operand(), offset.to_i32(), 1)
+}
+
+pub fn AssemblyBuilderX64.vdpps<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A, mask: u8) {
+    a.place_avx3_imm("vdpps", dst, src1, src2.operand(), mask, vex(0x40, false, AVX_0F3A, AVX_66))
+}
+pub fn AssemblyBuilderX64.vfmadd213ps<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vfmadd213ps", dst, src1, src2.operand(), vex(0xa8, false, AVX_0F38, AVX_66))
+}
+pub fn AssemblyBuilderX64.vfmadd213pd<A: ToOperandX64>(mut a: AssemblyBuilderX64, dst: RegisterX64, src1: RegisterX64, src2: A) {
+    a.place_avx3("vfmadd213pd", dst, src1, src2.operand(), vex(0xa8, true, AVX_0F38, AVX_66))
+}
+
+/// Run final checks and resolve jump targets.
+@overflow(wrap)
+pub fn AssemblyBuilderX64.finalize(mut a: AssemblyBuilderX64) -> bool {
+    a.code.truncate(a.pos)
+    for fixup in a.pending_labels {
+        let target = a.label_locations[fixup.id - 1]
+        // If this assertion fires, a label was used in jmp without calling setLabel
+        assert target != std.u32.MAX
+        a.code.put_u32_le(fixup.location.to_u64(), target - (fixup.location + 4))
+    }
+    a.pending_labels.clear()
+    a.data.finalize()
+    true
+}
+
+/// Takes a number for a label that has no place yet.
+priv fn AssemblyBuilderX64.name_label(mut a: AssemblyBuilderX64) -> u32 {
+    a.label_locations.push(std.u32.MAX)
+    a.label_locations.len().to_u32()
+}
+
+/// Places a label at current location and returns it
+pub fn AssemblyBuilderX64.new_label(mut a: AssemblyBuilderX64) -> Label {
+    // Upstream leaves the location of this label unset as well: only its holder knows it
+    let label = Label { id: a.name_label(), location: a.get_code_size() }
+    if a.log_text { a.logger.push_label(label) }
+    label
+}
+
+/// Assigns label position to the current location
+pub fn AssemblyBuilderX64.set_label(mut a: AssemblyBuilderX64, mut label: Label) {
+    if label.id == 0 { label.id = a.name_label() }
+    label.location = a.get_code_size()
+    a.label_locations[label.id - 1] = label.location
+    if a.log_text { a.logger.push_label(label) }
+}
+
+/// Extracts code offset (in bytes) from label
+pub fn AssemblyBuilderX64.get_label_offset(_: AssemblyBuilderX64, label: Label) -> u32 {
+    assert label.location != std.u32.MAX
+    label.location
+}
+
+priv fn rip_relative(size: SizeX64, offset: i32) -> OperandX64 { OperandX64.mem(size, NOREG_X64, 1, RIP, offset) }
+
+priv fn AssemblyBuilderX64.const32(mut a: AssemblyBuilderX64, bits: u32) -> OperandX64 {
+    // All ones is the empty key of upstream's cache, so that value is never shared
+    if bits != std.u32.MAX && a.const_cache32.lookup(bits) is .Some(offset) { return rip_relative(.Dword, offset) }
+    let pos = a.data.allocate(4, 4)
+    a.data.bytes.put_u32_le(pos, bits)
+    let offset = a.data.offset_of(pos)
+    if bits != std.u32.MAX { a.const_cache32.insert(bits, offset) }
+    rip_relative(.Dword, offset)
+}
+
+priv fn AssemblyBuilderX64.const64(mut a: AssemblyBuilderX64, bits: u64) -> OperandX64 {
+    if bits != std.u64.MAX && a.const_cache64.lookup(bits) is .Some(offset) { return rip_relative(.Qword, offset) }
+    let pos = a.data.allocate(8, 8)
+    a.data.bytes.put_u64_le(pos, bits)
+    let offset = a.data.offset_of(pos)
+    if bits != std.u64.MAX { a.const_cache64.insert(bits, offset) }
+    rip_relative(.Qword, offset)
+}
+
+// Constant allocation (uses rip-relative addressing)
+
+pub fn AssemblyBuilderX64.i32(mut a: AssemblyBuilderX64, value: i32) -> OperandX64 { a.const32(value.to_u32()) }
+pub fn AssemblyBuilderX64.i64(mut a: AssemblyBuilderX64, value: i64) -> OperandX64 { a.const64(value.to_u64()) }
+pub fn AssemblyBuilderX64.f32(mut a: AssemblyBuilderX64, value: f32) -> OperandX64 { a.const32(value.to_bits()) }
+pub fn AssemblyBuilderX64.f64(mut a: AssemblyBuilderX64, value: f64) -> OperandX64 { a.const64(value.to_bits()) }
+
+pub fn AssemblyBuilderX64.u32x4(mut a: AssemblyBuilderX64, x: u32, y: u32, z: u32, w: u32) -> OperandX64 {
+    let pos = a.data.allocate(16, 16)
+    a.data.bytes.put_u32_le(pos, x)
+    a.data.bytes.put_u32_le(pos + 4, y)
+    a.data.bytes.put_u32_le(pos + 8, z)
+    a.data.bytes.put_u32_le(pos + 12, w)
+    rip_relative(.Xmmword, a.data.offset_of(pos))
+}
+
+pub fn AssemblyBuilderX64.f32x4(mut a: AssemblyBuilderX64, x: f32, y: f32, z: f32, w: f32) -> OperandX64 {
+    a.u32x4(x.to_bits(), y.to_bits(), z.to_bits(), w.to_bits())
+}
+
+pub fn AssemblyBuilderX64.f64x2(mut a: AssemblyBuilderX64, x: f64, y: f64) -> OperandX64 {
+    let pos = a.data.allocate(16, 16)
+    a.data.bytes.put_u64_le(pos, x.to_bits())
+    a.data.bytes.put_u64_le(pos + 8, y.to_bits())
+    rip_relative(.Xmmword, a.data.offset_of(pos))
+}
+
+pub fn AssemblyBuilderX64.bytes(mut a: AssemblyBuilderX64, bytes: [u8], align: u64 = 8) -> OperandX64 {
+    rip_relative(.None, a.data.offset_of(a.data.append(bytes, align)))
+}
+
+/// Code size is measured in `code` array units - `u8` on x64 and `u32` on arm64
+@inline(always) pub fn AssemblyBuilderX64.get_code_size(a: AssemblyBuilderX64) -> u32 { a.pos.to_u32() }
+@inline(always) pub fn AssemblyBuilderX64.get_instruction_count(a: AssemblyBuilderX64) -> u32 { a.instruction_count }
+
+// Instruction archetypes
+
+/// An instruction with an immediate, or two operands of which at most one is in memory. `opreg` also gives the opcodes.
+priv fn AssemblyBuilderX64.place_binary(mut a: AssemblyBuilderX64, name: view str, lhs: OperandX64, rhs: OperandX64, opreg: u8) {
+    if a.log_text { a.log2(name, lhs, rhs) }
+    let code = opreg << 3
+    if rhs.is_imm() {
+        if fits_i8(rhs.imm()) && lhs.size() != .Byte {
+            assert !lhs.is_imm() && (lhs.size() == .Dword || lhs.size() == .Qword)
+            a.place_rm_imm(code1(0x83).with_rex(rex_rm(lhs)), opreg, lhs, rhs.imm(), 1)
+        } else {
+            a.place_rm_wide_imm(lhs, rhs.imm(), 0x80, opreg)
+        }
+    } else if lhs.is_reg() {
+        a.place_reg_rm(lhs.base(), rhs, code + 2, code + 3)
+    } else {
+        assert rhs.is_reg() // No encoding for this operand combination
+        a.place_reg_rm(rhs.base(), lhs, code, code + 1)
+    }
+}
+
+/// `code8` with an immediate byte, or `code8 + 1` with one of 32 bits.
+priv fn AssemblyBuilderX64.place_rm_wide_imm(mut a: AssemblyBuilderX64, lhs: OperandX64, imm: i32, code8: u8, opreg: u8) {
+    let size = lhs.size()
+    assert !lhs.is_imm() && (size == .Byte || size == .Dword || size == .Qword)
+    if size == .Byte { a.place_rm_imm(code1(code8).with_rex(rex_rm(lhs)), opreg, lhs, imm, 1) }
+    else { a.place_rm_imm(code1(code8 + 1).with_rex(rex_rm(lhs)), opreg, lhs, imm, 4) }
+}
+
+/// `code8` is for operands of one byte.
+priv fn AssemblyBuilderX64.place_reg_rm(mut a: AssemblyBuilderX64, reg: RegisterX64, rm: OperandX64, code8: u8, code: u8) {
+    let size = reg.size_bits()
+    assert size == rm.size_bits()
+    if size == SizeX64.Dword.index().to_u8() || size == SizeX64.Qword.index().to_u8() {
+        let head = code1(code).with_rex(rex_w(reg) | rex_r(reg) | rex_x(rm.index()) | rex_b(rm.base()))
+
+        // This takes at most 8 bytes, with a REX prefix, a SIB byte and a displacement
+        a.put_together(head, a.operand_bytes(head, reg.index(), rm, 0))
+        a.commit()
+    } else {
+        assert size == SizeX64.Byte.index().to_u8() || size == SizeX64.Word.index().to_u8()
+        a.place_reg_rm_short(reg, rm, if reg.size() == .Byte { code8 } else { code })
+    }
+}
+
+/// `place_reg_rm` for operands of one or two bytes.
+@inline(never)
+priv fn AssemblyBuilderX64.place_reg_rm_short(mut a: AssemblyBuilderX64, reg: RegisterX64, rm: OperandX64, code: u8) {
+    let bytes = code1(code).with_rex(rex_reg_rm(reg, rm))
+    a.place_rm(if reg.size() == .Word { bytes.with_prefix(0x66) } else { bytes }, reg.index(), rm)
+}
+
+/// An instruction whose opcode follows an 0f byte.
+priv fn AssemblyBuilderX64.place_reg_rm_0f(mut a: AssemblyBuilderX64, reg: RegisterX64, rm: OperandX64, code: u8) {
+    a.place_rm(code2(0x0f, code).with_rex(rex_reg_rm(reg, rm)), reg.index(), rm)
+}
+
+priv fn AssemblyBuilderX64.place_unary(mut a: AssemblyBuilderX64, name: view str, op: OperandX64, code8: u8, opreg: u8) {
+    if a.log_text { a.log1(name, op) }
+    let size = op.size()
+    assert !op.is_imm() && (size == .Byte || size == .Dword || size == .Qword)
+    a.place_rm(code1(if size == .Byte { code8 } else { code8 + 1 }).with_rex(rex_rm(op)), opreg, op)
+}
+
+priv fn AssemblyBuilderX64.place_shift(mut a: AssemblyBuilderX64, name: view str, lhs: OperandX64, rhs: OperandX64, opreg: u8) {
+    if a.log_text { a.log2(name, lhs, rhs) }
+    assert !lhs.is_imm()
+    let wide: u8 = if lhs.base().size() == .Byte { 0 } else { 1 }
+    let rex = rex_reg(lhs.base())
+    if rhs.is_imm() && rhs.imm() != 1 {
+        assert fits_i8(rhs.imm())
+        a.place_rm_imm(code1(0xc0 + wide).with_rex(rex), opreg, lhs, rhs.imm(), 1)
+    } else {
+        assert rhs.is_imm() || rhs == CL.operand()
+        a.place_rm(code1((if rhs.is_imm() { 0xd0 } else { 0xd2 }) + wide).with_rex(rex), opreg, lhs)
+    }
+}
+
+priv fn AssemblyBuilderX64.place_avx(mut a: AssemblyBuilderX64, name: view str, dst: RegisterX64, src: OperandX64, code: VexCode) {
+    assert !src.is_imm()
+    if a.log_text { a.log2(name, dst.operand(), src) }
+    a.place_rm(vex_code(code, dst, NOREG_X64, src), dst.index(), src)
+}
+
+/// The opcode of a store is the one of the load, `code`, plus 1.
+priv fn AssemblyBuilderX64.place_avx_rev(mut a: AssemblyBuilderX64, name: view str, dst: OperandX64, src: OperandX64, code: VexCode) {
+    if a.log_text { a.log2(name, dst, src) }
+    if dst.is_mem() {
+        assert src.is_reg()
+        a.place_rm(vex_code(VexCode { raw: code.raw + (1 << 24) }, src.base(), NOREG_X64, dst), src.base().index(), dst)
+    } else {
+        assert dst.is_reg() && !src.is_imm()
+        a.place_rm(vex_code(code, dst.base(), NOREG_X64, src), dst.base().index(), src)
+    }
+}
+
+priv fn AssemblyBuilderX64.place_avx3(
+    mut a: AssemblyBuilderX64,
+    name: view str,
+    dst: RegisterX64,
+    src1: RegisterX64,
+    src2: OperandX64,
+    code: VexCode
+) {
+    assert !src2.is_imm()
+    if a.log_text { a.log3(name, dst.operand(), src1.operand(), src2) }
+    a.place_rm(vex_code(code, dst, src1, src2), dst.index(), src2)
+}
+
+priv fn AssemblyBuilderX64.place_avx3_imm(
+    mut a: AssemblyBuilderX64,
+    name: view str,
+    dst: RegisterX64,
+    src1: RegisterX64,
+    src2: OperandX64,
+    imm8: u8,
+    code: VexCode
+) {
+    assert !src2.is_imm()
+    if a.log_text {
+        if src1 == NOREG_X64 { a.log3(name, src2, dst.operand(), imm8.to_i32().operand()) }
+        else { a.log4(name, dst.operand(), src1.operand(), src2, imm8.to_i32().operand()) }
+    }
+    a.place_rm_imm(vex_code(code, dst, src1, src2), dst.index(), src2, imm8.to_i32(), 1)
+}
+
+// Instruction components
+
+/// Up to 7 bytes of machine code, the first one lowest, above a byte with their number. Whatever is above them is ignored.
+@derive(Copy)
+priv struct CodeBytes { raw: u64 }
+
+@inline(always) priv fn code1(byte: u8) -> CodeBytes { CodeBytes { raw: byte.to_u64() << 8 | 1 } }
+@inline(always) priv fn code2(first: u8, second: u8) -> CodeBytes { CodeBytes { raw: second.to_u64() << 16 | first.to_u64() << 8 | 2 } }
+
+/// `c` with another byte in front.
+@inline(always) priv fn CodeBytes.with_prefix(c: CodeBytes, byte: u8) -> CodeBytes {
+    CodeBytes { raw: (c.raw & ~0xff) << 8 | byte.to_u64() << 8 | (c.raw & 0xff) + 1 }
+}
+
+/// `c` with a REX prefix if it needs one.
+@inline(always) priv fn CodeBytes.with_rex(c: CodeBytes, rex: u8) -> CodeBytes { if rex == 0 { c } else { c.with_prefix(0x40 | rex) } }
+
+const REX_W: u8 = 0x8
+
+@inline(always) priv fn rex_w(reg: RegisterX64) -> u8 { if reg.size_bits() == SizeX64.Qword.index().to_u8() { REX_W } else { 0x0 } }
+/// The prefix without other bits, which selects `sil` instead of `dh`.
+@inline(always) priv fn rex_force(reg: RegisterX64) -> u8 { if reg.size() == .Byte && reg.index() >= 4 { 0x40 } else { 0x00 } }
+@inline(always) priv fn rex_r(reg: RegisterX64) -> u8 { (reg.raw & 0x8) >> 1 }
+@inline(always) priv fn rex_x(reg: RegisterX64) -> u8 { (reg.raw & 0x8) >> 2 }
+@inline(always) priv fn rex_b(reg: RegisterX64) -> u8 { (reg.raw & 0x8) >> 3 }
+
+/// The prefix for an instruction whose only register is `reg`.
+@inline(always) priv fn rex_reg(reg: RegisterX64) -> u8 { rex_w(reg) | rex_b(reg) | rex_force(reg) }
+@inline(always) priv fn rex_mem(op: OperandX64) -> u8 { (if op.size() == .Qword { REX_W } else { 0x0 }) | rex_x(op.index()) | rex_b(op.base()) }
+
+/// The prefix for an instruction whose only operand with registers is `op`.
+@inline(always) priv fn rex_rm(op: OperandX64) -> u8 { if op.is_reg() { rex_reg(op.base()) } else { rex_mem(op) } }
+
+@inline(always) priv fn rex_reg_rm(lhs: RegisterX64, rhs: OperandX64) -> u8 {
+    rex_w(lhs) | rex_force(lhs) | rex_r(lhs) | rex_x(rhs.index()) | rex_b(rhs.base()) | rex_force(rhs.base())
+}
+
+/// The three bytes of a VEX prefix and the opcode, still without registers.
+@derive(Copy)
+priv struct VexCode { raw: u32 }
+
+@inline(always) priv fn vex(code: u8, set_w: bool, mode: u8, prefix: u8) -> VexCode {
+    let w: u8 = if set_w { 0x80 } else { 0x0 }
+    VexCode { raw: 0b11000100 | mode.to_u32() << 8 | (w | prefix).to_u32() << 16 | code.to_u32() << 24 }
+}
+
+@inline(always) priv fn vex_code(code: VexCode, dst: RegisterX64, src1: RegisterX64, src2: OperandX64) -> CodeBytes {
+    let high = ((~dst.raw & 0x8) << 4) | ((~src2.index().raw & 0x8) << 3) | ((~src2.base().raw & 0x8) << 2)
+    let l: u8 = if dst.size() == .Ymmword { 1 << 2 } else { 0 }
+    let bytes = code.raw | high.to_u32() << 8 | (((~src1.raw & 0xf) << 3) | l).to_u32() << 16
+    CodeBytes { raw: bytes.to_u64() << 8 | 4 }
+}
+
+
+@inline(always) priv fn fits_i8(imm: i32) -> bool { imm.to_i8().to_i32() == imm }
+
+/// The ModRM byte for a memory operand that also needs a SIB byte, and its displacement.
+@overflow(wrap)
+@inline(always)
+priv fn mod_sib(rhs: OperandX64, regop: u8) -> CodeBytes {
+    let index = rhs.index()
+    let base = rhs.base()
+    let imm = rhs.imm()
+    let disp = imm.to_u32().to_u64()
+    let modrm = (regop & 0x7) << 3 | 0b100
+    let sib = rhs.scale_log() << 6 | (index.raw & 0x7) << 3 | base.raw & 0x7
+    if base == NOREG_X64 {
+        // An index that isn't scaled is left out, as upstream does
+        sib = if rhs.scale_log() == 0 { 0b00_100_101 } else { sib | 0b101 }
+        return CodeBytes { raw: disp << 24 | sib.to_u64() << 16 | modrm.to_u64() << 8 | 6 }
+    }
+    if index == NOREG_X64 {
+        assert rhs.scale_log() == 0
+        sib |= 0b100 << 3
+    }
+    let mod = displacement_mod(imm, base)
+    CodeBytes { raw: disp << 24 | sib.to_u64() << 16 | (mod << 6 | modrm).to_u64() << 8 | displacement_size(mod) + 2 }
+}
+
+/// The mode bits of a displacement: 0 for none, 1 for one byte and 2 for four.
+@inline(always) priv fn displacement_mod(imm: i32, base: RegisterX64) -> u8 {
+    // r13/bp-based addressing requires a displacement
+    if !fits_i8(imm) { 0b10 } else if imm == 0 && base.raw & 0x7 != 0b101 { 0b00 } else { 0b01 }
+}
+@inline(always) priv fn displacement_size(mod: u8) -> u64 { if mod == 0b10 { 4 } else { mod.to_u64() } }
+
+/// Places `head`, which are the bytes up to the opcode, and an operand, as one instruction. The low bits of `regop` are those
+/// of a register or a part of the opcode.
+@overflow(wrap)
+@inline(always)
+priv fn AssemblyBuilderX64.place_rm(mut a: AssemblyBuilderX64, head: CodeBytes, regop: u8, rhs: OperandX64) {
+    a.put2(head, a.operand_bytes(head, regop, rhs, 0))
+    a.commit()
+}
+
+/// The ModRM byte, and the SIB byte and the displacement if there are any. `extra` is the number of bytes of an immediate that
+/// follows.
+@overflow(wrap)
+@inline(always)
+priv fn AssemblyBuilderX64.operand_bytes(a: AssemblyBuilderX64, head: CodeBytes, regop: u8, rhs: OperandX64, extra: u32) -> CodeBytes {
+    let base = rhs.base()
+    let modrm = (regop & 0x7) << 3 | base.raw & 0x7
+    if rhs.is_simple_mem() {
+        let mod = displacement_mod(rhs.imm(), base)
+        return CodeBytes { raw: rhs.imm().to_u32().to_u64() << 16 | (mod << 6 | modrm).to_u64() << 8 | displacement_size(mod) + 1 }
+    }
+    if rhs.is_reg() { return code1(0b11 << 6 | modrm) }
+    assert !rhs.is_imm() // No encoding for right operand of this category
+    if base == RIP && rhs.index() == NOREG_X64 {
+        // The displacement is from the end of the instruction
+        let end = a.get_code_size() + (head.raw & 0xff).to_u32() + 5 + extra
+        return CodeBytes { raw: (rhs.imm().to_u32() - end).to_u64() << 16 | (modrm | 0b101).to_u64() << 8 | 5 }
+    }
+    mod_sib(rhs, regop)
+}
+
+/// `place_rm` with an immediate of `size` bytes.
+priv fn AssemblyBuilderX64.place_rm_imm(mut a: AssemblyBuilderX64, head: CodeBytes, regop: u8, rhs: OperandX64, imm: i32, size: u32) {
+    a.put2(head, a.operand_bytes(head, regop, rhs, size))
+    a.put_bytes(imm.to_u32().to_u64(), size.to_u64())
+    a.commit()
+}
+
+/// Places `head` and the distance to `label`.
+@overflow(wrap)
+priv fn AssemblyBuilderX64.place_label(mut a: AssemblyBuilderX64, head: CodeBytes, mut label: Label) {
+    let at = a.get_code_size() + (head.raw & 0xff).to_u32()
+    let distance: u32 = 0
+    if label.location == std.u32.MAX {
+        if label.id == 0 { label.id = a.name_label() }
+        a.pending_labels.push(Label { id: label.id, location: at })
+    } else {
+        distance = label.location - (4 + at)
+    }
+    a.put_together(head, CodeBytes { raw: distance.to_u64() << 8 | 4 })
+    a.commit()
+}
+
+/// How many bytes an instruction and what is written behind it can take. There is always room for that.
+const INSTRUCTION_ROOM: u64 = 32
+
+/// Appends the lowest `count` bytes of `bytes`, at most 8.
+@inline(always) @overflow(wrap)
+priv fn AssemblyBuilderX64.put_bytes(mut a: AssemblyBuilderX64, bytes: u64, count: u64) {
+    a.code.put_u64_le(a.pos, bytes)
+    a.pos += count
+}
+
+@inline(always) priv fn AssemblyBuilderX64.put(mut a: AssemblyBuilderX64, bytes: CodeBytes) { a.put_bytes(bytes.raw >> 8, bytes.raw & 0xff) }
+
+@inline(always) @overflow(wrap)
+priv fn AssemblyBuilderX64.put2(mut a: AssemblyBuilderX64, first: CodeBytes, second: CodeBytes) {
+    let at = a.pos
+    a.code.put_u64_le(at, first.raw >> 8)
+    at += first.raw & 0xff
+    a.code.put_u64_le(at, second.raw >> 8)
+    a.pos = at + (second.raw & 0xff)
+}
+
+/// `put2` for what takes at most 8 bytes in all.
+@inline(always) @overflow(wrap)
+priv fn AssemblyBuilderX64.put_together(mut a: AssemblyBuilderX64, first: CodeBytes, second: CodeBytes) {
+    a.put_bytes(first.raw >> 8 | second.raw >> 8 << ((first.raw & 0x7) << 3), (first.raw & 0xff) + (second.raw & 0xff))
+}
+
+/// Ends an instruction, and makes room for the next one.
+@inline(always) @overflow(wrap)
+priv fn AssemblyBuilderX64.commit(mut a: AssemblyBuilderX64) {
+    a.instruction_count += 1
+    a.make_room()
+}
+
+/// Upstream counts some instructions twice, which shows in the statistics.
+@inline(always) @overflow(wrap)
+priv fn AssemblyBuilderX64.count_twice(mut a: AssemblyBuilderX64) { a.instruction_count += 1 }
+
+@inline(always) @overflow(wrap)
+priv fn AssemblyBuilderX64.make_room(mut a: AssemblyBuilderX64) { if a.pos + INSTRUCTION_ROOM > a.code.len() { a.grow() } }
+
+@cold priv fn AssemblyBuilderX64.grow(mut a: AssemblyBuilderX64) {
+    // The capacity doubles, but only the pages in use are written
+    a.code.resize_u8(a.code.len() + 16384, 0)
+}
+
+// Logging of assembly in text form (Intel asm with VS disassembly formatting)
+
+priv fn AssemblyBuilderX64.log1(mut a: AssemblyBuilderX64, opcode: view str, op: OperandX64, cond: ConditionX64 = .Count) {
+    a.logger.start_line(opcode, CONDITION_SUFFIXES[cond.index()])
+    a.logger.put_operand(op)
+    a.logger.end_line()
+}
+
+priv fn AssemblyBuilderX64.log2(mut a: AssemblyBuilderX64, opcode: view str, op1: OperandX64, op2: OperandX64, cond: ConditionX64 = .Count) {
+    a.logger.start_line(opcode, CONDITION_SUFFIXES[cond.index()])
+    a.logger.put_operand(op1)
+    a.logger.put_byte(',')
+    a.logger.put_operand(op2)
+    a.logger.end_line()
+}
+
+priv fn AssemblyBuilderX64.log3(mut a: AssemblyBuilderX64, opcode: view str, op1: OperandX64, op2: OperandX64, op3: OperandX64) {
+    a.logger.start_line(opcode)
+    a.logger.put_operand(op1)
+    a.logger.put_byte(',')
+    a.logger.put_operand(op2)
+    a.logger.put_byte(',')
+    a.logger.put_operand(op3)
+    a.logger.end_line()
+}
+
+priv fn AssemblyBuilderX64.log4(mut a: AssemblyBuilderX64, opcode: view str, op1: OperandX64, op2: OperandX64, op3: OperandX64, op4: OperandX64) {
+    a.logger.start_line(opcode)
+    for op in [op1, op2, op3] {
+        a.logger.put_operand(op)
+        a.logger.put_byte(',')
+    }
+    a.logger.put_operand(op4)
+    a.logger.end_line()
+}
+
+priv fn AssemblyBuilderX64.log_jump(mut a: AssemblyBuilderX64, opcode: view str, label: Label, cond: ConditionX64 = .Count) {
+    a.logger.start_line(opcode, CONDITION_SUFFIXES[cond.index()])
+    a.logger.put_label(label)
+    a.logger.end_line()
+}
+
+priv fn AssemblyBuilderX64.log_lea(mut a: AssemblyBuilderX64, opcode: view str, reg: RegisterX64, label: Label) {
+    a.logger.start_line(opcode)
+    a.logger.put_operand(reg.operand())
+    a.logger.put_byte(',')
+    a.logger.put_label(label)
+    a.logger.end_line()
+}
+
+const POINTER_TEXT: ShortText = short_text(" ptr [")
+const START_TEXT: ShortText = short_text(".start")
+
+priv fn LogBuilder.put_operand(mut log: LogBuilder, op: OperandX64) {
+    let imm = op.imm()
+    if op.is_reg() {
+        log.put(REGISTER_TEXTS[op.base().raw])
+    } else if op.is_mem() {
+        if op.size_bits() != 0 {
+            log.put(SIZE_TEXTS[op.size_bits()])
+            log.put(POINTER_TEXT)
+        } else {
+            log.put_byte('[')
+        }
+        if op.base() == RIP {
+            log.put(START_TEXT)
+            if imm >= 0 { log.put_byte('+') }
+            log.put_signed(imm)
+            log.put_byte(']')
+            return
+        }
+        if op.base() != NOREG_X64 { log.put(REGISTER_TEXTS[op.base().raw]) }
+        if op.index() != NOREG_X64 {
+            if op.base() != NOREG_X64 { log.put_byte('+') }
+            log.put(REGISTER_TEXTS[op.index().raw])
+        }
+        if op.scale() != 1 {
+            log.put_byte('*')
+            log.put_byte('0' + op.scale())
+        }
+        if imm != 0 {
+            log.put_byte(if imm > 0 { '+' } else { '-' })
+            if imm > 0 && imm <= 9 { log.put_byte('0' + imm.to_u8()) }
+            else {
+                log.put_byte('0')
+                log.put_hex(imm.unsigned_abs().to_u64())
+                log.put_byte('h')
+            }
+        }
+        log.put_byte(']')
+    } else if imm >= 0 && imm <= 9 { log.put_byte('0' + imm.to_u8()) }
+    else {
+        log.put_hex(imm.to_u32().to_u64())
+        log.put_byte('h')
+    }
+}
+
+const SIZE_TEXTS: [ShortText; 8] = size_texts()
+
+priv fn size_texts() -> [ShortText; 8] {
+    let texts = [NO_TEXT; 8]
+    for i in 0..SIZE_NAMES.len() { texts[i] = short_text(SIZE_NAMES[i]) }
+    texts
+}
+
+/// By `raw`, which has another bit set for xmm and ymm registers
+const REGISTER_TEXTS: [ShortText; 256] = register_texts()
+
+priv fn register_texts() -> [ShortText; 256] {
+    let texts = [NO_TEXT; 256]
+    for size in 0..REGISTER_NAMES.len() {
+        for index in 0u8..16 { texts[RegisterX64.of(size_of_bits(size.to_u8()), index).raw] = short_text(REGISTER_NAMES[size][index]) }
+    }
+    texts
+}
+
+const SIZE_NAMES: [str; 7] = ["none", "byte", "word", "dword", "qword", "xmmword", "ymmword"]
+
+pub fn get_size_name(size: SizeX64) -> str { SIZE_NAMES[size.index()] }
+
+const REGISTER_NAMES: [[str; 16]; 7] = [
+    ["rip", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""],
+    ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b"],
+    ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w"],
+    ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d"],
+    ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"],
+    ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"],
+    ["ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7", "ymm8", "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15"],
+]
+
+pub fn get_register_name(reg: RegisterX64) -> str { REGISTER_NAMES[reg.size().index()][reg.index()] }

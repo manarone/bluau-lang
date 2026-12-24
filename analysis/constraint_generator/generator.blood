@@ -1,0 +1,167 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv const GENERATOR_RECURSION_LIMIT: u32 = 300
+priv const PRIMITIVE_INFERENCE_IN_TABLE_LIMIT: u64 = 500
+
+@derive(Copy)
+pub struct Inference { pub ty: TypeId, pub refinement: Option<RefinementId> = .None }
+
+pub struct InferencePack { pub tp: TypePackId, pub refinements: Vec<Option<RefinementId>> = [] }
+
+@derive(Copy, Eq)
+priv enum GeneratedFlow { Normal, Returns, Throws, Breaks, Continues }
+
+priv struct InteriorFreeTypes { types: Vec<TypeId> = [], packs: Vec<TypePackId> = [] }
+priv struct InferredBinding { scope: ScopeId, location: luau.ast.Location, types: TypeIds }
+
+pub struct RequiredTypes {
+    pub name: Name
+    pub exported_type_bindings: Map<Name, TypeFun> = Map.new()
+    pub cyclic: bool = false
+}
+
+/// Generate one module per instance. The frontend may prepare root_scope,
+/// provide imports keyed by the argument of require, and move in an existing
+/// graph for other modules of the same strongly connected component.
+pub struct ConstraintGenerator {
+    pub arena: ArenaId
+    pub normalizer: Normalizer
+    pub module_id: ModuleId
+    pub module_name: Name
+    pub user_defined_classes: bool = false
+    pub module: ModuleTypes = ModuleTypes {}
+    pub graph: ConstraintGraph = ConstraintGraph {}
+    pub deferred_constraints: Vec<ConstraintId> = []
+    pub global_scope: ScopeId
+    pub root_scope: ScopeId
+    pub type_function_root: ScopeId
+    pub scopes: Vec<(luau.ast.Location, ScopeId)> = []
+    pub imports: Map<luau.ast.ExprId, RequiredTypes> = Map.new()
+    pub dfg: DataFlowGraph
+    pub refinement_arena: RefinementArena = RefinementArena {}
+    pub errors: Vec<TypeError> = []
+    pub recursion_limit_met: bool = false
+    pub ast_type_alias_defining_scopes: Map<luau.ast.StatId, ScopeId> = Map.new()
+    pub ast_type_function_environment_scopes: Map<luau.ast.StatId, ScopeId> = Map.new()
+    pub registered_functions: Vec<luau.ast.StatId> = []
+    pub registration_errors: Map<luau.ast.StatId, TypeFunctionError> = Map.new()
+    priv recursion_count: u32 = 0
+    priv in_conditional: bool = false
+    priv polarity: Polarity = Polarity.NONE
+    priv large_table_depth: u64 = 0
+    priv interior: Vec<InteriorFreeTypes> = []
+    priv unions_to_simplify: Vec<TypeId> = []
+    priv uninitialized_globals: Set<Name> = Set.new()
+    priv inferred_bindings: Map<Symbol, InferredBinding> = Map.new()
+    priv local_types: Map<TypeId, TypeIds> = Map.new()
+    priv inferred_expr_cache: Map<luau.ast.ExprId, Inference> = Map.new()
+    priv prop_index_pairs_seen: Map<(TypeId, Name, bool), TypeId> = Map.new()
+    priv duplicate_classes: Set<luau.ast.StatId> = Set.new()
+}
+
+pub fn ConstraintGenerator.new(mut types: TypeStore, arena: ArenaId, module_id: ModuleId, module_name: Name,
+    global_scope: ScopeId, type_function_scope: ScopeId, move dfg: DataFlowGraph) -> ConstraintGenerator {
+    let root_scope = types.new_child_scope(global_scope, 0)
+    let type_function_root = types.new_child_scope(type_function_scope, 0)
+    ConstraintGenerator { arena, normalizer: Normalizer.new(arena, .New, false), module_id, module_name, global_scope, root_scope, type_function_root, dfg: move dfg }
+}
+
+pub fn ConstraintGenerator.run(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, block: luau.ast.StatId) fails { InternalCompilerError } {
+    let s = c.root_scope
+    let loc = tree.stat(block).loc
+    c.module.ast_types = NodeMap.sized(tree.exprs.len())
+    c.scopes.push((loc, s))
+    types.scopes[s.raw].location = loc
+    types.scopes[c.type_function_root.raw].location = loc
+    c.module.ast_scopes.insert(.Stat(block), s)
+    c.interior.push(InteriorFreeTypes {})
+    let ret = cg_fresh_pack(mut c, mut types, s)
+    types.scopes[s.raw].return_type = ret
+    let signature = types.add_function(c.arena, FunctionType { arg_types: ANY_TYPE_PACK, ret_types: ret })
+    cg_prepopulate(mut c, mut types, tree, s, block)
+    let start = c.graph.constraints.len()
+    if cg_block(mut c, mut types, tree, s, block)? is .Normal { cg_return(mut c, s, loc, EMPTY_TYPE_PACK, ret, false) }
+    let end = c.graph.constraints.len()
+    let result = cg_blocked(mut types, c.arena)
+    let id = c.graph.insert(Constraint {
+        scope: s, location: loc, module_name: c.module_name,
+        c: .Generalization(GeneralizationConstraint { generalized_type: result, source_type: signature, no_generics: true })
+    }, true)
+    c.deferred_constraints.push(id)
+    cg_owner(mut types, result, id)
+    cg_depend(mut c, start, end, id, false)
+    cg_finish_interior(mut c, mut types, s)
+    cg_finish_bindings(mut c, mut types)?
+    for i in 0..c.unions_to_simplify.len() {
+        let ty = c.unions_to_simplify[i]
+        let _ = cg_add(mut c, s, loc, .Simplify(SimplifyConstraint { ty }))
+    }
+    for name in c.uninitialized_globals.items_view() {
+        if s.lookup(types, Symbol.global(name)) is .Some(ty) && types.get(ty) is .Blocked(b) && b.owner.is_none() {
+            types.bind(ty, ERROR_TYPE)
+        }
+    }
+}
+
+pub fn ConstraintGenerator.run_on_fragment(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, resume: ScopeId, block: luau.ast.StatId) fails { InternalCompilerError } {
+    c.root_scope = resume
+    let environment = c.type_function_root
+    cg_prepopulate(mut c, mut types, tree, environment, block)
+    c.interior.push(InteriorFreeTypes {})
+    let _ = cg_block(mut c, mut types, tree, resume, block)?
+    let _ = c.interior.pop() ?? InteriorFreeTypes {}
+    cg_finish_bindings(mut c, mut types)?
+}
+
+priv fn cg_child(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, parent: ScopeId, node: luau.ast.NodeId) -> ScopeId {
+    let s = types.new_child_scope(parent, 0)
+    let loc = tree.location(node)
+    c.scopes.push((loc, s))
+    types.scopes[s.raw].location = loc
+    types.scopes[s.raw].vararg_pack = types.scopes[parent.raw].vararg_pack
+    types.scopes[parent.raw].children.push(s)
+    c.module.ast_scopes.insert(node, s)
+    s
+}
+
+priv fn cg_fresh(mut c: ConstraintGenerator, mut types: TypeStore, s: ScopeId, polarity: Polarity) -> TypeId {
+    let ty = types.fresh_type(c.arena, .Some(s), polarity)
+    let last = c.interior.len() - 1
+    c.interior[last].types.push(ty)
+    c.graph.free_types.insert(types, ty)
+    ty
+}
+
+priv fn cg_fresh_pack(mut c: ConstraintGenerator, mut types: TypeStore, s: ScopeId) -> TypePackId {
+    let tp = types.fresh_type_pack(c.arena, .Some(s), Polarity.POSITIVE)
+    let last = c.interior.len() - 1
+    c.interior[last].packs.push(tp)
+    tp
+}
+
+priv fn cg_finish_interior(mut c: ConstraintGenerator, mut types: TypeStore, s: ScopeId) {
+    let free = c.interior.pop() ?? InteriorFreeTypes {}
+    types.scopes[s.raw].interior_free_types = .Some(move free.types)
+    types.scopes[s.raw].interior_free_type_packs = .Some(move free.packs)
+}
+
+priv fn cg_pack(mut types: TypeStore, arena: ArenaId, move head: Vec<TypeId>, tail: Option<TypePackId>) -> TypePackId {
+    if head.is_empty() { return tail ?? EMPTY_TYPE_PACK }
+    types.add_type_pack(arena, move head, tail)
+}
+
+priv fn cg_report(mut c: ConstraintGenerator, loc: luau.ast.Location, move data: TypeErrorData) {
+    c.errors.push(TypeError { location: loc, module_name: c.module_name, data: move data })
+}
+
+priv fn cg_limit(mut c: ConstraintGenerator, loc: luau.ast.Location) -> bool {
+    if c.recursion_count < GENERATOR_RECURSION_LIMIT { return false }
+    cg_report(mut c, loc, .CodeTooComplex)
+    c.recursion_limit_met = true
+    true
+}
+
+priv fn cg_ice(c: ConstraintGenerator, loc: luau.ast.Location, move message: str) -> InternalCompilerError {
+    InternalCompilerError { message: move message, location: .Some(loc), module_name: .Some(c.module_name) }
+}

@@ -1,0 +1,329 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.bytecode
+
+@derive(Copy)
+pub struct SlotAllocationResult {
+    pub moves_removed: u32 = 0
+    pub frame_size_before: u32
+    pub frame_size_after: u32
+    pub applied: bool = false
+    pub moves_remaining: u32 = 0
+    pub loop_moves_remaining: u32 = 0
+}
+
+// Only move complete single-block lifetimes that cross no layout barrier.
+// NEWCLASS writes A before reading the superclass in B, so these cannot share a slot.
+pub fn is_layout_barrier(op: u32) -> bool {
+    op is LOP_NAMECALL | LOP_NAMECALLUDATA | LOP_CALL | LOP_CALLFB | LOP_RETURN | LOP_CONCAT |
+        LOP_SETLIST | LOP_FORNPREP | LOP_FORNLOOP | LOP_FORGPREP | LOP_FORGPREP_NEXT | LOP_FORGPREP_INEXT |
+        LOP_FORGLOOP | LOP_FASTCALL | LOP_FASTCALL1 | LOP_FASTCALL2 | LOP_FASTCALL2K | LOP_FASTCALL3 |
+        LOP_FASTPCALL | LOP_GETVARARGS | LOP_CAPTURE | LOP_CLOSEUPVALS | LOP_NEWCLASS
+}
+
+@derive(Copy)
+priv struct Interval {
+    block: u32 = std.u32.MAX
+    start: u32 = 0
+    finish: u32 = 0
+    fixed: bool = false
+    assigned: u32 = INVALID_REG
+}
+
+priv struct SlotAllocator {
+    intervals: Vec<Interval>
+    reserved: [bool; 256] = [false; 256]
+    identity: [bool; 256] = [false; 256]
+    minimum: u32 = 1
+    frame: u32
+    fast_call: Vec<bool>
+}
+
+// Inliner-created return phis inherit the first resolvable operand. A visited
+// set bounds the traversal even if it encounters cycles between loop phis.
+priv fn inherited_slot(f: BcFunction, value: BcOp) -> u32 {
+    let op = value
+    let pending: Vec<BcOp> = []
+    let seen: Set<BcOp> = []
+    loop {
+        let slot = match op {
+            .VmReg(r) => r
+            .Proj(i) => {
+                let proj = f.projections[i]
+                if !(proj.op is .Inst(_)) { return INVALID_REG }
+                (f.regs.lookup(proj.op) ?? INVALID_REG) + proj.index
+            }
+            .Inst(_) => f.regs.lookup(op) ?? INVALID_REG
+            .Phi(i) => {
+                if f.regs.lookup(op) is .Some(r) { r }
+                else {
+                    if seen.insert(op) {
+                        let n = f.phis[i].ops.len()
+                        while n > 0 {
+                            n -= 1
+                            pending.push(f.phis[i].ops[n])
+                        }
+                    }
+                    op = pending.pop() ?? return INVALID_REG
+                    continue
+                }
+            }
+            _ => {
+                op = pending.pop() ?? return INVALID_REG
+                continue
+            }
+        }
+        return if slot < f.meta.maxstacksize { slot } else { INVALID_REG }
+    }
+}
+
+priv fn SlotAllocator.reserve(mut s: SlotAllocator, slot: u32) {
+    if slot < s.frame {
+        s.reserved[slot] = true
+        s.minimum = std.num.max(s.minimum, slot + 1)
+    }
+}
+
+priv fn SlotAllocator.fix(mut s: SlotAllocator, f: BcFunction, op: BcOp) {
+    let producer = if op is .Proj(i) { f.projections[i].op } else { op }
+    if producer is .Inst(i) { s.intervals[i].fixed = true }
+    s.reserve(inherited_slot(f, op))
+}
+
+priv fn imm_at(f: BcFunction, ins: BcInst, pos: u32) -> Option<i32> {
+    if pos < ins.ops.len() && ins.ops[pos] is .Imm(i) && f.immediates[i] is .Int(n) { return .Some(n) }
+    .None
+}
+
+priv fn SlotAllocator.reserve_layout(mut s: SlotAllocator, f: BcFunction, node: BcOp, ins: BcInst, open: bool) {
+    s.fix(f, node)
+    for v in ins.ops { s.fix(f, v) }
+    let base = inherited_slot(f, node)
+    let width: u32 = 0
+    if ins.op is LOP_CALL | LOP_CALLFB {
+        // Reserve fixed results even when the inliner never projects them.
+        let n = imm_at(f, ins, 1) ?? 0
+        if n > 0 { width = n.to_u32() }
+    } else if ins.op == LOP_FORNPREP { width = 4 }
+    else if ins.op == LOP_FORGLOOP && !ins.ops.is_empty() {
+        // Generic-for stores a key/value pair even when the loop has just one variable.
+        base = inherited_slot(f, ins.ops[0])
+        let vars = imm_at(f, ins, 4) ?? 2
+        width = std.num.max(vars, 2).to_u32() + 3
+    }
+    if open {
+        base = inherited_slot(f, node)
+        for v in ins.ops {
+            if base != INVALID_REG { break }
+            base = inherited_slot(f, v)
+        }
+        width = s.frame
+    }
+    for slot in base..std.num.min(base + width, s.frame) { s.reserve(slot) }
+}
+
+priv fn SlotAllocator.scan(mut s: SlotAllocator, f: BcFunction) -> bool {
+    if s.frame == 0 || !f.meta.debug_locals.is_empty() || !f.meta.typed_locals.is_empty() { return false }
+    for i in 0..f.meta.numparams {
+        s.identity[i] = true
+        s.reserve(i)
+    }
+    for proj in f.projections {
+        let .Inst(i) = proj.op else { return false }
+        s.intervals[i].fixed = true
+    }
+    // Uses occupy even positions. Definitions sort just after them.
+    for i in 0..f.blocks.len() {
+        let block: view BcBlock = f.blocks[i]
+        if block.dead { continue }
+        for phi in block.phis {
+            if !(phi is .Phi(_)) || inherited_slot(f, phi) == INVALID_REG { return false }
+            s.fix(f, phi)
+            for input in f.operands(phi) {
+                if inherited_slot(f, input) == INVALID_REG { return false }
+                s.fix(f, input)
+            }
+        }
+        for pos in 0..block.ops.len() {
+            let .Inst(id) = block.ops[pos] else { return false }
+            s.intervals[id].block = i.to_u32()
+            s.intervals[id].start = pos.to_u32() * 2 + 1
+            s.intervals[id].finish = pos.to_u32() * 2 + 1
+            if is_fast_call(f.instructions[id].op) { s.fast_call[i] = true }
+        }
+    }
+    for i in 0..f.projections.len() {
+        let producer = f.projections[i].op.index()
+        if s.intervals[producer].block != std.u32.MAX && is_layout_barrier(f.instructions[producer].op) {
+            s.reserve(inherited_slot(f, .Proj(i.to_u32())))
+        }
+    }
+    for i in 0..f.blocks.len() {
+        let block: view BcBlock = f.blocks[i]
+        if block.dead { continue }
+        let open = false
+        let last_barrier: u32 = 0
+        for node in block.ops {
+            let ins: view BcInst = f.instructions[node.index()]
+            let op = ins.op
+            let pos = s.intervals[node.index()].start - 1
+            let barrier = is_layout_barrier(op)
+            let producer = (op is LOP_CALL | LOP_CALLFB | LOP_GETVARARGS) && imm_at(f, ins, 1) == .Some(-1)
+            let consumer = ((op is LOP_CALL | LOP_CALLFB | LOP_RETURN) && imm_at(f, ins, 0) == .Some(-1)) ||
+                (op == LOP_SETLIST && imm_at(f, ins, 1) == .Some(-1))
+            if barrier { s.reserve_layout(f, node, ins, producer || consumer) }
+            if open { s.fix(f, node) }
+            for v in ins.ops {
+                if v is .Inst(j) {
+                    let interval = s.intervals[j]
+                    if interval.block != i || pos < interval.start || barrier || open || last_barrier > interval.start {
+                        s.intervals[j].fixed = true
+                    }
+                    s.intervals[j].finish = std.num.max(interval.finish, pos)
+                } else if v is .VmReg(r) {
+                    if r >= s.frame { return false }
+                    s.identity[r] = true
+                    s.reserve(r)
+                }
+            }
+            if op == LOP_CAPTURE && imm_at(f, ins, 0) == .Some(LCT_REF.to_i32()) && ins.ops.len() > 1 {
+                let r = inherited_slot(f, ins.ops[1])
+                if r == INVALID_REG { return false }
+                s.identity[r] = true
+                s.reserve(r)
+            }
+            if barrier { last_barrier = pos }
+            if consumer { open = false }
+            if producer { open = true }
+        }
+    }
+    for i in 0..s.intervals.len() {
+        if s.intervals[i].block == std.u32.MAX { continue }
+        let slot = inherited_slot(f, .Inst(i.to_u32()))
+        if slot != INVALID_REG && (s.identity[slot] || s.intervals[i].fixed) { s.reserve(slot) }
+    }
+    true
+}
+
+priv fn SlotAllocator.allocated(s: SlotAllocator, f: BcFunction, v: BcOp) -> u32 {
+    if v is .Inst(i) && s.intervals[i].assigned != INVALID_REG { return s.intervals[i].assigned }
+    if v is .Proj(i) {
+        let proj = f.projections[i]
+        return std.num.min(s.allocated(f, proj.op) + proj.index, INVALID_REG)
+    }
+    inherited_slot(f, v)
+}
+
+priv fn SlotAllocator.adjacent_move(s: SlotAllocator, f: BcFunction, ins: BcInst, interval: Interval) -> u32 {
+    if ins.uses.len() == 1 && ins.uses[0] is .Inst(i) && f.instructions[i].op == LOP_MOVE &&
+        s.intervals[i].block == interval.block && s.intervals[i].start == interval.start + 2 {
+        return inherited_slot(f, ins.uses[0])
+    }
+    INVALID_REG
+}
+
+priv fn SlotAllocator.coalesced(s: SlotAllocator, f: BcFunction) -> Vec<BcOp> {
+    let moves: Vec<BcOp> = []
+    for i in 0..f.instructions.len() {
+        let ins: view BcInst = f.instructions[i]
+        let block = s.intervals[i].block
+        // FASTCALL skips encode bytecode distances. Preserve them until offsets can be repatched.
+        if block == std.u32.MAX || s.fast_call[block] || ins.op != LOP_MOVE || ins.ops.is_empty() { continue }
+        let node = BcOp.Inst(i.to_u32())
+        let src = ins.ops[0]
+        let a = inherited_slot(f, node)
+        let b = inherited_slot(f, src)
+        if a == INVALID_REG || b == INVALID_REG || a == b { continue }
+        let slot = s.allocated(f, node)
+        if slot != INVALID_REG && slot == s.allocated(f, src) { moves.push(node) }
+    }
+    moves
+}
+
+priv fn SlotAllocator.assign(mut s: SlotAllocator, mut f: BcFunction, mut result: SlotAllocationResult) {
+    // Block order, then instruction order, is already the left-edge order.
+    let peak = s.minimum
+    for block in f.blocks {
+        if block.dead { continue }
+        let occupied: [u32; 256] = [0; 256]
+        for node in block.ops {
+            let old = inherited_slot(f, node)
+            if old == INVALID_REG || s.reserved[old] { continue }
+            let interval = s.intervals[node.index()]
+            let ins: view BcInst = f.instructions[node.index()]
+            let copy = ins.op == LOP_MOVE && !ins.ops.is_empty()
+            let slot = if copy { s.allocated(f, ins.ops[0]) } else { s.adjacent_move(f, ins, interval) }
+            if slot == INVALID_REG || s.identity[slot] || occupied[slot] >= interval.start || (copy && s.reserved[slot]) {
+                slot = 0
+                while slot < INVALID_REG && (s.reserved[slot] || occupied[slot] >= interval.start) { slot += 1 }
+                if slot == INVALID_REG { return }
+            }
+            occupied[slot] = interval.finish
+            s.intervals[node.index()].assigned = slot
+            peak = std.num.max(peak, slot + 1)
+        }
+    }
+    let moves = s.coalesced(f)
+    // Prefer fewer moves, using frame size to break ties.
+    if moves.is_empty() && peak >= s.frame { return }
+    for i in 0..s.intervals.len() {
+        let slot = s.intervals[i].assigned
+        if slot != INVALID_REG { f.regs.insert(.Inst(i.to_u32()), slot) }
+    }
+    f.meta.maxstacksize = peak
+    for node in moves {
+        let src = f.operands(node)[0]
+        let users = std.mem.replace(mut f.instructions[node.index()].uses, [])
+        for user in users { f.replace_operand(user, node, src) }
+        f.erase_op(node)
+        let _ = f.regs.remove(node)
+    }
+    result.applied = true
+    result.frame_size_after = peak
+    result.moves_removed = moves.len().to_u32()
+}
+
+priv fn count_residual_moves(f: BcFunction, mut result: SlotAllocationResult) {
+    let body = Vec.filled<bool>(f.blocks.len(), false)
+    for i in 0..f.blocks.len() {
+        if f.blocks[i].dead { continue }
+        for edge in f.blocks[i].successors {
+            if edge.kind != .Loop { continue }
+            // Natural loop of a back edge: the header plus all paths to this latch avoiding the header.
+            let header = edge.target.index()
+            let visited = Vec.filled<bool>(f.blocks.len(), false)
+            visited[header] = true
+            body[header] = true
+            let work: Vec<u32> = [i.to_u32()]
+            while (try work.pop()).ok() is .Some(current) {
+                if visited[current] { continue }
+                visited[current] = true
+                body[current] = true
+                for pred in f.blocks[current].predecessors { work.push(pred.target.index()) }
+            }
+        }
+    }
+    for i in 0..f.blocks.len() {
+        if f.blocks[i].dead { continue }
+        for node in f.blocks[i].ops {
+            if f.instructions[node.index()].op == LOP_MOVE {
+                result.moves_remaining += 1
+                if body[i] { result.loop_moves_remaining += 1 }
+            }
+        }
+    }
+}
+
+pub fn allocate_bytecode_slots(mut f: BcFunction) -> SlotAllocationResult {
+    let frame = f.meta.maxstacksize
+    let result = SlotAllocationResult { frame_size_before: frame, frame_size_after: frame }
+    let s = SlotAllocator {
+        frame,
+        intervals: Vec.filled(f.instructions.len(), Interval {}),
+        fast_call: Vec.filled(f.blocks.len(), false)
+    }
+    if s.scan(f) {
+        s.assign(mut f, mut result)
+        count_residual_moves(f, mut result)
+    }
+    result
+}

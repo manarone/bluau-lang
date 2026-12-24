@@ -1,0 +1,692 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+/// Comparisons, jumps and guards. Returns whether `inst` is one of them.
+fn IrLoweringX64.lower_control_inst(mut l: IrLoweringX64, inst: IrInst, index: u32, next: u32) -> bool {
+    match inst.cmd {
+        .SELECT_NUM => {
+            let result = l.define(index, l.alloc_reg_or_reuse(.Xmmword, index, [inst.ops[0], inst.ops[2], inst.ops[3]])) // can't reuse b if a is a memory operand
+            let tmp = l.scoped_reg(.Xmmword)
+            defer { tmp.drop(mut l) }
+            if inst.ops[2].kind == .Inst {
+                let rhs = l.mem_reg_double_op(inst.ops[3])
+                l.build.vcmpeqsd(tmp.reg, l.reg_op(inst.ops[2]), rhs)
+            } else {
+                l.build.vmovsd(tmp.reg, l.mem_reg_double_op(inst.ops[2]))
+                l.build.vcmpeqsd(tmp.reg, tmp.reg, l.mem_reg_double_op(inst.ops[3]))
+            }
+            if inst.ops[0].kind == .Inst {
+                let rhs = l.mem_reg_double_op(inst.ops[1])
+                l.build.vblendvpd(result, l.reg_op(inst.ops[0]), rhs, tmp.reg)
+            } else {
+                l.build.vmovsd(result, l.mem_reg_double_op(inst.ops[0]))
+                l.build.vblendvpd(result, result, l.mem_reg_double_op(inst.ops[1]), tmp.reg)
+            }
+        }
+        .SELECT_INT64 => {
+            // Select B if C cond D, otherwise select A
+            // A, B: int64 (endpoints), C, D: int64 (condition arguments), E: condition
+            let result = l.define(index, l.alloc_reg_or_reuse(.Qword, index, [inst.ops[0]]))
+            let cond = condition_op(inst.ops[4])
+
+            // Start with falseVal (A), conditionally replace with trueVal (B)
+            l.build.mov(result, l.mem_reg_int64_op(inst.ops[0]))
+            let tmp = l.scoped_reg(.Qword)
+            defer { tmp.drop(mut l) }
+            // Compare C vs D
+            if inst.ops[2].kind == .Inst {
+                let rhs = l.mem_reg_int64_op(inst.ops[3])
+                l.build.cmp(l.reg_op(inst.ops[2]), rhs)
+            }
+            else {
+                l.build.mov(tmp.reg, l.mem_reg_int64_op(inst.ops[2]))
+                l.build.cmp(tmp.reg, l.mem_reg_int64_op(inst.ops[3]))
+            }
+
+            // If condition is true, select B instead
+            l.build.cmov(get_condition_int(cond), result, l.mem_reg_int64_op(inst.ops[1]))
+        }
+        .SELECT_VEC => {
+            let result = l.define(index, l.alloc_reg_or_reuse(.Xmmword, index, [inst.ops[2], inst.ops[3]]))
+            let tmp1 = ScopedRegX64 {}
+            defer { tmp1.drop(mut l) }
+            let tmp2 = ScopedRegX64 {}
+            defer { tmp2.drop(mut l) }
+            let tmpc = l.vec_op(inst.ops[2], mut tmp1)
+            let tmpd = l.vec_op(inst.ops[3], mut tmp2)
+            l.build.vcmpeqps(result, tmpc, tmpd)
+            let rhs = l.vec_op(inst.ops[1], mut tmp2)
+            l.build.vblendvps(result, l.vec_op(inst.ops[0], mut tmp1), rhs, result)
+        }
+        .SELECT_IF_TRUTHY => {
+            let result = l.define(index, l.alloc_reg(.Xmmword, index)) // No reuse since multiple inputs can be shared
+            // Place lhs as the result, we will overwrite it with rhs if 'A' is falsy later
+            l.build.vmovaps(result, l.reg_op(inst.ops[1]))
+
+            // Get rhs register early, so a potential restore happens on both sides of a conditional control flow
+            let c = l.reg_op(inst.ops[2])
+            let tmp = l.scoped_reg(.Dword)
+            defer { tmp.drop(mut l) }
+            let save_rhs = Label {}
+            let exit = Label {}
+            // Check tag first
+            l.build.vpextrd(tmp.reg, l.reg_op(inst.ops[0]), 3)
+            l.build.cmp(tmp.reg, LUA_TBOOLEAN.to_i32())
+            l.build.jcc(.Below, mut save_rhs) // rhs if 'A' is nil
+            l.build.jcc(.Above, mut exit) // Keep lhs if 'A' is not a boolean
+            // Check the boolean value
+            l.build.vpextrd(tmp.reg, l.reg_op(inst.ops[0]), 0)
+            l.build.test_(tmp.reg, tmp.reg)
+            l.build.jcc(.NotZero, mut exit) // Keep lhs if 'A' is true
+            l.build.set_label(mut save_rhs)
+            l.build.vmovaps(result, c)
+            l.build.set_label(mut exit)
+        }
+        .NOT_ANY => {
+            // TODO: if we have a single user which is a STORE_INT, we are missing the opportunity to write directly to target
+            let result = l.define(index, l.alloc_reg_or_reuse(.Dword, index, [inst.ops[0], inst.ops[1]]))
+
+            // Get rhs register early, so a potential restore happens on both sides of a conditional control flow
+            let op_b: RegisterX64 = if inst.ops[1].kind == .Inst { l.reg_op(inst.ops[1]) } else { NOREG_X64 }
+            let save_one = Label {}
+            let save_zero = Label {}
+            let exit = Label {}
+            if inst.ops[0].kind == .Constant {
+                // Other cases should've been constant folded
+                assert l.tag_op(inst.ops[0]) == LUA_TBOOLEAN
+            } else {
+                l.build.cmp(l.reg_op(inst.ops[0]), LUA_TNIL.to_i32())
+                l.build.jcc(.Equal, mut save_one)
+                l.build.cmp(l.reg_op(inst.ops[0]), LUA_TBOOLEAN.to_i32())
+                l.build.jcc(.NotEqual, mut save_zero)
+            }
+            if inst.ops[1].kind == .Constant {
+                // If value is 1, we fallthrough to storing 0
+                if l.int_op(inst.ops[1]) == 0 { l.build.jmp(mut save_one) }
+            } else {
+                l.build.cmp(op_b, 0i32)
+                l.build.jcc(.Equal, mut save_one)
+            }
+            l.build.set_label(mut save_zero)
+            l.build.mov(result, 0i32)
+            l.build.jmp(mut exit)
+            l.build.set_label(mut save_one)
+            l.build.mov(result, 1i32)
+            l.build.set_label(mut exit)
+        }
+        .CMP_INT => {
+            // Cannot reuse operand registers as a target because we have to modify it before the comparison
+            let result = l.define(index, l.alloc_reg(.Dword, index))
+
+            // We are going to operate on byte register, those do not clear high bits on write
+            l.build.xor_(result, result)
+            let cond = condition_op(inst.ops[2])
+            if inst.ops[0].kind == .Constant {
+                l.build.cmp(l.reg_op(inst.ops[1]), l.int_op(inst.ops[0]))
+                l.build.setcc(get_condition_int(cond).inverse(), byte_reg(result))
+            } else if inst.ops[0].kind == .Inst {
+                l.build.cmp(l.reg_op(inst.ops[0]), l.int_op(inst.ops[1]))
+                l.build.setcc(get_condition_int(cond), byte_reg(result))
+            } else {
+                assert false // Unsupported instruction form
+            }
+        }
+        .CMP_ANY => {
+            assert inst.ops[0].kind == .VmReg && inst.ops[1].kind == .VmReg
+            let cond = condition_op(inst.ops[2])
+            let result = l.define(index, l.alloc_reg(.Dword, index))
+            let skip = Label {}
+            let exit = Label {}
+            // For equality comparison, 'luaV_equalval' expects tag to be equal before the call
+            if cond == .Equal {
+                let tmp = l.scoped_reg(.Dword)
+                defer { tmp.drop(mut l) }
+                l.build.mov(tmp.reg, l.mem_reg_tag_op(inst.ops[0]))
+                l.build.cmp(l.mem_reg_tag_op(inst.ops[1]), tmp.reg)
+
+                // If the tags are not equal, skip the call and set result to 0
+                l.build.jcc(.NotEqual, mut skip)
+            }
+            {
+                let spill_guard = l.scoped_spills()
+                defer { l.restore_scoped_spills(spill_guard) }
+                let call_wrap = IrCallWrapperX64.new(l.build.abi)
+                call_wrap.add_argument(.Qword, R_STATE_X64)
+                call_wrap.add_argument(.Qword, luau_reg_address(vm_reg_op(inst.ops[0])))
+                call_wrap.add_argument(.Qword, luau_reg_address(vm_reg_op(inst.ops[1])))
+                call_wrap.set_result_register(result, index)
+                if cond == .LessEqual {
+                    call_wrap.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_LUA_V_LESSEQUAL))
+                } else if cond == .Less {
+                    call_wrap.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_LUA_V_LESSTHAN))
+                } else if cond == .Equal {
+                    call_wrap.call(mut l, qword(R_NATIVE_CONTEXT_X64, NATIVE_CONTEXT_LUA_V_EQUALVAL))
+                } else {
+                    assert false // Unsupported condition
+                }
+                emit_update_base(mut l.build)
+            }
+            if cond == .Equal {
+                l.build.jmp(mut exit)
+                l.build.set_label(mut skip)
+                l.build.xor_(result, result)
+                l.build.set_label(mut exit)
+            }
+
+            // If case we made a call, skip high register bits clear, only consumer is JUMP_CMP_INT which doesn't read them
+        }
+        .CMP_TAG => {
+            // Cannot reuse operand registers as a target because we have to modify it before the comparison
+            let result = l.define(index, l.alloc_reg(.Dword, index))
+
+            // We are going to operate on byte register, those do not clear high bits on write
+            l.build.xor_(result, result)
+            let cond = condition_op(inst.ops[2])
+            assert cond == .Equal || cond == .NotEqual
+            let cond_x64 = get_condition_int(cond)
+            if l.tag_op(inst.ops[1]) == LUA_TNIL && inst.ops[0].kind == .Inst {
+                l.build.test_(l.reg_op(inst.ops[0]), l.reg_op(inst.ops[0]))
+            } else {
+                l.build.cmp(l.mem_reg_tag_op(inst.ops[0]), l.tag_op(inst.ops[1]).to_i32())
+            }
+            l.build.setcc(cond_x64, byte_reg(result))
+        }
+        .CMP_SPLIT_TVALUE => {
+            // Cannot reuse operand registers as a target because we have to modify it before the comparison
+            let result = l.define(index, l.alloc_reg(.Dword, index))
+
+            // Second operand of this instruction must be a constant
+            // Without a constant type, we wouldn't know the correct way to compare the values at lowering time
+            assert inst.ops[1].kind == .Constant
+
+            // We are going to operate on byte registers, those do not clear high bits on write
+            l.build.xor_(result, result)
+            let cond = condition_op(inst.ops[4])
+            assert cond == .Equal || cond == .NotEqual
+
+            // Check tag equality first
+            let tmp1 = l.scoped_reg(.Byte)
+            defer { tmp1.drop(mut l) }
+            if inst.ops[0].kind != .Constant {
+                l.build.cmp(l.reg_op(inst.ops[0]), l.tag_op(inst.ops[1]).to_i32())
+                l.build.setcc(get_condition_int(cond), byte_reg(tmp1.reg))
+            } else {
+                // Constant folding had to handle different constant tags
+                assert l.tag_op(inst.ops[0]) == l.tag_op(inst.ops[1])
+            }
+            if l.tag_op(inst.ops[1]) == LUA_TBOOLEAN {
+                if inst.ops[2].kind == .Constant { l.build.cmp(l.reg_op(inst.ops[3]), l.int_op(inst.ops[2])) }
+                else if inst.ops[3].kind == .Constant {
+                    // swapped arguments
+                    l.build.cmp(l.reg_op(inst.ops[2]), l.int_op(inst.ops[3]))
+                } else {
+                    let rhs = l.reg_op(inst.ops[3])
+                    l.build.cmp(l.reg_op(inst.ops[2]), rhs)
+                }
+                l.build.setcc(get_condition_int(cond), byte_reg(result))
+            } else if l.tag_op(inst.ops[1]) == LUA_TSTRING {
+                let rhs = l.reg_op(inst.ops[3])
+                l.build.cmp(l.reg_op(inst.ops[2]), rhs)
+                l.build.setcc(get_condition_int(cond), byte_reg(result))
+            } else if l.tag_op(inst.ops[1]) == LUA_TNUMBER {
+                if inst.ops[2].kind == .Constant {
+                    let rhs = l.mem_reg_double_op(inst.ops[2])
+                    l.build.vucomisd(l.reg_op(inst.ops[3]), rhs)
+                } else if inst.ops[3].kind == .Constant {
+                    // swapped arguments
+                    let rhs = l.mem_reg_double_op(inst.ops[3])
+                    l.build.vucomisd(l.reg_op(inst.ops[2]), rhs)
+                } else {
+                    let rhs = l.reg_op(inst.ops[3])
+                    l.build.vucomisd(l.reg_op(inst.ops[2]), rhs)
+                }
+                if inst.ops[2] == inst.ops[3] {
+                    // When numbers are the same, we only need to check parity to detect NaN
+                    if cond == .Equal { l.build.setcc(.NotParity, byte_reg(result)) }
+                    else { l.build.setcc(.Parity, byte_reg(result)) }
+                } else {
+                    let tmp2 = l.scoped_reg(.Dword)
+                    defer { tmp2.drop(mut l) }
+                    if cond == .Equal {
+                        l.build.mov(tmp2.reg, 0i32)
+                        l.build.setcc(.NotParity, byte_reg(result))
+                        l.build.cmov(.NotEqual, result, tmp2.reg)
+                    } else {
+                        l.build.mov(tmp2.reg, 1i32)
+                        l.build.setcc(.Parity, byte_reg(result))
+                        l.build.cmov(.NotEqual, result, tmp2.reg)
+                    }
+                }
+            } else {
+                assert false // unsupported type tag in CMP_SPLIT_TVALUE
+            }
+            if inst.ops[0].kind != .Constant {
+                if cond == .Equal { l.build.and_(byte_reg(result), byte_reg(tmp1.reg)) }
+                else { l.build.or_(byte_reg(result), byte_reg(tmp1.reg)) }
+            }
+        }
+        .JUMP => l.jump_or_abort(inst.ops[0], index, next)
+        .JUMP_IF_TRUTHY => {
+            jump_if_truthy(mut l, vm_reg_op(inst.ops[0]), inst.ops[1].index, inst.ops[2].index)
+            l.jump_or_fallthrough(inst.ops[2].index, next)
+        }
+        .JUMP_IF_FALSY => {
+            jump_if_falsy(mut l, vm_reg_op(inst.ops[0]), inst.ops[1].index, inst.ops[2].index)
+            l.jump_or_fallthrough(inst.ops[2].index, next)
+        }
+        .JUMP_EQ_TAG => {
+            assert inst.ops[1].kind == .Inst || inst.ops[1].kind == .Constant
+            let opb: OperandX64 = if inst.ops[1].kind == .Inst { l.reg_op(inst.ops[1]).operand() } else { l.tag_op(inst.ops[1]).to_i32().operand() }
+            if inst.ops[0].kind == .Constant { l.build.cmp(opb, l.tag_op(inst.ops[0]).to_i32()) }
+            else { l.build.cmp(l.mem_reg_tag_op(inst.ops[0]), opb) }
+            if l.is_fallthrough_block(inst.ops[3].index, next) {
+                l.build.jcc(.Equal, mut l.function.blocks[inst.ops[2].index].label)
+                l.jump_or_fallthrough(inst.ops[3].index, next)
+            } else {
+                l.build.jcc(.NotEqual, mut l.function.blocks[inst.ops[3].index].label)
+                l.jump_or_fallthrough(inst.ops[2].index, next)
+            }
+        }
+        .JUMP_CMP_INT => {
+            let cond = condition_op(inst.ops[2])
+            if (cond == .Equal || cond == .NotEqual) && l.int_op(inst.ops[1]) == 0 {
+                let invert = cond == .NotEqual
+                l.build.test_(l.reg_op(inst.ops[0]), l.reg_op(inst.ops[0]))
+                if l.is_fallthrough_block(inst.ops[3].index, next) {
+                    l.build.jcc(if invert { .Zero } else { .NotZero }, mut l.function.blocks[inst.ops[4].index].label)
+                    l.jump_or_fallthrough(inst.ops[3].index, next)
+                } else {
+                    l.build.jcc(if invert { .NotZero } else { .Zero }, mut l.function.blocks[inst.ops[3].index].label)
+                    l.jump_or_fallthrough(inst.ops[4].index, next)
+                }
+            } else {
+                l.build.cmp(l.reg_op(inst.ops[0]), l.int_op(inst.ops[1]))
+                l.build.jcc(get_condition_int(cond), mut l.function.blocks[inst.ops[3].index].label)
+                l.jump_or_fallthrough(inst.ops[4].index, next)
+            }
+        }
+        .JUMP_CMP_INT64 => {
+            let cond = condition_op(inst.ops[2])
+            let cc = get_condition_int(cond)
+
+            // Constant propagation can place a constant on either side and there is no form comparing an immediate
+            // against a register, so the operands are swapped and the condition inverted, like CMP_INT64 does
+            if inst.ops[0].kind == .Constant {
+                let rhs = l.mem_reg_int64_op(inst.ops[0])
+                l.build.cmp(l.reg_op(inst.ops[1]), rhs)
+                cc = cc.inverse()
+            } else {
+                let rhs = l.mem_reg_int64_op(inst.ops[1])
+                l.build.cmp(l.reg_op(inst.ops[0]), rhs)
+            }
+            l.build.jcc(cc, mut l.function.blocks[inst.ops[3].index].label)
+            l.jump_or_fallthrough(inst.ops[4].index, next)
+        }
+        .JUMP_EQ_POINTER => {
+            let rhs = l.reg_op(inst.ops[1])
+            l.build.cmp(l.reg_op(inst.ops[0]), rhs)
+            l.build.jcc(.Equal, mut l.function.blocks[inst.ops[2].index].label)
+            l.jump_or_fallthrough(inst.ops[3].index, next)
+        }
+        .JUMP_CMP_NUM => {
+            let cond = condition_op(inst.ops[2])
+            let tmp = l.scoped_reg(.Xmmword)
+            defer { tmp.drop(mut l) }
+            let rhs = l.mem_reg_double_op(inst.ops[1])
+            jump_on_number_cmp(mut l.build, tmp.reg, l.mem_reg_double_op(inst.ops[0]), rhs, cond, mut l.function.blocks[inst.ops[3].index].label, false)
+            l.jump_or_fallthrough(inst.ops[4].index, next)
+        }
+        .JUMP_CMP_FLOAT => {
+            let cond = condition_op(inst.ops[2])
+            let tmp = l.scoped_reg(.Xmmword)
+            defer { tmp.drop(mut l) }
+            let rhs = l.mem_reg_float_op(inst.ops[1])
+            jump_on_number_cmp(mut l.build, tmp.reg, l.mem_reg_float_op(inst.ops[0]), rhs, cond, mut l.function.blocks[inst.ops[3].index].label, true)
+            l.jump_or_fallthrough(inst.ops[4].index, next)
+        }
+        .JUMP_FORN_LOOP_COND => {
+            let tmp1 = l.scoped_reg(.Xmmword)
+            defer { tmp1.drop(mut l) }
+            let tmp2 = l.scoped_reg(.Xmmword)
+            defer { tmp2.drop(mut l) }
+            let tmp3 = l.scoped_reg(.Xmmword)
+            defer { tmp3.drop(mut l) }
+            let index_reg: RegisterX64 = if inst.ops[0].kind == .Inst { l.reg_op(inst.ops[0]) } else { tmp1.reg }
+            let limit: RegisterX64 = if inst.ops[1].kind == .Inst { l.reg_op(inst.ops[1]) } else { tmp2.reg }
+            if inst.ops[0].kind != .Inst { l.build.vmovsd(tmp1.reg, l.mem_reg_double_op(inst.ops[0])) }
+            if inst.ops[1].kind != .Inst { l.build.vmovsd(tmp2.reg, l.mem_reg_double_op(inst.ops[1])) }
+            let direct = Label {}
+            // step > 0
+            let rhs = l.build.f64(0.0)
+            jump_on_number_cmp(mut l.build, tmp3.reg, l.mem_reg_double_op(inst.ops[2]), rhs, .Greater, mut direct, false)
+
+            // !(limit <= index)
+            jump_on_number_cmp(mut l.build, NOREG_X64, limit.operand(), index_reg.operand(), .NotLessEqual, mut l.function.blocks[inst.ops[4].index].label, false)
+            l.build.jmp(mut l.function.blocks[inst.ops[3].index].label)
+
+            // !(index <= limit)
+            l.build.set_label(mut direct)
+            jump_on_number_cmp(mut l.build, NOREG_X64, index_reg.operand(), limit.operand(), .NotLessEqual, mut l.function.blocks[inst.ops[4].index].label, false)
+            l.jump_or_fallthrough(inst.ops[3].index, next)
+        }
+        .TRY_NUM_TO_INDEX => {
+            let result = l.define(index, l.alloc_reg(.Dword, index))
+            let tmp = l.scoped_reg(.Xmmword)
+            defer { tmp.drop(mut l) }
+            convert_number_to_index_or_jump(mut l.build, tmp.reg, l.reg_op(inst.ops[0]), result, mut l.function.blocks[inst.ops[1].index].label)
+        }
+        .CHECK_FASTCALL_RES => {
+            let res = l.reg_op(inst.ops[0])
+            l.build.test_(res, res) // test here will set SF=1 for a negative number and it always sets OF to 0
+            l.build.jcc(.Less, mut l.function.blocks[inst.ops[1].index].label) // jl jumps if SF != OF
+        }
+        .CHECK_TAG => {
+            l.build.cmp(l.mem_reg_tag_op(inst.ops[0]), l.tag_op(inst.ops[1]).to_i32())
+            l.jump_or_abort_on_undef(.NotEqual, inst.ops[2], index, next)
+        }
+        .CHECK_TRUTHY => {
+            // Constant tags which don't require boolean value check should've been removed in constant folding
+            assert inst.ops[0].kind != .Constant || l.tag_op(inst.ops[0]) == LUA_TBOOLEAN
+
+            // Get rhs register early, so a potential restore happens on both sides of a conditional control flow
+            let op_b: RegisterX64 = if inst.ops[1].kind == .Inst { l.reg_op(inst.ops[1]) } else { NOREG_X64 }
+            let skip = Label {}
+            if inst.ops[0].kind != .Constant {
+                // Fail to fallback on 'nil' (falsy)
+                l.build.cmp(l.mem_reg_tag_op(inst.ops[0]), LUA_TNIL.to_i32())
+                l.jump_or_abort_on_undef(.Equal, inst.ops[2], index, next)
+
+                // Skip value test if it's not a boolean (truthy)
+                l.build.cmp(l.mem_reg_tag_op(inst.ops[0]), LUA_TBOOLEAN.to_i32())
+                l.build.jcc(.NotEqual, mut skip)
+            }
+
+            // fail to fallback on 'false' boolean value (falsy)
+            if inst.ops[1].kind != .Constant {
+                if inst.ops[1].kind == .Inst { l.build.cmp(op_b, 0i32) }
+                else { l.build.cmp(l.mem_reg_uint_op(inst.ops[1]), 0i32) }
+                l.jump_or_abort_on_undef(.Equal, inst.ops[2], index, next)
+            } else {
+                if l.int_op(inst.ops[1]) == 0 { l.jump_or_abort(inst.ops[2], index, next) }
+            }
+            if inst.ops[0].kind != .Constant { l.build.set_label(mut skip) }
+        }
+        .CHECK_READONLY => {
+            l.build.cmp(byte_ptr(l.object_ptr(inst.ops[0], .Table), if l.layout == .Bluau { TABLE_READONLY } else { LUA_TABLE_READONLY }), 0i32)
+            l.jump_or_abort_on_undef(.NotEqual, inst.ops[1], index, next)
+        }
+        .CHECK_NO_METATABLE => {
+            l.build.cmp(qword(l.reg_op(inst.ops[0]), LUA_TABLE_METATABLE), 0i32)
+            l.jump_or_abort_on_undef(.NotEqual, inst.ops[1], index, next)
+        }
+        .CHECK_SAFE_ENV => l.guard_safe_env(inst.ops[0], index, next)
+        .CHECK_YIELDABLE => {
+            let tmp1 = l.scoped_reg(.Dword)
+            defer { tmp1.drop(mut l) }
+            let tmp2 = l.scoped_reg(.Dword)
+            defer { tmp2.drop(mut l) }
+            l.build.movzx(tmp1.reg, word_ptr(R_STATE_X64, LUA_STATE_NUM_CCALLS))
+            l.build.movzx(tmp2.reg, word_ptr(R_STATE_X64, LUA_STATE_BASE_CCALLS))
+            l.build.cmp(tmp1.reg, tmp2.reg)
+            l.jump_or_abort_on_undef(.Above, inst.ops[0], index, next)
+        }
+        .CHECK_ARRAY_SIZE => {
+            if inst.ops[1].kind == .Inst {
+                let rhs = l.reg_op(inst.ops[1])
+                l.build.cmp(dword(l.object_ptr(inst.ops[0], .Table), l.table_sizearray()), rhs)
+            } else if inst.ops[1].kind == .Constant {
+                l.build.cmp(dword(l.object_ptr(inst.ops[0], .Table), l.table_sizearray()), l.int_op(inst.ops[1]))
+            } else {
+                assert false // Unsupported instruction form
+            }
+            l.jump_or_abort_on_undef(.BelowEqual, inst.ops[2], index, next)
+        }
+        .JUMP_SLOT_MATCH | .CHECK_SLOT_MATCH => {
+            let abort = Label {} // Used when guard aborts execution
+            let mismatch_op = if inst.cmd == .JUMP_SLOT_MATCH { inst.ops[3] } else { inst.ops[2] }
+            let tmp = l.scoped_reg(.Qword)
+            defer { tmp.drop(mut l) }
+            // Check if node key tag is a string
+            l.build.mov(dword_reg(tmp.reg), luau_node_key_tag(l.reg_op(inst.ops[0])))
+            l.build.and_(dword_reg(tmp.reg), TKEY_TAG_MASK)
+            l.build.cmp(dword_reg(tmp.reg), LUA_TSTRING.to_i32())
+            l.jcc_or_abort(.NotEqual, mismatch_op, mut abort)
+
+            // Check that node key value matches the expected one
+            l.build.mov(tmp.reg, luau_constant_value(vm_const_op(inst.ops[1])))
+            l.build.cmp(tmp.reg, luau_node_key_value(l.reg_op(inst.ops[0])))
+            l.jcc_or_abort(.NotEqual, mismatch_op, mut abort)
+
+            // Check that node value is not nil
+            l.build.cmp(dword(l.reg_op(inst.ops[0]), LUA_NODE_VAL + TVALUE_TT), LUA_TNIL.to_i32())
+            l.jcc_or_abort(.Equal, mismatch_op, mut abort)
+            if inst.cmd == .JUMP_SLOT_MATCH { l.jump_or_fallthrough(inst.ops[2].index, next) }
+            else if mismatch_op.kind == .Undef {
+                let skip = Label {}
+                l.build.jmp(mut skip)
+                l.build.set_label(mut abort)
+                l.build.ud2()
+                l.build.set_label(mut skip)
+            }
+        }
+        .CHECK_NODE_NO_NEXT => {
+            let tmp = l.scoped_reg(.Dword)
+            defer { tmp.drop(mut l) }
+            l.build.mov(tmp.reg, dword(l.reg_op(inst.ops[0]), LUA_NODE_KEY + OFFSET_OF_TKEY_TAG_NEXT))
+            l.build.shr(tmp.reg, TKEY_TAG_BITS)
+            l.jump_or_abort_on_undef(.NotZero, inst.ops[1], index, next)
+        }
+        .CHECK_NODE_VALUE => {
+            l.build.cmp(dword(l.reg_op(inst.ops[0]), LUA_NODE_VAL + TVALUE_TT), LUA_TNIL.to_i32())
+            l.jump_or_abort_on_undef(.Equal, inst.ops[1], index, next)
+        }
+        .CHECK_BUFFER_LEN => {
+            let min_offset = l.int_op(inst.ops[2])
+            let max_offset = l.int_op(inst.ops[3])
+            assert min_offset < max_offset
+            let access_size = max_offset - min_offset
+            assert access_size > 0
+
+            // Determine which registers we will need
+            let has_integer_check = inst.ops[4].kind != .Undef
+            let needs_extended_bounds_regs = inst.ops[1].kind == .Inst && !(access_size == 1 && min_offset == 0)
+            let needs_integer_conversion = false
+            if has_integer_check {
+                let base_idx = inst.ops[1].index
+                needs_integer_conversion = inst.ops[1].kind != .Inst || l.function.instructions[base_idx].cmd != .NUM_TO_INT || l.function.instructions[base_idx].ops[0] != inst.ops[4]
+            }
+
+            // For jumps to exit sync blocks to work, we need the same register allocation state at each potential taken branch
+            let reg_a: RegisterX64 = if inst.ops[0].kind == .Inst { l.object_ptr(inst.ops[0], .Buffer) } else { NOREG_X64 }
+            let buffer_len = if l.layout == .Bluau { BLUAU_BUFFER_DATA + VEC_LEN } else { BUFFER_LEN }
+            let reg_b: RegisterX64 = if inst.ops[1].kind == .Inst { l.reg_op(inst.ops[1]) } else { NOREG_X64 }
+            let reg_e: RegisterX64 = if has_integer_check { l.reg_op(inst.ops[4]) } else { NOREG_X64 }
+            let tmp_xmm = ScopedRegX64 {}
+            defer { tmp_xmm.drop(mut l) }
+            let tmp1 = ScopedRegX64 {}
+            defer { tmp1.drop(mut l) }
+            let tmp2 = ScopedRegX64 {}
+            defer { tmp2.drop(mut l) }
+            if has_integer_check { tmp_xmm.alloc(mut l, .Xmmword) }
+            if needs_extended_bounds_regs {
+                tmp1.alloc(mut l, .Qword)
+                tmp2.alloc(mut l, .Dword)
+            } else if needs_integer_conversion {
+                tmp1.alloc(mut l, .Dword)
+            }
+            let fresh = Label {}
+            // Check if we are acting not only as a guard for the size, but as a guard that E represents an exact integer
+            if has_integer_check {
+                let integer = reg_b
+                if needs_integer_conversion {
+                    integer = dword_reg(tmp1.reg)
+                    l.build.vcvttsd2si(integer, reg_e)
+                }
+                l.build.vcvtsi2sd(tmp_xmm.reg, tmp_xmm.reg, integer)
+                l.build.vucomisd(tmp_xmm.reg, reg_e) // Sets ZF=1 if equal or NaN, PF=1 on NaN
+                // We don't allow non-integer values
+                l.jump_or_abort_on_undef_no_finalize(.NotZero, inst.ops[5], index, next, mut fresh) // exit on ZF=0
+                l.jump_or_abort_on_undef_no_finalize(.Parity, inst.ops[5], index, next, mut fresh) // exit on PF=1
+            }
+            if inst.ops[1].kind == .Inst {
+                assert !produces_dirty_high_register_bits(l.function.instructions[inst.ops[1].index].cmd) // Ensure that high register bits are cleared
+                if access_size == 1 && min_offset == 0 {
+                    // Simpler check for a single byte access
+                    l.build.cmp(dword(reg_a, buffer_len), reg_b)
+                    l.jump_or_abort_on_undef_no_finalize(.BelowEqual, inst.ops[5], index, next, mut fresh)
+                } else {
+                    // To perform the bounds check using a single branch, we take index that is limited to a 32 bit int
+                    // Max offset is then added using a 64 bit addition
+                    // This will make sure that addition will not wrap around for values like 0xffffffff
+                    if min_offset >= 0 { l.build.lea(tmp1.reg, addr(qword_reg(reg_b), max_offset)) }
+                    else {
+                        // When the min offset is negative, we subtract it from offset first (in 32 bits)
+                        l.build.lea(dword_reg(tmp1.reg), addr(reg_b, min_offset))
+
+                        // And then add the full access size like before
+                        l.build.lea(tmp1.reg, addr(tmp1.reg, access_size))
+                    }
+                    l.build.mov(tmp2.reg, dword(reg_a, buffer_len))
+                    l.build.cmp(qword_reg(tmp2.reg), tmp1.reg)
+                    l.jump_or_abort_on_undef_no_finalize(.Below, inst.ops[5], index, next, mut fresh)
+                }
+            } else if inst.ops[1].kind == .Constant {
+                let offset = l.int_op(inst.ops[1])
+                let end_offset = max_offset
+
+                // Constant folding can take care of it, but for safety we avoid overflow/underflow cases here
+                if offset < 0 || offset.to_i64() + min_offset.to_i64() < 0 || offset.to_u32() + end_offset.to_u32() >= std.i32.MAX.to_u32() {
+                    l.jump_or_abort_on_undef_no_finalize(.Count, inst.ops[5], index, next, mut fresh)
+                } else {
+                    l.build.cmp(dword(reg_a, buffer_len), offset + end_offset)
+                }
+                l.jump_or_abort_on_undef_no_finalize(.Below, inst.ops[5], index, next, mut fresh)
+            } else {
+                assert false // Unsupported instruction form
+            }
+            l.finalize_target_label(inst.ops[5], index, fresh)
+        }
+        .CHECK_USERDATA_TAG => {
+            l.build.cmp(byte_ptr(l.object_ptr(inst.ops[0], .Udata), if l.layout == .Bluau { BLUAU_UDATA_TAG } else { UDATA_TAG }), l.int_op(inst.ops[1]))
+            l.jump_or_abort_on_undef(.NotEqual, inst.ops[2], index, next)
+        }
+        .CHECK_CMP_NUM => {
+            let cond = condition_op(inst.ops[2])
+            let fresh = Label {}
+            let tmp = l.scoped_reg(.Xmmword)
+            defer { tmp.drop(mut l) }
+            let place = l.get_target_label(inst.ops[3])
+            let label = l.take_label(place, fresh)
+            let rhs = l.mem_reg_double_op(inst.ops[1])
+            jump_on_number_cmp(mut l.build, tmp.reg, l.mem_reg_double_op(inst.ops[0]), rhs, cond.negated(), mut label, false)
+            l.keep_label(place, mut fresh, label)
+            l.finalize_target_label(inst.ops[3], index, fresh)
+        }
+        .CHECK_CMP_FLOAT => {
+            let cond = condition_op(inst.ops[2])
+            let fresh = Label {}
+            let tmp = l.scoped_reg(.Xmmword)
+            defer { tmp.drop(mut l) }
+            let place = l.get_target_label(inst.ops[3])
+            let label = l.take_label(place, fresh)
+            let rhs = l.mem_reg_float_op(inst.ops[1])
+            jump_on_number_cmp(mut l.build, tmp.reg, l.mem_reg_float_op(inst.ops[0]), rhs, cond.negated(), mut label, true)
+            l.keep_label(place, mut fresh, label)
+            l.finalize_target_label(inst.ops[3], index, fresh)
+        }
+        .CHECK_CMP_INT => {
+            let cond = condition_op(inst.ops[2])
+            if (cond == .Equal || cond == .NotEqual) && inst.ops[1].kind == .Constant && l.int_op(inst.ops[1]) == 0 {
+                l.build.test_(l.reg_op(inst.ops[0]), l.reg_op(inst.ops[0]))
+                l.jump_or_abort_on_undef(if cond == .Equal { .NotZero } else { .Zero }, inst.ops[3], index, next)
+            } else if inst.ops[0].kind == .Constant {
+                let tmp = l.scoped_reg(.Dword)
+                defer { tmp.drop(mut l) }
+                l.build.mov(tmp.reg, l.mem_reg_int_op(inst.ops[0]))
+                l.build.cmp(tmp.reg, l.mem_reg_int_op(inst.ops[1]))
+                l.jump_or_abort_on_undef(get_condition_int(cond.negated()), inst.ops[3], index, next)
+            } else {
+                let rhs = l.mem_reg_int_op(inst.ops[1])
+                l.build.cmp(l.reg_op(inst.ops[0]), rhs)
+                l.jump_or_abort_on_undef(get_condition_int(cond.negated()), inst.ops[3], index, next)
+            }
+        }
+        .CHECK_GC => call_step_gc(mut l)
+        .CHECK_DIV_INT64 => {
+            let tmp_a = l.scoped_reg(.Qword)
+            defer { tmp_a.drop(mut l) }
+            let tmp_b = l.scoped_reg(.Qword)
+            defer { tmp_b.drop(mut l) }
+            l.build.mov(tmp_a.reg, l.mem_reg_int64_op(inst.ops[0]))
+            l.build.mov(tmp_b.reg, l.mem_reg_int64_op(inst.ops[1]))
+
+            // guard against division by zero
+            l.build.test_(tmp_b.reg, tmp_b.reg)
+            l.jump_or_abort_on_undef(.Equal, inst.ops[2], index, next)
+
+            // guard against dividend == INT64_MIN && divisor == -1 (signed overflow)
+            {
+                let skip = Label {}
+                let tmp_min = l.scoped_reg(.Qword)
+                defer { tmp_min.drop(mut l) }
+                l.build.cmp(tmp_b.reg, -1i32)
+                l.build.jcc(.NotEqual, mut skip)
+                l.build.mov64(tmp_min.reg, std.i64.MIN)
+                l.build.cmp(tmp_a.reg, tmp_min.reg)
+                l.jump_or_abort_on_undef(.Equal, inst.ops[2], index, next)
+                l.build.set_label(mut skip)
+            }
+        }
+        .CHECK_CMP_INT64 => {
+            let cond = condition_op(inst.ops[2])
+            if (cond == .Equal || cond == .NotEqual) && inst.ops[1].kind == .Constant && l.int64_op(inst.ops[1]) == 0 {
+                l.build.test_(l.reg_op(inst.ops[0]), l.reg_op(inst.ops[0]))
+                l.jump_or_abort_on_undef(if cond == .Equal { .NotZero } else { .Zero }, inst.ops[3], index, next)
+            } else if inst.ops[0].kind == .Constant {
+                let tmp = l.scoped_reg(.Qword)
+                defer { tmp.drop(mut l) }
+                l.build.mov(tmp.reg, l.mem_reg_int64_op(inst.ops[0]))
+                l.build.cmp(tmp.reg, l.mem_reg_int64_op(inst.ops[1]))
+                l.jump_or_abort_on_undef(get_condition_int(cond.negated()), inst.ops[3], index, next)
+            } else {
+                let rhs = l.mem_reg_int64_op(inst.ops[1])
+                l.build.cmp(l.reg_op(inst.ops[0]), rhs)
+                l.jump_or_abort_on_undef(get_condition_int(cond.negated()), inst.ops[3], index, next)
+            }
+        }
+        .CMP_INT64 => {
+            // cannot reuse operand registers as a target because we have to modify it before the comparison
+            let result = l.define(index, l.alloc_reg(.Dword, index))
+
+            // We are going to operate on byte register, those do not clear high bits on write
+            l.build.xor_(result, result)
+            let cond = condition_op(inst.ops[2])
+            if inst.ops[0].kind == .Constant {
+                let rhs = l.mem_reg_int64_op(inst.ops[0])
+                l.build.cmp(l.reg_op(inst.ops[1]), rhs)
+                l.build.setcc(get_condition_int(cond).inverse(), byte_reg(result))
+            } else if inst.ops[0].kind == .Inst {
+                let rhs = l.mem_reg_int64_op(inst.ops[1])
+                l.build.cmp(l.reg_op(inst.ops[0]), rhs)
+                l.build.setcc(get_condition_int(cond), byte_reg(result))
+            } else {
+                assert false // Unsupported instruction form
+            }
+        }
+        .JUMP_CMP_PROTOID => {
+            assert inst.ops[0].kind == .Inst
+            l.build.cmp(byte_ptr(l.reg_op(inst.ops[0]), CLOSURE_IS_C), 1i32)
+            l.build.jcc(.Equal, mut l.function.blocks[inst.ops[3].index].label)
+            {
+                let tmp = l.scoped_reg(.Qword)
+                defer { tmp.drop(mut l) }
+                l.build.mov(tmp.reg, qword(l.reg_op(inst.ops[0]), CLOSURE_L_P))
+                l.build.cmp(dword(tmp.reg, PROTO_FUNID), l.uint_op(inst.ops[1]).to_i32())
+                l.build.jcc(.NotEqual, mut l.function.blocks[inst.ops[3].index].label)
+            }
+            l.jump_or_fallthrough(inst.ops[2].index, next)
+        }
+        _ => { return false }
+    }
+    true
+}

@@ -1,0 +1,709 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// Running functions as machine code (in place of upstream's `lua_ExecutionCallbacks` and `CodeGenUtils.cpp`).
+///
+/// This package only knows that a function can have machine code: an address in `Proto.exectarget`, and where in it each
+/// instruction starts in `Proto.execdata`. `Host.enter_machine_code` jumps there. The code reads and writes registers,
+/// tables and call frames itself, at the offsets that `@repr(C)` gives the structs of this package. For everything else it
+/// *returns* with a request, `Vm.run_machine_code` serves it, and enters the code again behind the request. So no frame of
+/// machine code is ever below a function of the VM: errors, yields and hooks work as in the interpreter, and what serves a
+/// request is ordinary checked code. It treats the operands of a request as untrusted.
+namespace luau.vm
+
+/// Should this function be executed as machine code? Set while a frame goes on in machine code after a call.
+pub const LUA_CALLINFO_NATIVE: u32 = 4
+
+// What machine code asks for. Operands are in `MachineState`: `a` to `g` are numbers, mostly registers, and `x` and `y` are handles
+// or the bits of values. An operand that can be a register or a constant is negative for a constant: `-1 - index`.
+
+/// A frame that ends the execution has returned.
+pub const MC_RETURNED: u32 = 0
+/// Another frame was entered or returned to, which has no machine code.
+pub const MC_SWITCH: u32 = 1
+/// The interpreter has to go on in the current frame, from its saved position.
+pub const MC_INTERPRET: u32 = 34
+/// A frame that a fast protected call entered has returned.
+pub const MC_PCALL_RETURNED: u32 = 35
+/// Calls anything but a function that machine code can enter by itself. a: function, b: arguments or -1, c: results or -1
+pub const MC_CALL: u32 = 2
+/// a: the position to continue at after an interrupt
+pub const MC_INTERRUPT: u32 = 3
+pub const MC_GC: u32 = 4
+/// a: result, b: table, c: key, which is the number in `x` if d is 1
+pub const MC_GET_TABLE: u32 = 5
+/// a: value, b: table, c and d: key
+pub const MC_SET_TABLE: u32 = 6
+/// a: result, b and c: operands, d: TM_*
+pub const MC_ARITH: u32 = 7
+/// a: result, b: operand
+pub const MC_LEN: u32 = 8
+/// Concatenates b registers from a on into the first of them.
+pub const MC_CONCAT: u32 = 9
+/// a and b: operands, c: 0 for `<=`, 1 for `<`, 2 for `==`
+pub const MC_COMPARE: u32 = 10
+/// a: result, b: the import, c: position
+pub const MC_IMPORT: u32 = 11
+/// a: array elements, b: nodes
+pub const MC_NEW_TABLE: u32 = 12
+/// x: table
+pub const MC_DUP_TABLE: u32 = 13
+/// x: table
+pub const MC_TABLE_LEN: u32 = 14
+/// Finds or makes the slot of a number key. x: table, a: key
+pub const MC_TABLE_SLOT: u32 = 15
+/// x: a black table that was written to
+pub const MC_BARRIER_BACK: u32 = 16
+/// x: a black object of type a that refers to the object y of type b now
+pub const MC_BARRIER: u32 = 17
+/// a: upvalue, x and y: the value
+pub const MC_SET_UPVALUE: u32 = 18
+/// a: upvalue. Answers in x and y.
+pub const MC_GET_UPVALUE: u32 = 19
+/// a: first register
+pub const MC_CLOSE_UPVALUES: u32 = 20
+/// a: function in this one, b: upvalues, x: environment
+pub const MC_NEW_CLOSURE: u32 = 21
+/// a: register
+pub const MC_FIND_UPVALUE: u32 = 22
+/// a: builtin, b: result, c: first argument, d and e: others, f: arguments or -1, g: results or -1. Answers how many there are,
+/// or -1 if the function has to be called.
+pub const MC_FASTCALL: u32 = 23
+/// a: function that is called, b: 0 for `pcall` and 1 for `xpcall`, c: arguments or -1, d: results or -1
+pub const MC_FAST_PCALL: u32 = 24
+/// a: position of NAMECALLUDATA, whose call is done too
+pub const MC_NAMECALL_UDATA: u32 = 25
+/// a: first register, b: AUX. Answers whether the loop goes on.
+pub const MC_FORG_LOOP: u32 = 26
+/// a: position, b: register
+pub const MC_FORG_PREP_XNEXT: u32 = 27
+/// a: table, b: first value, c: how many or -1, d: index of the first
+pub const MC_SET_LIST: u32 = 28
+/// a: register
+pub const MC_TYPEOF: u32 = 29
+/// Executes the instruction at position a, which doesn't jump.
+pub const MC_EXECUTE: u32 = 30
+/// a: LBF_*, x and y: numbers
+pub const MC_MATH: u32 = 31
+/// a: first result, b: values or -1, c: position
+pub const MC_GET_VARARGS: u32 = 32
+/// a: bytes, b: tag
+pub const MC_NEW_USERDATA: u32 = 33
+/// a: result, b: class, c: feedback slot
+pub const MC_CONSTRUCT: u32 = 36
+
+/// The part of the VM that belongs to machine code. It comes first in `Vm`, and the code reaches everything else at a fixed
+/// distance from it.
+@repr(C)
+pub struct MachineState {
+    /// Where to enter machine code.
+    pub resume: u64 = 0,
+    /// The address of the function that does it, for `Host.enter_machine_code`.
+    pub gate: u64 = 0,
+    pub x: u64 = 0,
+    pub y: u64 = 0,
+    pub a: i32 = 0,
+    pub b: i32 = 0,
+    pub c: i32 = 0,
+    pub d: i32 = 0,
+    pub e: i32 = 0,
+    pub f: i32 = 0,
+    pub g: i32 = 0,
+    /// Not 0 if another frame runs now than at the last request, or its registers are elsewhere.
+    pub stale: u32 = 0,
+    pub result: u64 = 0,
+    /// The address of `no_node`, which machine code sets.
+    pub no_node_at: u64 = 0,
+    /// Stands for the nodes of a table that has none.
+    pub no_node: Node = Node { val: Value { bits: 0, extra: 0, tag: 0 }, kbits: 0, kextra: 0, kn: 0 },
+    /// Counts for `Shuffle.On`.
+    pub requests: u64 = 0,
+}
+
+/// What one execution of machine code keeps while it waits for a request. Entering it again finds out the addresses again if the
+/// stack, the call frames or the pool of closures are elsewhere.
+@repr(C)
+pub struct MachineFrame {
+    /// Addresses of the running closure, of its function's instructions, of its upvalues, and of the call frame
+    pub closure: u64 = 0,
+    pub code: u64 = 0,
+    pub upvals: u64 = 0,
+    pub ci: u64 = 0,
+    /// Addresses of the first register and the first constant at the last request
+    pub base: u64 = 0,
+    pub constants: u64 = 0,
+    /// Values that don't fit the registers of the processor
+    pub spills: [u64; 23] = [0; 23],
+    /// Where the stack, the call frames and the closures were when the addresses were found out
+    pub stack: u64 = 0,
+    pub frames: u64 = 0,
+    pub closures: u64 = 0,
+}
+
+/// Moves the stack and the pools at the requests, so that code which uses an address from before one is found out. Large ones
+/// move less often, in proportion to their size.
+@derive(Copy, Eq) pub enum Shuffle { Off, On }
+
+/// Whether a call of a function goes on in machine code: `luaG_isnative`. Level 0 is the running function.
+pub fn Vm.is_native(vm: Vm, level: u64) -> bool { level <= vm.cur.ci && vm.cur.base_ci[vm.cur.ci - level].flags & LUA_CALLINFO_NATIVE != 0 }
+
+/// Counts calls and iterations of loops, so that `Host.examine_function` can find the functions that run a lot: `luau_addexeccount`.
+@inline(always)
+fn Proto.count_execution(mut p: Proto, n: u64) {
+    // leaving room for regular counter hits to not overflow too fast
+    let space = std.u32.MAX / 4 - std.num.min(p.execcount, std.u32.MAX / 4)
+    p.execcount += if n < space.to_u64() { n.to_u32() } else { space }
+}
+
+/// How often a numeric loop runs, for `count_execution`.
+@inline(always)
+fn loop_iterations(idx: f64, limit: f64, step: f64) -> u64 {
+    let n = (limit - idx) / step + 1.0
+    if n > 0.0 && n < 1e9 { n.to_u64() } else { 1000000000 }
+}
+
+/// Where the machine code of the current frame starts or goes on, or 0 if it has to be interpreted.
+fn Vm.machine_code_start(mut vm: Vm) -> u64 {
+    let ci = vm.cur.ci
+    let frame = vm.cur.base_ci[ci]
+    let p = frame.p.raw
+    let started = frame.savedpc != 0
+    if !started { vm.heap.protos[p].count_execution(1) }
+    if vm.heap.protos[p].exectarget == 0 || vm.cur.singlestep || (started && frame.flags & LUA_CALLINFO_NATIVE == 0) ||
+        vm.heap.protos[p].execdata[frame.savedpc] == NONE {
+        vm.cur.base_ci[ci].flags &= ~LUA_CALLINFO_NATIVE
+        return 0
+    }
+    vm.cur.base_ci[ci].flags |= LUA_CALLINFO_NATIVE
+    vm.heap.protos[p].exectarget + vm.heap.protos[p].execdata[frame.savedpc].to_u64()
+}
+
+/// Why machine code stopped: the outermost function returned or the thread yielded, another frame has to be looked at, or the
+/// interpreter has to go on in this one.
+@derive(Copy, Eq) @repr(u8) enum MachineExit { Over, Switched, Interpret }
+
+/// Executes machine code from the address `start` on.
+@inline(never)
+fn Vm.run_machine_code(mut vm: Vm, start: u64) -> MachineExit needs { Host } fails { LuaError } {
+    let frame = MachineFrame {}
+    let resume = start
+    vm.machine.stale = 1
+    loop {
+        if vm.heap.shuffle == .On { vm.shuffle_memory() }
+        // serving a request can execute other machine code, which leaves its own address
+        vm.machine.resume = resume
+        let request = Host.enter_machine_code(mut vm, mut frame)
+        resume = vm.machine.resume
+        // one by one: a load of several that were just stored one by one would have to wait for them
+        let ma = vm.machine.a
+        let mb = vm.machine.b
+        let mc = vm.machine.c
+        let md = vm.machine.d
+        let x = vm.machine.x
+        let y = vm.machine.y
+        let base = vm.cur.base
+        match request {
+            MC_RETURNED => { return .Over },
+            MC_SWITCH => { return .Switched },
+            MC_INTERPRET => {
+                vm.cur.base_ci[vm.cur.ci].flags &= ~LUA_CALLINFO_NATIVE
+                return .Interpret
+            },
+            MC_PCALL_RETURNED => {
+                vm.poscall_success()
+                resume = vm.machine_code_start()
+                if resume == 0 { return .Switched }
+                vm.machine.stale = 1
+            },
+            MC_CALL => {
+                let ra = base + ma.to_u64()
+                let ci = vm.cur.ci
+                let pc = vm.cur.base_ci[ci].savedpc.to_u64()
+                let argtop = if mb == -1 { vm.cur.top } else { ra + 1 + mb.to_u64() }
+                if mc <= 3 && vm.cur.stack[ra].tag == LUA_TFUNCTION && vm.heap.closures[vm.cur.stack[ra].bits].is_c && is_quick(vm.heap.closures[vm.cur.stack[ra].bits].f) {
+                    let n = quick_native(vm.heap.closures, vm.heap.tables, vm.heap.strings, mut vm.rngstate, mut vm.cur.stack, ra, argtop - ra - 1, mc)
+                    if n != 0 {
+                        vm.cur.top = if mc == LUA_MULTRET { ra + n } else { vm.cur.base_ci[ci].top.to_u64() }
+                        resume = vm.machine_code_start()
+                        continue
+                    }
+                }
+                if !vm.op_call(ra, argtop, mc, pc)? { return .Over }
+                resume = vm.machine_code_start()
+                if resume == 0 { return .Switched }
+                if vm.cur.ci != ci { vm.machine.stale = 1 } // a Luau function was entered
+            },
+            MC_INTERRUPT => { if vm.op_interrupt(ma.to_u64())? { return .Over } },
+            MC_GC => { vm.check_gc() },
+            MC_GET_TABLE => {
+                vm.machine_get(vm.reg(mb.to_u64()), if md == 1 { Value.num(std.f64.from_bits(x)) } else { vm.machine_operand(mc) }, ma.to_u32())?
+            },
+            MC_SET_TABLE => {
+                let key = if md == 1 { Value.num(std.f64.from_bits(x)) } else { vm.machine_operand(mc) }
+                vm.machine_set(vm.reg(mb.to_u64()), key, vm.reg(ma.to_u64()))?
+            },
+            MC_ARITH => {
+                let left = vm.machine_operand(mb)
+                let right = vm.machine_operand(mc)
+                if vm.enter_bin_tm(md.to_u32(), left, right, ma.to_u32()) {
+                    vm.finish_metamethod()?
+                } else {
+                    let v = vm.val_arith(md.to_u32(), left, right)?
+                    vm.set_reg(ma.to_u64(), v)
+                }
+            },
+            MC_LEN => {
+                let v = vm.val_len(vm.reg(mb.to_u64()))?
+                vm.set_reg(ma.to_u64(), v)
+            },
+            MC_CONCAT => { vm.concat_values(mb.to_u64(), ma.to_u64() + mb.to_u64() - 1)? },
+            MC_COMPARE => {
+                let a = vm.reg(ma.to_u64())
+                let b = vm.reg(mb.to_u64())
+                let yes = if mc == 0 { vm.val_less_equal(a, b)? } else if mc == 1 { vm.val_less_than(a, b)? } else { vm.equal_val(a, b)? }
+                vm.machine.result = if yes { 1 } else { 0 }
+            },
+            MC_IMPORT => {
+                vm.save_pc(mc.to_u64())
+                let env = vm.heap.closures[vm.machine_closure()].env
+                let (path, count) = import_path(vm.heap.protos[vm.running()].k, mb.to_u32())
+                let v = vm.get_import(env, path, count, false)?
+                vm.set_reg(ma.to_u64(), v)
+            },
+            MC_NEW_TABLE => {
+                let t = vm.table_new(ma.to_u32().to_u64(), mb.to_u32().to_u64())?
+                vm.machine.result = t.raw.to_u64()
+            },
+            MC_DUP_TABLE => {
+                let t = vm.table_clone(TableId { raw: x.to_u32() })
+                vm.machine.result = t.raw.to_u64()
+            },
+            MC_TABLE_LEN => { vm.machine.result = vm.heap.tables[x].length() },
+            MC_TABLE_SLOT => {
+                let t = TableId { raw: x.to_u32() }
+                // (TM flags are not used for this)
+                let slot = vm.heap.tables[t.raw].find_num(ma)
+                if slot == NO_SLOT {
+                    slot = vm.heap.tables[t.raw].insert_key(mut vm.heap.spare, mut vm.heap.totalbytes, mut vm.heap.memcatbytes, vm.heap.strings, vm.heap.alloc_limit, Value.num(ma.to_f64()))
+                }
+                if slot == NO_SLOT { slot = vm.table_new_key(t, Value.num(ma.to_f64()))? }
+                // the answer is the slot's address relative to the array or, when negative, before the end of the nodes
+                vm.machine.result = if slot < NODE_SLOT { slot } else { NODE_BIT | node_of_slot(slot).to_u64() }
+            },
+            MC_BARRIER_BACK => { vm.heap.barrier_fast(TableId { raw: x.to_u32() }) },
+            MC_BARRIER => {
+                let v = Value { bits: y, extra: 0, tag: mb.to_u32() }
+                if ma.to_u32() == LUA_TTABLE { vm.barrier_table(TableId { raw: x.to_u32() }, v) }
+                else { vm.barrier(ma.to_u32(), x.to_u32(), v) }
+            },
+            MC_SET_UPVALUE => {
+                let v = Value { bits: x, extra: y.to_u32(), tag: (y >> 32).to_u32() }
+                let uv = vm.heap.closures[vm.machine_closure()].upvals[ma.to_u32()].as_upval()
+                vm.set_upval_value(uv, v)
+                vm.barrier(LUA_TUPVAL, uv.raw, v)
+            },
+            MC_GET_UPVALUE => {
+                let v = vm.class_upvalue(vm.machine_closure().to_u32(), ma.to_u32().to_u64())
+                vm.machine.x = v.bits
+                vm.machine.y = v.extra.to_u64() | (v.tag.to_u64() << 32)
+            },
+            MC_CLOSE_UPVALUES => { vm.close_upvals(base + ma.to_u64()) },
+            MC_NEW_CLOSURE => {
+                let p = vm.heap.latest_proto(vm.heap.protos[vm.running()].p[ma.to_u32()])
+                let cl = vm.new_lclosure(mb.to_u8(), TableId { raw: x.to_u32() }, p)
+                vm.machine.result = cl.raw.to_u64()
+            },
+            MC_FIND_UPVALUE => { vm.machine.result = vm.find_upval(base + ma.to_u64()).raw.to_u64() },
+            MC_FASTCALL => { vm.machine.result = vm.machine_fastcall(ma.to_u32(), mb, mc, md, vm.machine.e, vm.machine.f, vm.machine.g)?.to_i64().to_u64() },
+            MC_FAST_PCALL => {
+                let n = vm.machine_fast_pcall(ma, mb, mc, md)?
+                if n > 0 { return .Over }
+                resume = vm.machine_code_start()
+                if resume == 0 { return .Switched }
+                vm.machine.stale = 1
+            },
+            MC_NAMECALL_UDATA => {
+                let ci = vm.cur.ci
+                let n = vm.machine_namecall(ma.to_u64())?
+                if n == 2 { return .Over }
+                resume = vm.machine_code_start()
+                if resume == 0 { return .Switched }
+                if vm.cur.ci != ci { vm.machine.stale = 1 }
+            },
+            MC_FORG_LOOP => {
+                let ra = base + ma.to_u64()
+                // note: it's safe to push arguments past top because of EXTRA_STACK
+                vm.cur.stack[ra + 5] = vm.cur.stack[ra + 2]
+                vm.cur.stack[ra + 4] = vm.cur.stack[ra + 1]
+                vm.cur.stack[ra + 3] = vm.cur.stack[ra]
+                vm.cur.top = ra + 6 // func + 2 args (state and index)
+                let ci = vm.cur.ci
+                if vm.perform_cally(ra + 3, (mb & 0xff))? {
+                    // the interpreter finishes the instruction and goes on from there
+                    vm.cur.base_ci[ci].flags &= ~LUA_CALLINFO_NATIVE
+                    return .Over
+                }
+                vm.cur.top = vm.cur.base_ci[vm.cur.ci].top.to_u64()
+                // copy first variable back into the iteration index
+                let v = vm.reg(ma.to_u64() + 3)
+                vm.set_reg(ma.to_u64() + 2, v)
+                vm.machine.result = if v.is_nil() { 0 } else { 1 }
+            },
+            MC_FORG_PREP_XNEXT => {
+                if !vm.reg(mb.to_u64()).is_function() {
+                    vm.save_pc(ma.to_u64())
+                    fail vm.op_type_error(vm.reg(mb.to_u64()), "iterate over")
+                }
+            },
+            MC_SET_LIST => { vm.machine_set_list(ma, mb, mc, md)? },
+            MC_TYPEOF => { vm.machine.result = vm.type_name_of(vm.reg(ma.to_u64())).raw.to_u64() },
+            MC_EXECUTE => { vm.machine_execute(ma.to_u64())? },
+            MC_MATH => { vm.machine.result = machine_math(ma.to_u32(), std.f64.from_bits(x), y).to_bits() },
+            MC_GET_VARARGS => {
+                let ci = vm.cur.base_ci[vm.cur.ci]
+                let ra = base + ma.to_u64()
+                let n = base - ci.func.to_u64() - vm.heap.protos[ci.p.raw].numparams.to_u64() - 1
+                if mb == -1 {
+                    vm.save_pc(mc.to_u64())
+                    vm.reserve_stack(n)?
+                    vm.cur.stack.copy_within(ra, base - n, n)
+                    vm.cur.top = ra + n
+                } else {
+                    for j in 0..mb.to_u64() { vm.cur.stack[ra + j] = if j < n { vm.cur.stack[base - n + j] } else { NIL } }
+                }
+            },
+            MC_CONSTRUCT => { vm.try_construct_object(base + ma.to_u64(), vm.reg(mb.to_u64()), mc.to_u32().to_u64()) },
+            MC_NEW_USERDATA => {
+                let memcat = vm.cur.activememcat
+                let u = vm.heap.new_udata(Vec.filled(ma.to_u32().to_u64(), 0u8), mb.to_u8(), memcat)
+                vm.heap.udata[u.raw].metatable = vm.udatamt[mb.to_u32()]
+                vm.machine.result = u.raw.to_u64()
+            },
+            _ => {
+                assert false // there is no such request
+            },
+        }
+    }
+}
+
+/// Marks a slot in the hash part in the answer to `MC_TABLE_SLOT`.
+pub const NODE_BIT: u64 = 2147483648
+
+fn Vm.machine_closure(vm: Vm) -> u64 { vm.cur.stack[vm.cur.base_ci[vm.cur.ci].func].bits }
+
+fn Vm.machine_operand(vm: Vm, op: i32) -> Value { if op < 0 { vm.constant((-1 - op).to_u32()) } else { vm.reg(op.to_u64()) } }
+
+/// An indexing operation, which mostly ends in a table, for the register `dest`.
+fn Vm.machine_get(mut vm: Vm, obj: Value, key: Value, dest: u32) needs { Host } fails { LuaError } {
+    if obj.is_table() {
+        let (owner, slot) = index_chain(vm.heap.tables, vm.heap.strings, vm.tmname[TM_INDEX], obj.bits, key)
+        if slot != ASK_SLOT { return vm.set_reg(dest.to_u64(), if slot == NO_SLOT { NIL } else { vm.heap.tables[owner].slot_value(slot) }) }
+        if vm.enter_index_tm(owner, key, dest) { return vm.finish_metamethod()? }
+    }
+    let v = vm.val_get(obj, key)?
+    vm.set_reg(dest.to_u64(), v)
+}
+
+fn Vm.machine_set(mut vm: Vm, obj: Value, key: Value, v: Value) needs { Host } fails { LuaError } {
+    if obj.is_table() {
+        let slot = vm.heap.set_in_chain(vm.tmname[TM_NEWINDEX], obj.bits, key, v)
+        if slot < ASK_SLOT { return }
+        if slot == ASK_SLOT {
+            let (owner, _) = newindex_chain(vm.heap.tables, vm.heap.strings, vm.tmname[TM_NEWINDEX], obj.bits, key)
+            if vm.enter_newindex_tm(owner, key, v) { return vm.finish_metamethod()? }
+        }
+    }
+    vm.val_set(obj, key, v)?
+}
+
+fn Vm.machine_fastcall(mut vm: Vm, id: u32, result: i32, first: i32, second: i32, third: i32, count: i32, wanted: i32) -> i32 needs { Host } fails { LuaError } {
+    let ra = vm.cur.base + result.to_u64()
+    let n = if count == -1 { (vm.cur.top - ra - 1).to_i32() } else { count }
+    let a = vm.reg(first.to_u64())
+    let b = if n >= 2 { vm.machine_operand(second) } else { NIL }
+    let c = if n >= 3 { if count == 3 { vm.machine_operand(third) } else { vm.machine_operand(second + 1) } } else { NIL }
+    if wanted <= 1 {
+        if a.is_num() && n >= 1 && n <= 3 && (n < 2 || b.is_num()) && (n < 3 || c.is_num()) {
+            let (v, known) = if n == 1 { unary_builtin(id, a.as_num()) } else if n == 2 { binary_builtin(id, a.as_num(), b.as_num()) }
+            else { ternary_builtin(id, a.as_num(), b.as_num(), c.as_num()) }
+            if known {
+                vm.cur.stack[ra] = Value.num(v)
+                return 1
+            }
+        }
+        if !needs_vm(id) {
+            let v = fast_builtin(mut vm.heap.tables, mut vm.heap.buffers, vm.heap.table_slots.marks, vm.heap.strings, id, a.by_parts(), b.by_parts(), c.by_parts(), n, wanted)
+            if v.tag == TAG_NOTHING { return 0 }
+            if v.tag != TAG_NOT_HANDLED {
+                vm.cur.stack[ra] = v.by_parts()
+                return 1
+            }
+        }
+    }
+    if id == luau.bytecode.LBF_TABLE_UNPACK && wanted == LUA_MULTRET && a.tag == LUA_TTABLE && (n == 1 || n == 3 && b.is_num() && b.as_num() == 1.0 && c.is_num()) {
+        let end = if n == 1 { -1 } else { num_to_int(c.as_num()) }
+        let room = vm.cur.stacksize - EXTRA_STACK - ra
+        let copied = if n == 1 || end >= 0 { vm.heap.tables[a.bits].unpack_to(mut vm.cur.stack, ra, room, end) } else { std.u64.MAX }
+        if copied <= room {
+            let ci = vm.cur.ci
+            if vm.cur.base_ci[ci].top.to_u64() < ra + copied { vm.cur.base_ci[ci].top = (ra + copied).to_u32() }
+            return copied.to_i32()
+        }
+    }
+    // the arguments after the first have to be next to each other; it's safe to push them past top because of EXTRA_STACK
+    let args = vm.cur.base + second.to_u32().to_u64()
+    if n >= 2 && (second < 0 || (count == 3 && third != second + 1)) {
+        args = vm.cur.top
+        vm.cur.stack[args] = b
+        if n >= 3 { vm.cur.stack[args + 1] = c }
+    } else if n < 2 {
+        args = ra
+    }
+    vm.slow_builtin(id, ra, vm.cur.base + first.to_u64(), args, wanted, n)?
+}
+
+/// Calls the target of `pcall` or `xpcall` without a native call: `fastPcallSetup`. Returns 0 after entering a Luau function, 1 if
+/// the thread yielded, and -1 if the call is done.
+fn Vm.machine_fast_pcall(mut vm: Vm, target: i32, kind: i32, count: i32, wanted: i32) -> i32 needs { Host } fails { LuaError } {
+    let ra = vm.cur.base + target.to_u64()
+    let nparams: u64 = if count == -1 { vm.cur.top - ra - 1 } else { count.to_u64() }
+    // for current supported functions this happens to match
+    let errfunc = kind.to_u32()
+    vm.cur.stack[ra] = Value.closure(if kind == 0 { vm.builtin_pcall } else { vm.builtin_xpcall })
+    vm.cur.top = ra + 1 + nparams
+    vm.push_handler_ci(ra, errfunc, wanted)?
+    let callee = vm.cur.base_ci[vm.cur.ci].base.to_u64() + errfunc.to_u64()
+    let entered = vm.precall(callee, if wanted > 0 { wanted - 1 } else { wanted })?
+    if entered == PCRLUA {
+        vm.cur.base_ci[vm.cur.ci].flags |= LUA_CALLINFO_RETURN | LUA_CALLINFO_PROTECTED
+        return 0
+    }
+    if entered == PCRC {
+        vm.poscall_success()
+        return -1
+    }
+    1
+}
+
+/// NAMECALLUDATA and the call after it: `callNamecall`. Returns 2 if the thread yielded.
+fn Vm.machine_namecall(mut vm: Vm, pc: u64) -> u32 needs { Host } fails { LuaError } {
+    let insn = vm.code_at(pc)
+    let aux = vm.code_at(pc + 1)
+    if insn & 0xff == luau.bytecode.LOP_NAMECALLUDATA {
+        let done = vm.op_namecall_udata(insn, pc + 2, aux)?
+        if done != 0 { return done }
+        // Slow path - backpatch and dispatch to regular namecall
+        vm.deoptimize(pc + 2, luau.bytecode.LOP_NAMECALL)
+        insn = vm.code_at(pc)
+    }
+    vm.op_namecall(insn, pc + 2)?
+    let call = vm.code_at(pc + 2)
+    let next = if call & 0xff == luau.bytecode.LOP_CALLFB { pc + 4 } else { pc + 3 }
+    vm.save_pc(next)
+    let ra = vm.cur.base + insn_a(call)
+    let b = insn_b(call)
+    if vm.op_call(ra, if b == 0 { vm.cur.top } else { ra + b }, insn_c(call).to_i32() - 1, next)? { 1 } else { 2 }
+}
+
+fn Vm.machine_set_list(mut vm: Vm, table: i32, from: i32, wanted: i32, start: i32) fails { LuaError } {
+    let rb = vm.cur.base + from.to_u64()
+    let count: u64 = 0
+    if wanted == -1 {
+        count = vm.cur.top - rb
+        vm.cur.top = vm.cur.base_ci[vm.cur.ci].top.to_u64()
+    } else {
+        count = wanted.to_u64()
+    }
+    let t = vm.reg(table.to_u64()).as_table()
+    let first = start.to_u32().to_u64() - 1
+    if first + count > vm.heap.tables[t.raw].array.len() { vm.table_resize_array(t, first + count)? }
+    let copied = std.slice.copy_from(mut vm.heap.tables[t.raw].array.slice_mut(first, first + count), vm.cur.stack.view_of()[rb..rb + count])
+    assert copied == count
+    vm.heap.barrier_fast(t)
+}
+
+/// Executes one instruction that doesn't jump.
+@inline(never)
+fn Vm.machine_execute(mut vm: Vm, pc: u64) needs { Host } fails { LuaError } {
+    let insn = vm.code_at(pc)
+    let cl = vm.machine_closure().to_u32()
+    match insn & 0xff {
+        luau.bytecode.LOP_GETGLOBAL => { vm.op_get_global(insn, pc + 2, cl)? },
+        luau.bytecode.LOP_SETGLOBAL => { vm.op_set_global(insn, pc + 2, cl)? },
+        luau.bytecode.LOP_GETTABLEKS => { vm.machine_get_field(insn, pc + 2)? },
+        luau.bytecode.LOP_SETTABLEKS => { vm.machine_set_field(insn, pc + 2)? },
+        luau.bytecode.LOP_GETUDATAKS => {
+            if !vm.op_get_udata(insn, pc + 2, vm.code_at(pc + 1))? {
+                vm.deoptimize(pc + 2, luau.bytecode.LOP_GETTABLEKS)
+                vm.machine_get_field(vm.code_at(pc), pc + 2)?
+            }
+        },
+        luau.bytecode.LOP_SETUDATAKS => {
+            if !vm.op_set_udata(insn, pc + 2, vm.code_at(pc + 1))? {
+                vm.deoptimize(pc + 2, luau.bytecode.LOP_SETTABLEKS)
+                vm.machine_set_field(vm.code_at(pc), pc + 2)?
+            }
+        },
+        luau.bytecode.LOP_NAMECALL => { vm.machine_method(insn, pc + 2)? },
+        luau.bytecode.LOP_DUPCLOSURE => { let _ = vm.op_dup_closure(insn, pc + 1, cl) },
+        luau.bytecode.LOP_FORGPREP => { if vm.reg(insn_a(insn)).tag != LUA_TFUNCTION { vm.op_forg_prep(insn, pc + 1)? } },
+        luau.bytecode.LOP_PREPVARARGS => {
+            vm.op_prep_varargs(insn, pc + 1, cl)?
+            vm.machine.stale = 1
+        },
+        luau.bytecode.LOP_NEWCLASSMEMBER => { vm.op_new_class_member(insn, pc + 2, vm.code_at(pc + 1))? },
+        luau.bytecode.LOP_NEWCLASS => { vm.op_new_class(insn, pc + 2)? },
+        luau.bytecode.LOP_GETPRIVATEFIELD => { vm.op_get_private_field(insn, pc + 2, vm.code_at(pc + 1), cl)? },
+        luau.bytecode.LOP_SETPRIVATEFIELD => { vm.op_set_private_field(insn, pc + 2, vm.code_at(pc + 1), cl)? },
+        _ => {
+            assert false // machine code executes this one itself
+        },
+    }
+}
+
+/// GETTABLEKS where the value isn't in the expected slot, with the lookups that the interpreter loop does first.
+fn Vm.machine_get_field(mut vm: Vm, insn: u32, pc: u64) needs { Host } fails { LuaError } {
+    let obj = vm.reg(insn_b(insn))
+    let last = NONE.to_u64()
+    if obj.is_table() {
+        let key = vm.constant(vm.code_at(pc - 1)).bits
+        let (owner, slot) = index_chain_str(vm.heap.tables, vm.heap.strings, vm.tmname[TM_INDEX], obj.bits, key, insn_c(insn))
+        last = owner
+        if slot != ASK_SLOT {
+            vm.set_reg(insn_a(insn), if slot == NO_SLOT { NIL } else { vm.heap.tables[owner].node[slot - NODE_SLOT].val })
+            if slot != NO_SLOT { vm.patch_c(pc, node_of_slot(slot)) }
+            return
+        }
+    } else if obj.tag == LUA_TVECTOR {
+        let name: [u8] = vm.heap.strings[vm.constant(vm.code_at(pc - 1)).bits].bytes()
+        // fast-path: quick case-insensitive comparison with "X"/"Y"/"Z"
+        let ic = if name.len() == 1 { (name[0] | 32).wrapping_sub('x') } else { 255 }
+        if ic < 3 {
+            vm.set_reg(insn_a(insn), Value.num((if ic == 0 { obj.vec_x() } else if ic == 1 { obj.vec_y() } else { obj.vec_z() }).to_f64()))
+            return
+        }
+    }
+    if vm.op_get_field(insn, pc, last)? { vm.finish_metamethod()? }
+}
+
+/// SETTABLEKS, likewise.
+fn Vm.machine_set_field(mut vm: Vm, insn: u32, pc: u64) needs { Host } fails { LuaError } {
+    let obj = vm.reg(insn_b(insn))
+    let last = NONE.to_u64()
+    if obj.is_table() {
+        let key = vm.constant(vm.code_at(pc - 1))
+        let v = vm.reg(insn_a(insn))
+        let slot = vm.heap.set_in_chain(vm.tmname[TM_NEWINDEX], obj.bits, key, v)
+        if slot < ASK_SLOT {
+            vm.patch_c(pc, node_of_slot(slot))
+            return
+        }
+        if slot == ASK_SLOT {
+            let (owner, _) = newindex_chain(vm.heap.tables, vm.heap.strings, vm.tmname[TM_NEWINDEX], obj.bits, key)
+            last = owner
+        }
+    }
+    if vm.op_set_field(insn, pc, last)? { vm.finish_metamethod()? }
+}
+
+/// Runs a metamethod whose call frame was set up for the loop of the interpreter. Machine code can't go on in the middle of an
+/// instruction later, so it waits for this.
+fn Vm.finish_metamethod(mut vm: Vm) needs { Host } fails { LuaError } {
+    vm.cur.base_ci[vm.cur.ci].flags |= LUA_CALLINFO_RETURN
+    if vm.debug_code.len() == 0 {
+        let start = vm.machine_code_start()
+        if start != 0 { if vm.run_machine_code(start)? == .Over { return } }
+    }
+    vm.execute()?
+}
+
+/// NAMECALL, likewise.
+fn Vm.machine_method(mut vm: Vm, insn: u32, pc: u64) needs { Host } fails { LuaError } {
+    let obj = vm.reg(insn_b(insn))
+    if obj.is_table() {
+        let key = vm.constant(vm.code_at(pc - 1)).bits
+        let (owner, slot) = index_chain_str(vm.heap.tables, vm.heap.strings, vm.tmname[TM_INDEX], obj.bits, key, insn_c(insn))
+        if slot < ASK_SLOT {
+            // note: order of copies allows us to handle when ra+1 is the object register
+            vm.set_reg(insn_a(insn) + 1, obj)
+            vm.set_reg(insn_a(insn), vm.heap.tables[owner].node[slot - NODE_SLOT].val)
+            vm.patch_c(pc, node_of_slot(slot))
+            return
+        }
+    }
+    vm.op_namecall(insn, pc)?
+}
+
+/// `INVOKE_LIBM` for the binary logarithm, which has no builtin of its own.
+pub const MC_MATH_LOG2: u32 = 256
+
+/// The math functions that machine code has no instructions for. `y` has the bits of the second operand, which is an integer for
+/// `math.ldexp`.
+fn machine_math(id: u32, x: f64, y: u64) -> f64 {
+    match id {
+        luau.bytecode.LBF_MATH_POW => num_pow(x, std.f64.from_bits(y)),
+        luau.bytecode.LBF_MATH_FMOD => luau.vm.kernel.math_fmod(x, std.f64.from_bits(y)),
+        luau.bytecode.LBF_MATH_ATAN2 => luau.libm.atan2(x, std.f64.from_bits(y)),
+        luau.bytecode.LBF_MATH_LDEXP => luau.vm.kernel.math_ldexp(x, y.to_u32().to_i32()),
+        luau.bytecode.LBF_MATH_SINH => luau.libm.sinh(x),
+        luau.bytecode.LBF_MATH_COSH => luau.libm.cosh(x),
+        luau.bytecode.LBF_MATH_TANH => luau.libm.tanh(x),
+        luau.bytecode.LBF_MATH_LOG10 => luau.libm.log10(x),
+        luau.bytecode.LBF_MATH_ROUND => num_round(x),
+        MC_MATH_LOG2 => luau.libm.log2(x),
+        _ => transcendental(id, x),
+    }
+}
+
+/// Memory with the machine code of functions that were compiled together.
+@derive(Copy)
+pub struct MachineBlock {
+    pub address: u64,
+    pub bytes: u64,
+    /// How many functions have their code there.
+    pub users: u32,
+}
+
+/// Whether a call of a function whose code was taken from it could still go on in this block.
+pub fn Vm.is_code_running(vm: Vm, block: u32) -> bool {
+    for i in 0..vm.heap.threads.len() {
+        let th: view Thread = vm.thread(ThreadId { raw: i.to_u32() })
+        for ci in th.base_ci.view_of()[..if th.base_ci.len() > 0 { th.ci + 1 } else { 0 }] {
+            if ci.flags & LUA_CALLINFO_NATIVE == 0 || !ci.is_lua() { continue }
+            if vm.heap.protos[ci.p.raw].execblock == block && vm.heap.protos[ci.p.raw].exectarget == 0 { return true }
+        }
+    }
+    false
+}
+
+/// Makes a function interpreted from now on.
+pub fn Heap.disable_machine_code(mut h: Heap, p: u32) {
+    h.unused_code.push(h.protos[p].execblock)
+    h.protos[p].exectarget = 0
+    h.protos[p].execdata = []
+}
+
+/// Gives every pool and the stack another address.
+@inline(never)
+fn Vm.shuffle_memory(mut vm: Vm) {
+    vm.machine.requests = vm.machine.requests.wrapping_add(1)
+    let turn = vm.machine.requests
+    if is_turn(turn, vm.cur.stack.len()) { vm.cur.reallocate(vm.cur.stack.len()) }
+    if is_turn(turn, vm.cur.base_ci.len()) { move_vec(mut vm.cur.base_ci) }
+    if is_turn(turn, vm.heap.strings.len()) { move_vec(mut vm.heap.strings) }
+    if is_turn(turn, vm.heap.tables.len()) { move_vec(mut vm.heap.tables) }
+    if is_turn(turn, vm.heap.closures.len()) { move_vec(mut vm.heap.closures) }
+    if is_turn(turn, vm.heap.protos.len()) { move_vec(mut vm.heap.protos) }
+    if is_turn(turn, vm.heap.upvals.len()) { move_vec(mut vm.heap.upvals) }
+    if is_turn(turn, vm.heap.udata.len()) { move_vec(mut vm.heap.udata) }
+    if is_turn(turn, vm.heap.buffers.len()) { move_vec(mut vm.heap.buffers) }
+    if is_turn(turn, vm.heap.table_slots.marks.len()) { move_vec(mut vm.heap.table_slots.marks) }
+}
+
+/// Whether something with so many elements moves this time.
+@overflow(wrap)
+fn is_turn(turn: u64, elements: u64) -> bool { turn % (elements / 1024 + 1) == 0 }
+
+fn move_vec<T: std.Storable>(mut v: Vec<T>) {
+    let to: Vec<T> = Vec.with_capacity(v.len() + 1)
+    to.append_move(std.mem.take(mut v))
+    v = move to
+}

@@ -1,0 +1,369 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.compiler
+
+priv const INVALID: u32 = 255
+priv const DEFAULT_PC: u32 = std.u32.MAX
+priv const NO_LOCAL: luau.ast.LocalId = luau.ast.LocalId { raw: std.u32.MAX }
+priv const NO_FUNCTION: luau.ast.FunctionId = luau.ast.FunctionId { raw: std.u32.MAX }
+
+priv const ALLOCATED: u32 = 1
+priv const CAPTURED: u32 = 2
+priv const REUSED: u32 = 4
+
+@derive(Copy)
+priv struct Local {
+    reg: u32 = INVALID
+    // ALLOCATED and so on. As three bools, copying a Local took 100 instructions.
+    state: u32 = 0
+    debug_pc: u32 = 0
+    alloc_pc: u32 = 0
+}
+
+@derive(Copy, Eq)
+priv enum ReturnKind { None, Expression, Parameter(luau.ast.LocalId), Local(luau.ast.LocalId), Unknown }
+
+// What compiling a function has learned of a name or string constant, so that it is looked up once per function.
+// All but the hash is stale unless `serial` is that of the current function.
+@derive(Copy)
+priv struct NameMemo { serial: u32 = 0, cid: u32 = 0, import: i32 = NO_IMPORT, hash: u32 = NO_HASH }
+
+priv const NO_IMPORT: i32 = -2
+priv const NO_HASH: u32 = std.u32.MAX
+
+priv struct FunctionInfo {
+    id: u32 = std.u32.MAX
+    upvals: Vec<luau.ast.LocalId> = []
+    cost: u64 = 0
+    stack_size: u32 = 0
+    can_inline: bool = false
+    returns_one: bool = false
+    kind: ReturnKind = .None
+    return_captured: bool = false
+}
+
+priv struct InlineFrame {
+    func: luau.ast.FunctionId
+    offset: u64
+    target: u32
+    count: u32
+    result: luau.ast.LocalId = NO_LOCAL
+    jumps: Vec<u32> = []
+}
+
+@derive(Copy)
+priv struct Loop {
+    offset: u64
+    continue_offset: u64
+    first_continue: Option<luau.ast.StatId> = .None
+    jumps: u64
+}
+
+@derive(Copy)
+priv struct LoopJump { is_break: bool, label: u32 }
+
+@derive(Copy)
+priv struct FreeLocal { id: luau.ast.LocalId, local: Local, argument: bool }
+
+// Preserve the diagnostic in the compiler until compile_chunk returns it.
+// Recursive bytecode emission only has to propagate the failure bit.
+@derive(Copy)
+priv struct CompileAbort {}
+
+@cold
+priv fn compile_error(mut error: CompileError, loc: luau.ast.Location, move message: str) -> CompileAbort {
+    error = CompileError { loc, message }
+    CompileAbort {}
+}
+
+priv struct Compiler {
+    error: CompileError = CompileError { loc: luau.ast.Location {}, message: "" }
+    limits: OptimizationLimits
+    b: luau.bytecode.BytecodeBuilder
+    p: Analysis
+    types: TypeMap
+    costs: CostVisitor
+    opt: u32
+    debug: u32
+    type_info: u32
+    coverage: u32
+    getfenv: bool = false
+    setfenv: bool = false
+    functions: Vec<FunctionInfo> = []
+    returns: Vec<(u32, u32)>
+    returned: Vec<luau.ast.StatId>
+    locals: Vec<Local>
+    names: Vec<NameMemo>
+    strings: Vec<NameMemo>
+    serial: u32 = 0
+    require_name: luau.ast.Name
+    pcall_name: luau.ast.Name
+    xpcall_name: luau.ast.Name
+    top: u32 = 0
+    stack_size: u32 = 0
+    arg_count: u64 = 0
+    has_loops: bool = false
+    has_mult_ret: bool = false
+    has_require: bool = false
+    main: bool = false
+    block_depth: u32 = 0
+    stack: Vec<luau.ast.LocalId> = []
+    captured: [bool; 256] = [false; 256]
+    uses: [u32; 256] = [0; 256]
+    active: u32 = 0
+    free: Vec<FreeLocal> = []
+    upvals: Vec<luau.ast.LocalId> = []
+    jumps: Vec<LoopJump> = []
+    loops: Vec<Loop> = []
+    frames: Vec<InlineFrame> = []
+    captures: Vec<(u32, u32)> = []
+    shape: luau.bytecode.TableShape = luau.bytecode.TableShape {}
+    export_table: luau.ast.LocalId
+    export_cid: i32 = -1
+    has_exports: bool = false
+    type_exports: bool = false
+    module_return: bool = false
+    exported_classes: Map<luau.ast.LocalId, u32> = Map.new()
+    classes: Classes
+    current_classes: luau.ast.FunctionId = NO_FUNCTION
+}
+
+priv fn bit(v: bool) -> u32 { if v { 1 } else { 0 } }
+
+priv fn local_name(table: luau.ast.LocalId, a: luau.ast.Ast, v: luau.ast.LocalId) -> [u8] from a {
+    if v == table { return "__EXP" }
+    a.names.bytes(a.local(v).name)
+}
+
+priv fn local_location(c: Compiler, a: luau.ast.Ast, v: luau.ast.LocalId) -> luau.ast.Location {
+    if v == c.export_table { luau.ast.Location {} } else { a.local(v).loc }
+}
+
+priv fn local_type(c: Compiler, v: luau.ast.LocalId) -> u32 {
+    if v.raw < c.types.locals.len() && c.types.locals[v.raw] != luau.bytecode.LBC_TYPE_INVALID {
+        c.types.locals[v.raw]
+    } else { luau.bytecode.LBC_TYPE_ANY }
+}
+
+priv fn alloc(mut c: Compiler, loc: luau.ast.Location, count: u32) -> u32 fails { CompileAbort } {
+    let top = c.top
+    if count > 255 - top {
+        fail compile_error(mut c.error, loc, "Out of registers when trying to allocate $count registers: exceeded limit 255")
+    }
+    c.top += count
+    c.stack_size = std.num.max(c.stack_size, c.top)
+    top
+}
+
+priv fn local_reg(c: Compiler, v: luau.ast.LocalId) -> u32 {
+    if c.locals[v.raw].state & ALLOCATED != 0 { c.locals[v.raw].reg } else { INVALID }
+}
+
+priv fn expr_reg(c: Compiler, a: luau.ast.Ast, x: luau.ast.ExprId) -> u32 {
+    match a.expr_kind(x) {
+        .Local { local, .. } => local_reg(c, local)
+        .Group(expr) | .TypeAssertion { expr, .. } => expr_reg(c, a, expr)
+        _ => INVALID
+    }
+}
+
+priv fn get_upval(mut c: Compiler, a: luau.ast.Ast, v: luau.ast.LocalId) -> u32 fails { CompileAbort } {
+    for i in 0..c.upvals.len() { if c.upvals[i] == v { return i.to_u32() } }
+    if c.upvals.len() >= 200 {
+        let name = std.text.from_utf8_lossy(local_name(c.export_table, a, v))
+        let loc = local_location(c, a, v)
+        fail compile_error(mut c.error, loc, "Out of upvalue registers when trying to allocate $name: exceeded limit 200")
+    }
+    if v != c.export_table && c.p.variables[v.raw].written {
+        c.locals[v.raw].state |= CAPTURED
+        if c.locals[v.raw].state & ALLOCATED != 0 { c.captured[c.locals[v.raw].reg] = true }
+    }
+    c.upvals.push(v)
+    c.upvals.len().to_u32() - 1
+}
+
+priv fn push_local(mut c: Compiler, a: luau.ast.Ast, v: luau.ast.LocalId, reg: u32, pc: u32) fails { CompileAbort } {
+    if c.active >= 200 {
+        let name = std.text.from_utf8_lossy(local_name(c.export_table, a, v))
+        let loc = local_location(c, a, v)
+        fail compile_error(mut c.error, loc, "Out of local registers when trying to allocate $name: exceeded limit 200")
+    }
+    c.stack.push(v)
+    c.active += 1
+    let debug_pc = c.b.get_debug_pc()
+    let captured = c.locals[v.raw].state & CAPTURED
+    c.locals[v.raw] = Local { reg, state: ALLOCATED | captured, debug_pc, alloc_pc: if pc == DEFAULT_PC { debug_pc } else { pc } }
+    c.captured[reg] = captured != 0
+    c.uses[reg] += 1
+}
+
+priv fn capture_reg(c: Compiler, start: u64) -> u32 {
+    let reg = INVALID
+    for i in start..c.stack.len() {
+        let l = c.locals[c.stack[i].raw]
+        if l.state & CAPTURED != 0 { reg = std.num.min(reg, l.reg) }
+    }
+    reg
+}
+
+priv fn close_locals(mut c: Compiler, start: u64) {
+    let reg = capture_reg(c, start)
+    if reg != INVALID { c.b.emit_abc(luau.bytecode.LOP_CLOSEUPVALS, reg, 0, 0) }
+}
+
+priv fn record_debug(mut c: Compiler, a: luau.ast.Ast, entry: FreeLocal) {
+    let end = c.b.get_debug_pc()
+    if c.debug >= 2 {
+        let name = local_name(c.export_table, a, entry.id)
+        c.b.push_debug_local(name, entry.local.reg, entry.local.debug_pc, end)
+    }
+    if c.type_info >= 1 && !entry.argument {
+        let ty = local_type(c, entry.id)
+        c.b.push_local_type_info(ty, entry.local.reg, entry.local.alloc_pc, end)
+    }
+}
+
+priv fn release_local(mut c: Compiler, v: luau.ast.LocalId) -> bool {
+    let reg = c.locals[v.raw].reg
+    c.locals[v.raw].state &= CAPTURED | REUSED
+    c.active -= 1
+    c.captured[reg] = false
+    c.uses[reg] -= 1
+    c.uses[reg] == 0
+}
+
+priv fn pop_locals(mut c: Compiler, a: luau.ast.Ast, start: u64) {
+    for i in start..c.stack.len() {
+        let id = c.stack[i]
+        let local = c.locals[id.raw]
+        if local.state & REUSED != 0 {
+            for j in 0..c.free.len() {
+                if c.free[j].local.reg == local.reg {
+                    let entry = c.free[j]
+                    record_debug(mut c, a, entry)
+                    for k in j + 1..c.free.len() { c.free[k - 1] = c.free[k] }
+                    c.free.truncate(c.free.len() - 1)
+                    break
+                }
+            }
+            c.locals[id.raw].state &= CAPTURED
+        } else if local.state & ALLOCATED != 0 {
+            let _ = release_local(mut c, id)
+            let entry = FreeLocal { id, local, argument: i < c.arg_count }
+            record_debug(mut c, a, entry)
+        }
+    }
+    c.stack.truncate(start)
+}
+
+// The locals a block declares, and the first position after which one of them is no longer used.
+@derive(Copy)
+priv struct BlockLocals { first: u64, seen: u64, next: u64 = std.u64.MAX }
+
+priv fn position_key(p: luau.ast.Position) -> u64 { (p.line.to_u64() << 32) | p.column.to_u64() }
+
+// Where the last use of a local ends, if its register can go to another local after that.
+@inline
+priv fn lifetime(c: Compiler, a: luau.ast.Ast, owner: luau.ast.StatId, id: luau.ast.LocalId) -> u64 {
+    if c.locals[id.raw].state != ALLOCATED || id == c.export_table { return std.u64.MAX }
+    if c.p.variables[id.raw].owner != .Some(owner) || c.p.variables[id.raw].non_lexical_use { return std.u64.MAX }
+    // An exported local lives in the export table wherever it is used.
+    let .Some(x) = c.p.variables[id.raw].last_used else { return 0 }
+    if c.p.variables[id.raw].exported { std.u64.MAX } else { position_key(a.exprs[x.raw].loc.end) }
+}
+
+// Free the registers of locals that no statement of their block uses any more.
+@inline
+priv fn pop_stat_locals(mut c: Compiler, a: luau.ast.Ast, owner: luau.ast.StatId, before: luau.ast.StatId, mut locals: BlockLocals) {
+    if c.opt == 0 || c.stack.len() == locals.first { return }
+    while locals.seen < c.stack.len() {
+        locals.next = std.num.min(locals.next, lifetime(c, a, owner, c.stack[locals.seen]))
+        locals.seen += 1
+    }
+    let pos = position_key(a.stats[before.raw].loc.begin)
+    if pos > locals.next { locals.next = pop_unused_locals(mut c, a, owner, pos, locals.first) }
+}
+
+@inline(never)
+priv fn pop_unused_locals(mut c: Compiler, a: luau.ast.Ast, owner: luau.ast.StatId, pos: u64, start: u64) -> u64 {
+    let next = std.u64.MAX
+    for i in start..c.stack.len() {
+        let id = c.stack[i]
+        let end = lifetime(c, a, owner, id)
+        if pos <= end {
+            next = std.num.min(next, end)
+            continue
+        }
+        let local = c.locals[id.raw]
+        let entry = FreeLocal { id, local, argument: i < c.arg_count }
+        if release_local(mut c, id) {
+            // Keep free registers ordered so reuse takes the one nearest the top.
+            let j = c.free.len()
+            c.free.push(entry)
+            while j > 0 && c.free[j - 1].local.reg >= local.reg {
+                c.free[j] = c.free[j - 1]
+                j -= 1
+            }
+            c.free[j] = entry
+            c.locals[id.raw].state |= REUSED
+        } else { record_debug(mut c, a, entry) }
+    }
+    next
+}
+
+priv fn reuse_local(mut c: Compiler, a: luau.ast.Ast, id: luau.ast.LocalId) -> u32 {
+    if a.local(id).is_exported || c.free.is_empty() || c.locals[id.raw].state & CAPTURED != 0 { return INVALID }
+    let i = c.free.len() - 1
+    let entry = c.free[i]
+    c.free.truncate(i)
+    record_debug(mut c, a, entry)
+    entry.local.reg
+}
+
+priv fn line(mut c: Compiler, loc: luau.ast.Location) {
+    if c.debug >= 1 { c.b.set_debug_line(loc.begin.line + 1) }
+}
+
+priv fn line_end(mut c: Compiler, loc: luau.ast.Location) {
+    if c.debug >= 1 { c.b.set_debug_line(loc.end.line + 1) }
+}
+
+@inline
+priv fn hint_reg(mut c: Compiler, x: luau.ast.ExprId, reg: u32, expected: u32, len: u32) {
+    let ty = c.types.exprs[x.raw].to_u32()
+    if ty != luau.bytecode.LBC_TYPE_INVALID && ty != expected {
+        let end = c.b.get_debug_pc()
+        c.b.push_local_type_info(ty, reg, end - len, end)
+    }
+}
+
+// Most types are unknown or expected, so look at the expression last.
+@inline
+priv fn hint(mut c: Compiler, a: luau.ast.Ast, x: luau.ast.ExprId, reg: u32, expected: u32, len: u32) {
+    let ty = c.types.exprs[x.raw].to_u32()
+    if ty != luau.bytecode.LBC_TYPE_INVALID && ty != expected && !(a.expr_kind(unwrap_expr(a, x)) is .Local { .. }) {
+        hint_reg(mut c, x, reg, expected, len)
+    }
+}
+
+priv fn jump_error(mut c: Compiler, loc: luau.ast.Location) -> CompileAbort {
+    compile_error(mut c.error, loc, "Exceeded jump distance limit; simplify the code to compile")
+}
+
+priv fn jump(mut c: Compiler, op: u32, reg: u32) -> u32 {
+    let label = c.b.emit_label()
+    c.b.emit_ad(op, reg, 0)
+    label
+}
+
+priv fn patch(mut c: Compiler, loc: luau.ast.Location, label: u32, target: u32) fails { CompileAbort } {
+    if !c.b.patch_jump_d(label, target) { fail jump_error(mut c, loc) }
+}
+
+priv fn patch_all(mut c: Compiler, loc: luau.ast.Location, labels: [u32], target: u32) fails { CompileAbort } {
+    for label in labels { patch(mut c, loc, label, target)? }
+}
+
+priv fn patch_skip(mut c: Compiler, loc: luau.ast.Location, label: u32) fails { CompileAbort } {
+    let end = c.b.emit_label()
+    if !c.b.patch_skip_c(label, end) { fail jump_error(mut c, loc) }
+}

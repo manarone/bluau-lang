@@ -1,0 +1,468 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+const TEXT_FOR_CONDITION_IR: [str; 14] = ["eq", "not_eq", "lt", "not_lt", "le", "not_le", "gt", "not_gt", "ge", "not_ge", "u_lt", "u_le", "u_gt", "u_ge"]
+
+const DETAILS_ALIGN_COLUMN: u64 = 60
+const MAX_STRING_CONSTANT_PRINT_LENGTH: u64 = 16
+
+const TAG_NAMES: [str; 16] = ["tnil", "tboolean", "tlightuserdata", "tnumber", "tvector", "tstring", "ttable", "tfunction", "tuserdata", "tthread", "tbuffer", "tclass", "tobject", "tdeadkey", "tproto", "tupval"]
+
+fn get_value_kind_name(kind: IrValueKind) -> str {
+    match kind {
+        .Unknown => "unknown"
+        .None => "none"
+        .Tag => "tag"
+        .Int => "int"
+        .Int64 => "int64"
+        .Pointer => "pointer"
+        .Float => "float"
+        .Double => "double"
+        .Tvalue => "tvalue"
+        .Count => {
+            assert false // invalid value kind
+            ""
+        }
+    }
+}
+
+fn get_conversion_cmd_suffix(cmd: IrCmd) -> str {
+    if cmd == .INT_TO_NUM { " as int" } else if cmd == .UINT_TO_NUM { " as uint" } else { "" }
+}
+
+/// The names that upstream's `getCmdName` lists are the names of the variants.
+pub fn push_cmd_name(mut out: std.bytes.Bytes, cmd: IrCmd) {
+    let name = std.text.show(cmd)
+    out.push_str_range(name, 6, name.len() - 6) // after "IrCmd."
+}
+
+pub fn get_block_kind_name(kind: IrBlockKind) -> str {
+    match kind {
+        .Bytecode => "bb_bytecode"
+        .Fallback => "bb_fallback"
+        .Internal => "bb"
+        .Linearized => "bb_linear"
+        .ExitSync => "bb_exit"
+        .Dead => "dead"
+    }
+}
+
+pub fn dump_block_name(mut out: std.bytes.Bytes, f: IrFunction, index: u32) {
+    out.push_str(get_block_kind_name(f.blocks[index].kind))
+    out.push_str("_$index")
+}
+
+priv fn pad_to_detail_column(mut out: std.bytes.Bytes, line_start: u64) {
+    while out.len() - line_start < DETAILS_ALIGN_COLUMN { out.push_byte(' ') }
+}
+
+priv fn push_vm_constant(mut out: std.bytes.Bytes, proto: Proto, index: u32) {
+    match proto.k[index] {
+        .Nil => out.push_str("nil")
+        .Boolean(value) => out.push_str(if value { "true" } else { "false" })
+        .Number(value) => push_number(mut out, value)
+        .Vector(x, y, z) => {
+            push_g(mut out, x.to_f64(), 9)
+            out.push_str(", ")
+            push_g(mut out, y.to_f64(), 9)
+            out.push_str(", ")
+            push_g(mut out, z.to_f64(), 9)
+        }
+        .String(id) => {
+            let data = proto.strings[id].view_of()
+            for c in data {
+                if c < ' ' { return }
+            }
+            out.push_byte('\'')
+            out.push_bytes(data[..std.num.min(data.len(), MAX_STRING_CONSTANT_PRINT_LENGTH)])
+            out.push_byte('\'')
+            if data.len() >= MAX_STRING_CONSTANT_PRINT_LENGTH { out.push_str("...") }
+        }
+        .Table | .Closure | .Class => {}
+    }
+}
+
+/// A NaN prints without the sign that printf shows.
+priv fn push_number(mut out: std.bytes.Bytes, value: f64) {
+    if value.is_nan() { out.push_str("nan") } else { push_g(mut out, value, 17) }
+}
+
+priv fn dump_const(mut out: std.bytes.Bytes, f: IrFunction, constant: IrConst) {
+    match constant {
+        .Int(value) => out.push_str("${value}i")
+        .Int64(value) => out.push_str("${value}i")
+        .Uint(value) => out.push_str("${value}u")
+        .Double(value) => push_number(mut out, value)
+        .Tag(value) => out.push_str(TAG_NAMES[value])
+        .Import(value) => {
+            out.push_str("${value}u")
+            if !f.has_proto { return }
+            out.push_str(" (")
+            for i in 0..value >> 30 {
+                if i > 0 { out.push_byte('.') }
+                push_vm_constant(mut out, f.proto, (value >> (20 - i * 10)) & 1023)
+            }
+            out.push_byte(')')
+        }
+    }
+}
+
+pub fn dump_op(mut out: std.bytes.Bytes, f: IrFunction, op: IrOp) {
+    match op.kind {
+        .None => {}
+        .Undef => out.push_str("undef")
+        .Constant => dump_const(mut out, f, f.constants[op.index])
+        .Condition => out.push_str(TEXT_FOR_CONDITION_IR[op.index])
+        .Inst => out.push_str("%${op.index}")
+        .Block => dump_block_name(mut out, f, op.index)
+        .VmReg => out.push_str("R${op.index}")
+        .VmConst => {
+            out.push_str("K${op.index}")
+            if f.has_proto {
+                out.push_str(" (")
+                push_vm_constant(mut out, f.proto, op.index)
+                out.push_byte(')')
+            }
+        }
+        .VmUpvalue => out.push_str("U${op.index}")
+        .VmExit => out.push_str(if op.index == VM_EXIT_ENTRY_GUARD_PC { "exit(entry)" } else { "exit(${op.index})" })
+    }
+}
+
+pub fn dump_inst(mut out: std.bytes.Bytes, f: IrFunction, index: u32) {
+    let inst = f.instructions[index]
+    out.push_str("  ")
+
+    // Instructions with a result display target virtual register
+    if has_result(inst.cmd) { out.push_str("%$index = ") }
+    push_cmd_name(mut out, inst.cmd)
+    for i in 0u64..MAX_OPS {
+        if inst.ops[i].kind == .None { continue }
+        out.push_str(if i == 0 { " " } else { ", " })
+        dump_op(mut out, f, inst.ops[i])
+    }
+}
+
+pub fn get_bytecode_type_name(ty: u8, userdata_types: [str]) -> str {
+    // Optional bit should be handled externally
+    let tag = ty & ~LBC_TYPE_OPTIONAL_BIT
+    if is_custom_userdata_bytecode_type(tag) {
+        let index = tag - LBC_TYPE_TAGGED_USERDATA_BASE
+        return if index < userdata_types.len() { userdata_types[index].clone() } else { "userdata" }
+    }
+    match tag {
+        LBC_TYPE_NIL => "nil"
+        LBC_TYPE_BOOLEAN => "boolean"
+        LBC_TYPE_NUMBER => "number"
+        LBC_TYPE_STRING => "string"
+        LBC_TYPE_TABLE => "table"
+        LBC_TYPE_FUNCTION => "function"
+        LBC_TYPE_THREAD => "thread"
+        LBC_TYPE_USERDATA => "userdata"
+        LBC_TYPE_VECTOR => "vector"
+        LBC_TYPE_BUFFER => "buffer"
+        LBC_TYPE_CLASS => "class"
+        LBC_TYPE_OBJECT => "object"
+        LBC_TYPE_ANY => "any"
+        _ => {
+            assert false // Unhandled type in getBytecodeTypeName
+            ""
+        }
+    }
+}
+
+/// The name of a type, with a question mark when it is optional.
+pub fn push_bytecode_type(mut out: std.bytes.Bytes, ty: u8, userdata_types: [str]) {
+    out.push_str(get_bytecode_type_name(ty, userdata_types))
+    if ty & LBC_TYPE_OPTIONAL_BIT != 0 { out.push_byte('?') }
+}
+
+pub fn dump_bytecode_types(mut out: std.bytes.Bytes, types: BytecodeTypes, userdata_types: [str]) {
+    push_bytecode_type(mut out, types.result, userdata_types)
+    out.push_str(" <- ")
+    push_bytecode_type(mut out, types.a, userdata_types)
+    out.push_str(", ")
+    push_bytecode_type(mut out, types.b, userdata_types)
+    if types.c != LBC_TYPE_ANY {
+        out.push_str(", ")
+        push_bytecode_type(mut out, types.c, userdata_types)
+    }
+}
+
+priv fn dump_block_set(mut out: std.bytes.Bytes, f: IrFunction, blocks: [u32]) {
+    for i in 0..blocks.len() {
+        if i > 0 { out.push_str(", ") }
+        dump_block_name(mut out, f, blocks[i])
+    }
+}
+
+priv fn dump_register_set(mut out: std.bytes.Bytes, rs: RegisterSet, separator: str) {
+    let comma = false
+    for i in 0u32..256 {
+        if !rs.regs.test(i) { continue }
+        if comma { out.push_str(separator) }
+        comma = true
+        out.push_str("R$i")
+    }
+    if rs.vararg_seq {
+        if comma { out.push_str(separator) }
+        out.push_str("R${rs.vararg_start}...")
+    }
+}
+
+/// Registers that have to be live at the jump target of a guard but not in the block itself.
+priv fn get_jump_target_extra_live_in(f: IrFunction, block_idx: u32, inst: IrInst) -> RegisterSet {
+    let extra_rs = RegisterSet {}
+    if block_idx >= f.cfg.in_regs.len() { return extra_rs }
+    let def_rs = f.cfg.in_regs[block_idx]
+
+    // Find first block argument, for guard instructions (isNonTerminatingJump), that's the first and only one
+    let op = inst.ops[0]
+    for i in 1..MAX_OPS {
+        if inst.ops[i].kind == .Block {
+            op = inst.ops[i]
+            break
+        }
+    }
+    if op.kind == .Block && op.index < f.cfg.in_regs.len() {
+        let in_rs = f.cfg.in_regs[op.index]
+        extra_rs.regs = in_rs.regs.without(def_rs.regs)
+        if in_rs.vararg_seq { require_variadic_sequence(mut extra_rs, def_rs, in_rs.vararg_start) }
+    }
+    extra_rs
+}
+
+pub fn dump_inst_detailed(mut out: std.bytes.Bytes, f: IrFunction, block_idx: u32, inst_idx: u32, include_use_info: bool) {
+    let inst = f.instructions[inst_idx]
+    let start = out.len()
+    dump_inst(mut out, f, inst_idx)
+    if !include_use_info { out.push_byte('\n') }
+    else {
+        pad_to_detail_column(mut out, start)
+        if inst.use_count == 0 && has_side_effects(inst.cmd) {
+            out.push_str("; %$inst_idx")
+            if is_non_terminating_jump(inst.cmd) {
+                let extra_rs = get_jump_target_extra_live_in(f, block_idx, inst)
+                if extra_rs.regs.any() || extra_rs.vararg_seq {
+                    out.push_str(", extra in: ")
+                    dump_register_set(mut out, extra_rs, ", ")
+                }
+            }
+            out.push_byte('\n')
+        } else {
+            out.push_str("; useCount: ${inst.use_count}, lastUse: %${inst.last_use}\n")
+        }
+    }
+    if f.vm_exit_info.get_view(inst_idx) is .Some(sync) && !sync.reg_stores.is_empty() {
+        out.push_str("   ; exit sync: ")
+        for i in 0..sync.reg_stores.len() {
+            if i > 0 { out.push_str(", ") }
+            out.push_str("R${sync.reg_stores[i].reg}")
+        }
+        out.push_str(", {")
+        for i in 0..sync.arg_ops.len() {
+            if i > 0 { out.push_str(", ") }
+            dump_op(mut out, f, sync.arg_ops[i])
+        }
+        out.push_str("}\n")
+    }
+    if inst.cmd == .UPDATE_COUNTERS {
+        out.push_str("   ; counters: ")
+        let counters = f.counter_sets[f.uint_op(inst.ops[0])].counters.view_of()
+        for i in 0..counters.len() {
+            if i > 0 { out.push_str(", ") }
+            dump_op(mut out, f, counters[i].operand)
+            assert counters[i].kind == .VmRegTagMismatch || counters[i].kind == .VmRegUserdataTag // unknown counter kind
+            out.push_str(if counters[i].kind == .VmRegTagMismatch { " tag" } else { " userdata" })
+            out.push_str(" at pcpos ${counters[i].pcpos}")
+            if counters[i].expected_tag != UNKNOWN_TAG { out.push_str(" (${TAG_NAMES[counters[i].expected_tag]} expected)") }
+        }
+        out.push_byte('\n')
+    }
+}
+
+/// Which details of blocks and instructions a dump includes.
+@derive(Copy)
+pub struct IrDumpOptions {
+    pub use_info: bool = true
+    pub cfg_info: bool = true
+    pub reg_flow_info: bool = true
+}
+
+pub fn dump_block_detailed(mut out: std.bytes.Bytes, f: IrFunction, block_idx: u32, options: IrDumpOptions) {
+    let block = f.blocks[block_idx]
+
+    // Report captured registers for entry block
+    if options.reg_flow_info && is_entry_block(block) && f.cfg.captured.regs.any() {
+        out.push_str("; captured regs: ")
+        dump_register_set(mut out, f.cfg.captured, ", ")
+        out.push_str("\n\n")
+    }
+    let start = out.len()
+    dump_block_name(mut out, f, block_idx)
+    out.push_byte(':')
+    if options.use_info {
+        pad_to_detail_column(mut out, start)
+        out.push_str("; useCount: ${block.use_count}")
+    }
+    out.push_byte('\n')
+
+    if options.cfg_info && block_idx < f.cfg.predecessors_offsets.len() && !predecessors(f.cfg, block_idx).is_empty() {
+        out.push_str("; predecessors: ")
+        dump_block_set(mut out, f, predecessors(f.cfg, block_idx))
+        out.push_byte('\n')
+    }
+    if options.cfg_info && block_idx < f.cfg.successors_offsets.len() && !successors(f.cfg, block_idx).is_empty() {
+        out.push_str("; successors: ")
+        dump_block_set(mut out, f, successors(f.cfg, block_idx))
+        out.push_byte('\n')
+    }
+
+    // Live-in and live-out VM regs
+    if options.reg_flow_info && block_idx < f.cfg.in_regs.len() { dump_live_registers(mut out, "; in regs: ", f.cfg.in_regs[block_idx]) }
+    if options.reg_flow_info && block_idx < f.cfg.out_regs.len() { dump_live_registers(mut out, "; out regs: ", f.cfg.out_regs[block_idx]) }
+}
+
+priv fn dump_live_registers(mut out: std.bytes.Bytes, title: str, rs: RegisterSet) {
+    if !rs.regs.any() && !rs.vararg_seq { return }
+    out.push_str(title)
+    dump_register_set(mut out, rs, ", ")
+    out.push_byte('\n')
+}
+
+pub fn dump_function(f: IrFunction, include_use_info: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..f.blocks.len().to_u32() {
+        let block = f.blocks[i]
+        if block.kind == .Dead { continue }
+        dump_block_detailed(mut out, f, i, IrDumpOptions { use_info: include_use_info })
+        if block.start == std.u32.MAX {
+            out.push_str(" *empty*\n\n")
+            continue
+        }
+        if block.flags & BLOCK_FLAG_SAFE_ENV_CHECK != 0 { out.push_str("   implicit CHECK_SAFE_ENV exit(${block.startpc})\n") }
+
+        // To allow dumping blocks that are still being constructed, we can't rely on terminator and need a bounds check
+        let index = block.start
+        while index <= block.finish && index < f.instructions.len() {
+            // Skip pseudo instructions unless they are still referenced
+            if !is_pseudo(f.instructions[index].cmd) || f.instructions[index].use_count != 0 {
+                out.push_byte(' ')
+                dump_inst_detailed(mut out, f, i, index, include_use_info)
+            }
+            index += 1
+        }
+        if block.expected_next_block != std.u32.MAX {
+            out.push_str("; glued to: ")
+            dump_block_name(mut out, f, block.expected_next_block)
+            out.push_byte('\n')
+        }
+        out.push_byte('\n')
+    }
+    out
+}
+
+priv fn dump_label_regset(mut out: std.bytes.Bytes, reg_sets: [RegisterSet], block_idx: u32, name: str) {
+    if block_idx >= reg_sets.len() { return }
+    let rs = reg_sets[block_idx]
+    if !rs.regs.any() && !rs.vararg_seq { return }
+    out.push_str("|{$name|")
+    dump_register_set(mut out, rs, "|")
+    out.push_byte('}')
+}
+
+priv fn dump_dot_block(mut out: std.bytes.Bytes, block: IrBlock, index: u32) {
+    out.push_str("b$index [")
+    if block.kind == .Fallback { out.push_str("style=filled;fillcolor=salmon;") }
+    else if block.kind == .Bytecode { out.push_str("style=filled;fillcolor=palegreen;") }
+}
+
+/// A graph of blocks for Graphviz, with the registers that live into, out of and are defined by them.
+pub fn dump_dot(f: IrFunction, include_inst: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("digraph CFG {\nnode[shape=record]\n")
+    dump_dot_blocks(mut out, f, include_inst, true)
+    for i in 0..f.blocks.len().to_u32() {
+        let block = f.blocks[i]
+        if block.start == std.u32.MAX { continue }
+        for inst_idx in block.start..=block.finish {
+            for op in f.instructions[inst_idx].ops {
+                if op.kind != .Block { continue }
+                out.push_str("b$i -> b${op.index}")
+                out.push_str(if f.blocks[op.index].kind != .Fallback { " [weight=10];\n" } else { ";\n" })
+            }
+        }
+    }
+    out.push_str("}\n")
+    out
+}
+
+priv fn dump_dot_blocks(mut out: std.bytes.Bytes, f: IrFunction, include_inst: bool, include_in_out: bool) {
+    for i in 0..f.blocks.len().to_u32() {
+        let block = f.blocks[i]
+        dump_dot_block(mut out, block, i)
+        out.push_str("label=\"{")
+        dump_block_name(mut out, f, i)
+        if include_in_out { dump_label_regset(mut out, f.cfg.in_regs, i, "in") }
+        if include_inst && block.start != std.u32.MAX {
+            for inst_idx in block.start..=block.finish {
+                // Skip pseudo instructions unless they are still referenced
+                if is_pseudo(f.instructions[inst_idx].cmd) && f.instructions[inst_idx].use_count == 0 { continue }
+                out.push_byte('|')
+                dump_inst(mut out, f, inst_idx)
+            }
+        }
+        dump_label_regset(mut out, f.cfg.def_regs, i, "def")
+        if include_in_out { dump_label_regset(mut out, f.cfg.out_regs, i, "out") }
+        out.push_str("}\"];\n")
+    }
+}
+
+pub fn dump_dot_cfg(f: IrFunction) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("digraph CFG {\nnode[shape=record]\n")
+    dump_dot_blocks(mut out, f, false, false)
+    for i in 0..std.num.min(f.blocks.len(), f.cfg.successors_offsets.len()).to_u32() {
+        for target in successors(f.cfg, i) { out.push_str("b$i -> b$target;\n") }
+    }
+    out.push_str("}\n")
+    out
+}
+
+pub fn dump_dot_dj_graph(f: IrFunction) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("digraph CFG {\n")
+    for i in 0..f.blocks.len().to_u32() {
+        dump_dot_block(mut out, f.blocks[i], i)
+        out.push_str("label=\"")
+        dump_block_name(mut out, f, i)
+        out.push_str("\"];\n")
+    }
+
+    // Layer by depth in tree
+    let depth: u32 = 0
+    let found = true
+    while found {
+        found = false
+        out.push_str("{rank = same;")
+        for i in 0..f.cfg.dom_ordering.len() {
+            if f.cfg.dom_ordering[i].depth == depth {
+                out.push_str("b$i;")
+                found = true
+            }
+        }
+        out.push_str("}\n")
+        depth += 1
+    }
+    for i in 0..f.cfg.dom_children_offsets.len().to_u32() {
+        let dom = dom_children(f.cfg, i)
+        for target in dom { out.push_str("b$i -> b$target;\n") }
+
+        // Join edges are all successor edges that do not strongly dominate
+        for successor in successors(f.cfg, i) {
+            if !contains(dom, successor) { out.push_str("b$i -> b$successor [style=dotted];\n") }
+        }
+    }
+    out.push_str("}\n")
+    out
+}

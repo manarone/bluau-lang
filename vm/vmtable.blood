@@ -1,0 +1,134 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// The parts of upstream `ltable.cpp` that need the VM: errors, memory accounting and write barriers.
+namespace luau.vm
+
+@cold
+fn Vm.table_overflow(mut vm: Vm, e: TableOverflow) -> LuaError { if e.memory { LuaError { status: LUA_ERRMEM } } else { vm.run_error("table overflow") } }
+
+/// Fails if an allocation of this many bytes is over the limit.
+@inline(always)
+pub fn Vm.check_alloc(vm: Vm, bytes: u64) fails { LuaError } { if bytes > vm.heap.alloc_limit { fail LuaError { status: LUA_ERRMEM } } }
+
+/// Creates a table with room for elements: `luaH_new`.
+pub fn Vm.table_new(mut vm: Vm, narray: u64, nhash: u64) -> TableId fails { LuaError } {
+    let memcat = vm.cur.activememcat
+    if narray > MAXSIZE || nhash > MAXSIZE { fail vm.table_overflow(TableOverflow { memory: false }) }
+    vm.check_alloc(narray * 16)?
+    if nhash > 0 { vm.check_alloc(32u64 << ceil_log2(nhash.to_u32()).to_u64())? }
+    let size = if nhash > 0 { 1u64 << ceil_log2(nhash.to_u32()).to_u64() } else { 0 }
+    let marked = vm.heap.white()
+    TableId { raw: make_table(mut vm.heap.tables, mut vm.heap.table_slots, mut vm.heap.spare, mut vm.heap.totalbytes, mut vm.heap.memcatbytes, marked, memcat, narray, size) }
+}
+
+/// Copies a table: `luaH_clone`.
+@inline
+pub fn Vm.table_clone(mut vm: Vm, from: TableId) -> TableId {
+    let memcat = vm.cur.activememcat
+    let marked = vm.heap.white()
+    TableId { raw: copy_table(mut vm.heap.tables, mut vm.heap.table_slots, mut vm.heap.spare, mut vm.heap.totalbytes, mut vm.heap.memcatbytes, marked, memcat, from.raw.to_u64()) }
+}
+
+/// The error for a key that can't be inserted, if any.
+fn Vm.check_new_key(mut vm: Vm, key: Value) fails { LuaError } {
+    match key.tag {
+        LUA_TNIL => fail vm.run_error("table index is nil"),
+        LUA_TNUMBER => { if key.as_num().is_nan() { fail vm.run_error("table index is NaN") } },
+        LUA_TVECTOR => {
+            if key.vec_x().is_nan() || key.vec_y().is_nan() || key.vec_z().is_nan() { fail vm.run_error("table index contains NaN") }
+        },
+        _ => {},
+    }
+}
+
+/// Inserts a key that isn't in the table: `luaH_newkey` with its checks.
+@inline(never)
+fn Vm.table_new_key(mut vm: Vm, t: TableId, key: Value) -> u64 needs { Host } fails { LuaError } {
+    let quick = vm.heap.tables[t.raw].insert_key(mut vm.heap.spare, mut vm.heap.totalbytes, mut vm.heap.memcatbytes, vm.heap.strings, vm.heap.alloc_limit, key)
+    if quick != NO_SLOT {
+        vm.barrier_table(t, key)
+        return quick
+    }
+    vm.check_new_key(key)?
+    let before = vm.heap.tables[t.raw].mem_bytes()
+    let limit = vm.heap.alloc_limit
+    let slot = vm.heap.tables[t.raw].new_key(mut vm.heap.spare, vm.heap.strings, limit, key) catch { e => fail vm.table_overflow(e) }
+    let after = vm.heap.tables[t.raw].mem_bytes()
+    if after != before {
+        let memcat = vm.heap.tables[t.raw].memcat
+        vm.heap.discharge(before, memcat)
+        vm.heap.charge(after, memcat)
+    }
+    vm.barrier_table(t, key)
+    slot
+}
+
+/// The slot of a key for writing, created if necessary: `luaH_set`, or `luaH_setnum` and `luaH_setp` without
+/// `invalidate`, which resets the cache of absent metamethods.
+pub fn Vm.table_slot(mut vm: Vm, t: TableId, key: Value, invalidate: bool) -> u64 needs { Host } fails { LuaError } {
+    let slot = vm.heap.tables[t.raw].find(vm.heap.strings, key)
+    if invalidate { vm.heap.tables[t.raw].tmcache = 0 }
+    if slot != NO_SLOT { slot } else { vm.table_new_key(t, key)? }
+}
+
+/// Assigns `t[key] = v` without metamethods.
+pub fn Vm.table_set(mut vm: Vm, t: TableId, key: Value, v: Value) needs { Host } fails { LuaError } {
+    let slot = vm.table_slot(t, key, true)?
+    vm.heap.tables[t.raw].set_slot_value(slot, v)
+    vm.barrier_table(t, v)
+}
+
+/// Assigns to an integer key.
+pub fn Vm.table_set_num(mut vm: Vm, t: TableId, key: i32, v: Value) needs { Host } fails { LuaError } {
+    let slot = vm.heap.tables[t.raw].find_num(key)
+    if slot == NO_SLOT { slot = vm.table_new_key(t, Value.num(key.to_f64()))? }
+    vm.heap.tables[t.raw].set_slot_value(slot, v)
+    vm.barrier_table(t, v)
+}
+
+/// Assigns to a string key of a new table while the state is being set up, when no collection can run.
+fn Vm.set_field_raw(mut vm: Vm, t: TableId, key: StrId, v: Value) {
+    let before = vm.heap.tables[t.raw].mem_bytes()
+    let slot = vm.heap.tables[t.raw].new_key(mut vm.heap.spare, vm.heap.strings, std.u64.MAX, Value.str(key)) catch { TableOverflow { .. } => return }
+    vm.heap.tables[t.raw].set_slot_value(slot, v)
+    vm.heap.tables[t.raw].tmcache = 0
+    let memcat = vm.heap.tables[t.raw].memcat
+    vm.heap.charge(vm.heap.tables[t.raw].mem_bytes() - before, memcat)
+}
+
+/// Changes the size of the array part: `luaH_resizearray`.
+pub fn Vm.table_resize_array(mut vm: Vm, t: TableId, size: u64) fails { LuaError } {
+    let before = vm.heap.tables[t.raw].mem_bytes()
+    vm.heap.tables[t.raw].resize_array(mut vm.heap.spare, vm.heap.strings, vm.heap.alloc_limit, size) catch { e => fail vm.table_overflow(e) }
+    let memcat = vm.heap.tables[t.raw].memcat
+    vm.heap.discharge(before, memcat)
+    vm.heap.charge(vm.heap.tables[t.raw].mem_bytes(), memcat)
+}
+
+/// Freezes or unfreezes a table: `luaH_setreadonly`.
+///
+/// Upstream also copies the metamethods of a frozen table in front of its array to find them faster. Only the
+/// memory for that is accounted for here.
+pub fn Vm.table_set_readonly(mut vm: Vm, t: TableId, readonly: bool) {
+    if vm.heap.tables[t.raw].is_readonly() == readonly { return }
+    let before = vm.heap.tables[t.raw].mem_bytes()
+    if readonly {
+        vm.heap.tables[t.raw].readonly = 1
+        // check if this table is likely to be used as a metatable
+        if vm.heap.tables[t.raw].node.len() == 0 { return }
+        let found = false
+        let tmcache: u8 = 0
+        for i in 0..TM_N {
+            let name = vm.tmname[i]
+            let has = !vm.heap.tables[t.raw].get_str(name, vm.heap.strings[name.raw].hash).is_nil()
+            if has { found = true } else if i <= TM_EQ { tmcache |= 1u8 << i.to_u8() }
+        }
+        // update the metamethod presence cache
+        vm.heap.tables[t.raw].tmcache = tmcache
+        if found { vm.heap.tables[t.raw].readonly = 3 }
+    } else {
+        vm.heap.tables[t.raw].readonly = 0
+    }
+    let memcat = vm.heap.tables[t.raw].memcat
+    vm.heap.discharge(before, memcat)
+    vm.heap.charge(vm.heap.tables[t.raw].mem_bytes(), memcat)
+}

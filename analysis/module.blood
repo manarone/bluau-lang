@@ -1,0 +1,346 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// A parsed source file. The frontend owns it, and it must live as long as the module's types are looked up by the ids
+/// of its syntax tree.
+pub struct SourceModule {
+    /// Module identifier or a filename
+    pub name: str
+    pub human_readable_name: str = ""
+    pub kind: SourceCodeType = .None
+    pub environment_name: Option<str> = .None
+    pub cyclic: bool = false
+    /// The syntax tree with its root, comments and parse errors.
+    pub parsed: luau.ast.ParseResult<luau.ast.StatId>
+    pub mode: Option<luau.ast.Mode> = .None
+}
+
+priv fn comment_contains(comment: luau.ast.Comment, pos: luau.ast.Position) -> bool {
+    if comment.loc.contains(pos) { return true }
+    if pos < comment.loc.begin { return false }
+    // Broken comments are broken specifically because they don't have an end
+    if comment.kind is .BrokenComment { return true }
+    // comments actually span the whole line - in incremental mode, we could pass a cursor outside of the current parsed comment range span, but it
+    // would still be 'within' the comment So, the cursor must be on the same line and the comment itself must come strictly after the `begin`
+    comment.kind is .Comment && comment.loc.end.line == pos.line
+}
+
+pub fn is_within_comment(comments: [luau.ast.Comment], pos: luau.ast.Position) -> bool {
+    let i: u64 = 0
+    let end = comments.len()
+    while i < end {
+        let middle = i + (end - i) / 2
+        let c = comments[middle]
+        let ends_before = if c.kind is .Comment { c.loc.end.line < pos.line } else { c.loc.end < pos }
+        if ends_before { i = middle + 1 } else { end = middle }
+    }
+    if i == comments.len() { return false }
+    // The binary search may well stop at a comment that ends at pos.  We'll try the next comment, if it exists.
+    comment_contains(comments[i], pos) || i + 1 < comments.len() && comment_contains(comments[i + 1], pos)
+}
+
+pub fn is_within_hot_comment(comments: [luau.ast.HotComment], pos: luau.ast.Position) -> bool {
+    comments.any { c => c.loc.contains_closed(pos) }
+}
+
+pub struct RequireCycle {
+    pub location: luau.ast.Location
+    /// one of the paths for a require() to go all the way back to the originating module
+    pub path: Vec<Name>
+}
+
+/// What the solvers find out about each part of a module's syntax tree.
+pub struct ModuleTypes {
+    pub ast_types: NodeMap<luau.ast.ExprId, TypeId> = NodeMap.new()
+    pub ast_type_packs: NodeMap<luau.ast.ExprId, TypePackId> = NodeMap.new()
+    pub ast_expected_types: NodeMap<luau.ast.ExprId, TypeId> = NodeMap.new()
+    /// For AST nodes that are function calls, this map provides the
+    /// unspecialized type of the function that was called. If a function call
+    /// resolves to a __call metamethod application, this map will point at that
+    /// metamethod.
+    ///
+    /// This is useful for type checking and Signature Help.
+    pub ast_original_call_types: NodeMap<luau.ast.ExprId, TypeId> = NodeMap.new()
+    /// The specialization of a function that was selected.  If the function is
+    /// generic, those generic type parameters will be replaced with the actual
+    /// types that were passed.  If the function is an overload, this map will
+    /// point at the specific overloads that were selected.
+    pub ast_overload_resolved_types: NodeMap<luau.ast.ExprId, TypeId> = NodeMap.new()
+    /// Only used with for...in loops.  The computed type of the next() function
+    /// is kept here for type checking.
+    pub ast_for_in_next_types: Map<luau.ast.NodeId, TypeId> = Map.new()
+    /// The computed result type of a compound assignment. (eg foo += 1)
+    ///
+    /// Type checking uses this to check that the result of such an operation is
+    /// actually compatible with the left-side operand.
+    pub ast_compound_assign_result_types: Map<luau.ast.StatId, TypeId> = Map.new()
+    pub ast_resolved_types: NodeMap<luau.ast.TypeId, TypeId> = NodeMap.new()
+    pub ast_resolved_type_packs: NodeMap<luau.ast.TypePackId, TypePackId> = NodeMap.new()
+    pub ast_type_reference_lookup_failures: Set<luau.ast.TypeId> = Set.new()
+    pub ast_type_pack_reference_lookup_failures: Set<luau.ast.TypePackId> = Set.new()
+    /// Map AST nodes to the scope they create.
+    pub ast_scopes: NodeScopes = NodeScopes {}
+    /// The instance type of each user-defined class declaration. Name based lookup is unsound because classes can reassign or be shadowed
+    pub ast_class_instance_types: Map<luau.ast.StatId, TypeId> = Map.new()
+    pub declared_globals: Map<Name, TypeId> = Map.new()
+    /// Stable references for type aliases registered in the environment
+    pub type_function_aliases: Vec<TypeFunId> = []
+}
+
+/// The result of type checking a source file.
+pub struct Module {
+    pub checked_in_new_solver: bool = false
+    pub name: Name
+    pub human_readable_name: str = ""
+    /// The types other modules can see: a copy that `clone_public_interface` makes.
+    pub interface_types: ArenaId
+    /// For modules in a require cycle, internal_types is shared across all members
+    /// so that a single constraint solver pass can allocate and resolve types across the cycle.
+    pub internal_types: ArenaId
+    /// never empty once the module is checked
+    pub scopes: Vec<(luau.ast.Location, ScopeId)> = []
+    pub types: ModuleTypes = ModuleTypes {}
+    pub upper_bound_contributors: Map<TypeId, Vec<(luau.ast.Location, TypeId)>> = Map.new()
+    pub errors: Vec<TypeError> = []
+    pub mode: luau.ast.Mode = .Nonstrict
+    pub kind: SourceCodeType = .None
+    pub check_duration_sec: f64 = 0.0
+    pub timeout: bool = false
+    pub cancelled: bool = false
+    pub return_type: Option<TypePackId> = .None
+    pub exported_type_bindings: Map<Name, TypeFun> = Map.new()
+    pub constraint_generation_did_not_complete: bool = true
+}
+
+pub fn Module.has_module_scope(m: Module) -> bool { !m.scopes.is_empty() }
+pub fn Module.module_scope(m: Module) -> ScopeId { m.scopes[0].1 }
+
+// The public interface
+
+priv struct ClonePublicInterface {
+    internal_types: ArenaId
+    mode: SolverMode
+    internal_type_escaped: bool = false
+    /// `clean` can't fail, so an error that upstream throws from it waits here.
+    failure: Option<InternalCompilerError> = .None
+}
+
+impl Substitutor for ClonePublicInterface {
+    fn is_dirty(mut v: Self, s: Substitution, types: TypeStore, ty: TypeId) -> bool {
+        if types.arena_of(ty) == v.internal_types { return true }
+        match types.get(ty) {
+            .Function(f) => types.functions[f.raw].level.level != 0
+            .Table(t) => types.tables[t.raw].level.level != 0
+            _ => false
+        }
+    }
+
+    fn is_pack_dirty(mut v: Self, s: Substitution, types: TypeStore, tp: TypePackId) -> bool { types.arena_of_pack(tp) == v.internal_types }
+
+    fn ignore_children_visit(v: Self, s: Substitution, types: TypeStore, ty: TypeId) -> bool { types.arena_of(ty) != v.internal_types }
+
+    fn ignore_pack_children_visit(v: Self, s: Substitution, types: TypeStore, tp: TypePackId) -> bool { types.arena_of_pack(tp) != v.internal_types }
+
+    fn clean(mut v: Self, mut s: Substitution, mut types: TypeStore, ty: TypeId) -> TypeId {
+        let is_new = v.mode is .New
+        let result = s.clone_type(mut types, ty)
+        match types.get(result) {
+            .Function(f) => {
+                if types.functions[f.raw].generics.is_empty() && types.functions[f.raw].generic_packs.is_empty() {
+                    match (try types.finds_generic_type(result)) {
+                        .Ok(found) => { if !found { types.functions[f.raw].has_no_free_or_generic_types = true } }
+                        .Err(e) => { if v.failure.is_none() { v.failure = .Some(e) } }
+                    }
+                }
+                types.functions[f.raw].level = TypeLevel {}
+            }
+            .Table(t) => {
+                types.tables[t.raw].level = TypeLevel {}
+                if is_new {
+                    types.tables[t.raw].scope = .None
+                    types.tables[t.raw].state = .Sealed
+                }
+            }
+            .Generic(g) => { if is_new { types.generics[g.raw].scope = .None } }
+            _ => ()
+        }
+        if !is_new { return result }
+
+        match types.get(ty) {
+            .Free(_) | .Blocked(_) | .PendingExpansion(_) => {
+                v.internal_type_escaped = true
+                ERROR_TYPE
+            }
+            .TypeFunctionInstance(t) => {
+                let state = types.instances[t.raw].state
+                if state is .Stuck { return ERROR_TYPE }
+                if types.get(result) is .TypeFunctionInstance(copy) { types.instances[copy.raw].state = state }
+                result
+            }
+            _ => result
+        }
+    }
+
+    fn clean_pack(mut v: Self, mut s: Substitution, mut types: TypeStore, tp: TypePackId) -> TypePackId {
+        let is_new = v.mode is .New
+        if is_new && types.get_pack(tp) is .Free(_) | .Blocked(_) {
+            v.internal_type_escaped = true
+            return ERROR_TYPE_PACK
+        }
+        let result = s.clone_pack(mut types, tp)
+        if is_new && types.get_pack(result) is .Generic(g) { types.generic_packs[g.raw].scope = .None }
+        result
+    }
+}
+
+/// `ClonePublicInterface` as the callers of its methods see it: what is copied shares the copies made before.
+priv struct InterfaceCloner { visitor: ClonePublicInterface, s: Substitution, errors: Vec<TypeError> = [], location: luau.ast.Location }
+
+priv fn InterfaceCloner.clone_type(mut c: InterfaceCloner, mut types: TypeStore, ty: TypeId) -> TypeId {
+    if c.s.substitute(mut types, mut c.visitor, ty) is .Some(result) { return result }
+    c.errors.push(TypeError { location: c.location, data: .UnificationTooComplex })
+    ERROR_TYPE
+}
+
+priv fn InterfaceCloner.clone_pack(mut c: InterfaceCloner, mut types: TypeStore, tp: TypePackId) -> TypePackId {
+    if c.s.substitute_pack(mut types, mut c.visitor, tp) is .Some(result) { return result }
+    c.errors.push(TypeError { location: c.location, data: .UnificationTooComplex })
+    ERROR_TYPE_PACK
+}
+
+priv fn InterfaceCloner.clone_type_fun(mut c: InterfaceCloner, mut types: TypeStore, move tf: TypeFun) -> TypeFun {
+    let copy = move tf
+    for p in mut copy.type_params {
+        p.ty = c.clone_type(mut types, p.ty)
+        if p.default_value is .Some(ty) { p.default_value = .Some(c.clone_type(mut types, ty)) }
+    }
+    for p in mut copy.type_pack_params {
+        p.tp = c.clone_pack(mut types, p.tp)
+        if p.default_value is .Some(tp) { p.default_value = .Some(c.clone_pack(mut types, tp)) }
+    }
+    copy.ty = c.clone_type(mut types, copy.ty)
+    copy
+}
+
+/// Once a module has been typechecked, we clone its public interface into a
+/// separate arena. This helps us to force Type ownership into a DAG rather
+/// than a DCG.
+pub fn Module.clone_public_interface(mut m: Module, mut types: TypeStore, mode: SolverMode, child_limit: u32 = TARJAN_CHILD_LIMIT) fails { InternalCompilerError } {
+    let scope = m.module_scope()
+    let c = InterfaceCloner {
+        visitor: ClonePublicInterface { internal_types: m.internal_types, mode }
+        s: Substitution.new(NO_LOG, m.interface_types)
+        location: m.scopes[0].0
+    }
+
+    c.s.child_limit = child_limit
+    types.scopes[scope.raw].return_type = c.clone_pack(mut types, types.scopes[scope.raw].return_type)
+    if mode is .Old && types.scopes[scope.raw].vararg_pack is .Some(tp) {
+        types.scopes[scope.raw].vararg_pack = .Some(c.clone_pack(mut types, tp))
+    }
+    for i in 0..types.scopes[scope.raw].exported_type_bindings.len() {
+        let name = types.scopes[scope.raw].exported_type_bindings.keys_view()[i]
+        let copy = c.clone_type_fun(mut types, types.scopes[scope.raw].exported_type_bindings.values_view()[i].clone())
+        types.scopes[scope.raw].exported_type_bindings.insert(name, move copy)
+    }
+    for i in 0..m.types.declared_globals.len() {
+        let name = m.types.declared_globals.keys_view()[i]
+        m.types.declared_globals.insert(name, c.clone_type(mut types, m.types.declared_globals.values_view()[i]))
+    }
+    for id in m.types.type_function_aliases {
+        types.type_funs[id.raw] = c.clone_type_fun(mut types, types.type_funs[id.raw].clone())
+    }
+
+    if c.visitor.failure is .Some(e) { fail e.clone() }
+    for e in c.errors { m.errors.push(e.clone()) }
+    if c.visitor.internal_type_escaped {
+        m.errors.push(TypeError {
+            // Not amazing but the best we can do.
+            location: luau.ast.Location {}
+            module_name: m.name
+            data: .InternalError { message: b"An internal type is escaping this module; please report this bug at https://github.com/luau-lang/luau/issues" }
+        })
+    }
+
+    // Copy external stuff over to Module itself
+    m.return_type = .Some(types.scopes[scope.raw].return_type)
+    m.exported_type_bindings = types.scopes[scope.raw].exported_type_bindings.clone()
+}
+
+/// The type of an exported local or function, as the scope around it knows it.
+priv fn exported_binding_type(mut types: TypeStore, tree: luau.ast.Ast, module_scope: ScopeId, local: luau.ast.LocalId) -> TypeId {
+    let scope = module_scope.find_narrowest_scope_containing(types, tree.local(local).loc)
+    let sym = types.symbol_of_local(tree, local)
+    if scope.lookup(types, sym) is .Some(ty) { types.follow(ty) } else { ERROR_TYPE }
+}
+
+priv fn exported_expr_type(m: Module, types: TypeStore, expr: luau.ast.ExprId) -> TypeId {
+    if m.types.ast_types.get_cloned(expr) is .Some(ty) { return types.follow(ty) }
+    // type-packs may not be in ast_types (require causes this), so we check and assign the first value here
+    if m.types.ast_type_packs.get_cloned(expr) is .Some(tp) && types.first_of_pack(tp, true) is .Some(ty) { return types.follow(ty) }
+    ERROR_TYPE
+}
+
+/// The local that an assignment to this expression changes, if it is one of these.
+priv fn assigned_local(tree: luau.ast.Ast, expr: luau.ast.ExprId, locals: Set<luau.ast.LocalId>) -> Option<luau.ast.LocalId> {
+    let .Local { local, .. } = tree.expr_kind(expr) else { return .None }
+    if locals.contains(local) { .Some(local) } else { .None }
+}
+
+/// Makes the table that a module with `export` statements returns, and the module's return type out of it.
+pub fn Module.synthesize_export_return(m: Module, mut types: TypeStore, tree: luau.ast.Ast, root: luau.ast.StatId) {
+    let .Block { body, .. } = tree.stat_kind(root) else { return }
+    let scope = m.module_scope()
+    let props = Props {}
+    let locals: Set<luau.ast.LocalId> = Set.new()
+
+    for stat in tree.list(body) {
+        match tree.stat_kind(stat) {
+            .Local { vars, values, is_exported: true, .. } => for i in 0..vars.len() {
+                let values = tree.list(values)
+                let vars = tree.list(vars)
+                let _ = locals.insert(vars[i])
+                let ty = if vars.len() != values.len() || tree.local(vars[i]).annotation.is_some() {
+                    exported_binding_type(mut types, tree, scope, vars[i])
+                } else {
+                    exported_expr_type(m, types, values[i])
+                }
+                export_local(mut props, mut types, tree, vars[i], Property.readonly(ty))
+            }
+            .LocalFunction { name, .. } => if tree.local(name).is_exported {
+                let ty = exported_binding_type(mut types, tree, scope, name)
+                export_local(mut props, mut types, tree, name, Property.readonly(ty))
+            }
+            .Assign { vars, values } => for i in 0..vars.len() {
+                let values = tree.list(values)
+                let vars = tree.list(vars)
+                let .Some(local) = assigned_local(tree, vars[i], locals) else { continue }
+                let prop = if vars.len() != values.len() {
+                    Property.rw(exported_binding_type(mut types, tree, scope, local))
+                } else {
+                    Property.readonly(exported_expr_type(m, types, values[i]))
+                }
+                export_local(mut props, mut types, tree, local, prop)
+            }
+            .Function { name, func } => if assigned_local(tree, name, locals) is .Some(local) {
+                export_local(mut props, mut types, tree, local, Property.readonly(exported_expr_type(m, types, func)))
+            }
+            .Class { local_name: .Some(local), decl_modifier: .Export, .. } => {
+                let ty = exported_binding_type(mut types, tree, scope, local)
+                export_local(mut props, mut types, tree, local, Property.readonly(ty))
+            }
+            _ => ()
+        }
+    }
+    if props.is_empty() { return }
+
+    let exports = types.add_table(m.internal_types, TableType {
+        props: move props, state: .Sealed, level: types.scopes[scope.raw].level, definition_module_name: m.name
+    })
+    types.scopes[scope.raw].return_type = types.add_type_pack(m.internal_types, [exports], .None)
+}
+
+priv fn export_local(mut props: Props, mut types: TypeStore, tree: luau.ast.Ast, local: luau.ast.LocalId, prop: Property) {
+    let name = types.name_of(tree, tree.local(local).name)
+    props.insert(types.names, name, Property { location: .Some(tree.local(local).loc), ..prop })
+}

@@ -1,0 +1,509 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv const SUBTYPING_RECURSION_LIMIT: u32 = 100
+priv const SUBTYPING_ITERATION_LIMIT: u32 = 20000
+/// Upstream has no such limit: its stack overflows for `~T` where `T` is a union of an intersection of itself.
+priv const SUBTYPING_NEGATION_LIMIT: u32 = 200
+
+/// What reducing type functions came to: the parts of upstream's `FunctionGraphReductionResult` that the users of
+/// `TypeFunctionSolver` look at.
+pub struct TypeFunctionReduction {
+    pub errors: Vec<TypeError> = []
+    /// `reducedTypes` contains the type itself: it is now bound to a result.
+    pub is_reduced: bool = false
+    /// Something that a function needs isn't known yet: `blockedTypes` or `blockedPacks` isn't empty.
+    pub is_blocked: bool = false
+}
+
+/// All that subtyping and overload resolution use of type functions. The port of TypeFunction.cpp implements it for
+/// what upstream calls `TypeFunctionRuntime`.
+///
+/// Whoever calls subtyping passes one along, because reducing a function can ask for subtyping again.
+pub trait TypeFunctionSolver {
+    /// Upstream's `reduceTypeFunctions(ty, location, context, /* force */ true)`, with a `TypeFunctionContext` made of
+    /// the parameters here and no constraint solver:
+    ///
+    /// - It reduces every type function instance in `ty`, innermost first, and binds each to its result. The caller
+    ///   finds the result of `ty` itself by following it. An instance that can't be reduced stays, with its state set
+    ///   to `.Stuck` or `.Solved`, and is an `UninhabitedTypeFunction` error at `location`.
+    /// - `ty` can be any type. Overload resolution passes whole function types, most of which have no instances in
+    ///   them, so answer that quickly.
+    /// - New types go into `subtyping.arena`. The limits are `subtyping.limits`.
+    /// - It runs while a test of `subtyping` is under way, and may start another with `subtyping.is_subtype`. When that
+    ///   test asks for a reduction in turn, `normalizer.reentrant_type_reduction` is set, and the answer is
+    ///   `TypeFunctionReduction {}`.
+    fn reduce_type_functions(
+        mut r: Self, mut types: TypeStore, mut normalizer: Normalizer, mut subtyping: Subtyping, ty: TypeId,
+        location: luau.ast.Location, scope: ScopeId
+    ) -> TypeFunctionReduction fails { InternalCompilerError }
+}
+
+/// Tests whether a type is a subtype of another, and says why not.
+///
+/// It keeps a cache between tests, so make one for each module and keep it. All functions take the store, the
+/// normalizer and the type functions along: `subtyping.is_subtype(mut types, mut normalizer, mut reducer, a, b, scope)?`.
+pub struct Subtyping {
+    pub arena: ArenaId
+    pub limits: TypeCheckLimits = TypeCheckLimits {}
+    /// Whether results say why they are false. Without, there are fewer things to collect and to keep.
+    pub explain: bool = true
+    priv result_cache: Map<(TypeId, TypeId), SubtypingResult> = Map.new()
+    /// The tests we are inside of, outermost first. There are few, as SUBTYPING_RECURSION_LIMIT bounds them.
+    priv seen_types: Vec<(TypeId, TypeId)> = []
+    priv seen_packs: Vec<(TypePackId, TypePackId)> = []
+    /// The current one last. See `SubtypingEnvironment`.
+    priv envs: Vec<SubtypingEnvironment> = []
+    /// Of the current test from outside
+    priv iteration_count: u32 = 0
+    /// How many negations of unions and intersections we are inside of, without another test in between.
+    priv negation_depth: u32 = 0
+}
+
+pub fn Subtyping.new(arena: ArenaId) -> Subtyping { Subtyping { arena } }
+
+/// `peekCache`: only used by unit tests to test that the cache works.
+pub fn Subtyping.cached_result(s: Subtyping, sub: TypeId, super: TypeId) -> Option<SubtypingResult> { s.result_cache.get_cloned((sub, super)) }
+
+pub fn Subtyping.is_subtype<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, super: TypeId, scope: ScopeId) -> SubtypingResult fails { InternalCompilerError } {
+    let entry = begin_subtyping(mut s, n, scope)
+    let answer = try is_covariant(mut s, mut types, mut n, mut r, sub, super)
+    end_subtyping(mut s, mut n, entry)
+    let result = answer?
+
+    // TODO: We presently don't store subtype test results in the persistent
+    // cache if the left-side type is a generic function.
+    //
+    // The implementation would be a bit tricky and we haven't seen any material
+    // impact on benchmarks.
+    //
+    // What we would want to do is to remember points within the type where
+    // mapped generics are introduced.  When all the contingent generics are
+    // introduced at which we're doing the test, we can mark the result as
+    // cacheable.
+    if result.is_cacheable { s.result_cache.insert((sub, super), result.clone()) }
+    result
+}
+
+/// `isSubtype(TypePackId, TypePackId, ..)`: the generics can be bound to anything that makes the test succeed.
+pub fn Subtyping.is_pack_subtype<R: TypeFunctionSolver>(
+    mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypePackId, super: TypePackId, scope: ScopeId,
+    bindable_generics: [TypeId], bindable_generic_packs: Vec<TypePackId>
+) -> SubtypingResult fails { InternalCompilerError } {
+    let entry = begin_subtyping(mut s, n, scope)
+    push_frame(mut s.envs[entry.envs], TypeIds.of(types, bindable_generics), bindable_generic_packs, false)
+    let answer = try is_pack_subtype_in_frame(mut s, mut types, mut n, mut r, sub, super)
+    end_subtyping(mut s, mut n, entry)
+    answer?
+}
+
+priv fn is_pack_subtype_in_frame<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypePackId, super: TypePackId) -> SubtypingResult fails { InternalCompilerError } {
+    let result = is_pack_covariant(mut s, mut types, mut n, mut r, sub, super)?
+    if result.is_subtype && !result.normalization_too_complex { result.and_also(finalize_frame(mut s, mut types, mut n, mut r)?) }
+    result
+}
+
+/// What to go back to after a test from outside, whatever happened in it.
+@derive(Copy) priv struct SubtypingEntry { envs: u64, seen_types: u64, seen_packs: u64, iteration_count: u32, negation_depth: u32, recursion_count: u32 }
+
+priv fn begin_subtyping(mut s: Subtyping, n: Normalizer, scope: ScopeId) -> SubtypingEntry {
+    let entry = SubtypingEntry {
+        envs: s.envs.len(), seen_types: s.seen_types.len(), seen_packs: s.seen_packs.len(),
+        iteration_count: s.iteration_count, negation_depth: s.negation_depth, recursion_count: n.counters.recursion_count
+    }
+    s.envs.push(new_subtyping_environment(scope, .None))
+    s.iteration_count = 0
+    s.negation_depth = 0
+    entry
+}
+
+priv fn end_subtyping(mut s: Subtyping, mut n: Normalizer, entry: SubtypingEntry) {
+    s.envs.truncate(entry.envs)
+    s.seen_types.truncate(entry.seen_types)
+    s.seen_packs.truncate(entry.seen_packs)
+    s.iteration_count = entry.iteration_count
+    s.negation_depth = entry.negation_depth
+    n.counters.recursion_count = entry.recursion_count
+}
+
+/// The position of the current environment.
+@inline
+priv fn current_env(s: Subtyping) -> u64 { s.envs.len() - 1 }
+
+/// `isCovariantWith(env, TypeId, TypeId, scope)`
+priv fn is_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, start_sub: TypeId, start_super: TypeId) -> SubtypingResult fails { InternalCompilerError } {
+    if n.counters.recursion_count >= SUBTYPING_RECURSION_LIMIT { return subtyping_too_complex() }
+    s.iteration_count += 1
+    if s.iteration_count >= SUBTYPING_ITERATION_LIMIT { return subtyping_too_complex() }
+
+    let sub = types.follow(start_sub)
+    let super = types.follow(start_super)
+    let e = current_env(s)
+    if find_substitution(s.envs, e, sub) is .Some(ty) { sub = ty }
+    // Upstream's code says so: it doesn't replace the supertype.
+    if find_substitution(s.envs, e, super) is .Some(ty) { sub = ty }
+
+    // Upstream looks into the caches first, but they have no other answer for this.
+    //
+    // TODO: Do we care about returning a proof that this is error-suppressing?
+    // e.g. given `a | error <: a | error` where both operands are pointer equal,
+    // then should it also carry the information that it's error-suppressing?
+    // If it should, then `error <: error` should also do the same.
+    if sub == super { return subtyping_answer(true) }
+    if plain_answer(types.get(sub), types.get(super)) is .Some(yes) { return subtyping_answer(yes) }
+    if s.result_cache.get_view((sub, super)) is .Some(cached) { return cached.to_owned() }
+    if has_seen_result(s.envs, e, sub, super) { return subtyping_answer_for_now(true) }
+
+    if s.seen_types.contains((sub, super)) {
+        // TODO: Caching results for recursive types is really tricky to think
+        // about.
+        //
+        // We'd like to cache at the outermost level where we encounter the
+        // recursive type, but we do not want to cache interior results that
+        // involve the cycle.
+        //
+        // Presently, we stop at cycles and assume that the subtype check will
+        // succeed because we'll eventually get there if it won't. However, if
+        // that cyclic type turns out not to have the asked-for subtyping
+        // relation, then all the intermediate cached results that were
+        // contingent on that assumption need to be evicted from the cache, or
+        // not entered into the cache, or something.
+        //
+        // For now, we do the conservative thing and refuse to cache anything
+        // that touches a cycle.
+        let _ = s.envs[e].seen_set_cache.insert(sub, super)
+        return subtyping_answer_for_now(true)
+    }
+
+    n.counters.recursion_count += 1
+    s.seen_types.push((sub, super))
+    let to_cache = true
+    let result = is_covariant_unseen(mut s, mut types, mut n, mut r, sub, super, mut to_cache)?
+    s.seen_types.truncate(s.seen_types.len() - 1)
+    n.counters.recursion_count -= 1
+    if !s.explain { result.reasoning.clear() }
+    if to_cache && result.is_cacheable { s.result_cache.insert((sub, super), result.clone()) }
+    result
+}
+
+/// The answers that take no look into the types. They aren't worth a place in the cache, which upstream gives them.
+priv fn plain_answer(a: Type, b: Type) -> Option<bool> {
+    match (a, b) {
+        (.Never, _) => .Some(true)
+        (.Error(_), _) => .None
+        (_, .Unknown) => .Some(true)
+        (.Primitive(p), .Primitive(q)) => .Some(p.kind == q.kind)
+        (.Singleton(x), .Primitive(q)) => .Some(is_singleton_of(x, q.kind))
+        (.Singleton(x), .Singleton(y)) => .Some(x == y)
+        (.Function(_), .Primitive(q)) => .Some(q.kind == .Function)
+        (.Table(_), .Primitive(q)) => .Some(q.kind == .Table)
+        _ => .None
+    }
+}
+
+priv fn assuming_constraints() -> SubtypingResult { SubtypingResult { is_subtype: true, assuming_constraints: true } }
+
+/// Both types are followed, and `plain_answer` has no answer for them. Clears `to_cache` where upstream returns early.
+priv fn is_covariant_unseen<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, super: TypeId, mut to_cache: bool) -> SubtypingResult fails { InternalCompilerError } {
+    let a = types.get(sub)
+    let b = types.get(super)
+    // Anything else is a subtype of unknown: see plain_answer.
+    if b is .Unknown { return SubtypingResult { is_error_suppressing: true } }
+    // Any two free types are potentially subtypes of one another because
+    // both of them could be narrowed to never.
+    if a is .Free(_) && b is .Free(_) { return assuming_constraints() }
+    if b is .Free(f) {
+        // FIXME CLI-185582: See comment below with the same ticket number.
+
+        // Given SubTy <: (LB <: SuperTy <: UB)
+        //
+        // If SubTy <: UB, then it is possible that SubTy <: SuperTy.
+        // If SubTy </: UB, then it is definitely the case that SubTy </: SuperTy.
+        //
+        // It's always possible for SuperTy's upper bound to later be
+        // constrained, so this relation may not actually hold.
+        let result = is_covariant(mut s, mut types, mut n, mut r, sub, types.frees[f.raw].upper_bound)?
+        if result.is_subtype { result.assuming_constraints = true }
+        return result
+    }
+    if a is .Free(f) {
+        // FIXME CLI-185582: When combined with unification via subtyping, this
+        // can allow generics to appear upper bounds, but unless this is used
+        // to resolve function calls (which the linked ticket is for) said
+        // generics will be from within the scope of said generic, for example:
+        //
+        //  local function foo<T>(x): T
+        //      -- `T` will appear in the upper bound of `x`, but that's
+        //      -- fine, as we are within the scope of T
+        //      return x
+        //  end
+
+        // Given (LB <: SubTy <: UB) <: SuperTy
+        //
+        // If UB <: SuperTy, then it is certainly the case that SubTy <: SuperTy.
+        // If SuperTy <: UB and LB <: SuperTy, then it is possible that UB will later be narrowed such that SubTy <: SuperTy.
+        // If LB </: SuperTy, then SubTy </: SuperTy
+        let lower = is_covariant(mut s, mut types, mut n, mut r, types.frees[f.raw].lower_bound, super)?
+        return if lower.is_subtype { assuming_constraints() } else { subtyping_answer(false) }
+    }
+    if a is .Blocked(_) || b is .Blocked(_) { return assuming_constraints() }
+
+    // TODO: These branches are entirely incorrect. We should never consider
+    // generic types to "always" be a sub type or super type of another type
+    // in a given scope.
+    let scope = Option.Some(s.envs[current_env(s)].scope)
+    if a is .Generic(g) && types.scope_subsumes(types.generics[g.raw].scope, scope) {
+        to_cache = false
+        return is_covariant(mut s, mut types, mut n, mut r, NEVER_TYPE, super)?
+    }
+    if b is .Generic(g) && types.scope_subsumes(types.generics[g.raw].scope, scope) {
+        to_cache = false
+        return is_covariant(mut s, mut types, mut n, mut r, sub, UNKNOWN_TYPE)?
+    }
+    if a is .Generic(_) || b is .Generic(_) {
+        let env = current_env(s)
+        if a is .Generic(_) && is_type_bound(s.envs[env], sub) || b is .Generic(_) && is_type_bound(s.envs[env], super) {
+            bind_generic(mut s.envs[env], types, sub, super)
+            return subtyping_answer_for_now(true)
+        }
+    }
+
+    if b is .Any { return subtyping_answer(true) }
+    if a is .Any {
+        // any = unknown | error, so we rewrite this to match.
+        // As per TAPL: A | B <: T iff A <: T && B <: T
+        let result = is_covariant(mut s, mut types, mut n, mut r, UNKNOWN_TYPE, super)?
+        result.and_also(is_covariant(mut s, mut types, mut n, mut r, ERROR_TYPE, super)?)
+        result.is_error_suppressing = true
+        return result
+    }
+    if b is .Error(_) { return subtyping_answer(false) }
+    if a is .Error(_) { return SubtypingResult { is_subtype: true, is_error_suppressing: true } }
+
+    if a is .TypeFunctionInstance(_) {
+        let applied = apply_mapped_generics(s.envs, mut types, s.arena, sub)
+        let (ty, errors) = reduce_instance(mut s, mut types, mut n, mut r, applied)?
+        let result = is_covariant(mut s, mut types, mut n, mut r, ty, super)?
+        result.errors.append_move(move errors)
+        result.within_sub(types.names, .Reduction(ty))
+        result.is_cacheable = applied == sub
+        return result
+    }
+    if b is .TypeFunctionInstance(_) {
+        let applied = apply_mapped_generics(s.envs, mut types, s.arena, super)
+        let (ty, errors) = reduce_instance(mut s, mut types, mut n, mut r, applied)?
+        let result = is_covariant(mut s, mut types, mut n, mut r, sub, ty)?
+        result.errors.append_move(move errors)
+        result.within_super(types.names, .Reduction(ty))
+        result.is_cacheable = applied == super
+        return result
+    }
+    // Neither is bound: that was dealt with above.
+    if a is .Generic(_) || b is .Generic(_) { return subtyping_answer(false) }
+
+    // As in upstream, what is left goes by the kinds of both, unions first.
+    if a is .Union(u) {
+        if b is .Union(w) {
+            let result = is_union_covariant_with_union(mut s, mut types, mut n, mut r, u, w)?
+            return or_semantically(mut s, mut types, mut n, mut r, sub, super, move result)?
+        }
+        return is_union_covariant(mut s, mut types, mut n, mut r, u, super)?
+    }
+    if b is .Union(w) {
+        let result = is_covariant_with_union(mut s, mut types, mut n, mut r, sub, w)?
+        return or_semantically(mut s, mut types, mut n, mut r, sub, super, move result)?
+    }
+    if b is .Intersection(i) { return is_covariant_with_intersection(mut s, mut types, mut n, mut r, sub, i)? }
+    if a is .Intersection(i) {
+        let result = is_intersection_covariant(mut s, mut types, mut n, mut r, i, super)?
+        return or_semantically(mut s, mut types, mut n, mut r, sub, super, move result)?
+    }
+    if a is .Negation(x) {
+        if b is .Negation(y) {
+            // We test the other way around here in order to make sure that the
+            // type paths still look coherent.
+            let result = is_contravariant(mut s, mut types, mut n, mut r, x, y)?
+            result.within_both(types.names, .Type(.Negated))
+            return result
+        }
+        let result = is_negation_covariant(mut s, mut types, mut n, mut r, x, super)?
+        return or_semantically(mut s, mut types, mut n, mut r, sub, super, move result)?
+    }
+    if b is .Negation(y) {
+        let result = is_covariant_with_negation(mut s, mut types, mut n, mut r, sub, y)?
+        return or_semantically(mut s, mut types, mut n, mut r, sub, super, move result)?
+    }
+
+    match (a, b) {
+        (.Function(f), .Function(g)) => is_function_covariant(mut s, mut types, mut n, mut r, f, g)?
+        (.Table(t), .Table(u)) => {
+            let result = is_table_covariant(mut s, mut types, mut n, mut r, t, .None, u)?
+            // FIXME CLI-182960
+            //
+            // Currently, unification is also the mechanism by which unsealed
+            // tables may receive an indexer. If we've observed that this is
+            // already a subtype and this is something of the form:
+            //
+            //  {| ... |} <: { [A]: B ... }
+            //
+            // Then add an assumed constraint stating such.
+            let gains_indexer = types.tables[t.raw].indexer.is_none() && types.tables[u.raw].indexer.is_some()
+            if result.is_subtype && gains_indexer && types.tables[t.raw].state != .Sealed { result.assuming_constraints = true }
+            result
+        }
+        (.Metatable(m), .Metatable(o)) => is_metatable_covariant(mut s, mut types, mut n, mut r, m, o)?
+        (.Metatable(m), .Table(u)) => is_metatable_covariant_with_table(mut s, mut types, mut n, mut r, m, u)?
+        (.Metatable(m), .Primitive(q)) => subtyping_answer(q.kind == .Table && has_table_inside(types, m))
+        (.Extern(x), .Extern(y)) => subtyping_answer(types.is_subclass(x, y))
+        (.Extern(x), .Table(u)) => is_extern_covariant_with_table(mut s, mut types, mut n, mut r, sub, x, super, u)?
+        (.Primitive(p), .Table(u)) => {
+            if p.kind == .String { return is_string_covariant_with_table(mut s, mut types, mut n, mut r, u)? }
+            let has_no_shape = types.tables[u.raw].props.is_empty() && (types.tables[u.raw].indexer.is_none() || types.tables[u.raw].state == .Generic)
+            subtyping_answer(p.kind == .Table && has_no_shape)
+        }
+        (.Singleton(.String(_)), .Table(u)) => is_string_covariant_with_table(mut s, mut types, mut n, mut r, u)?
+        _ => subtyping_answer(false)
+    }
+}
+
+/// `isContravariantWith`
+priv fn is_contravariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, super: TypeId) -> SubtypingResult fails { InternalCompilerError } {
+    let result = is_covariant(mut s, mut types, mut n, mut r, super, sub)?
+    result.turn_around(types.names)
+    result
+}
+
+/// `isInvariantWith`
+priv fn is_invariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, super: TypeId) -> SubtypingResult fails { InternalCompilerError } {
+    let result = is_covariant(mut s, mut types, mut n, mut r, sub, super)?
+    result.and_also(is_contravariant(mut s, mut types, mut n, mut r, sub, super)?)
+    result.make_invariant(types.names)
+    result
+}
+
+/// `handleTypeFunctionReductionResult`: reduces a copy of the instance. Answers `never` if it is irreducible.
+priv fn reduce_instance<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, instance: TypeId) -> (TypeId, Vec<TypeError>) fails { InternalCompilerError } {
+    let function = types.add_type(s.arena, types.copy_type(types.get(instance)))
+    let scope = s.envs[current_env(s)].scope
+    let result = if s.explain { r.reduce_type_functions(mut types, mut n, mut s, function, luau.ast.Location {}, scope)? } else {
+        // Overload resolution looks at reasons.
+        s.explain = true
+        let cache = std.mem.replace(mut s.result_cache, Map.new())
+        let done = try r.reduce_type_functions(mut types, mut n, mut s, function, luau.ast.Location {}, scope)
+        s.result_cache = move cache
+        s.explain = false
+        done?
+    }
+    if result.is_blocked { return (NEVER_TYPE, [TypeError { location: luau.ast.Location {}, data: .UninhabitedTypeFunction(function) }]) }
+    (if result.is_reduced { function } else { NEVER_TYPE }, [])
+}
+
+// Generics
+
+/// Before we close a subtyping frame, we need to ensure that upper and lower bounds get related.
+/// Without this, something like number <: A <: B would lose the constraint number <: B
+priv fn finalize_frame<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R) -> SubtypingResult fails { InternalCompilerError } {
+    let e = current_env(s)
+    let result = subtyping_answer(true)
+    let seen = TypePairs {}
+    let work: Vec<(TypeId, TypeId, TypeId)> = []
+    loop {
+        work.clear()
+        // 1) Collect lower-upper pairs that need relating
+        for generic in local_generics(s.envs[e]) {
+            let .Some(bounds) = get_bounds(s.envs[e], types, generic) else { continue }
+            for lower in bounds.lower_bound.items() {
+                for upper in bounds.upper_bound.items() { if lower != upper && seen.insert(lower, upper) { work.push((generic, lower, upper)) } }
+            }
+        }
+        if work.is_empty() { break }
+
+        // 2) Relate
+        for (generic, lower, upper) in work {
+            let relation = is_covariant(mut s, mut types, mut n, mut r, lower, upper)?
+            // These paths are relative to the bounds, not the original signature.
+            relation.reasoning.clear()
+            if !relation.is_subtype && !relation.normalization_too_complex {
+                if types.get(generic) is .Generic(g) && get_bounds(s.envs[e], types, generic) is .Some(bounds) {
+                    relation.generic_bounds_mismatches.push(bounds_mismatch(types.generics[g.raw].name, bounds))
+                }
+            }
+            result.and_also(move relation)
+            if !result.is_subtype || result.normalization_too_complex { return result }
+        }
+        // Relating the bounds can add new ones, so keep going until they stabilize.
+    }
+
+    for generic in local_generics(s.envs[e]) {
+        let .Generic(g) = types.get(generic) else { continue }
+        let .Some(bounds) = get_bounds(s.envs[e], types, generic) else { continue }
+        result.and_also(check_generic_bounds(mut s, mut types, mut n, mut r, bounds, types.generics[g.raw].name)?)
+    }
+    result
+}
+
+/// `forEachLocalGeneric`: the generics that the current frame introduced.
+priv fn local_generics(env: SubtypingEnvironment) -> Vec<TypeId> {
+    let list: Vec<TypeId> = []
+    for g in env.frames[env.frames.len() - 1].types { if g.bounds.fresh { list.push(g.ty) } }
+    list
+}
+
+priv fn bounds_mismatch(generic_name: Name, bounds: GenericBounds) -> GenericBoundsMismatch {
+    GenericBoundsMismatch { generic_name, lower_bounds: bounds.lower_bound.items().to_vec(), upper_bounds: bounds.upper_bound.items().to_vec() }
+}
+
+priv fn check_generic_bounds<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, bounds: GenericBounds, name: Name) -> SubtypingResult fails { InternalCompilerError } {
+    let e = current_env(s)
+    let result = subtyping_answer(true)
+
+    let aggregate_lower_bound = UnionBuilder {}
+    for ty in bounds.lower_bound.items() { if !is_out_of_scope(s.envs[e], ty) { aggregate_lower_bound.add(types, ty) } }
+    let lower = aggregate_lower_bound.build(mut types, s.arena)
+    let aggregate_upper_bound = IntersectionBuilder {}
+    for ty in bounds.upper_bound.items() { if !is_out_of_scope(s.envs[e], ty) { aggregate_upper_bound.add(types, ty) } }
+    let upper = aggregate_upper_bound.build(mut types, s.arena)
+
+    lower = apply_mapped_generics(s.envs, mut types, s.arena, lower)
+    upper = apply_mapped_generics(s.envs, mut types, s.arena, upper)
+
+    // we say that the result is true if normalization failed because complex types are likely to be inhabited.
+    let inhabited: NormalizationResult = .HitLimits
+    if n.normalize(mut types, upper)? is .Some(id) {
+        inhabited = n.is_normal_inhabited(mut types, id)?
+        n.release(id)
+    }
+    if inhabited == .HitLimits { result.normalization_too_complex = true }
+    // If the normalized upper bound we're mapping to a generic is
+    // uninhabited, then we must consider the subtyping relation not to
+    // hold.
+    //
+    // This happens eg in <T>() -> (T, T) <: () -> (string, number)
+    //
+    // T appears in covariant position and would have to be both string
+    // and number at once.
+    //
+    // No actual value is both a string and a number, so the test fails.
+    //
+    // TODO: We'll need to add explanatory context here.
+    if inhabited == .False { result.is_subtype = false }
+
+    s.envs.push(new_subtyping_environment(s.envs[e].scope, .Some(e)))
+    let bounds_result = is_covariant(mut s, mut types, mut n, mut r, lower, upper)?
+    s.envs.truncate(e + 1)
+    bounds_result.reasoning.clear()
+
+    if inhabited == .False {
+        result.generic_bounds_mismatches.push(bounds_mismatch(name, bounds))
+    } else if !bounds_result.is_subtype {
+        // Check if the bounds are error suppressing before reporting a mismatch
+        let suppression = n.should_suppress_errors(mut types, lower)?.or_else(n.should_suppress_errors(mut types, upper)?)
+        // Report it after a failed normalization too, since we couldn't prove this was error-suppressing
+        if suppression != .Suppress { result.generic_bounds_mismatches.push(bounds_mismatch(name, bounds)) }
+    }
+    result.and_also(move bounds_result)
+    result
+}
+
+/// Whether this is a generic that was mapped before but isn't bound any more.
+priv fn is_out_of_scope(env: SubtypingEnvironment, ty: TypeId) -> bool { env.mapped_types.contains_raw(ty) && !is_type_bound(env, ty) }

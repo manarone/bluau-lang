@@ -1,0 +1,349 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+/// Loads and stores of VM values, tables and buffers. Returns whether `inst` is one of them.
+fn IrLoweringA64.lower_memory_inst(mut l: IrLoweringA64, inst: IrInst, index: u32) -> bool {
+    match inst.cmd {
+        .LOAD_TAG => {
+            let result = l.define(index, l.alloc_reg(.W, index))
+            let addr = l.temp_addr(inst.ops[0], TVALUE_TT)
+            l.build.ldr(result, addr)
+        }
+        .LOAD_POINTER => {
+            let result = l.define(index, l.alloc_reg(.X, index))
+            let addr = l.temp_addr(inst.ops[0], TVALUE_VALUE_GC)
+            l.build.ldr(result, addr)
+        }
+        .LOAD_DOUBLE => {
+            let result = l.define(index, l.alloc_reg(.D, index))
+            let addr = l.temp_addr(inst.ops[0], TVALUE_VALUE_N)
+            l.build.ldr(result, addr)
+        }
+        .LOAD_INT => {
+            let result = l.define(index, l.alloc_reg(.W, index))
+            let addr = l.temp_addr(inst.ops[0], TVALUE_VALUE)
+            l.build.ldr(result, addr)
+        }
+        .LOAD_FLOAT => {
+            let result = l.define(index, l.alloc_reg(.S, index))
+            let addr = l.temp_addr(inst.ops[0], l.int_op(inst.ops[1]))
+            l.build.ldr(result, addr)
+        }
+        .LOAD_TVALUE => {
+            let result = l.define(index, l.alloc_reg(.Q, index))
+            let addr_offset: i32 = if inst.has_op(1) { l.int_op(inst.ops[1]) } else { 0 }
+            let addr = l.temp_addr(inst.ops[0], addr_offset)
+            l.build.ldr(result, addr)
+        }
+        .LOAD_ENV => {
+            let result = l.define(index, l.alloc_reg(.X, index))
+            l.build.ldr(result, mem(R_CLOSURE, CLOSURE_ENV))
+        }
+        .GET_ARR_ADDR => {
+            let result = l.define(index, l.alloc_reuse(.X, index, [inst.ops[0]]))
+            l.build.ldr(result, mem(l.reg_op(inst.ops[0]), LUA_TABLE_ARRAY))
+            if inst.ops[1].kind == .Inst {
+                l.build.add(result, result, l.reg_op(inst.ops[1]), TVALUE_SIZE_LOG2) // implicit uxtw
+            } else if inst.ops[1].kind == .Constant {
+                let position = l.int_op(inst.ops[1])
+                if position == 0 {
+                    // no offset required
+                } else if position > 0 && position.to_i64() * SIZEOF_TVALUE.to_i64() <= MAX_IMMEDIATE_A64.to_i64() {
+                    l.build.add_imm(result, result, (position * SIZEOF_TVALUE).to_u16())
+                } else {
+                    let temp = l.alloc_temp(.X)
+                    l.build.mov_imm(temp, position.wrapping_mul(SIZEOF_TVALUE))
+                    l.build.add(result, result, temp)
+                }
+            } else {
+                assert false // Unsupported instruction form
+            }
+        }
+        .GET_SLOT_NODE_ADDR => {
+            let result = l.define(index, l.alloc_reuse(.X, index, [inst.ops[0]]))
+            let temp1 = l.alloc_temp(.X)
+            let temp1w = cast_reg(.W, temp1)
+            let temp2 = l.alloc_temp(.W)
+            let temp2x = cast_reg(.X, temp2)
+
+            // note: since the stride of the load is the same as the destination register size, we can range check the array index, not the byte offset
+            if l.uint_op(inst.ops[1]) <= MAX_OFFSET_A64 {
+                l.build.ldr(temp1w, mem(R_CODE, l.uint_op(inst.ops[1]).to_i32() * SIZEOF_INSTRUCTION))
+            } else {
+                l.build.mov_imm(temp1, l.uint_op(inst.ops[1]).to_i32() * SIZEOF_INSTRUCTION)
+                l.build.ldr(temp1w, mem_reg(R_CODE, temp1))
+            }
+
+            // C field can be shifted as long as it's at the most significant byte of the instruction word
+            assert OFFSET_OF_INSTRUCTION_C == 3
+            l.build.ldrb(temp2, mem(l.reg_op(inst.ops[0]), LUA_TABLE_NODEMASK8))
+            l.build.and_(temp2, temp2, temp1w, -24)
+
+            // note: this may clobber OP_A(inst), so it's important that we don't use it after this
+            l.build.ldr(result, mem(l.reg_op(inst.ops[0]), LUA_TABLE_NODE))
+            l.build.add(result, result, temp2x, LUA_NODE_SIZE_LOG2) // "zero extend" temp2 to get a larger shift (top 32 bits are zero)
+        }
+        .GET_HASH_NODE_ADDR => {
+            let result = l.define(index, l.alloc_reuse(.X, index, [inst.ops[0]]))
+            let temp1 = l.alloc_temp(.W)
+            let temp2 = l.alloc_temp(.W)
+            let temp2x = cast_reg(.X, temp2)
+
+            // hash & ((1 << lsizenode) - 1) == hash & ~(-1 << lsizenode)
+            l.build.mov_imm(temp1, -1)
+            l.build.ldrb(temp2, mem(l.reg_op(inst.ops[0]), LUA_TABLE_LSIZENODE))
+            l.build.lsl(temp1, temp1, temp2)
+            l.build.mov_imm(temp2, l.uint_op(inst.ops[1]).to_i32())
+            l.build.bic(temp2, temp2, temp1)
+
+            // note: this may clobber OP_A(inst), so it's important that we don't use it after this
+            l.build.ldr(result, mem(l.reg_op(inst.ops[0]), LUA_TABLE_NODE))
+            l.build.add(result, result, temp2x, LUA_NODE_SIZE_LOG2) // "zero extend" temp2 to get a larger shift (top 32 bits are zero)
+        }
+        .GET_CLOSURE_UPVAL_ADDR => {
+            let result = l.define(index, l.alloc_reuse(.X, index, [inst.ops[0]]))
+            let cl: RegisterA64 = if inst.ops[0].kind == .Undef { R_CLOSURE } else { l.reg_op(inst.ops[0]) }
+            l.build.add_imm(result, cl, (CLOSURE_L_UPREFS + SIZEOF_TVALUE * vm_upvalue_op(inst.ops[1])).to_u16())
+        }
+        .STORE_TAG => {
+            let addr = l.temp_addr(inst.ops[0], TVALUE_TT)
+            if l.tag_op(inst.ops[1]) == 0 { l.build.str(WZR, addr) }
+            else {
+                let temp = l.alloc_temp(.W)
+                l.build.mov_imm(temp, l.tag_op(inst.ops[1]).to_i32())
+                l.build.str(temp, addr)
+            }
+        }
+        .STORE_POINTER => {
+            let addr = l.temp_addr(inst.ops[0], TVALUE_VALUE)
+            if inst.ops[1].kind == .Constant {
+                assert l.int_op(inst.ops[1]) == 0
+                l.build.str(XZR, addr)
+            } else {
+                l.build.str(l.reg_op(inst.ops[1]), addr)
+            }
+        }
+        .STORE_EXTRA => {
+            let addr = l.temp_addr(inst.ops[0], TVALUE_EXTRA)
+            if l.int_op(inst.ops[1]) == 0 { l.build.str(WZR, addr) }
+            else {
+                let temp = l.alloc_temp(.W)
+                l.build.mov_imm(temp, l.int_op(inst.ops[1]))
+                l.build.str(temp, addr)
+            }
+        }
+        .STORE_DOUBLE => {
+            let addr = l.temp_addr(inst.ops[0], TVALUE_VALUE)
+            if inst.ops[1].kind == .Constant && l.double_op(inst.ops[1]).to_bits() == 0 {
+                l.build.str(XZR, addr)
+            } else {
+                let temp = l.temp_double(inst.ops[1])
+                l.build.str(temp, addr)
+            }
+        }
+        .STORE_INT => {
+            let addr = l.temp_addr(inst.ops[0], TVALUE_VALUE)
+            if inst.ops[1].kind == .Constant && l.int_op(inst.ops[1]) == 0 { l.build.str(WZR, addr) }
+            else {
+                let temp = l.temp_int(inst.ops[1])
+                l.build.str(temp, addr)
+            }
+        }
+        .STORE_VECTOR => {
+            let temp1 = l.temp_float(inst.ops[1])
+            let temp2 = l.temp_float(inst.ops[2])
+            let temp3 = l.temp_float(inst.ops[3])
+            let addr = l.temp_addr(inst.ops[0], TVALUE_VALUE)
+            assert addr.kind() == .Imm && addr.data() % 4 == 0 && (addr.data() + 8).to_u32() / 4 <= MAX_OFFSET_A64
+            l.build.str(temp1, mem(addr.base(), addr.data() + 0))
+            l.build.str(temp2, mem(addr.base(), addr.data() + 4))
+            l.build.str(temp3, mem(addr.base(), addr.data() + 8))
+            if inst.has_op(4) {
+                let temp = l.alloc_temp(.W)
+                l.build.mov_imm(temp, l.tag_op(inst.ops[4]).to_i32())
+                l.build.str(temp, l.temp_addr(inst.ops[0], TVALUE_TT))
+            }
+        }
+        .STORE_TVALUE => {
+            let addr_offset: i32 = if inst.has_op(2) { l.int_op(inst.ops[2]) } else { 0 }
+            let addr = l.temp_addr(inst.ops[0], addr_offset)
+            l.build.str(l.reg_op(inst.ops[1]), addr)
+        }
+        .STORE_SPLIT_TVALUE => {
+            let addr_offset: i32 = if inst.has_op(3) { l.int_op(inst.ops[3]) } else { 0 }
+            let tempt = l.alloc_temp(.W)
+            let addrt = l.temp_addr(inst.ops[0], TVALUE_TT + addr_offset)
+            l.build.mov_imm(tempt, l.tag_op(inst.ops[1]).to_i32())
+            l.build.str(tempt, addrt)
+            let addr = l.temp_addr(inst.ops[0], TVALUE_VALUE + addr_offset)
+            if l.tag_op(inst.ops[1]) == LUA_TBOOLEAN {
+                if inst.ops[2].kind == .Constant {
+                    // note: we reuse tag temp register as value for true booleans, and use built-in zero register for false values
+                    assert LUA_TBOOLEAN == 1
+                    l.build.str(if l.int_op(inst.ops[2]) != 0 { tempt } else { WZR }, addr)
+                } else {
+                    l.build.str(l.reg_op(inst.ops[2]), addr)
+                }
+            } else if l.tag_op(inst.ops[1]) == LUA_TNUMBER {
+                let temp = l.temp_double(inst.ops[2])
+                l.build.str(temp, addr)
+            } else if is_gco(l.tag_op(inst.ops[1])) {
+                l.build.str(l.reg_op(inst.ops[2]), addr)
+            } else {
+                assert false // Unsupported instruction form
+            }
+        }
+        .GET_UPVALUE => {
+            let result = l.define(index, l.alloc_reg(.Q, index))
+            let temp1 = l.alloc_temp(.X)
+            let temp2 = l.alloc_temp(.W)
+            l.build.add_imm(temp1, R_CLOSURE, (CLOSURE_L_UPREFS + SIZEOF_TVALUE * vm_upvalue_op(inst.ops[0])).to_u16())
+
+            // uprefs[] is either an actual value, or it points to UpVal object which has a pointer to value
+            let skip = Label {}
+            l.build.ldr(temp2, mem(temp1, TVALUE_TT))
+            l.build.cmp_imm(temp2, LUA_TUPVAL.to_u16())
+            l.build.b_cond(.NotEqual, mut skip)
+
+            // UpVal.v points to the value (either on stack, or on heap inside each UpVal, but we can deref it unconditionally)
+            l.build.ldr(temp1, mem(temp1, TVALUE_VALUE_GC))
+            l.build.ldr(temp1, mem(temp1, UP_VAL_V))
+            l.build.set_label(mut skip)
+            l.build.ldr(result, mem(temp1))
+        }
+        .SET_UPVALUE => {
+            let temp1 = l.alloc_temp(.X)
+            let temp2 = l.alloc_temp(.X)
+
+            // UpVal*
+            l.build.ldr(temp1, mem(R_CLOSURE, CLOSURE_L_UPREFS + SIZEOF_TVALUE * vm_upvalue_op(inst.ops[0]) + TVALUE_VALUE_GC))
+            l.build.ldr(temp2, mem(temp1, UP_VAL_V))
+            l.build.str(l.reg_op(inst.ops[1]), mem(temp2))
+            if inst.ops[2].kind == .Undef || is_gco(l.tag_op(inst.ops[2])) {
+                let value = l.reg_op(inst.ops[1])
+                let skip = Label {}
+                l.check_object_barrier_conditions(temp1, temp2, value, inst.ops[1], if inst.ops[2].kind == .Undef { -1 } else { l.tag_op(inst.ops[2]).to_i32() }, mut skip)
+                let spills = l.spill_all(index, true)
+                l.build.mov(X1, temp1)
+                l.build.mov(X0, R_STATE_A64)
+                l.build.fmov(X2, cast_reg(.D, value))
+                l.build.ldr(X3, mem(R_NATIVE_CONTEXT_A64, NATIVE_CONTEXT_LUA_C_BARRIERF))
+                l.build.blr(X3)
+                l.restore_spills(spills) // need to restore before skip so that registers are in a consistent state
+                // note: no emitUpdateBase necessary because luaC_ barriers do not reallocate stack
+                l.build.set_label(mut skip)
+            }
+        }
+        .BUFFER_READI8 => {
+            let result = l.define(index, l.alloc_reuse(.W, index, [inst.ops[1]]))
+            let addr = l.temp_addr_buffer(inst.ops[0], inst.ops[1], l.tag_op(inst.ops[2]))
+            l.build.ldrsb(result, addr)
+        }
+        .BUFFER_READU8 => {
+            let result = l.define(index, l.alloc_reuse(.W, index, [inst.ops[1]]))
+            let addr = l.temp_addr_buffer(inst.ops[0], inst.ops[1], l.tag_op(inst.ops[2]))
+            l.build.ldrb(result, addr)
+        }
+        .BUFFER_WRITEI8 => {
+            let temp = l.temp_int(inst.ops[2])
+            let addr = l.temp_addr_buffer(inst.ops[0], inst.ops[1], l.tag_op(inst.ops[3]))
+            l.build.strb(temp, addr)
+        }
+        .BUFFER_READI16 => {
+            let result = l.define(index, l.alloc_reuse(.W, index, [inst.ops[1]]))
+            let addr = l.temp_addr_buffer(inst.ops[0], inst.ops[1], l.tag_op(inst.ops[2]))
+            l.build.ldrsh(result, addr)
+        }
+        .BUFFER_READU16 => {
+            let result = l.define(index, l.alloc_reuse(.W, index, [inst.ops[1]]))
+            let addr = l.temp_addr_buffer(inst.ops[0], inst.ops[1], l.tag_op(inst.ops[2]))
+            l.build.ldrh(result, addr)
+        }
+        .BUFFER_WRITEI16 => {
+            let temp = l.temp_int(inst.ops[2])
+            let addr = l.temp_addr_buffer(inst.ops[0], inst.ops[1], l.tag_op(inst.ops[3]))
+            l.build.strh(temp, addr)
+        }
+        .BUFFER_READI32 => {
+            let result = l.define(index, l.alloc_reuse(.W, index, [inst.ops[1]]))
+            let addr = l.temp_addr_buffer(inst.ops[0], inst.ops[1], l.tag_op(inst.ops[2]))
+            l.build.ldr(result, addr)
+        }
+        .BUFFER_WRITEI32 => {
+            let temp = l.temp_int(inst.ops[2])
+            let addr = l.temp_addr_buffer(inst.ops[0], inst.ops[1], l.tag_op(inst.ops[3]))
+            l.build.str(temp, addr)
+        }
+        .BUFFER_READF32 => {
+            let result = l.define(index, l.alloc_reg(.S, index))
+            let addr = l.temp_addr_buffer(inst.ops[0], inst.ops[1], l.tag_op(inst.ops[2]))
+            l.build.ldr(result, addr)
+        }
+        .BUFFER_WRITEF32 => {
+            let temp = l.temp_float(inst.ops[2])
+            let addr = l.temp_addr_buffer(inst.ops[0], inst.ops[1], l.tag_op(inst.ops[3]))
+            l.build.str(temp, addr)
+        }
+        .BUFFER_READVECTOR => {
+            assert l.int_op(inst.ops[3]) == 2 || l.int_op(inst.ops[3]) == 3
+            let result = l.define(index, l.alloc_reg(.Q, index))
+            let addr = l.temp_addr_buffer(inst.ops[0], inst.ops[1], l.tag_op(inst.ops[2]))
+
+            // materialize an exact byte pointer so per-lane offsets (0/8) are always small and encodable regardless of a large constant index
+            let base = l.alloc_temp(.X)
+            l.build.add_imm(base, addr.base(), addr.data().to_u16())
+
+            // loading into the 'd' view zeroes the upper 64 bits, so a 2-component read is already [x, y, 0, 0]
+            l.build.ldr(cast_reg(.D, result), mem(base, 0))
+            if l.int_op(inst.ops[3]) == 3 {
+                let tempz = l.alloc_temp(.Q)
+                l.build.ldr(cast_reg(.S, tempz), mem(base, 8))
+                l.build.ins_4s_element(result, 2, tempz, 0) // z into lane 2
+            }
+        }
+        .BUFFER_WRITEVECTOR => {
+            assert l.int_op(inst.ops[4]) == 2 || l.int_op(inst.ops[4]) == 3
+            let value = l.reg_op(inst.ops[2])
+            let addr = l.temp_addr_buffer(inst.ops[0], inst.ops[1], l.tag_op(inst.ops[3]))
+            let base = l.alloc_temp(.X)
+            l.build.add_imm(base, addr.base(), addr.data().to_u16())
+            l.build.str(cast_reg(.D, value), mem(base, 0)) // x, y
+            if l.int_op(inst.ops[4]) == 3 {
+                let tempz = l.alloc_temp(.Q)
+                l.build.dup_4s(tempz, value, 2) // broadcast lane 2 (z)
+                l.build.str(cast_reg(.S, tempz), mem(base, 8))
+            }
+        }
+        .BUFFER_READF64 => {
+            let result = l.define(index, l.alloc_reg(.D, index))
+            let addr = l.temp_addr_buffer(inst.ops[0], inst.ops[1], l.tag_op(inst.ops[2]))
+            l.build.ldr(result, addr)
+        }
+        .BUFFER_WRITEF64 => {
+            let temp = l.temp_double(inst.ops[2])
+            let addr = l.temp_addr_buffer(inst.ops[0], inst.ops[1], l.tag_op(inst.ops[3]))
+            l.build.str(temp, addr)
+        }
+        .BUFFER_READI64 => {
+            let result = l.define(index, l.alloc_reg(.X, index))
+            let addr = l.temp_addr_buffer(inst.ops[0], inst.ops[1], l.tag_op(inst.ops[2]))
+            l.build.ldr(result, addr)
+        }
+        .BUFFER_WRITEI64 => {
+            let temp = l.temp_int64(inst.ops[2])
+            let addr = l.temp_addr_buffer(inst.ops[0], inst.ops[1], l.tag_op(inst.ops[3]))
+            l.build.str(temp, addr)
+        }
+        .BUFFER_READF32X4 => {
+            let result = l.define(index, l.alloc_reg(.Q, index))
+            let addr = l.temp_addr_buffer(inst.ops[0], inst.ops[1], l.tag_op(inst.ops[2]))
+            l.build.ldr(result, addr)
+        }
+        .BUFFER_WRITEF32X4 => {
+            let addr = l.temp_addr_buffer(inst.ops[0], inst.ops[1], l.tag_op(inst.ops[3]))
+            l.build.str(l.reg_op(inst.ops[2]), addr)
+        }
+        _ => { return false }
+    }
+    true
+}

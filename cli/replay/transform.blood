@@ -1,0 +1,127 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.cli.replay
+
+priv fn path_from(mut state: Fixture, entries: std.json.Value) -> Option<luau.analysis.TypePath> {
+    let path = luau.analysis.TypePath {}
+    let types: Vec<luau.analysis.TypeField> = [.Table, .Metatable, .LowerBound, .UpperBound, .IndexLookup, .IndexResult, .Negated, .Variadic]
+    let packs: Vec<luau.analysis.PackField> = [.Arguments, .Returns, .Tail]
+    for i in 0..entries.len() {
+        let row = item(entries, i)
+        let field = integer(row, 1)
+        let component: luau.analysis.PathComponent = match integer(row, 0) {
+            0 => .Property { name: state.f.types.names.intern(string(row, 1)), is_read: bit(row, 2) }
+            1 => .Index(luau.analysis.PathIndex { index: field, kind: match integer(row, 2) { 1 => .Union, 2 => .Intersection, _ => .Pack } })
+            2 => .Type(types.get_cloned(field)?)
+            3 => .Pack(packs.get_cloned(field)?)
+            4 => .PackSlice(field)
+            5 => {
+                let .Type(t) = type_input(mut state, item(row, 1))? else { return .None }
+                .Reduction(t)
+            }
+            6 => {
+                let .Pack(p) = type_input(mut state, item(row, 1))? else { return .None }
+                .GenericPackMapping(p)
+            }
+            _ => return .None
+        }
+        path.components.push(component)
+    }
+    .Some(move path)
+}
+
+priv fn transform_request(mut state: Fixture, r: luau.tests.replay.Request) -> Option<std.json.Value> {
+    if r.op == "normalize" { return type_request(mut state, r) }
+    if r.op == "pathPrefix" {
+        let path = path_from(mut state, item(r.args, 0))?
+        return .Some(.Str(std.text.from_utf8_lossy(path.render(state.f.types.names, luau.analysis.PathRenderMetadata {}).prefix)))
+    }
+    let arena = state.f.types.new_arena()
+    let scope = state.f.types.new_child_scope(state.f.globals.global_scope, 0)
+    let graph = item(r.args, if r.op == "simplify" { 1 } else { 0 })
+    let g = decode_graph(mut state.f.types, arena, scope, graph)?
+    let root = graph_root(g, g.left)?
+    if r.op == "tryUnify" || (r.op == "isSubtype" && state.f.solver is .Old) {
+        let right = graph_root(g, g.right?)?
+        let unifier = luau.analysis.Unifier.new(arena, scope)
+        unifier.options = state.f.type_infer
+        unifier.begin(mut state.f.types, luau.ast.Location {}, .Covariant)
+        match (root, right) {
+            (.Type(a), .Type(b)) => unifier.try_unify(mut state.f.types, a, b)
+            (.Pack(a), .Pack(b)) => unifier.try_unify_pack(mut state.f.types, a, b, false)
+            _ => {
+                let _ = unifier.finish(mut state.f.types, false)
+                return .None
+            }
+        }
+        let errors = unifier.finish(mut state.f.types, false)
+        // IsSubtypeFixture reads the failure bit even for suppressed errors.
+        if r.op == "isSubtype" { return .Some(flag(!unifier.state.failure)) }
+        return .Some(diagnostics(state.f.types, errors))
+    }
+    if r.op == "traverseType" || r.op == "traversePack" {
+        let path = path_from(mut state, item(r.args, 1))?
+        if r.op == "traverseType" {
+            let value = state.f.types.traverse_for_type(arena, root, path)
+            return .Some(handle(mut state, value))
+        }
+        let .Some(tp) = state.f.types.traverse_for_pack(arena, root, path) else { return .Some(.Null) }
+        return .Some(.Str(std.text.from_utf8_lossy(state.f.types.pack_to_string(tp) ?? b"")))
+    }
+    if r.op == "subtype" || r.op == "isSubtype" {
+        let right = graph_root(g, g.right?)?
+        // SubtypeFixture creates generic parameters in a child scope of
+        // the scope passed to isSubtype. Inside their own scope the same
+        // parameters would be treated as their upper bounds.
+        let query_scope = if r.op == "subtype" { state.f.globals.global_scope } else { scope }
+        let s = luau.analysis.Subtyping.new(arena)
+        let n = luau.analysis.Normalizer.new(arena, .New, true)
+        let verdict = match (root, right) {
+            (.Type(a), .Type(b)) => s.is_subtype(mut state.f.types, mut n, mut state.f.runtime, a, b, query_scope) ?? return .None
+            (.Pack(a), .Pack(b)) => s.is_pack_subtype(mut state.f.types, mut n, mut state.f.runtime, a, b, query_scope, [], []) ?? return .None
+            _ => return .None
+        }
+        return .Some(flag(verdict.is_subtype))
+    }
+    if r.op == "unify" { return recorded_unify(mut state.f.types, arena, scope, root, graph_root(g, g.right?)?) }
+    if r.op == "reduce" { return recorded_reduce(mut state.f, arena, scope, root, bit(r.args, 1)) }
+    if r.op == "iteratePack" {
+        let .Pack(tp) = root else { return .None }
+        let (head, tail) = state.f.types.flatten(tp)
+        let values: Vec<std.json.Value> = []
+        for id in head { values.push(printed(state.f.types, id)) }
+        if tail is .Some(id) { return .Some(array([array(move values), encode_graph(state.f.types, .Pack(id), .None)])) }
+        return .Some(array([array(move values), .Null]))
+    }
+    let .Type(ty) = root else { return .None }
+    match r.op {
+        "overload" => return recorded_overload(mut state.f, arena, scope, ty, item(r.args, 1))
+        "isString" => return .Some(flag(state.f.types.is_string(ty)))
+        "isBoolean" => return .Some(flag(state.f.types.is_boolean(ty)))
+        "subset" => {
+            let .Union(a) = state.f.types.get(ty) else { return .None }
+            let .Union(b) = state.f.types.get(g.types[g.right?]) else { return .None }
+            return .Some(flag(state.f.types.is_subset(a, b)))
+        }
+        "iterateUnion" => {
+            let .Union(u) = state.f.types.get(ty) else { return .None }
+            let rows: Vec<std.json.Value> = []
+            for id in state.f.types.union_options(u) { rows.push(printed(state.f.types, id)) }
+            return .Some(array(move rows))
+        }
+        "simplify" => {
+            let right = g.types[g.right?]
+            let value = match string(r.args, 0) {
+                "simplifyUnion" => state.f.types.simplify_union(arena, ty, right) ?? return .None
+                "simplifyIntersection" => state.f.types.simplify_intersection(arena, ty, right) ?? return .None
+                "simplifyWithUnionOfNegation" => state.f.types.simplify_with_union_of_negation(arena, ty, right) ?? return .None
+                _ => return .None
+            }
+            return .Some(handle(mut state, .Some(value.result)))
+        }
+        "generalize" => {
+            let value = state.f.types.generalize(arena, scope, ty, .None)
+            return .Some(handle(mut state, .Some(value)))
+        }
+        _ => .None
+    }
+}

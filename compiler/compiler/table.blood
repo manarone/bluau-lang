@@ -1,0 +1,142 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.compiler
+
+priv fn encode_hash_size(n: u32) -> u32 {
+    if n == 0 { return 0 }
+    let log: u32 = 0
+    while (1 << log) < n { log += 1 }
+    log + 1
+}
+
+priv fn new_table(mut c: Compiler, target: u32, hash_size: u32, array_size: u32) {
+    c.b.emit_abc(luau.bytecode.LOP_NEWTABLE, target, encode_hash_size(hash_size), 0)
+    c.b.emit_aux(array_size)
+}
+
+// The constant of a key. Its text is hashed once per function if folding made it a constant.
+priv fn record_key(mut c: Compiler, a: luau.ast.Ast, key: luau.ast.ExprId, text: [u8]) -> u32 fails { CompileAbort } {
+    if c.p.constants[key.raw] is .String(name) { return constant_string_id(mut c, name, a.exprs[key.raw].loc)? }
+    string_id(mut c, text, a.exprs[key.raw].loc)?
+}
+
+// Create a table with the shape of a record. The result is the keys whose values the template has already.
+priv fn table_template(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, items: [luau.ast.TableItem], reg: u32, construct: u32) -> Vec<u32> fails { CompileAbort } {
+    c.shape.keys.clear()
+    c.shape.constants.clear()
+    let constants = false
+    for item in items {
+        let .Some(key) = item.key else { continue }
+        let .ConstantString { value, .. } = a.expr_kind(key) else { continue }
+        let cid = record_key(mut c, a, key, a.bytes(value))?
+        let vid = constant_index(mut c, a, item.value)?
+        if vid >= 0 { constants = true }
+        // At most MAX_TABLE_LENGTH keys, and nearly always a handful.
+        let i = for i in 0..c.shape.keys.len() { if c.shape.keys[i] == cid { break i } } else { c.shape.keys.len() }
+        if i == c.shape.keys.len() {
+            c.shape.keys.push(cid)
+            c.shape.constants.push(vid)
+        } else if c.shape.constants[i] != -1 { c.shape.constants[i] = vid }
+        // A dynamic value prevents flattening even if a later entry overwrites it.
+    }
+    let flattened: Vec<u32> = []
+    if constants {
+        constants = false
+        for i in 0..c.shape.keys.len() {
+            if c.shape.constants[i] >= 0 {
+                constants = true
+                flattened.push(c.shape.keys[i])
+            }
+        }
+    }
+    if !constants { c.shape.constants.clear() }
+    let tid = check_constant(mut c.error, c.b.add_constant_table(c.shape), loc)?
+    if c.b.needs_debug_remarks() { c.b.add_debug_remark("allocation: table template ${items.len()}") }
+    if construct != INVALID {
+        let slot = c.b.add_construct_slot(tid)
+        c.b.emit_abc(luau.bytecode.LOP_CONSTRUCT, reg, construct, 0)
+        c.b.emit_aux(slot)
+    } else if tid < 32768 {
+        c.b.emit_ad(luau.bytecode.LOP_DUPTABLE, reg, tid.to_i32())
+    } else {
+        flattened.clear()
+        new_table(mut c, reg, items.len().to_u32(), 0)
+    }
+    flattened
+}
+
+// The caller frees the registers.
+priv fn compile_table(mut c: Compiler, a: luau.ast.Ast, x: luau.ast.ExprId, items: [luau.ast.TableItem], target: u32, temp: bool, construct: u32) fails { CompileAbort } {
+    if items.is_empty() {
+        let shape = c.p.shapes.get(x) ?? Shape {}
+        if c.b.needs_debug_remarks() { c.b.add_debug_remark("allocation: table hash ${shape.hash_size}") }
+        return new_table(mut c, target, shape.hash_size, shape.array_size)
+    }
+    let loc = a.expr(x).loc
+    let array: u32 = 0
+    let records: u32 = 0
+    let indices: u32 = 0
+    for item in items {
+        if item.kind is .List { array += 1 }
+        if item.kind is .Record { records += 1 }
+    }
+    let hash = items.len().to_u32() - array
+    if array == 0 {
+        for item in items {
+            if item.key is .Some(key) && c.p.constants[key.raw] is .Number(n) && n == (indices + 1).to_f64() { indices += 1 }
+        }
+        // Only move explicit numeric indices into the array if there are no
+        // other [] keys. Otherwise this can change the order of iteration.
+        if hash == records + indices { hash = records } else { indices = 0 }
+    }
+    let reg = if temp { target } else { alloc(mut c, loc, 1)? }
+    let flattened: Vec<u32> = []
+    if records == items.len() && records <= luau.bytecode.MAX_TABLE_LENGTH {
+        flattened = table_template(mut c, a, loc, items, reg, construct)?
+    } else {
+        let tail = items[items.len() - 1]
+        let size = array + indices - bit(tail.kind is .List && a.expr_kind(tail.value) is .Varargs)
+        if c.b.needs_debug_remarks() {
+            if hash == 0 { c.b.add_debug_remark("allocation: table array $size") }
+            else if size == 0 { c.b.add_debug_remark("allocation: table hash $hash") }
+            else { c.b.add_debug_remark("allocation: table hash $hash array $size") }
+        }
+        new_table(mut c, reg, hash, size)
+    }
+    let chunk = std.num.min(array, 16)
+    let base = alloc(mut c, loc, chunk)?
+    let current: u32 = 0
+    let index: u32 = 1
+    let mult = false
+    for i in 0..items.len() {
+        let item = items[i]
+        if !flattened.is_empty() && item.key is .Some(key) && a.expr_kind(key) is .ConstantString { value, .. } {
+            let cid = record_key(mut c, a, key, a.bytes(value))?
+            if flattened.contains(cid) { continue }
+        }
+        line(mut c, a.expr(item.value).loc)
+        if c.coverage >= 2 { c.b.emit_abc(luau.bytecode.LOP_COVERAGE, 0, 0, 0) }
+        // Flush before hash keys to maintain insertion order.
+        if current > 0 && (item.key.is_some() || current == chunk) {
+            c.b.emit_abc(luau.bytecode.LOP_SETLIST, reg, base, current + 1)
+            c.b.emit_aux(index)
+            index += current
+            current = 0
+        }
+        if item.key is .Some(key) {
+            let old = c.top
+            let lv = lvalue_index(mut c, a, reg, key)?
+            let rv = auto_expr(mut c, a, item.value)?
+            use_lvalue(mut c, a, lv, rv, true, .None)?
+            c.top = old
+        } else {
+            if i + 1 == items.len() { mult = temp_mult_ret(mut c, a, item.value, base + current)? }
+            else { temp_top(mut c, a, item.value, base + current)? }
+            current += 1
+        }
+    }
+    if current > 0 {
+        c.b.emit_abc(luau.bytecode.LOP_SETLIST, reg, base, if mult { 0 } else { current + 1 })
+        c.b.emit_aux(index)
+    }
+    if target != reg { c.b.emit_abc(luau.bytecode.LOP_MOVE, target, reg, 0) }
+}

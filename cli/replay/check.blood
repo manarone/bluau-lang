@@ -1,0 +1,242 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.cli.replay
+
+priv const MAIN: str = "MainModule"
+
+priv fn setup(mut f: luau.analysis.Frontend, preset: str, ac: bool) -> bool {
+    if preset == "swap" { register_swap(mut f); return true }
+    if preset == "builtins" {
+        luau.analysis.register_builtin_globals(mut f.types, f.globals, f.solver) catch { luau.analysis.InternalCompilerError { .. } => return false }
+        if ac { luau.analysis.register_builtin_globals(mut f.types, f.globals_for_autocomplete, f.solver) catch { luau.analysis.InternalCompilerError { .. } => return false } }
+        return true
+    }
+    if preset == "hidden" { hidden_types(mut f.types, f.globals); return true }
+    if preset == "extern" || preset == "externFixture" || preset == "refinementExtern" {
+        if preset == "extern" { extern_bindings(mut f.types, f.globals) }
+        else if preset == "externFixture" { extern_fixture(mut f.types, f.globals) }
+        else { refinement_fixture(mut f.types, f.globals) }
+        let scope = f.globals.global_scope
+        for i in 0..f.types.scopes[scope.raw].exported_type_bindings.len() {
+            let ty = f.types.scopes[scope.raw].exported_type_bindings.values_view()[i].ty
+            f.types.persist(ty)
+        }
+        return true
+    }
+    if preset == "magicRequire" {
+        let .Some(b) = f.globals.try_get_global_binding(f.types, "require") else { return false }
+        f.types.attach_tag(b.type_id, f.types.names.intern(luau.analysis.REQUIRE_TAG_NAME))
+        f.types.attach_magic_function(b.type_id, .Require)
+        return true
+    }
+    let names: Vec<str> = match preset {
+        "testTypes" => ["game", "workspace", "script"]
+        "frontendTests" => ["game", "script"]
+        "ac" => ["math", "table"]
+        "acGame" => ["game"]
+        _ => return false
+    }
+    for name in names {
+        let n = f.types.names.intern(name)
+        if preset == "testTypes" {
+            f.globals.global_scope.add_global_binding(mut f.types, n, luau.analysis.ANY_TYPE, "@luau")
+        } else {
+            let binding = luau.analysis.Binding { type_id: luau.analysis.ANY_TYPE }
+            f.types.scopes[f.globals.global_scope.raw].bindings.insert(luau.analysis.Symbol.global(n), binding)
+            f.types.scopes[f.globals_for_autocomplete.global_scope.raw].bindings.insert(luau.analysis.Symbol.global(n), binding)
+        }
+    }
+    true
+}
+
+priv fn printed(t: luau.analysis.TypeStore, ty: luau.analysis.TypeId) -> std.json.Value {
+    let text = t.to_string(ty) catch { luau.analysis.InternalCompilerError { message, .. } => return array([.Str("exception"), .Str(message)]) }
+    .Str(std.text.from_utf8_lossy(text))
+}
+
+priv fn warnings(items: [luau.config.LintWarning]) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for w in items { rows.push(array([loc_json(w.location), .Str(w.code.name()), .Str(w.text.clone())])) }
+    array(move rows)
+}
+
+priv fn diagnostics(t: luau.analysis.TypeStore, errors: [luau.analysis.TypeError]) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for e in errors {
+        let text = t.error_to_string(e) ?? b""
+        let row: Vec<std.json.Value> = [loc_json(e.location), .Str(t.names.text(e.module_name)), .Str(error_kind(e.data)), .Str(std.text.from_utf8_lossy(text))]
+        match e.data {
+            .TypeMismatch { wanted_type, given_type, context, reason, .. } =>
+                row.push(array([printed(t, wanted_type), printed(t, given_type), flag(context is .Invariant), .Str(std.text.from_utf8_lossy(reason))]))
+            .CheckedFunctionCallError { expected, passed, checked_function_name, argument_index } =>
+                row.push(array([.Str(std.text.from_utf8_lossy(checked_function_name)), num(argument_index), printed(t, expected), printed(t, passed)]))
+            .NonStrictFunctionDefinitionError { function_name, argument, argument_type } =>
+                row.push(array([.Str(std.text.from_utf8_lossy(function_name)), .Str(std.text.from_utf8_lossy(argument)), printed(t, argument_type)]))
+            .UnknownSymbol { name, .. } => row.push(.Str(t.names.text(name)))
+            .UnknownProperty { key, .. } => row.push(.Str(t.names.text(key)))
+            .SyntaxError(message) | .GenericError(message) => row.push(.Str(std.text.from_utf8_lossy(message)))
+            _ => ()
+        }
+        rows.push(array(move row))
+    }
+    array(move rows)
+}
+
+priv fn checked(mut state: Fixture, move result: luau.analysis.CheckResult) -> std.json.Value {
+    let answer = array([diagnostics(state.f.types, result.errors), warnings(result.lint_result.errors), warnings(result.lint_result.warnings), strings(result.timeout_hits)])
+    state.last = move result
+    answer
+}
+
+priv fn check_request(mut state: Fixture, r: luau.tests.replay.Request) -> Option<std.json.Value> {
+    let a = r.args
+    state.f.solver = solver_mode(string(a, 1))
+    let options = luau.analysis.FrontendOptions { retain_full_type_graphs: bit(a, 2), for_autocomplete: bit(a, 3), run_lint_checks: r.op == "lint",
+        apply_internal_limit_scaling: bit(a, 7), collect_type_allocation_stats: bit(a, 10), ..state.f.options }
+    if item(a, 4).as_str() is .Some(mask) { options.enabled_lint_warnings = .Some(luau.config.LintOptions { warning_mask: std.num.parse_u64(mask) ?? 0 }) }
+    if item(a, 5).as_u64() is .Some(seed) { options.randomize_constraint_resolution_seed = .Some(seed.to_u32()) }
+    if item(a, 6).as_str() is .Some(text) { options.module_time_limit_sec = .Some(std.num.parse_f64(text) ?? 0.0) }
+    let result = provide { ModuleBindings(state.module_bindings), FixtureFiles(state.resolver), FixtureConfig(state.configs, state.classes) } {
+        state.f.check(string(a, 0), .Some(options)) catch { luau.analysis.InternalCompilerError { message, .. } => return .Some(.Str(message)) }
+    }
+    .Some(checked(mut state, move result))
+}
+
+priv fn definition_request(mut state: Fixture, a: std.json.Value) -> Option<std.json.Value> {
+    let globals = if bit(a, 4) { state.f.globals_for_autocomplete } else { state.f.globals }
+    let target = if bit(a, 5) { globals.global_scope } else { state.f.add_environment("test") }
+    let result = provide { luau.analysis.FrontendCallbacks.Default } { state.f.load_definition_file(globals, target, string(a, 0), string(a, 1), bit(a, 2)) catch {
+        luau.analysis.InternalCompilerError { message, .. } => return .Some(.Str(message))
+    } }
+    let errors: Vec<std.json.Value> = []
+    for e in result.source.parsed.errors { errors.push(array([loc_json(e.loc), .Str(e.message.clone())])) }
+    let module: std.json.Value = if result.module is .Some(m) { diagnostics(state.f.types, m.errors) } else { .Null }
+    .Some(array([flag(result.success), array(move errors), move module]))
+}
+
+priv fn frontend_request(mut state: Fixture, r: luau.tests.replay.Request) -> Option<std.json.Value> {
+    let name = string(r.args, 0)
+    let ac = bit(r.args, 1)
+    match r.op {
+        "builtinDocumentation" => return .Some(builtin_documentation(state.f.types, state.f.globals.global_scope))
+        "documentation" => {
+            let .Some(source) = state.f.get_source_module(MAIN) else { return .Some(.Null) }
+            let .Some(m) = state.f.get_module(MAIN, false) else { return .Some(.Null) }
+            return .Some(opt_string(luau.analysis.documentation_symbol_at(state.f.types, m, source, position(item(r.args, 0)))))
+        }
+        "parse" => {
+            let p = luau.ast.parse(name, luau.ast.ParseOptions { allow_declaration_syntax: ac, capture_comments: bit(r.args, 2),
+                user_defined_classes: state.classes })
+            let count = p.errors.len()
+            state.parsed = .Some(move p)
+            return .Some(num(count))
+        }
+        "parseModule" => provide { luau.analysis.FrontendCallbacks.Default, FixtureFiles(state.resolver), FixtureConfig(state.configs, state.classes) } { state.f.parse(name) }
+        "clear" => state.f.clear()
+        "clearModules" | "queue" => {
+            let input = item(r.args, 0)
+            let names: Vec<str> = []
+            for i in 0..input.len() { names.push(string(input, i)) }
+            if r.op == "queue" { state.f.module_queue.append_move(move names) } else { state.f.clear_modules(names) }
+        }
+        "checkQueue" => {
+            let names = provide { luau.analysis.FrontendCallbacks.Default, FixtureFiles(state.resolver), FixtureConfig(state.configs, state.classes) } {
+                state.f.check_queued_modules(.None) catch { luau.analysis.InternalCompilerError { message, .. } => return .Some(.Str(message)) }
+            }
+            return .Some(strings(names))
+        }
+        "result" => {
+            let .Some(result) = state.f.get_check_result(name, luau.analysis.CheckResultOptions { accumulate_nested: ac, for_autocomplete: bit(r.args, 2) }) else { return .Some(.Null) }
+            return .Some(checked(mut state, move result))
+        }
+        "dirty" => {
+            let marked = state.f.mark_dirty(name)
+            if ac { return .Some(strings(marked)) }
+        }
+        "isDirty" => return .Some(flag(state.f.is_dirty(name, ac)))
+        "dependenciesValid" => return .Some(flag(state.f.all_module_dependencies_valid(name, ac)))
+        "requiredScripts" => {
+            let scripts = provide { luau.analysis.FrontendCallbacks.Default, FixtureFiles(state.resolver), FixtureConfig(state.configs, state.classes) } { state.f.get_required_scripts(name, luau.analysis.TypeCheckLimits {}) }
+            return .Some(strings(scripts))
+        }
+        "decorateWithTypes" => return .Some(.Str(std.text.from_utf8_lossy(state.f.decorate_with_types(name)?)))
+        _ => return .None
+    }
+    .Some(.Null)
+}
+
+priv fn error_kind(data: luau.analysis.TypeErrorData) -> str {
+    match data {
+        .TypeMismatch { .. } => "TypeMismatch"
+        .UnknownSymbol { .. } => "UnknownSymbol"
+        .UnknownProperty { .. } => "UnknownProperty"
+        .NotATable { .. } => "NotATable"
+        .CannotExtendTable { .. } => "CannotExtendTable"
+        .CannotCompareUnrelatedTypes { .. } => "CannotCompareUnrelatedTypes"
+        .OnlyTablesCanHaveMethods { .. } => "OnlyTablesCanHaveMethods"
+        .DuplicateTypeDefinition { .. } => "DuplicateTypeDefinition"
+        .CountMismatch { .. } => "CountMismatch"
+        .FunctionDoesNotTakeSelf => "FunctionDoesNotTakeSelf"
+        .FunctionRequiresSelf => "FunctionRequiresSelf"
+        .OccursCheckFailed => "OccursCheckFailed"
+        .UnknownRequire { .. } => "UnknownRequire"
+        .IncorrectGenericParameterCount { .. } => "IncorrectGenericParameterCount"
+        .SyntaxError { .. } => "SyntaxError"
+        .CodeTooComplex => "CodeTooComplex"
+        .UnificationTooComplex => "UnificationTooComplex"
+        .UnknownPropButFoundLikeProp { .. } => "UnknownPropButFoundLikeProp"
+        .GenericError { .. } => "GenericError"
+        .InternalError { .. } => "InternalError"
+        .ConstraintSolvingIncompleteError => "ConstraintSolvingIncompleteError"
+        .CannotCallNonFunction { .. } => "CannotCallNonFunction"
+        .ExtraInformation { .. } => "ExtraInformation"
+        .DeprecatedApiUsed { .. } => "DeprecatedApiUsed"
+        .ModuleHasCyclicDependency { .. } => "ModuleHasCyclicDependency"
+        .CyclicModuleTopLevelAccess { .. } => "CyclicModuleTopLevelAccess"
+        .IllegalRequire { .. } => "IllegalRequire"
+        .FunctionExitsWithoutReturning { .. } => "FunctionExitsWithoutReturning"
+        .DuplicateGenericParameter { .. } => "DuplicateGenericParameter"
+        .CannotAssignToNever { .. } => "CannotAssignToNever"
+        .CannotInferBinaryOperation { .. } => "CannotInferBinaryOperation"
+        .MissingProperties { .. } => "MissingProperties"
+        .SwappedGenericTypeParameter { .. } => "SwappedGenericTypeParameter"
+        .OptionalValueAccess { .. } => "OptionalValueAccess"
+        .MissingUnionProperty { .. } => "MissingUnionProperty"
+        .TypesAreUnrelated { .. } => "TypesAreUnrelated"
+        .NormalizationTooComplex => "NormalizationTooComplex"
+        .TypePackMismatch { .. } => "TypePackMismatch"
+        .DynamicPropertyLookupOnExternTypesUnsafe { .. } => "DynamicPropertyLookupOnExternTypesUnsafe"
+        .UninhabitedTypeFunction { .. } => "UninhabitedTypeFunction"
+        .UninhabitedTypePackFunction { .. } => "UninhabitedTypePackFunction"
+        .WhereClauseNeeded { .. } => "WhereClauseNeeded"
+        .PackWhereClauseNeeded { .. } => "PackWhereClauseNeeded"
+        .CheckedFunctionCallError { .. } => "CheckedFunctionCallError"
+        .NonStrictFunctionDefinitionError { .. } => "NonStrictFunctionDefinitionError"
+        .PropertyAccessViolation { .. } => "PropertyAccessViolation"
+        .CheckedFunctionIncorrectArgs { .. } => "CheckedFunctionIncorrectArgs"
+        .UnexpectedTypeInSubtyping { .. } => "UnexpectedTypeInSubtyping"
+        .UnexpectedTypePackInSubtyping { .. } => "UnexpectedTypePackInSubtyping"
+        .ExplicitFunctionAnnotationRecommended { .. } => "ExplicitFunctionAnnotationRecommended"
+        .UserDefinedTypeFunctionError { .. } => "UserDefinedTypeFunctionError"
+        .BuiltInTypeFunctionError { .. } => "BuiltInTypeFunctionError"
+        .ReservedIdentifier { .. } => "ReservedIdentifier"
+        .UnexpectedArrayLikeTableItem => "UnexpectedArrayLikeTableItem"
+        .CannotCheckDynamicStringFormatCalls => "CannotCheckDynamicStringFormatCalls"
+        .GenericTypeCountMismatch { .. } => "GenericTypeCountMismatch"
+        .GenericTypePackCountMismatch { .. } => "GenericTypePackCountMismatch"
+        .MultipleNonviableOverloads { .. } => "MultipleNonviableOverloads"
+        .RecursiveRestraintViolation => "RecursiveRestraintViolation"
+        .GenericBoundsMismatch(_) => "GenericBoundsMismatch"
+        .UnappliedTypeFunction => "UnappliedTypeFunction"
+        .InstantiateGenericsOnNonFunction { .. } => "InstantiateGenericsOnNonFunction"
+        .TypeInstantiationCountMismatch { .. } => "TypeInstantiationCountMismatch"
+        .AmbiguousFunctionCall { .. } => "AmbiguousFunctionCall"
+        .UninitializedFieldAccess { .. } => "UninitializedFieldAccess"
+        .ConstructorsShouldNotReturnAnything => "ConstructorsShouldNotReturnAnything"
+        .InvalidClassExtension { .. } => "InvalidClassExtension"
+        .IncompatibleClassMethodOverride { .. } => "IncompatibleClassMethodOverride"
+        .IllegalClassPropertyOverride { .. } => "IllegalClassPropertyOverride"
+        .MissingConstructor { .. } => "MissingConstructor"
+        .NotIterable { .. } => "NotIterable"
+        .IllegalPrivateAccess { .. } => "IllegalPrivateAccess"
+    }
+}

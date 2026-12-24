@@ -1,0 +1,180 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+test "lib_documentation_symbols" {
+    let types = TypeStore.new()
+    let g = GlobalTypes.new(mut types)
+    register_builtin_globals(mut types, g)?
+    let bindings = types.scopes[g.global_scope.raw].bindings.entries()
+    assert !bindings.is_empty()
+    for (sym, binding) in bindings {
+        let expected = "@luau/global/${types.names.text(sym.name)}"
+        assert types.names.text(binding.documentation_symbol ?? EMPTY_NAME) == expected
+        match types.get(binding.type_id) {
+            .Table(t) => check_prop_docs(types.names, types.tables[t.raw].props, expected)
+            .Extern(e) => check_prop_docs(types.names, types.externs[e.raw].props, expected)
+            _ => {}
+        }
+    }
+}
+
+priv fn check_prop_docs(names: NameTable, props: Props, root: str) {
+    for p in props.entries {
+        let expected = "${root}.${names.text(p.name)}"
+        assert names.text(p.prop.documentation_symbol ?? EMPTY_NAME) == expected
+    }
+}
+
+test "type functions have a restricted global scope" {
+    let types = TypeStore.new()
+    let g = GlobalTypes.new(mut types)
+    register_builtin_globals(mut types, g)?
+    let env = g.global_type_function_scope
+    let require = g.get_global_binding(types, "require")?
+    assert types.get(require) is .Function(f) && types.functions[f.raw].magic == .Some(.Require)
+    assert env.lookup(types, Symbol.global(types.names.intern("require"))).is_none()
+    let lib = Symbol.global(types.names.intern("types"))
+    assert env.lookup(types, lib).is_some() && g.global_scope.lookup(types, lib).is_none()
+    assert env.lookup_type(types, types.names.intern("type")).is_some()
+    assert env.lookup_type(types, types.names.intern("keyof")).is_some()
+    assert g.global_scope.lookup_type(types, types.names.intern("vector")) is .Some(v) && types.get(v.ty) is .Extern(e) &&
+        types.externs[e.raw].metatable.is_some()
+}
+
+priv struct MagicTestSolver {
+    unified: Vec<TypeId> = []
+    errors: Vec<TypeError> = []
+}
+
+impl MagicCallSolver for MagicTestSolver {
+    fn unify_argument(mut solver: Self, mut types: TypeStore, constraint: ConstraintId, actual: TypeId, expected: TypeId) fails { InternalCompilerError } {
+        solver.unified.push(expected)
+    }
+    fn report_error(mut solver: Self, move error: TypeError) { solver.errors.push(move error) }
+    fn resolve_module(mut solver: Self, mut types: TypeStore, tree: luau.ast.Ast, context: MagicFunctionCallContext) -> Option<TypeId> fails { InternalCompilerError } {
+        .None
+    }
+    fn suppress_errors(mut solver: Self, mut types: TypeStore, ty: TypeId) -> bool fails { InternalCompilerError } { types.followed(ty) is .Any | .Error(_) }
+}
+
+priv fn magic_call(mut solver: MagicTestSolver, mut types: TypeStore, magic: MagicFunction, source: str,
+    arguments: TypePackId) -> TypePackId fails { InternalCompilerError } {
+    let p = luau.ast.parse(source, luau.ast.ParseOptions {})
+    let root = p.root ?? luau.ast.StatId { raw: 0 }
+    let dfg = build_data_flow_graph(p.ast, root, 0)
+    let site: Option<luau.ast.ExprId> = .None
+    p.ast.visit(.Stat(root)) { node =>
+        if node is .Expr(id) && p.ast.expr_kind(id) is .Call { .. } {
+            site = .Some(id)
+            return false
+        }
+        true
+    }
+    let .Some(call_site) = site else { fail InternalCompilerError { message: "Expected call" } }
+    let arena = types.new_arena()
+    let scope = types.new_root_scope(EMPTY_TYPE_PACK)
+    let result = types.add_pack(arena, types.make_blocked_pack())
+    let ctx = MagicFunctionCallContext { arena, constraint: ConstraintId { raw: 0 }, scope,
+        module_name: EMPTY_NAME, call_site, arguments, result }
+    let handled = magic.infer(mut solver, mut types, p.ast, dfg, ctx)?
+    assert handled
+    types.follow_pack(result)
+}
+
+priv fn magic_text(mut types: TypeStore, magic: MagicFunction, source: str, args: TypePackId) -> str fails { InternalCompilerError } {
+    let solver = MagicTestSolver {}
+    let tp = magic_call(mut solver, mut types, magic, source, args)?
+    assert solver.errors.is_empty()
+    std.text.from_utf8_lossy(types.pack_to_string(tp)?)
+}
+
+test "table_pack" {
+    let types = TypeStore.new()
+    let args = types.add_type_pack(BUILTIN_ARENA, [NUMBER_TYPE, STRING_TYPE, BOOLEAN_TYPE], .None)
+    assert magic_text(mut types, .Pack, "table.pack(1, 'foo', true)", args)? == "{ [number]: boolean | number | string, n: number }"
+}
+
+test "table_pack_variadic" {
+    let types = TypeStore.new()
+    let tail = types.add_variadic_pack(BUILTIN_ARENA, NUMBER_TYPE, false)
+    let args = types.add_type_pack(BUILTIN_ARENA, [STRING_TYPE], .Some(tail))
+    assert magic_text(mut types, .Pack, "table.pack(f())", args)? == "{ [number]: number | string, n: number }"
+}
+
+test "table_pack_reduce_1" {
+    let types = TypeStore.new()
+    let args = types.add_type_pack(BUILTIN_ARENA, [NUMBER_TYPE, NUMBER_TYPE, BOOLEAN_TYPE], .None)
+    assert magic_text(mut types, .Pack, "table.pack(1, 2, true)", args)? == "{ [number]: boolean | number, n: number }"
+}
+
+test "pcall_returns_at_least_two_value_but_function_returns_nothing" {
+    let types = TypeStore.new()
+    let f = types.add_function(BUILTIN_ARENA, FunctionType { arg_types: EMPTY_TYPE_PACK, ret_types: EMPTY_TYPE_PACK })
+    let args = types.add_type_pack(BUILTIN_ARENA, [f], .None)
+    assert magic_text(mut types, .Pcall, "pcall(f)", args)? == "boolean, unknown"
+}
+
+test "select_with_decimal_argument_is_rounded_down" {
+    let types = TypeStore.new()
+    let args = types.add_type_pack(BUILTIN_ARENA, [NUMBER_TYPE, STRING_TYPE, NUMBER_TYPE, BOOLEAN_TYPE], .None)
+    assert magic_text(mut types, .Select, "select(2.9, 'foo', 1, true)", args)? == "number, boolean"
+}
+
+test "see_thru_select_count" {
+    let types = TypeStore.new()
+    let args = types.add_type_pack(BUILTIN_ARENA, [STRING_TYPE, STRING_TYPE, NUMBER_TYPE, BOOLEAN_TYPE], .None)
+    assert magic_text(mut types, .Select, "select('#', 'hi', 10, true)", args)? == "number"
+}
+
+test "string_format_arg_types_inference" {
+    let types = TypeStore.new()
+    let args = types.add_type_pack(BUILTIN_ARENA, [STRING_TYPE, UNKNOWN_TYPE, UNKNOWN_TYPE, UNKNOWN_TYPE], .None)
+    let solver = MagicTestSolver {}
+    let tp = magic_call(mut solver, mut types, .Format, "string.format('%f %d %s', a, b, c)", args)?
+    assert solver.unified == [NUMBER_TYPE, NUMBER_TYPE, STRING_TYPE]
+    assert types.first_of_pack(tp, true) == .Some(STRING_TYPE)
+    assert solver.errors.is_empty()
+}
+
+test "string_format_arg_count_mismatch" {
+    let types = TypeStore.new()
+    let solver = MagicTestSolver {}
+    let missing = types.add_type_pack(BUILTIN_ARENA, [STRING_TYPE], .None)
+    let _ = magic_call(mut solver, mut types, .Format, "string.format('%f %d %s')", missing)?
+    let extra = types.add_type_pack(BUILTIN_ARENA, [STRING_TYPE, STRING_TYPE, NUMBER_TYPE], .None)
+    let _ = magic_call(mut solver, mut types, .Format, "string.format('%s', 'hi', 42)", extra)?
+    let tail = types.add_type_pack(BUILTIN_ARENA, [STRING_TYPE, STRING_TYPE, NUMBER_TYPE], .Some(ANY_TYPE_PACK))
+    let _ = magic_call(mut solver, mut types, .Format, "string.format('%s', 'hi', 42, ...)", tail)?
+    let ok = types.add_type_pack(BUILTIN_ARENA, [STRING_TYPE, STRING_TYPE], .Some(ANY_TYPE_PACK))
+    let _ = magic_call(mut solver, mut types, .Format, "string.format('%s', 'hi', ...)", ok)?
+    assert solver.errors.len() == 3
+    assert solver.errors[0].data is .CountMismatch { expected: 4, actual: 1, .. }
+}
+
+test "string_format_tostring_specifier" {
+    assert parse_format_string("%* %* %* %*") == [UNKNOWN_TYPE, UNKNOWN_TYPE, UNKNOWN_TYPE, UNKNOWN_TYPE]
+}
+
+test "gmatch_capture_types" {
+    let types = TypeStore.new()
+    let args = types.add_type_pack(BUILTIN_ARENA, [STRING_TYPE, STRING_TYPE], .None)
+    assert magic_text(mut types, .Gmatch, "string.gmatch('This is a string', '(.()(%a+))')", args)? == "() -> (string?, number?, string?)"
+}
+
+test "gmatch_capture_types2" {
+    let types = TypeStore.new()
+    let args = types.add_type_pack(BUILTIN_ARENA, [STRING_TYPE, STRING_TYPE], .None)
+    assert magic_text(mut types, .Gmatch, "('This is a string'):gmatch('(.()(%a+))')", args)? == "() -> (string?, number?, string?)"
+}
+
+test "gmatch_capture_types_default_capture" {
+    assert parse_pattern_string(".") == [OPTIONAL_STRING_TYPE]
+}
+
+test "gmatch_capture_types_balanced_escaped_parens" {
+    assert parse_pattern_string("((.)%b()())") == [OPTIONAL_STRING_TYPE, OPTIONAL_STRING_TYPE, OPTIONAL_NUMBER_TYPE]
+}
+
+test "gmatch_capture_types_parens_in_sets_are_ignored" {
+    assert parse_pattern_string("(T[()])()") == [OPTIONAL_STRING_TYPE, OPTIONAL_NUMBER_TYPE]
+}

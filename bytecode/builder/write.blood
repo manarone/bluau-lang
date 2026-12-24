@@ -1,0 +1,278 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.bytecode
+
+pub fn write_var_int64(mut out: std.bytes.Bytes, value: u64) {
+    let n = value
+    while n >= 128 {
+        out.push_byte(n.to_u8() | 128)
+        n >>= 7
+    }
+    out.push_byte(n.to_u8())
+}
+
+priv fn write_blob(mut out: std.bytes.Bytes, bytes: [u8]) {
+    write_var_int(mut out, bytes.len().to_u32())
+    out.push_bytes(bytes)
+}
+
+priv fn write_ids(mut out: std.bytes.Bytes, ids: [u32]) {
+    write_var_int(mut out, ids.len().to_u32())
+    for id in ids { write_var_int(mut out, id) }
+}
+
+pub fn BytecodeBuilder.finalize(mut b: BytecodeBuilder, classes: bool = false) {
+    finalize_version(mut b, if classes { LBC_VERSION_CLASSES.to_u8() } else { BytecodeBuilder.get_version() })
+}
+
+priv fn finalize_version(mut b: BytecodeBuilder, version: u8) {
+    assert b.bytecode.is_empty() && b.main_function < b.functions.len()
+    let mapping = std.bytes.Bytes.new()
+    for i in 0..b.userdata_types.len() {
+        if b.userdata_types[i].used {
+            mapping.push_byte(i.to_u8() + 1)
+            let id = intern(mut b.strings, b.userdata_types[i].name)
+            write_var_int(mut mapping, id)
+        }
+    }
+    mapping.push_byte(0)
+    let out = std.bytes.Bytes.with_capacity(32 + b.strings.data.len() + mapping.len() + b.data.len() + b.functions.len() * 5)
+    out.push_byte(version)
+    out.push_byte(BytecodeBuilder.get_type_encoding_version())
+    write_var_int(mut out, b.strings.entries.len().to_u32())
+    out.push_bytes(b.strings.data)
+    out.push_bytes(mapping)
+    write_var_int(mut out, b.get_function_count())
+    for i in 0..b.functions.len() { write_blob(mut out, b.get_function_data(i.to_u32())) }
+    write_var_int(mut out, b.main_function)
+    b.bytecode = std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn write_class_shape(mut out: std.bytes.Bytes, cs: ClassShape) {
+    write_var_int(mut out, cs.class_name)
+    out.push_byte(cs.num_private_instance_props)
+    out.push_byte(cs.num_private_static_props)
+    write_var_int(mut out, cs.property_names.len().to_u32() + cs.num_private_instance_props.to_u32())
+    write_var_int(mut out, cs.method_names.len().to_u32() + cs.num_private_static_props.to_u32())
+    for id in cs.property_names { write_var_int(mut out, id) }
+    for id in cs.method_names { write_var_int(mut out, id) }
+}
+
+priv fn write_constant(mut out: std.bytes.Bytes, f: FunctionBody, k: Constant) {
+    match k {
+        .Nil => out.push_byte(LBC_CONSTANT_NIL.to_u8())
+        .Boolean(v) => {
+            out.push_byte(LBC_CONSTANT_BOOLEAN.to_u8())
+            out.push_byte(if v { 1 } else { 0 })
+        }
+        .Number(bits) => {
+            out.push_byte(LBC_CONSTANT_NUMBER.to_u8())
+            out.push_u64_le(bits)
+        }
+        .Vectorf(x, y, z, w) => {
+            out.push_byte(LBC_CONSTANT_VECTOR.to_u8())
+            for v in [x, y, z, w] { out.push_u32_le(v) }
+        }
+        .Vectord(x, y, z, w) => {
+            out.push_byte(LBC_CONSTANT_VECTORD.to_u8())
+            for v in [x, y, z, w] { out.push_u64_le(v) }
+        }
+        .String(id) => {
+            out.push_byte(LBC_CONSTANT_STRING.to_u8())
+            write_var_int(mut out, id)
+        }
+        .Import(id) => {
+            out.push_byte(LBC_CONSTANT_IMPORT.to_u8())
+            out.push_u32_le(id)
+        }
+        .Closure(id) => {
+            out.push_byte(LBC_CONSTANT_CLOSURE.to_u8())
+            write_var_int(mut out, id)
+        }
+        .Table(id) => {
+            let shape: view TableShape = f.table_shapes[id]
+            if shape.constants.is_empty() {
+                out.push_byte(LBC_CONSTANT_TABLE.to_u8())
+                write_ids(mut out, shape.keys)
+            } else {
+                out.push_byte(LBC_CONSTANT_TABLE_WITH_CONSTANTS.to_u8())
+                write_var_int(mut out, shape.keys.len().to_u32())
+                for i in 0..shape.keys.len() {
+                    write_var_int(mut out, shape.keys[i])
+                    out.push_u32_le(shape.constants[i].to_u32())
+                }
+            }
+        }
+        .ClassShape(id) => {
+            out.push_byte(LBC_CONSTANT_CLASS_SHAPE.to_u8())
+            write_class_shape(mut out, f.class_shapes[id])
+        }
+    }
+}
+
+priv const MAX_LINE_SPAN: u32 = 24
+
+// The lowest and the highest line, eight at a time.
+priv fn line_range(lines: [u32]) -> (u32, u32) {
+    let low = std.u32.MAX
+    let high: u32 = 0
+    let i: u64 = 0
+    if lines.len() >= 16 {
+        let lows = std.simd.u32x8.splat(std.u32.MAX)
+        let highs = std.simd.u32x8.splat(0)
+        while i + 8 <= lines.len() {
+            let v = std.simd.u32x8.load_slice(lines, i)
+            lows = std.simd.u32x8.min(lows, v)
+            highs = std.simd.u32x8.max(highs, v)
+            i += 8
+        }
+        low = std.simd.u32x8.reduce_min(lows)
+        high = std.simd.u32x8.reduce_max(highs)
+    }
+    while i < lines.len() {
+        low = std.num.min(low, lines[i])
+        high = std.num.max(high, lines[i])
+        i += 1
+    }
+    (low, high)
+}
+
+// Find the largest power-of-two span whose line offsets fit in bytes.
+pub fn calc_lines_span(lines: [u32]) -> u32 {
+    let span: u64 = 1 << MAX_LINE_SPAN.to_u64()
+    let start: u64 = 0
+    while start < lines.len() {
+        let end = std.num.min(start + span, lines.len())
+        let (low, high) = line_range(lines[start..end])
+        if high - low > 255 {
+            low = lines[start]
+            high = low
+            for i in start..end {
+                low = std.num.min(low, lines[i])
+                high = std.num.max(high, lines[i])
+                if high - low > 255 {
+                    span = 1 << (63 - (i - start).leading_zeros())
+                    break
+                }
+            }
+        }
+        start += span
+    }
+    63 - span.leading_zeros().to_u32()
+}
+
+// Lines are stored as the distance from the lowest line of their span, and each distance as the difference from the one
+// before it. Within a span that is the difference between two lines. The lowest lines of all spans follow.
+@overflow(wrap)
+priv fn write_line_info(mut out: std.bytes.Bytes, lines: [u32]) {
+    let (low, high) = line_range(lines)
+    if low == 0 {
+        out.push_byte(0)
+        return
+    }
+    out.push_byte(1)
+    let logspan: u32 = if lines.is_empty() || high - low <= 255 { MAX_LINE_SPAN } else { calc_lines_span(lines) }
+    out.push_byte(logspan.to_u8())
+    let span: u64 = 1 << logspan.to_u64()
+    let n = lines.len()
+    let size = n + 4 * ((n + span - 1) >> logspan.to_u64())
+    let first = out.len()
+    out.resize(first + size, 0)
+    let dst = out.slice_mut(first, first + size)
+    let last_base: u32 = 0
+    let last: u32 = 0
+    let start: u64 = 0
+    let at = n
+    while start < n {
+        let end = std.num.min(start + span, n)
+        let base = low
+        if end - start < n { base = line_range(lines[start..end]).0 }
+        // Rebase the last line of the span before.
+        last += base - last_base
+        for i in start..end {
+            let line = lines[i]
+            dst[i] = (line - last).to_u8()
+            last = line
+        }
+        std.bytes.store_u32_le_slice(mut dst, at, base - last_base)
+        at += 4
+        last_base = base
+        start = end
+    }
+}
+
+// Eight at a time.
+priv fn write_words(mut out: std.bytes.Bytes, words: [u32]) {
+    let start = out.len()
+    let size = words.len() * 4
+    out.resize(start + size, 0)
+    let dst = out.slice_mut(start, start + size)
+    let i: u64 = 0
+    while i + 8 <= words.len() {
+        std.simd.u32x8.store(std.simd.u32x8.load_slice(words, i), mut dst, i * 4)
+        i += 8
+    }
+    while i < words.len() {
+        std.bytes.store_u32_le_slice(mut dst, i * 4, words[i])
+        i += 1
+    }
+}
+
+priv fn write_function(mut out: std.bytes.Bytes, f: FunctionBody) {
+    out.reserve(32 + f.insns.len() * 5 + f.constants.len() * 4)
+    out.push_byte(f.maxstacksize.to_u8())
+    out.push_byte(f.numparams.to_u8())
+    out.push_byte(f.numupvalues.to_u8())
+    out.push_byte(if f.isvararg { 1 } else { 0 })
+    out.push_byte(f.flags.to_u8())
+
+    let types = std.bytes.Bytes.new()
+    if !f.typeinfo.is_empty() || !f.typed_upvals.is_empty() || !f.typed_locals.is_empty() {
+        write_var_int(mut types, f.typeinfo.len().to_u32())
+        write_var_int(mut types, f.typed_upvals.len().to_u32())
+        write_var_int(mut types, f.typed_locals.len().to_u32())
+        types.push_bytes(f.typeinfo)
+        for ty in f.typed_upvals { types.push_byte(ty.to_u8()) }
+        for l in f.typed_locals {
+            types.push_byte(l.ty.to_u8())
+            types.push_byte(l.reg.to_u8())
+            write_var_int(mut types, l.startpc)
+            write_var_int(mut types, l.endpc - l.startpc)
+        }
+    }
+    write_blob(mut out, types)
+    write_var_int(mut out, f.insns.len().to_u32())
+    write_words(mut out, f.insns)
+    write_var_int(mut out, f.constants.len().to_u32())
+    for k in f.constants { write_constant(mut out, f, k) }
+    write_ids(mut out, f.protos)
+    write_var_int(mut out, f.debuglinedefined)
+    write_var_int(mut out, f.debugname)
+    write_line_info(mut out, f.lines)
+    if f.debug_locals.is_empty() && f.debug_upvals.is_empty() {
+        out.push_byte(0)
+    } else {
+        out.push_byte(1)
+        write_var_int(mut out, f.debug_locals.len().to_u32())
+        for l in f.debug_locals {
+            write_var_int(mut out, l.name)
+            write_var_int(mut out, l.startpc)
+            write_var_int(mut out, l.endpc)
+            out.push_byte(l.reg.to_u8())
+        }
+        write_ids(mut out, f.debug_upvals)
+    }
+    write_var_int(mut out, f.fb_slots.len().to_u32())
+    for slot in f.fb_slots {
+        match slot {
+            .CallTarget(pc) => {
+                out.push_byte(LFT_CALLTARGET.to_u8())
+                write_var_int(mut out, pc)
+            }
+            .Construct(shape) => {
+                out.push_byte(LFT_CONSTRUCT.to_u8())
+                write_var_int(mut out, shape)
+            }
+        }
+    }
+    if f.flags & LPF_INLINABLE != 0 { write_var_int64(mut out, f.cost) }
+}

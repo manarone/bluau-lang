@@ -1,0 +1,248 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.cli.vm
+
+test "GCDump: a snapshot is valid JSON and has its roots" {
+    provide { luau.vm.NoHost } {
+        let vm = luau.vm.Vm.new()
+        defer luau.vm.Vm.close(move vm)
+        vm.open_libs()?
+        let source = "local x = {}\nlocal function f() x[1] = math.abs(42) end\nfunction foo() x[2] = '' for i = 1, 10000 do x[2] ..= '1234567890' end end\nfoo()\nx['a\"b\\\\'] = newproxy(true)\nbuffer.create(100)\nreturn f, coroutine.create(f), x"
+        assert vm.load("=GCDump", luau.compiler.compile(source), 0)?
+        assert vm.pcall(0, -1, 0)? == luau.vm.LUA_OK
+        let _ = vm.gc(luau.vm.LUA_GCCOLLECT, 0)
+        let out = std.bytes.Bytes.new()
+        vm.memory_dump(mut out) { cat => if cat == 0 { "main" } else { "" } }
+        let dump = std.json.Value.parse(out.to_str()?)?
+        let .Some(objects) = dump.get_view("objects") else { assert false; return }
+        assert objects.len() > 100
+        let .Some(roots) = dump.get_view("roots") else { assert false; return }
+        for name in ["mainthread", "registry"] {
+            assert roots.get_view(name) is .Some(v) && v.as_str() is .Some(id) && objects.get_view(id).is_some()
+        }
+    }
+}
+
+priv struct HeapEdge { from_id: u64, to_id: u64, label: str }
+
+priv fn mark_heap(root: u64, sizes: Map<u64, u64>, edges: [HeapEdge], mut marked: std.Set<u64>) -> u64 {
+    let todo: Vec<u64> = [root]
+    let bytes: u64 = 0
+    while (try todo.pop()).ok() is .Some(id) {
+        if !marked.insert(id) { continue }
+        let .Some(size) = sizes.get_view(id) else { assert false; return 0 }
+        bytes += size
+        for edge in edges { if edge.from_id == id { todo.push(edge.to_id) } }
+    }
+    bytes
+}
+
+priv fn check_heap(vm: luau.vm.Vm) {
+    let edges: Vec<HeapEdge> = []
+    let sizes: Map<u64, u64> = Map.new()
+    let names: std.Set<str> = std.Set.new()
+    let registry: u64 = 0
+    let bytes: u64 = 0
+    let large = false
+    vm.enum_heap({ id, cat, size, name =>
+        assert cat == 0 && size > 0
+        assert !sizes.contains(id.address())
+        sizes.insert(id.address(), size)
+        bytes += size
+        if name is .Some(s) {
+            let _ = names.insert(s.clone())
+            match id.tag {
+                luau.vm.LUA_TTABLE => { assert s == "registry"; registry = id.address() }
+                luau.vm.LUA_TUSERDATA => { assert s == "u42" && size == luau.vm.size_udata(42) }
+                luau.vm.LUA_TPROTO => {
+                    assert s == "proto unnamed:1 =GCDump" || s == "proto foo:7 =GCDump" || s == "proto f:4 =GCDump"
+                        || s == "proto __init:17 =GCDump" || s == "proto _tag:22 =GCDump" || s == "proto tag:26 =GCDump"
+                }
+                luau.vm.LUA_TFUNCTION => {
+                    assert s == "test" || s == "unnamed:1 =GCDump" || s == "foo:7 =GCDump" || s == "f:4 =GCDump"
+                        || s == "__init:17 =GCDump" || s == "_tag:22 =GCDump" || s == "tag:26 =GCDump"
+                        || s == "luaR_defaultcreateobject" || s == "luaR_constructobject"
+                }
+                luau.vm.LUA_TTHREAD => { assert s == "thread at unnamed:1 =GCDump" }
+                _ => {}
+            }
+        } else if id.tag == luau.vm.LUA_TSTRING && size >= 100000 {
+            assert !large && size > 100000
+            large = true
+        }
+    }) { source, target, label =>
+        edges.push(HeapEdge { from_id: source.address(), to_id: target.address(), label: label.clone() })
+    }
+    assert !sizes.is_empty() && !edges.is_empty() && large
+    for expected in ["u42", "test", "class HeapClass", "object HeapClass", "proto f:4 =GCDump"] {
+        assert names.contains(expected)
+    }
+    let labels: std.Set<str> = std.Set.new()
+    for edge in edges {
+        assert sizes.contains(edge.from_id) && sizes.contains(edge.to_id)
+        let _ = labels.insert(edge.label.clone())
+    }
+    for label in ["key", "metatable", "value", "privatefield0", "classname", "class", "globals"] {
+        assert labels.contains(label)
+    }
+    assert registry == vm.to_pointer(luau.vm.LUA_REGISTRYINDEX)
+    let main = luau.vm.GcRef { tag: luau.vm.LUA_TTHREAD, raw: vm.mainthread.raw }
+    let marked: std.Set<u64> = std.Set.new()
+    let from_registry = mark_heap(registry, sizes, edges, mut marked)
+    let from_main = mark_heap(main.address(), sizes, edges, mut marked)
+    assert marked.len() == sizes.len()
+    assert from_registry + from_main == bytes
+}
+
+test "GCDump" {
+    provide { luau.vm.NoHost } {
+        let vm = luau.vm.Vm.new()
+        defer luau.vm.Vm.close(move vm)
+        vm.create_table(1, 2)?
+        vm.push_string("value")?
+        vm.set_field(-2, "key")?
+        vm.push_string("u42")?
+        vm.set_field(-2, "__type")?
+        for i in [1000i32, 1] {
+            vm.push_integer(42)?
+            vm.raw_seti(-2, i)?
+        }
+        vm.push_value(-1)?
+        vm.set_metatable(-2)?
+        let _ = vm.new_userdata(Vec.filled(42, 0u8), 0)?
+        vm.push_value(-2)?
+        vm.set_metatable(-2)?
+        vm.push_integer(1)?
+        vm.push_cclosure(luau.vm.HOST_FUNCTION, "test", 1, 0)?
+        let _ = vm.push_buffer(Vec.filled(100, 0u8))?
+        let co = vm.new_thread()?
+        let old = vm.enter_thread(co)
+        let source = """
+
+            local x
+            x = {}
+            local function f()
+                x[1] = math.abs(42)
+            end
+            function foo()
+                x[2] = ''
+                for i = 1, 10000 do x[2] ..= '1234567890' end
+            end
+            foo()
+
+            class HeapClass
+                public value
+                private _hidden
+
+                public function __init(self, val)
+                    self.value = val
+                    self._hidden = val
+                end
+
+                private function _tag(self)
+                    return self._hidden
+                end
+
+                function tag(self)
+                    return self:_tag()
+                end
+            end
+            local object = HeapClass(x)
+
+            return f, object
+            """
+        let code = luau.compiler.compile(source, luau.compiler.CompileOptions {
+            optimization_level: 0, debug_level: 2, user_defined_classes: true,
+        }, luau.ast.ParseOptions { user_defined_classes: true })
+        assert vm.load("=GCDump", code, 0)?
+        vm.enter_thread(old)
+        assert vm.resume(co, false, 0) == luau.vm.LUA_OK
+        let _ = vm.gc(luau.vm.LUA_GCCOLLECT, 0)
+        let out = std.bytes.Bytes.new()
+        vm.memory_dump(mut out) { _ => "" }
+        let dump = std.json.Value.parse(out.to_str()?)?
+        assert dump.get("stats")?.get("size")?.as_u64() == .Some(vm.total_bytes(-1))
+        vm.enter_thread(co)
+        let object_id = std.bytes.Bytes.new()
+        object_id.push_str("0x")
+        object_id.push_hex(vm.to_pointer(-1), 16, .Lower)
+        vm.enter_thread(old)
+        let objects = dump.get("objects")?
+        let instance = objects.get(object_id.to_str()?)?
+        assert instance.get("type")?.as_str() == .Some("object")
+        assert instance.get("members")?.len() == 2
+        let .Some(class_id) = instance.get("class")?.as_str() else { assert false; return }
+        let class = objects.get(class_id)?
+        assert class.get("type")?.as_str() == .Some("class")
+        assert class.get("name")?.as_str() == .Some("HeapClass")
+        check_heap(vm)
+    }
+}
+
+test "heap edges respect weak hash keys and values" {
+    provide { luau.vm.NoHost } {
+        let vm = luau.vm.Vm.new()
+        defer luau.vm.Vm.close(move vm)
+        vm.open_libs()?
+        let code = luau.compiler.compile("""
+            local key, value = {}, {}
+            local function make(mode)
+                return setmetatable({[key] = value, [3.5] = value, item = value}, {__mode = mode})
+            end
+            return make('k'), make('v'), make('kv'), key, value
+            """)
+        assert vm.load("=weak", code, 0)?
+        assert vm.pcall(0, 5, 0)? == luau.vm.LUA_OK
+        let weak_keys = vm.to_pointer(1)
+        let weak_values = vm.to_pointer(2)
+        let both = vm.to_pointer(3)
+        let key = vm.to_pointer(4)
+        let value = vm.to_pointer(5)
+        let labels: std.Set<str> = std.Set.new()
+        let saw_key = false
+        vm.enum_heap({ _, _, _, _ => () }) { source, target, label =>
+            if source.address() == weak_keys {
+                assert label != "[key]"
+                if target.address() == value { let _ = labels.insert(label.clone()) }
+            }
+            if source.address() == weak_values {
+                assert target.address() != value
+                if target.address() == key { saw_key = true; assert label == "[key]" }
+            }
+            if source.address() == both { assert label == "metatable" }
+        }
+        assert saw_key && labels.len() == 3
+        assert labels.contains("[table]") && labels.contains("3.5") && labels.contains("item")
+    }
+}
+
+test "a lazy load shares its bytecode across prototypes in the same memory category" {
+    provide { luau.vm.NoHost } {
+        let vm = luau.vm.Vm.new()
+        defer luau.vm.Vm.close(move vm)
+        vm.set_memcat(7)
+        let code = luau.compiler.compile("local function a() return 1 end local function b() return 2 end return a, b")
+        assert vm.load_lazy("=lazy", move code, 0)?
+        assert vm.pcall(0, 2, 0)? == luau.vm.LUA_OK
+        vm.gc(luau.vm.LUA_GCCOLLECT, 0)
+        let chunks: u64 = 0
+        let refs: u64 = 0
+        vm.enum_heap({ id, cat, size, name =>
+            if id.tag == luau.vm.HEAP_LAZY_CHUNK {
+                chunks += 1
+                assert cat == 7 && size == vm.heap.lazy_chunk_bytes(id.raw.to_u64()) && name == .Some("lazy bytecode")
+            }
+        }) { source, target, label =>
+            if target.tag == luau.vm.HEAP_LAZY_CHUNK {
+                refs += 1
+                assert source.tag == luau.vm.LUA_TPROTO && label == "lazy bytecode"
+            }
+        }
+        assert chunks == 1 && refs == 2
+        let out = std.bytes.Bytes.new()
+        vm.memory_dump(mut out) { cat => if cat == 7 { "scripts" } else { "" } }
+        let dump = std.json.Value.parse(out.to_str()?)?
+        let scripts = dump.get("stats")?.get("categories")?.get("7")?
+        assert scripts.get("size")?.as_u64() == .Some(vm.total_bytes(7))
+        assert scripts.get("name")?.as_str() == .Some("scripts")
+    }
+}

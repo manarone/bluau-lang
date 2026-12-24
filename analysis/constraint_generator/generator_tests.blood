@@ -1,0 +1,238 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv struct GeneratorFixture { types: TypeStore, c: ConstraintGenerator }
+
+priv fn cg_fixture(src: str, depth: u32) -> GeneratorFixture fails { InternalCompilerError } {
+    let parsed = luau.ast.parse(src, luau.ast.ParseOptions { allow_declaration_syntax: true })
+    let root = parsed.root ?? luau.ast.StatId { raw: 0 }
+    let types = TypeStore.new()
+    let arena = types.new_arena()
+    let global = types.new_root_scope(EMPTY_TYPE_PACK)
+    let primitives: [(str, TypeId); 3] = [("string", STRING_TYPE), ("number", NUMBER_TYPE), ("any", ANY_TYPE)]
+    for p in primitives {
+        let name = types.names.intern(p.0)
+        global.add_builtin_type_binding(mut types, name, TypeFun { ty: p.1 })
+    }
+    let graph = build_data_flow_graph(parsed.ast, root, 0)
+    let c = ConstraintGenerator.new(mut types, arena, ModuleId { raw: 0 }, EMPTY_NAME, global, global, move graph)
+    c.recursion_count = depth
+    c.run(mut types, parsed.ast, root)?
+    GeneratorFixture { types: move types, c: move c }
+}
+
+test "constraints of constraint_basics" {
+    let f = cg_fixture("local a = 55\nlocal b = a", 0)?
+    let binding = f.types.scopes[f.c.root_scope.raw].bindings.values_view()[1]
+    assert f.types.follow(binding.type_id) == NUMBER_TYPE
+    assert f.c.deferred_constraints.len() == 1
+    let id = f.c.deferred_constraints[0]
+    assert f.c.graph.nodes[id.raw].c is .Generalization(g) && g.no_generics
+    assert f.c.graph.dependencies_of(.Constraint(id)).contains(.Constraint(f.c.graph.constraints[0]))
+}
+
+test "constraints of generic_function" {
+    let f = cg_fixture("local function id(a) return a end", 0)?
+    let graph = f.c.graph
+    let result = f.types.scopes[f.c.root_scope.raw].bindings.values_view()[0].type_id
+    assert f.types.get(result) is .Blocked(b) && b.owner == .Some(graph.constraints[1])
+    assert graph.nodes[graph.constraints[1].raw].c is .Generalization(g) && g.generalized_type == result
+    assert graph.dependencies_of(.Constraint(graph.constraints[1])).contains(.Constraint(graph.constraints[0]))
+}
+
+test "constraints of proper_let_generalization" {
+    let f = cg_fixture("local function a(c) local function d(e) return c end return d end local b = a(5)", 0)?
+    assert f.c.errors.is_empty()
+    assert f.c.graph.scope_to_function.len() == 2
+    let ids = f.c.graph.constraints
+    assert f.c.graph.nodes[ids[1].raw].c is .Generalization(_)
+    assert f.c.graph.nodes[ids[3].raw].c is .Generalization(_)
+    assert f.c.graph.dependencies_of(.Constraint(ids[3])).contains(.Constraint(ids[1]))
+}
+
+test "constraints of table_prop_access_diamond" {
+    let f = cg_fixture("""
+        export type ItemDetails = { Id: number }
+        export type AssetDetails = ItemDetails & {}
+        export type BundleDetails = ItemDetails & {}
+        export type CatalogPage = { AssetDetails | BundleDetails }
+        local function isRestricted(item: number) end
+        local function displayPage(catalogPage: CatalogPage)
+            for _, itemDetails in catalogPage do
+                if isRestricted(itemDetails.Id) then
+                    continue
+                end
+            end
+        end
+        """, 0)?
+    assert f.c.errors.is_empty()
+    assert f.types.scopes[f.c.root_scope.raw].exported_type_bindings.len() == 4
+}
+
+test "constraint_generation_recursion_limit" {
+    // Enter five frames below the fixed limit, as the test lowers it to 5.
+    let f = cg_fixture("if true then elseif true then elseif true then elseif true then else local x = 1 end",
+        GENERATOR_RECURSION_LIMIT - 5)?
+    assert f.c.recursion_limit_met
+    assert f.c.errors[0].data is .CodeTooComplex
+}
+
+test "fuzzer_export_no_ice" {
+    let f = cg_fixture("while true do export local _ end do export local _ _ = _ end", 0)?
+    assert !f.c.recursion_limit_met
+}
+
+test "export_type_and_type_alias_are_duplicates" {
+    let f = cg_fixture("export type Foo = number\ntype Foo = number", 0)?
+    assert f.c.errors.len() == 1
+    assert f.c.errors[0].data is .DuplicateTypeDefinition { name, .. } && f.types.names.text(name) == "Foo"
+}
+
+test "reported_location_is_correct_when_type_alias_are_duplicates" {
+    let f = cg_fixture("\n        type A = string\n        type B = number\n        type C = string\n        type B = number", 0)?
+    assert f.c.errors.len() == 1
+    assert f.c.errors[0].data is .DuplicateTypeDefinition { previous_location: .Some(loc), name } &&
+        f.types.names.text(name) == "B" && loc.begin.line == 2
+    assert f.c.errors[0].location.begin.line == 4
+}
+
+test "type_alias_dont_crash_on_duplicate_with_typeof" {
+    let f = cg_fixture("type A = typeof(nil :: any)\ntype A = typeof(nil :: any)", 0)?
+    assert f.c.errors.len() == 1
+    assert f.c.errors[0].data is .DuplicateTypeDefinition { .. }
+}
+
+test "duplicate_prop_references_share_same_result_type_and_constraint" {
+    let f = cg_fixture("""
+        local tbl = {}
+        function f(x : number) : () end
+        function tbl:updateAmmoText()
+            f(self.leadingZeros)
+            local y = self.leadingZeros - 3
+        end
+        """, 0)?
+    assert f.c.errors.is_empty()
+    let count: u64 = 0
+    for node in f.c.graph.nodes {
+        if node.c is .HasProp(h) && f.types.names.text(h.prop) == "leadingZeros" { count += 1 }
+    }
+    assert count == 1
+}
+
+test "if_not_x_then_assert_false" {
+    let f = cg_fixture("local function f(x: string?) if not x then assert(false) end local foo = x end", 0)?
+    assert f.c.errors.is_empty()
+    assert f.c.graph.nodes.any({ node => node.c is .Reduce(r) && f.types.get(r.ty) is .TypeFunctionInstance(i) &&
+        f.types.instances[i.raw].function == .Intersect })
+}
+
+test "check_imported_module_names" {
+    let r = luau.ast.parse("""
+        local l0 = require(game.B)
+        if true then
+            local l1 = require(game.A)
+        end
+        return l0
+        """, luau.ast.ParseOptions {})
+    let root = r.root ?? luau.ast.StatId { raw: 0 }
+    let types = TypeStore.new()
+    let g = GlobalTypes.new(mut types)
+    register_builtin_globals(mut types, g)?
+    let arena = types.new_arena()
+    let dfg = build_data_flow_graph(r.ast, root, 0)
+    let c = ConstraintGenerator.new(mut types, arena, ModuleId { raw: 0 }, EMPTY_NAME,
+        g.global_scope, g.global_type_function_scope, move dfg)
+    let a = types.names.intern("game/A")
+    let b = types.names.intern("game/B")
+    r.ast.visit(.Stat(root)) { node =>
+        if node is .Expr(id) && r.ast.expr_kind(id) is .IndexName { index, .. } {
+            let name = if r.ast.names.bytes(index).eq("A") { a } else { b }
+            c.imports.insert(id, RequiredTypes { name })
+        }
+        true
+    }
+    c.run(mut types, r.ast, root)?
+    assert c.errors.is_empty()
+    assert c.scopes.len() == 4
+    let l0 = types.names.intern("l0")
+    let l1 = types.names.intern("l1")
+    assert types.scopes[c.scopes[0].1.raw].imported_modules.lookup(l0) == .Some(b)
+    assert types.scopes[c.scopes[3].1.raw].imported_modules.lookup(l1) == .Some(a)
+}
+
+test "require_types" {
+    let f = cg_fixture("export type Point = {x: number, y: number}\nreturn {}", 0)?
+    let r = luau.ast.parse("local Hooty = require(workspace.A)\nlocal h: Hooty.Point", luau.ast.ParseOptions {})
+    let root = r.root ?? luau.ast.StatId { raw: 0 }
+    let arena = f.types.new_arena()
+    let global = f.c.global_scope
+    let name = f.types.names.intern("workspace/A")
+    let module = f.types.names.intern("workspace/B")
+    let exports = f.types.scopes[f.c.root_scope.raw].exported_type_bindings.clone()
+    let h = f.types.names.intern("h")
+    for cyclic in [false, true] {
+        let dfg = build_data_flow_graph(r.ast, root, 0)
+        let c = ConstraintGenerator.new(mut f.types, arena, ModuleId { raw: 1 }, module, global, global, move dfg)
+        r.ast.visit(.Stat(root)) { node =>
+            if node is .Expr(id) && r.ast.expr_kind(id) is .IndexName { .. } {
+                c.imports.insert(id, RequiredTypes { name, exported_type_bindings: exports.clone(), cyclic })
+            }
+            true
+        }
+        c.run(mut f.types, r.ast, root)?
+        assert c.errors.is_empty()
+        assert c.module.ast_type_reference_lookup_failures.is_empty()
+        let binding = c.root_scope.linear_search_for_binding(f.types, h, false)
+        if cyclic { assert binding is .Some(pair) && pair.1.type_id == ANY_TYPE }
+        else { assert binding is .Some(pair) && f.types.followed(pair.1.type_id) is .Table(_) }
+    }
+}
+
+test "udtf_calling_each_other_unordered" {
+    let f = cg_fixture("""
+        type function bar()
+            return types.singleton(foo())
+        end
+        type function foo()
+            return "hi"
+        end
+        local function ok(idx: bar<>): nil return idx end
+        """, 0)?
+    assert f.c.errors.is_empty()
+    assert f.c.registered_functions.len() == 2
+    let bar = f.c.registered_functions[0]
+    let foo = f.c.registered_functions[1]
+    let env = f.c.ast_type_function_environment_scopes.lookup(bar)
+    assert env.is_some() && f.c.ast_type_function_environment_scopes.lookup(foo) == env
+    let name = f.types.names.intern("foo")
+    assert f.types.user_funcs[0].definition == bar
+    assert f.types.user_funcs[0].environment_function.lookup(name) == .Some((foo, 0))
+    assert f.c.graph.nodes.any({ node => node.c is .TypeAliasExpansion(_) })
+}
+
+test "definition_file_extern_types" {
+    let f = cg_fixture("""
+        declare extern type Foo with
+            X: number
+            function inheritance(self): number
+        end
+        declare extern type Bar extends Foo with
+            Y: number
+            function foo(self, x: number): number
+            function foo(self, x: string): string
+            function __add(self, other: Bar): Bar
+        end
+        """, 0)?
+    assert f.c.errors.is_empty()
+    let root = f.c.root_scope
+    let foo = f.types.names.intern("Foo")
+    let bar = f.types.names.intern("Bar")
+    let method = f.types.names.intern("foo")
+    let add = f.types.names.intern("__add")
+    assert root.lookup_type(f.types, foo) is .Some(base) && root.lookup_type(f.types, bar) is .Some(child) &&
+        f.types.followed(child.ty) is .Extern(e) && f.types.externs[e.raw].parent == .Some(f.types.follow(base.ty)) &&
+        f.types.externs[e.raw].props.get(f.types.names, method) is .Some(p) && p.read_ty is .Some(overloads) &&
+        f.types.get(overloads) is .Intersection(i) && f.types.intersections[i.raw].parts.len() == 2 &&
+        f.types.externs[e.raw].metatable is .Some(mt) && f.types.get(mt) is .Table(t) &&
+        f.types.tables[t.raw].props.get(f.types.names, add).is_some()
+}

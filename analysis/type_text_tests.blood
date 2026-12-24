@@ -1,0 +1,609 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+// Reads and prints types in a small textual form, for tests. It shows what the graph is made of, where upstream's
+// `toString` tidies up: unions keep their order, and types with a name are printed as that name.
+//
+//     type  := inter ('|' inter)*       a union of just these options
+//     inter := unary ('&' unary)*
+//     unary := '~' unary | primary '?'*
+//     primary := NAME | true | false | "text" | '(' type ')'
+//              | '{' props '}' | open '{' props '}'       a sealed or unsealed table
+//              | fn ['<' generics '>'] '(' pack ')' '->' '(' pack ')'
+//              | mt '(' type ',' type ')'                 a table with a metatable
+//              | '|[' types ']' | '&[' types ']'          a union or intersection of any number of types
+//              | bound '(' type ')'
+//              | '@' NAME '(' pack ')'                    a type function instance; '@!' is a stuck one, '@=' a solved one
+//     props := (['read' | 'write'] NAME ':' type ['/' type] | ['read'] '[' type ']' ':' type) separated by ','
+//     pack  := (type | '...' type | 'hidden...' type | NAME '...') separated by ','
+//
+// `T.define` gives a type a name. A name can be used before that: it is bound to the type then.
+
+priv struct TypeText {
+    arena: ArenaId
+    scope: ScopeId
+    /// The scope of the generics that function types introduce.
+    fn_scope: ScopeId
+    names: Map<str, TypeId> = Map.new()
+    packs: Map<str, TypePackId> = Map.new()
+    /// Names that were used before they were defined.
+    pending: Set<str> = Set.new()
+    /// The name to print for a type.
+    shown: Map<TypeId, str> = Map.new()
+    shown_packs: Map<TypePackId, str> = Map.new()
+    src: Vec<u8> = []
+    pos: u64 = 0
+}
+
+priv const BUILTIN_TYPE_NAMES: [(str, TypeId); 18] = [
+    ("nil", NIL_TYPE), ("number", NUMBER_TYPE), ("string", STRING_TYPE), ("boolean", BOOLEAN_TYPE), ("thread", THREAD_TYPE),
+    ("buffer", BUFFER_TYPE), ("function", FUNCTION_TYPE), ("userdata", EXTERN_TYPE), ("table", TABLE_TYPE), ("true", TRUE_TYPE),
+    ("false", FALSE_TYPE), ("any", ANY_TYPE), ("unknown", UNKNOWN_TYPE), ("never", NEVER_TYPE), ("error", ERROR_TYPE),
+    ("norefine", NO_REFINE_TYPE), ("falsy", FALSY_TYPE), ("truthy", TRUTHY_TYPE),
+]
+
+priv fn new_type_text(mut types: TypeStore) -> TypeText {
+    let arena = types.new_arena()
+    let scope = types.new_root_scope(ANY_TYPE_PACK)
+    let fn_scope = types.new_child_scope(scope, 0)
+    let t = TypeText { arena, scope, fn_scope }
+    for x in BUILTIN_TYPE_NAMES {
+        t.names.insert(x.0.clone(), x.1)
+        t.shown.insert(x.1, x.0.clone())
+    }
+    t
+}
+
+priv fn text_fail(t: TypeText, what: str) {
+    let rest = std.text.from_utf8_lossy(t.src.view_of()[t.pos..])
+    let message = "expected $what at: $rest"
+    dbg(message)
+    let type_text_is_well_formed = false
+    assert type_text_is_well_formed
+}
+
+priv fn skip_space(mut t: TypeText) { while t.pos < t.src.len() && (t.src[t.pos] == ' ' || t.src[t.pos] == '\n') { t.pos += 1 } }
+
+priv fn looking_at(mut t: TypeText, s: str) -> bool {
+    skip_space(mut t)
+    t.src.view_of()[t.pos..].starts_with(s)
+}
+
+priv fn eat(mut t: TypeText, s: str) -> bool {
+    if !looking_at(mut t, s) { return false }
+    t.pos += s.len()
+    true
+}
+
+priv fn want(mut t: TypeText, s: str) { if !eat(mut t, s) { text_fail(t, s) } }
+
+priv fn is_word_byte(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' }
+
+/// The word at the cursor, which can be empty.
+priv fn eat_word(mut t: TypeText) -> str {
+    skip_space(mut t)
+    let start = t.pos
+    while t.pos < t.src.len() && is_word_byte(t.src[t.pos]) { t.pos += 1 }
+    std.text.from_utf8_lossy(t.src.view_of()[start..t.pos])
+}
+
+priv fn eat_keyword(mut t: TypeText, word: str) -> bool {
+    let start = t.pos
+    if eat_word(mut t) == word { return true }
+    t.pos = start
+    false
+}
+
+/// The type that a name stands for. Makes a blocked type, to be bound later, for an unknown name.
+priv fn named_type(mut t: TypeText, mut types: TypeStore, name: str) -> TypeId {
+    if t.names.get_cloned(name) is .Some(ty) { return ty }
+    if name == "" { text_fail(t, "a type") }
+    let ty = types.add_type(t.arena, types.make_blocked())
+    t.names.insert(name.clone(), ty)
+    let _ = t.pending.insert(name.clone())
+    ty
+}
+
+priv fn set_name(mut t: TypeText, mut types: TypeStore, name: str, ty: TypeId) {
+    if t.pending.remove(name) { if t.names.get_cloned(name) is .Some(blocked) { types.bind(blocked, ty) } }
+    t.names.insert(name.clone(), ty)
+    let id = types.follow(ty)
+    if !t.shown.contains(id) { t.shown.insert(id, name.clone()) }
+}
+
+priv fn set_pack_name(mut t: TypeText, types: TypeStore, name: str, tp: TypePackId) {
+    t.packs.insert(name.clone(), tp)
+    let id = types.follow_pack(tp)
+    if !t.shown_packs.contains(id) { t.shown_packs.insert(id, name.clone()) }
+}
+
+priv fn read_type(mut t: TypeText, mut types: TypeStore, s: str) -> TypeId {
+    t.src = std.bytes.of_str(s)
+    t.pos = 0
+    let ty = text_union(mut t, mut types)
+    skip_space(mut t)
+    if t.pos < t.src.len() { text_fail(t, "the end") }
+    ty
+}
+
+/// Reads what is between the parentheses of a pack.
+priv fn read_pack(mut t: TypeText, mut types: TypeStore, s: str) -> TypePackId {
+    t.src = std.bytes.of_str("($s)")
+    t.pos = 0
+    text_pack(mut t, mut types)
+}
+
+priv fn define(mut t: TypeText, mut types: TypeStore, name: str, s: str) -> TypeId {
+    let ty = read_type(mut t, mut types, s)
+    set_name(mut t, mut types, name, ty)
+    ty
+}
+
+/// Declares `NAME` or `NAME: PARENT` with the properties of a table type.
+priv fn define_extern(mut t: TypeText, mut types: TypeStore, name: str, parent: Option<TypeId>, props: str) -> TypeId {
+    let body = read_type(mut t, mut types, props)
+    let e = ExternType { name: types.names.intern(name), parent }
+    if types.get(body) is .Table(b) {
+        e.props = types.tables[b.raw].props.clone()
+        e.indexer = types.tables[b.raw].indexer
+    }
+    let ty = types.add_extern(t.arena, move e)
+    set_name(mut t, mut types, name, ty)
+    ty
+}
+
+priv fn define_free(mut t: TypeText, mut types: TypeStore, name: str, lower: str, upper: str) -> TypeId {
+    let low = read_type(mut t, mut types, lower)
+    let high = read_type(mut t, mut types, upper)
+    let ty = types.add_type(t.arena, types.make_free(.Some(t.scope), low, high, Polarity.UNKNOWN))
+    set_name(mut t, mut types, name, ty)
+    ty
+}
+
+priv fn define_generic(mut t: TypeText, mut types: TypeStore, name: str) -> TypeId {
+    let id = types.names.intern(name)
+    let ty = types.add_type(t.arena, types.make_named_generic(.Some(t.scope), id, Polarity.MIXED))
+    set_name(mut t, mut types, name, ty)
+    ty
+}
+
+priv fn define_generic_pack(mut t: TypeText, mut types: TypeStore, name: str) -> TypePackId {
+    let id = types.names.intern(name)
+    let tp = types.add_pack(t.arena, types.make_named_generic_pack(.Some(t.scope), id, Polarity.MIXED))
+    set_pack_name(mut t, types, name, tp)
+    tp
+}
+
+priv fn define_free_pack(mut t: TypeText, mut types: TypeStore, name: str) -> TypePackId {
+    let tp = types.fresh_type_pack(t.arena, .Some(t.scope), Polarity.UNKNOWN)
+    set_pack_name(mut t, types, name, tp)
+    tp
+}
+
+priv fn define_blocked(mut t: TypeText, mut types: TypeStore, name: str) -> TypeId {
+    let ty = types.add_type(t.arena, types.make_blocked())
+    set_name(mut t, mut types, name, ty)
+    ty
+}
+
+priv fn define_pending(mut t: TypeText, mut types: TypeStore, name: str) -> TypeId {
+    let ty = types.add_type(t.arena, types.make_pending_expansion(PendingExpansionType { name: EMPTY_NAME }))
+    set_name(mut t, mut types, name, ty)
+    ty
+}
+
+priv fn text_union(mut t: TypeText, mut types: TypeStore) -> TypeId {
+    let options = [text_intersection(mut t, mut types)].to_vec()
+    while !looking_at(mut t, "|[") && eat(mut t, "|") { options.push(text_intersection(mut t, mut types)) }
+    if options.len() == 1 { options[0] } else { types.add_union(t.arena, move options) }
+}
+
+priv fn text_intersection(mut t: TypeText, mut types: TypeStore) -> TypeId {
+    let parts = [text_unary(mut t, mut types)].to_vec()
+    while !looking_at(mut t, "&[") && eat(mut t, "&") { parts.push(text_unary(mut t, mut types)) }
+    if parts.len() == 1 { parts[0] } else { types.add_intersection(t.arena, move parts) }
+}
+
+priv fn text_unary(mut t: TypeText, mut types: TypeStore) -> TypeId {
+    if eat(mut t, "~") {
+        let inner = text_unary(mut t, mut types)
+        return types.add_type(t.arena, .Negation(inner))
+    }
+    let ty = text_primary(mut t, mut types)
+    while eat(mut t, "?") { ty = types.add_union(t.arena, [ty, NIL_TYPE]) }
+    ty
+}
+
+/// Types separated by commas, up to `end`, which it eats.
+priv fn text_types(mut t: TypeText, mut types: TypeStore, end: str) -> Vec<TypeId> {
+    let list: Vec<TypeId> = []
+    while !eat(mut t, end) {
+        list.push(text_union(mut t, mut types))
+        if !looking_at(mut t, end) { want(mut t, ",") }
+    }
+    list
+}
+
+priv fn text_primary(mut t: TypeText, mut types: TypeStore) -> TypeId {
+    if eat(mut t, "|[") { return types.add_union(t.arena, text_types(mut t, mut types, "]")) }
+    if eat(mut t, "&[") { return types.add_intersection(t.arena, text_types(mut t, mut types, "]")) }
+    if eat(mut t, "(") {
+        let ty = text_union(mut t, mut types)
+        want(mut t, ")")
+        return ty
+    }
+    if eat(mut t, "\"") {
+        let start = t.pos
+        while t.src[t.pos] != '"' { t.pos += 1 }
+        t.pos += 1
+        return types.add_type(t.arena, types.make_string_singleton(t.src.view_of()[start..t.pos - 1]))
+    }
+    if eat(mut t, "{") { return text_table(mut t, mut types, .Sealed) }
+    if eat(mut t, "@") {
+        let state = if eat(mut t, "!") {
+            TypeFunctionInstanceState.Stuck
+        } else if eat(mut t, "=") {
+            TypeFunctionInstanceState.Solved
+        } else {
+            TypeFunctionInstanceState.Unsolved
+        }
+        let name = eat_word(mut t)
+        want(mut t, "(")
+        let arguments = text_types(mut t, mut types, ")")
+        let function = text_type_function(name)
+        return types.add_type(t.arena, types.make_instance(TypeFunctionInstanceType { function, type_arguments: move arguments, state }))
+    }
+    let word = eat_word(mut t)
+    if word == "open" && eat(mut t, "{") { return text_table(mut t, mut types, .Unsealed) }
+    if word == "fn" { return text_function(mut t, mut types) }
+    if word == "mt" {
+        want(mut t, "(")
+        let table = text_union(mut t, mut types)
+        want(mut t, ",")
+        let metatable = text_union(mut t, mut types)
+        want(mut t, ")")
+        return types.add_type(t.arena, .Metatable(MetatableType { table, metatable }))
+    }
+    if word == "bound" {
+        want(mut t, "(")
+        let target = text_union(mut t, mut types)
+        want(mut t, ")")
+        return types.add_type(t.arena, .Bound(target))
+    }
+    named_type(mut t, mut types, word)
+}
+
+priv const TEXT_TYPE_FUNCTIONS: [TypeFunction; 8] = [.Add, .Not, .Len, .Union, .Intersect, .Keyof, .Index, .Refine]
+
+priv fn text_type_function(name: str) -> TypeFunction {
+    for f in TEXT_TYPE_FUNCTIONS { if f.name() == name { return f } }
+    .Add
+}
+
+priv fn text_table(mut t: TypeText, mut types: TypeStore, state: TableState) -> TypeId {
+    let table = TableType { state, scope: .Some(t.scope) }
+    while !eat(mut t, "}") {
+        let read = eat_keyword(mut t, "read")
+        let write = !read && eat_keyword(mut t, "write")
+        if eat(mut t, "[") {
+            let index_type = text_union(mut t, mut types)
+            want(mut t, "]")
+            want(mut t, ":")
+            let index_result_type = text_union(mut t, mut types)
+            table.indexer = .Some(TableIndexer { index_type, index_result_type, is_read_only: read })
+        } else {
+            let word = eat_word(mut t)
+            let name = types.names.intern(word)
+            want(mut t, ":")
+            let ty = text_union(mut t, mut types)
+            let prop = Property.rw(ty)
+            if read { prop.write_ty = .None }
+            if write { prop.read_ty = .None }
+            if eat(mut t, "/") { prop.write_ty = .Some(text_union(mut t, mut types)) }
+            table.props.insert(types.names, name, prop)
+        }
+        if !looking_at(mut t, "}") { want(mut t, ",") }
+    }
+    types.add_table(t.arena, move table)
+}
+
+priv fn text_pack(mut t: TypeText, mut types: TypeStore) -> TypePackId {
+    want(mut t, "(")
+    let head: Vec<TypeId> = []
+    let tail: Option<TypePackId> = .None
+    while !eat(mut t, ")") {
+        let hidden = eat(mut t, "hidden...")
+        if hidden || eat(mut t, "...") {
+            let ty = text_union(mut t, mut types)
+            tail = .Some(types.add_variadic_pack(t.arena, ty, hidden))
+        } else {
+            let start = t.pos
+            let word = eat_word(mut t)
+            if word != "" && eat(mut t, "...") {
+                if t.packs.get_cloned(word) is .Some(tp) { tail = .Some(tp) } else { text_fail(t, "a known pack") }
+            } else {
+                t.pos = start
+                head.push(text_union(mut t, mut types))
+            }
+        }
+        if !looking_at(mut t, ")") { want(mut t, ",") }
+    }
+    if head.is_empty() && tail is .Some(tp) { return tp }
+    types.add_type_pack(t.arena, move head, tail)
+}
+
+priv fn text_function(mut t: TypeText, mut types: TypeStore) -> TypeId {
+    let f = FunctionType { arg_types: EMPTY_TYPE_PACK, ret_types: EMPTY_TYPE_PACK }
+    let outer = t.names.clone()
+    let outer_packs = t.packs.clone()
+    if eat(mut t, "<") {
+        while !eat(mut t, ">") {
+            let word = eat_word(mut t)
+            let name = types.names.intern(word)
+            if eat(mut t, "...") {
+                let tp = types.add_pack(t.arena, types.make_named_generic_pack(.Some(t.fn_scope), name, Polarity.MIXED))
+                t.packs.insert(move word, tp)
+                f.generic_packs.push(tp)
+            } else {
+                let ty = types.add_type(t.arena, types.make_named_generic(.Some(t.fn_scope), name, Polarity.MIXED))
+                t.names.insert(move word, ty)
+                f.generics.push(ty)
+            }
+            if !looking_at(mut t, ">") { want(mut t, ",") }
+        }
+    }
+    f.arg_types = text_pack(mut t, mut types)
+    want(mut t, "->")
+    f.ret_types = text_pack(mut t, mut types)
+    // What the signature used before it was defined stays known.
+    if !f.generics.is_empty() || !f.generic_packs.is_empty() {
+        for i in 0..t.names.len() {
+            let name = t.names.keys_view()[i]
+            if t.pending.contains(name) { outer.insert(name.clone(), t.names.values_view()[i]) }
+        }
+        t.names = move outer
+        t.packs = move outer_packs
+    }
+    types.add_function(t.arena, move f)
+}
+
+// Printing
+
+priv struct TypePrinter {
+    out: str = ""
+    /// The types we are inside of. One that is among them again prints as `^` and its depth.
+    stack: Vec<TypeId> = []
+    /// Generics of the functions printed so far.
+    generics: Vec<TypeOrPack> = []
+}
+
+priv fn show_type(t: TypeText, types: TypeStore, ty: TypeId) -> str {
+    let p = TypePrinter {}
+    print_type(mut p, t, types, ty, 0)
+    p.out
+}
+
+/// Like `show_type`, but looks into the type even if it has a name.
+priv fn show_structure(t: TypeText, types: TypeStore, ty: TypeId) -> str {
+    let p = TypePrinter {}
+    print_structure(mut p, t, types, types.follow(ty), 0)
+    p.out
+}
+
+priv fn show_text_pack(t: TypeText, types: TypeStore, tp: TypePackId) -> str {
+    let p = TypePrinter {}
+    print_pack(mut p, t, types, tp)
+    p.out
+}
+
+/// `level` is 0 where a union can stand, 1 where an intersection can, and 2 where neither can.
+priv fn print_type(mut p: TypePrinter, t: TypeText, types: TypeStore, start: TypeId, level: u32) {
+    let ty = types.follow(start)
+    if t.shown.get_view(ty) is .Some(name) {
+        p.out.push(name)
+        return
+    }
+    print_structure(mut p, t, types, ty, level)
+}
+
+priv fn print_structure(mut p: TypePrinter, t: TypeText, types: TypeStore, ty: TypeId, level: u32) {
+    for i in 0..p.stack.len() {
+        if p.stack[i] == ty {
+            p.out.push("^$i")
+            return
+        }
+    }
+    if p.out.len() > 20_000 {
+        p.out.push("..")
+        return
+    }
+    p.stack.push(ty)
+    match types.get(ty) {
+        .Bound(_) => p.out.push("?bound")
+        .Error(_) => p.out.push("?error")
+        .Free(_) => p.out.push("?free")
+        .Generic(g) => print_generic(mut p, types.names.text(types.generics[g.raw].name), .Type(ty))
+        .Primitive(_) => p.out.push("?primitive")
+        .Singleton(.Bool(b)) => p.out.push(if b { "true" } else { "false" })
+        .Singleton(.String(s)) => p.out.push("\"${types.names.text(s)}\"")
+        .Blocked(_) => p.out.push("?blocked")
+        .PendingExpansion(_) => p.out.push("?pending")
+        .Function(f) => {
+            p.out.push("fn")
+            if !types.functions[f.raw].generics.is_empty() || !types.functions[f.raw].generic_packs.is_empty() {
+                p.out.push("<")
+                let first = true
+                for g in types.functions[f.raw].generics {
+                    if !first { p.out.push(", ") }
+                    first = false
+                    if !p.generics.contains(.Type(g)) { p.generics.push(.Type(g)) }
+                    print_type(mut p, t, types, g, 0)
+                }
+                for g in types.functions[f.raw].generic_packs {
+                    if !first { p.out.push(", ") }
+                    first = false
+                    if !p.generics.contains(.Pack(g)) { p.generics.push(.Pack(g)) }
+                    print_pack_tail(mut p, t, types, g)
+                }
+                p.out.push(">")
+            }
+            print_pack(mut p, t, types, types.functions[f.raw].arg_types)
+            p.out.push(" -> ")
+            print_pack(mut p, t, types, types.functions[f.raw].ret_types)
+        }
+        .Table(table) => print_table(mut p, t, types, table)
+        .Metatable(m) => {
+            p.out.push("mt(")
+            print_type(mut p, t, types, m.table, 0)
+            p.out.push(", ")
+            print_type(mut p, t, types, m.metatable, 0)
+            p.out.push(")")
+        }
+        .Extern(e) => p.out.push("?extern ${types.names.text(types.externs[e.raw].name)}")
+        .Any => p.out.push("?any")
+        .Unknown => p.out.push("?unknown")
+        .Never => p.out.push("?never")
+        .NoRefine => p.out.push("?norefine")
+        .Union(u) => print_types(mut p, t, types, types.unions[u.raw].options, " | ", "|[", level > 0)
+        .Intersection(i) => print_types(mut p, t, types, types.intersections[i.raw].parts, " & ", "&[", level > 1)
+        .Negation(inner) => {
+            p.out.push("~")
+            print_type(mut p, t, types, inner, 2)
+        }
+        .TypeFunctionInstance(i) => {
+            p.out.push(match types.instances[i.raw].state {
+                .Unsolved => "@"
+                .Solved => "@="
+                .Stuck => "@!"
+            })
+            p.out.push(types.instances[i.raw].function.name())
+            p.out.push("(")
+            let first = true
+            for a in types.instances[i.raw].type_arguments {
+                if !first { p.out.push(", ") }
+                first = false
+                print_type(mut p, t, types, a, 0)
+            }
+            p.out.push(")")
+        }
+    }
+    p.stack.truncate(p.stack.len() - 1)
+}
+
+priv fn print_generic(mut p: TypePrinter, name: str, item: TypeOrPack) {
+    for i in 0..p.generics.len() {
+        if p.generics[i] == item {
+            p.out.push("$name$i")
+            return
+        }
+    }
+    p.out.push("?$name")
+}
+
+/// Parts with an operator between them, or in brackets if there are fewer than two.
+priv fn print_types(mut p: TypePrinter, t: TypeText, types: TypeStore, list: [TypeId], operator: str, bracket: str, inside: bool) {
+    let short = list.len() < 2
+    if short { p.out.push(bracket) } else if inside { p.out.push("(") }
+    for i in 0..list.len() {
+        if i > 0 { p.out.push(operator) }
+        print_type(mut p, t, types, list[i], if operator == " | " { 1 } else { 2 })
+    }
+    if short { p.out.push("]") } else if inside { p.out.push(")") }
+}
+
+priv fn print_table(mut p: TypePrinter, t: TypeText, types: TypeStore, table: TableId) {
+    p.out.push(match types.tables[table.raw].state {
+        .Sealed => "{"
+        .Unsealed => "open{"
+        .Free => "free{"
+        .Generic => "generic{"
+    })
+    let first = true
+    for x in types.tables[table.raw].props.entries {
+        if !first { p.out.push(", ") }
+        first = false
+        let name = types.names.text(x.name)
+        if x.prop.read_ty is .Some(read) {
+            p.out.push(if x.prop.write_ty.is_some() { "$name: " } else { "read $name: " })
+            print_type(mut p, t, types, read, 0)
+            if x.prop.write_ty is .Some(write) && write != read {
+                p.out.push(" / ")
+                print_type(mut p, t, types, write, 0)
+            }
+        } else if x.prop.write_ty is .Some(write) {
+            p.out.push("write $name: ")
+            print_type(mut p, t, types, write, 0)
+        } else {
+            p.out.push("none $name")
+        }
+    }
+    if types.tables[table.raw].indexer is .Some(i) {
+        if !first { p.out.push(", ") }
+        p.out.push(if i.is_read_only { "read [" } else { "[" })
+        print_type(mut p, t, types, i.index_type, 0)
+        p.out.push("]: ")
+        print_type(mut p, t, types, i.index_result_type, 0)
+    }
+    p.out.push("}")
+}
+
+priv fn print_pack(mut p: TypePrinter, t: TypeText, types: TypeStore, tp: TypePackId) {
+    p.out.push("(")
+    let it = types.iterate_pack(tp)
+    let first = true
+    while it.next(types) is .Some(ty) {
+        if !first { p.out.push(", ") }
+        first = false
+        print_type(mut p, t, types, ty, 0)
+    }
+    if it.tail() is .Some(tail) {
+        if !first { p.out.push(", ") }
+        print_pack_tail(mut p, t, types, tail)
+    }
+    p.out.push(")")
+}
+
+priv fn print_pack_tail(mut p: TypePrinter, t: TypeText, types: TypeStore, tail: TypePackId) {
+    if t.shown_packs.get_view(tail) is .Some(name) {
+        p.out.push("$name...")
+        return
+    }
+    match types.get_pack(tail) {
+        .Variadic(v) => {
+            p.out.push(if v.hidden { "hidden..." } else { "..." })
+            print_type(mut p, t, types, v.ty, 2)
+        }
+        .Generic(g) => {
+            print_generic(mut p, types.names.text(types.generic_packs[g.raw].name), .Pack(tail))
+            p.out.push("...")
+        }
+        .Error(_) => p.out.push("?error...")
+        .Free(_) => p.out.push("?free...")
+        .Blocked(_) => p.out.push("?blocked...")
+        .TypeFunctionInstance(_) => p.out.push("?instance...")
+        .Bound(_) => p.out.push("?bound...")
+        .Pack(_) => p.out.push("?pack...")
+    }
+}
+
+test "types print as they are read" {
+    let types = TypeStore.new()
+    let t = new_type_text(mut types)
+    let _ = define_extern(mut t, mut types, "Animal", .None, "{legs: number}")
+    let _ = define_generic_pack(mut t, mut types, "P")
+    let _ = define(mut t, mut types, "List", "{next: List?, read head: number, [string]: boolean}")
+    for s in [
+        "number | nil", "~(number | nil) & \"a\"", "{read x: string, write y: number, z: nil / any}", "open{}",
+        "{read [number]: |[]}", "mt({}, List)", "&[true]",
+        "@add(number, Animal)", "@!not()", "fn(P...) -> (hidden...any)", "(number | nil) | List", "Animal & ~List",
+    ] {
+        let ty = read_type(mut t, mut types, s)
+        assert show_type(t, types, ty) == s
+    }
+    // Generics print with a number.
+    let generic = read_type(mut t, mut types, "fn<A, B...>(A, B...) -> (number, ...string)")
+    assert show_type(t, types, generic) == "fn<A0, B1...>(A0, B1...) -> (number, ...string)"
+    let list = read_type(mut t, mut types, "List")
+    assert show_type(t, types, list) == "List"
+    assert show_structure(t, types, list) == "{read head: number, next: List | nil, [string]: boolean}"
+}

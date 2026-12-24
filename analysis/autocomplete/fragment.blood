@@ -1,0 +1,293 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+@derive(Copy, Eq)
+pub enum FragmentAutocompleteWaypoint {
+    ParseFragmentEnd, CloneModuleStart, CloneModuleEnd, DfgBuildEnd, CloneAndSquashScopeStart, CloneAndSquashScopeEnd,
+    ConstraintSolverStart, ConstraintSolverEnd, TypecheckFragmentEnd, AutocompleteEnd
+}
+
+pub service FragmentReporter default FragmentReporter.Default {
+    fn waypoint(point: FragmentAutocompleteWaypoint) {}
+    fn fragment(text: [u8]) {}
+}
+pub layer FragmentReporter.Default: FragmentReporter {}
+
+pub struct FragmentTypeCheckResult {
+    pub module: Module
+    pub fresh_scope: ScopeId
+    pub tree: luau.ast.Ast
+    pub root: luau.ast.StatId
+    pub ancestry: Vec<luau.ast.NodeId>
+}
+
+@derive(Copy, Eq)
+pub enum FragmentAutocompleteStatus { Success, FragmentTypeCheckFail, InternalIce }
+
+pub struct FragmentAutocompleteResult {
+    pub status: FragmentAutocompleteStatus = .Success
+    pub checked: Option<FragmentTypeCheckResult> = .None
+    pub completion: Option<AutocompleteResult> = .None
+}
+
+pub fn find_closest_scope(t: TypeStore, m: Module, pos: luau.ast.Position) -> ScopeId {
+    let closest = m.module_scope()
+    for pair in m.scopes {
+        let loc = t.scopes[pair.1.raw].location
+        if loc.contains(pos) && t.scopes[closest.raw].location.begin <= loc.begin { closest = pair.1 }
+    }
+    closest
+}
+
+priv struct FragmentUsage {
+    defs: Set<DefId> = Set.new()
+    locals: Vec<(DefId, Symbol)> = []
+    symbols: Vec<(DefId, Symbol)> = []
+    globals: Vec<(DefId, Symbol)> = []
+    functions: Vec<Symbol> = []
+    declared: Set<Name> = Set.new()
+    referenced: Vec<Name> = []
+    imported: Vec<(Name, Name)> = []
+}
+
+priv fn fragment_usage(mut t: TypeStore, tree: luau.ast.Ast, root: luau.ast.StatId, dfg: DataFlowGraph) -> FragmentUsage {
+    let usage = FragmentUsage {}
+    usage.referenced.push(t.names.intern("Instance"))
+    usage.referenced.push(t.names.intern("Enum"))
+    tree.visit(.Stat(root)) { node =>
+        match node {
+            .Expr(e) => {
+                if tree.expr_kind(e) is .ConstantString { value, .. } { usage.referenced.push(t.names.intern(tree.bytes(value))); return true }
+                let .Some(def) = dfg.get_def_optional(e) else { return true }
+                if tree.expr_kind(e) is .Global(n) {
+                    let sym = t.symbol_of_global(tree, n)
+                    usage.globals.push((def, sym))
+                    usage.symbols.push((def, sym))
+                    return true
+                }
+                let _ = usage.defs.insert(def)
+                if dfg.get_refinement_key(e) is .Some(key) { let _ = usage.defs.insert(dfg.key_arena.get(key).def) }
+                if tree.expr_kind(e) is .Local { local, .. } {
+                    let sym = t.symbol_of_local(tree, local)
+                    usage.locals.push((def, sym))
+                    usage.symbols.push((def, sym))
+                }
+            }
+            .Stat(s) => match tree.stat_kind(s) {
+                .TypeAlias { name, .. } => { let _ = usage.declared.insert(t.name_of(tree, name)) }
+                .Function { name, .. } => {
+                    if tree.expr_kind(name) is .Global(n) { usage.functions.push(t.symbol_of_global(tree, n)) }
+                }
+                _ => ()
+            }
+            .Type(a) => {
+                if tree.type_kind(a) is .Reference { name, prefix, .. } {
+                    let key = t.name_of(tree, name)
+                    if tree.type_prefix(prefix) is .Some(p) { usage.imported.push((t.name_of(tree, p.name), key)) } else { usage.referenced.push(key) }
+                }
+            }
+            _ => ()
+        }
+        true
+    }
+    usage
+}
+
+/// Copy only bindings mentioned by the fragment. The solver must never see
+/// mutable free types from the stale module, even through a parent scope.
+priv fn clone_fragment_types(mut t: TypeStore, stale: Module, scope: ScopeId, dest: ScopeId, arena: ArenaId, usage: FragmentUsage) {
+    let state = CloneState {}
+    for def in usage.defs.items_view() {
+        if scope.lookup_rvalue_refinement_type(t, def) is .Some(ty) {
+            let copy = t.clone_type(arena, mut state, ty, .Some(dest))
+            t.scopes[dest.raw].rvalue_refinements.insert(def, copy)
+        }
+        if scope.lookup_unrefined_type(t, def) is .Some(ty) {
+            let copy = t.clone_type(arena, mut state, ty, .Some(dest))
+            t.scopes[dest.raw].lvalue_types.insert(def, copy)
+        }
+    }
+    for (def, sym) in usage.locals {
+        if scope.linear_search_for_binding(t, sym.name, true) is .Some(pair) {
+            let copy = t.clone_binding(arena, mut state, pair.1, .Some(dest))
+            t.scopes[dest.raw].lvalue_types.insert(def, copy.type_id)
+            t.scopes[dest.raw].bindings.insert(pair.0, copy)
+        }
+    }
+    for (def, sym) in usage.symbols {
+        let next: Option<ScopeId> = .Some(scope)
+        while next is .Some(s) {
+            next = t.scopes[s.raw].parent
+            let .Some(ty) = t.scopes[s.raw].refinements.lookup(LValue { base: sym }) else { continue }
+            if t.followed(ty) is .Never { continue }
+            let copy = t.clone_type(arena, mut state, ty, .Some(dest))
+            t.scopes[dest.raw].rvalue_refinements.insert(def, copy)
+            break
+        }
+    }
+    for name in usage.referenced {
+        if usage.declared.contains(name) { continue }
+        if scope.lookup_type(t, name) is .Some(fun) {
+            let copy = t.clone_type_fun(arena, mut state, fun, .Some(dest))
+            t.scopes[dest.raw].private_type_bindings.insert(name, move copy)
+        }
+    }
+    for (alias, name) in usage.imported {
+        if scope.lookup_imported_type(t, alias, name) is .Some(fun) {
+            let copy = t.clone_type_fun(arena, mut state, fun, .Some(dest))
+            let bindings = t.scopes[dest.raw].imported_type_bindings.remove(alias) ?? Map.new()
+            bindings.insert(name, move copy)
+            t.scopes[dest.raw].imported_type_bindings.insert(alias, move bindings)
+        }
+    }
+    for sym in usage.functions {
+        let ty = if stale.module_scope().lookup(t, sym) is .Some(id) { t.clone_type(arena, mut state, id, .Some(dest)) }
+            else { t.add_type(arena, t.make_blocked()) }
+        t.scopes[dest.raw].bindings.insert(sym, Binding { type_id: ty })
+    }
+    for (def, sym) in usage.globals {
+        let ty = if stale.module_scope().lookup(t, sym) is .Some(id) { t.clone_type(arena, mut state, id, .Some(dest)) }
+            else if dest.lookup(t, sym) is .Some(id) { id }
+            else if scope.lookup(t, sym) is .Some(id) { t.clone_type(arena, mut state, id, .Some(dest)) }
+            else { continue }
+        t.scopes[dest.raw].lvalue_types.insert(def, ty)
+    }
+    let ret = t.scopes[scope.raw].return_type
+    let copy = t.clone_pack(arena, mut state, ret, .Some(dest))
+    t.scopes[dest.raw].return_type = copy
+}
+
+priv struct FragmentEnvironment {
+    tree: view luau.ast.Ast
+    trace: RequireTraceResult
+    dependencies: Map<str, RequiredModule> = Map.new()
+    known: Set<str> = Set.new()
+}
+
+impl SolverEnvironment for FragmentEnvironment {
+    fn tree(env: Self, module: Name) -> view luau.ast.Ast { env.tree }
+    fn resolve_module_info(env: Self, types: TypeStore, current: Name, require: luau.ast.ExprId) -> Option<ModuleInfo> {
+        env.trace.exprs.lookup(.Expr(require))
+    }
+    fn get_module(env: Self, name: str) -> Option<RequiredModule> { env.dependencies.lookup(name) }
+    fn module_exists(env: Self, name: str) -> bool { env.known.contains(name) }
+    fn human_readable_module_name(env: Self, name: str) -> str {
+        if env.dependencies.get_view(name) is .Some(m) { m.human_readable_name.clone() } else { name.clone() }
+    }
+}
+
+priv fn fragment_imports(f: Frontend, mut env: FragmentEnvironment, mut cg: ConstraintGenerator, ac: bool) {
+    let exprs = std.mem.take(mut env.trace.exprs)
+    exprs.for_each { expr, info =>
+        let .Expr(e) = expr else { return }
+        let .Some(id) = f.nodes.lookup(info.name) else { return }
+        let .Some(dep) = f.modules[id.raw] else { return }
+        let _ = env.known.insert(info.name.clone())
+        let .Some(cached) = dep.checked[check_slot(ac)] else { return }
+        let m = cached.module
+        env.dependencies.insert(info.name.clone(), RequiredModule { kind: m.kind, human_readable_name: m.human_readable_name.clone(), return_type: m.return_type })
+        cg.imports.insert(e, RequiredTypes { name: dep.name, exported_type_bindings: m.exported_type_bindings.clone() })
+    }
+    env.trace.exprs = move exprs
+}
+
+/// The new text of a module, parsed. It continues the syntax tree of the last check if there is one: see `parse_edited`.
+priv fn parse_new_text(f: Frontend, name: str, src: [u8]) -> luau.ast.ParseResult<luau.ast.StatId> {
+    if f.node(name) is .Some(node) { return parse_edited(node.source.parsed.ast, src, node.user_defined_classes) }
+    luau.ast.parse(src, luau.ast.ParseOptions { capture_comments: true })
+}
+
+pub fn typecheck_fragment(mut f: Frontend, name: str, cursor: luau.ast.Position, options: Option<FrontendOptions>, src: [u8], end: Option<luau.ast.Position>)
+    -> Option<FragmentTypeCheckResult> needs { FileResolver, FrontendCallbacks, FragmentReporter } fails { InternalCompilerError } {
+    typecheck_parsed(mut f, name, cursor, options, src, parse_new_text(f, name, src), end)?
+}
+
+priv fn typecheck_parsed(mut f: Frontend, name: str, cursor: luau.ast.Position, options: Option<FrontendOptions>, src: [u8],
+    move fresh: luau.ast.ParseResult<luau.ast.StatId>, end: Option<luau.ast.Position>)
+    -> Option<FragmentTypeCheckResult> needs { FileResolver, FrontendCallbacks, FragmentReporter } fails { InternalCompilerError } {
+    let opts = options ?? f.options
+    let ac = opts.for_autocomplete && f.solver is .Old
+    if !f.all_module_dependencies_valid(name, opts.for_autocomplete) { return .None }
+    let .Some(node) = f.node(name) else { return .None }
+    let .Some(old_root) = node.source.parsed.root else { return .None }
+    let user_defined_classes = node.user_defined_classes
+    let .Some(parsed) = parse_fragment_of(node.source.parsed.ast, old_root, move fresh, src, cursor, end, opts.fragment_error_limit, user_defined_classes) else { return .None }
+    if is_within_comment(parsed.comment_locations, end ?? cursor) { return .None }
+    let id = node.id
+    let module_name = node.name
+    let limits = frontend_limits(opts, 1.0)
+    let arena = f.types.new_arena()
+    let interface = f.types.new_arena()
+    f.types.arenas[arena.raw].owning_module = .Some(id)
+    f.types.arenas[interface.raw].owning_module = .Some(id)
+    let graph = build_data_flow_graph(parsed.tree, parsed.root, f.next_def)
+    f.next_def = graph.arena.next_id()
+    FragmentReporter.waypoint(.DfgBuildEnd)
+    let trace = trace_requires(parsed.tree, parsed.root, name)
+    let env = FragmentEnvironment { tree: parsed.tree, trace: move trace }
+    let scope = f.types.new_root_scope(EMPTY_TYPE_PACK)
+    let cg = ConstraintGenerator.new(mut f.types, arena, id, module_name, scope, f.globals.global_type_function_scope, move graph)
+    cg.user_defined_classes = user_defined_classes
+    f.type_infer.configure_normalizer(mut cg.normalizer)
+    fragment_imports(f, mut env, mut cg, ac)
+    let .Some(source) = f.modules[id.raw] else { return .None }
+    let .Some(checked) = source.checked[check_slot(ac)] else { return .None }
+    if !checked.module.has_module_scope() { return .None }
+    let closest = find_closest_scope(f.types, checked.module, parsed.scope_pos)
+    let human = "Incremental$$${checked.module.human_readable_name}"
+    FragmentReporter.waypoint(.CloneAndSquashScopeStart)
+    let usage = fragment_usage(mut f.types, parsed.tree, parsed.root, cg.dfg)
+    clone_fragment_types(mut f.types, checked.module, closest, scope, arena, usage)
+    FragmentReporter.waypoint(.CloneAndSquashScopeEnd)
+    let loc = parsed.tree.stat(parsed.root).loc
+    f.types.scopes[cg.type_function_root.raw].location = loc
+    cg.run_on_fragment(mut f.types, parsed.tree, scope, parsed.root)?
+    let module = Module { name: module_name, human_readable_name: human, checked_in_new_solver: true,
+        internal_types: arena, interface_types: interface, scopes: [(loc, scope)] }
+    module.scopes.append_move(std.mem.take(mut cg.scopes))
+    FragmentReporter.waypoint(.ConstraintSolverStart)
+    let solver = ConstraintSolver.of_generator(mut cg, f.types)
+    solver.limits = limits
+    solver.solver_constraint_limit = opts.solver_constraint_limit
+    solver.subtyping.limits = limits
+    let data: Vec<SolverModule> = [SolverModule.take(mut cg)]
+    let done = provide { Interrupt } { try solver.run(mut f.types, mut f.runtime, mut data, env) }
+    if done is .Err(error) { interrupt_module(mut module, error)? }
+    FragmentReporter.waypoint(.ConstraintSolverEnd)
+    let .Some(solved) = (try data.pop()).ok() else { return .None }
+    module.types = move solved.types
+    visit_expected_types(mut f.types, arena, mut module.types, parsed.tree, scope, parsed.root)?
+    f.types.freeze(arena)
+    f.types.freeze(interface)
+    f.types.scopes[scope.raw].parent = .Some(closest)
+    FragmentReporter.fragment(parsed.fragment_to_parse)
+    .Some(FragmentTypeCheckResult { module: move module, fresh_scope: scope, tree: move parsed.tree, root: parsed.root, ancestry: move parsed.ancestry })
+}
+
+pub fn fragment_autocomplete(mut f: Frontend, name: str, pos: luau.ast.Position, options: Option<FrontendOptions>, src: [u8],
+    end: Option<luau.ast.Position>, hot: bool) -> FragmentAutocompleteResult
+    needs { FileResolver, FrontendCallbacks, FragmentReporter, StringCompletionCallback } fails { InternalCompilerError } {
+    autocomplete_parsed(mut f, name, pos, options, src, parse_new_text(f, name, src), end, hot)?
+}
+
+priv fn autocomplete_parsed(mut f: Frontend, name: str, pos: luau.ast.Position, options: Option<FrontendOptions>, src: [u8],
+    move fresh: luau.ast.ParseResult<luau.ast.StatId>, end: Option<luau.ast.Position>, hot: bool) -> FragmentAutocompleteResult
+    needs { FileResolver, FrontendCallbacks, FragmentReporter, StringCompletionCallback } fails { InternalCompilerError } {
+    let .Some(checked) = typecheck_parsed(mut f, name, pos, options, src, move fresh, end)? else {
+        return FragmentAutocompleteResult { completion: .Some(AutocompleteResult {}) }
+    }
+    FragmentReporter.waypoint(.TypecheckFragmentEnd)
+    let completion = autocomplete_core(mut f.types, mut f.runtime, checked.module, checked.tree, checked.ancestry.clone(), .Some(checked.fresh_scope), pos, hot, .Fragment)?
+    FragmentReporter.waypoint(.AutocompleteEnd)
+    FragmentAutocompleteResult { checked: .Some(move checked), completion: .Some(move completion) }
+}
+
+pub fn try_fragment_autocomplete(mut f: Frontend, name: str, pos: luau.ast.Position, options: Option<FrontendOptions>, src: [u8],
+    end: Option<luau.ast.Position>) -> FragmentAutocompleteResult needs { FileResolver, FrontendCallbacks, FragmentReporter, StringCompletionCallback } {
+    let fresh = parse_new_text(f, name, src)
+    let hot = is_within_hot_comment(fresh.hotcomments, pos)
+    if !hot && is_within_comment(fresh.comment_locations, pos) { return FragmentAutocompleteResult {} }
+    autocomplete_parsed(mut f, name, pos, options, src, move fresh, end, hot) catch {
+        InternalCompilerError { .. } => FragmentAutocompleteResult { status: .InternalIce }
+    }
+}

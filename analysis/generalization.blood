@@ -1,0 +1,550 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// How a free type or pack is used in the type that is being generalized.
+@derive(Copy)
+pub struct GeneralizationParams {
+    pub found_outside_functions: bool = false
+    pub use_count: u64 = 0
+    pub polarity: Polarity = Polarity.NONE
+}
+
+/// `GeneralizationResult`. Upstream's could also say that resource limits were exceeded, but nothing does.
+@derive(Copy)
+pub struct GeneralizedType {
+    pub ty: TypeId
+    /// True if the provided type was replaced with a generic.
+    pub was_replaced_by_generic: bool = false
+}
+
+@derive(Copy) pub struct GeneralizedPack { pub tp: TypePackId, pub was_replaced_by_generic: bool = false }
+
+/// Takes `needle` out of the unions and intersections in `haystack`.
+priv fn remove_type(mut types: TypeStore, arena: ArenaId, haystack: TypeId, needle: TypeId) {
+    let seen = TypeIds {}
+    remove_type_from(mut types, arena, needle, mut seen, haystack)
+}
+
+priv fn remove_type_from(mut types: TypeStore, arena: ArenaId, needle: TypeId, mut seen: TypeIds, start: TypeId) {
+    let item = types.follow(start)
+    if !(types.get(item) is .Union(_) | .Intersection(_)) { return }
+    // If we've already visited this item, or it's outside our arena, then
+    // do not try to mutate it.
+    if types.arena_of(item) != arena || types.nodes[item.raw].persistent || !seen.insert_raw(item) { return }
+
+    match types.get(item) {
+        .Union(u) => {
+            let kept = TypeIds {}
+            let count = types.unions[u.raw].options.len()
+            for i in 0..count {
+                remove_type_from(mut types, arena, needle, mut seen, types.unions[u.raw].options[i])
+                let option = types.follow(types.unions[u.raw].options[i])
+                if option != needle && !(types.get(option) is .Never) && option != item { kept.insert(types, option) }
+            }
+            if kept.len() == count { return }
+            let target = if kept.is_empty() { NEVER_TYPE } else if kept.len() == 1 { kept.front() } else { types.add_union(arena, kept.take()) }
+            types.bind(item, target)
+        }
+        .Intersection(x) => {
+            let kept = TypeIds {}
+            let count = types.intersections[x.raw].parts.len()
+            for i in 0..count {
+                remove_type_from(mut types, arena, needle, mut seen, types.intersections[x.raw].parts[i])
+                let part = types.follow(types.intersections[x.raw].parts[i])
+                if part != needle && !(types.get(part) is .Unknown) && part != item { kept.insert(types, part) }
+            }
+            if kept.len() == count { return }
+            let target = if kept.is_empty() { UNKNOWN_TYPE } else if kept.len() == 1 { kept.front() } else { types.add_intersection(arena, kept.take()) }
+            types.bind(item, target)
+        }
+        _ => ()
+    }
+}
+
+/// Binds the free types whose bounds are the same type to that type.
+///
+/// It looks through bounds, unions and the like, but not into tables and functions. Upstream does it with a visitor, the
+/// `FreeTypeFinder`.
+priv fn collapse_invariant_free_type(mut types: TypeStore, arena: ArenaId, ty: TypeId) {
+    let found: Vec<TypeId> = []
+    let seen = TypeIds {}
+    let seen_packs: Set<TypePackId> = Set.new()
+    let queue: Vec<TypeOrPack> = [.Type(ty)]
+    let cursor: u64 = 0
+    while cursor < queue.len() {
+        match queue[cursor] {
+            .Type(start) => {
+                let t = types.follow(start)
+                if seen.insert_raw(t) {
+                    match types.get(t) {
+                        .Free(_) => if types.arena_of(t) == arena {
+                            found.push(t)
+                            types.children(t, mut queue)
+                        }
+                        .Table(_) | .Metatable(_) | .Function(_) | .Extern(_) => ()
+                        _ => types.children(t, mut queue)
+                    }
+                }
+            }
+            .Pack(tp) => if seen_packs.insert(tp) { types.pack_children(tp, mut queue) }
+        }
+        cursor += 1
+    }
+    for t in found {
+        if types.get(t) is .Free(f) {
+            let ub = types.follow(types.frees[f.raw].upper_bound)
+            let lb = types.follow(types.frees[f.raw].lower_bound)
+            if ub == lb && ub != t { types.bind(t, ub) }
+        }
+    }
+}
+
+/// `getDirectFreeNeighbor`: the bound if it is another free type.
+priv fn free_neighbor(types: TypeStore, ty: TypeId, bound: TypeId) -> Option<TypeId> {
+    let next = types.follow(bound)
+    if next != ty && types.get(next) is .Free(_) { .Some(next) } else { .None }
+}
+
+/// Walk direct free-type bounds starting from `start`.  If a cycle is
+/// reachable, collapse every member into one representative free type whose
+/// bounds are the union of every member's external lower bound and the
+/// intersection of every member's external upper bound.  Cycle self-references
+/// (whether direct or nested in unions/intersections) are stripped from those
+/// bounds.
+///
+/// A "direct bound" means A.lowerBound or A.upperBound IS another free type
+/// (not nested inside a union/intersection/table/function).  Cycles formed by
+/// direct bounds (A->B->...->A) are the only cycles this helper detects;
+/// non-cycling chains are left alone.
+priv fn collapse_direct_bound_cycle_at(mut types: TypeStore, arena: ArenaId, start: TypeId) {
+    collapse_invariant_free_type(mut types, arena, start)
+    let path = TypeIds {}
+    let cur = types.follow(start)
+    while types.get(cur) is .Free(f) {
+        if !path.insert_raw(cur) {
+            // Everything on the path from `cur` onward is in the cycle.
+            let first: u64 = 0
+            while path.at(first) != cur { first += 1 }
+            merge_cycle(mut types, arena, path.items()[first..].to_vec())
+            return
+        }
+        // Try to follow a direct free-type bound (prefer upper, then lower).
+        let upper = free_neighbor(types, cur, types.frees[f.raw].upper_bound)
+        let next = if upper.is_some() { upper } else { free_neighbor(types, cur, types.frees[f.raw].lower_bound) }
+        let .Some(n) = next else { return }
+        cur = n
+    }
+}
+
+/// Merge external bounds from every cycle member into the
+/// representative.  Lower bounds union; upper bounds intersect.
+/// Skip bounds that are entirely cycle self-refs.
+priv fn merge_cycle(mut types: TypeStore, arena: ArenaId, members: Vec<TypeId>) {
+    let merged_lowers = UnionBuilder {}
+    let merged_uppers = IntersectionBuilder {}
+    for m in members {
+        let .Free(f) = types.get(m) else { continue }
+        let lb = types.follow(types.frees[f.raw].lower_bound)
+        if !members.contains(lb) {
+            for other in members { remove_type(mut types, arena, lb, other) }
+            lb = types.follow(lb)
+            if !(types.get(lb) is .Never) && !members.contains(lb) { merged_lowers.add(types, lb) }
+        }
+        let ub = types.follow(types.frees[f.raw].upper_bound)
+        if !members.contains(ub) {
+            for other in members { remove_type(mut types, arena, ub, other) }
+            ub = types.follow(ub)
+            if !(types.get(ub) is .Unknown) && !members.contains(ub) { merged_uppers.add(types, ub) }
+        }
+    }
+
+    // Pick the back-edge target as the
+    // representative, give it the merged bounds, and bind the rest.
+    let rep = members[0]
+    let lower = merged_lowers.build(mut types, arena)
+    let upper = merged_uppers.build(mut types, arena)
+    if types.get(rep) is .Free(f) {
+        types.frees[f.raw].lower_bound = lower
+        types.frees[f.raw].upper_bound = upper
+    }
+    for i in 1..members.len() { types.bind(members[i], rep) }
+}
+
+@derive(Copy) priv struct PolarityItem { item: TypeOrPack, polarity: Polarity, is_within_function: bool }
+
+/// Iterate over all reachable types from a root to determine the polarity of
+/// any visited free types or generic types.
+///
+/// - This visits each node at most once: from a negative
+///   polarity and from a positive polarity. Mixed polarity is optimized a bit
+///   by emitting a single traversal.
+/// - To limit search scope, we stop at any arena boundaries: intuitively, we
+///   should not depend on types outside of our arena to determine free types or
+///   generic polarity, at least not during generalization.
+priv struct FindTypesWithPolarity {
+    scope: ScopeId
+    arena: ArenaId
+    seen_positive: TypeIds = TypeIds {}
+    seen_negative: TypeIds = TypeIds {}
+    /// Packs, by their raw ids.
+    seen_packs_positive: TypeIds = TypeIds {}
+    seen_packs_negative: TypeIds = TypeIds {}
+    types: Map<TypeId, GeneralizationParams> = Map.new()
+    type_packs: Map<TypePackId, GeneralizationParams> = Map.new()
+    unsealed_tables: Set<TypeId> = Set.new()
+    work: Vec<PolarityItem> = []
+    /// The only type that matters, or NO_TYPE, and how often it is in `work`.
+    target: TypeId = NO_TYPE
+    target_pending: u32 = 0
+}
+
+/// With a target, it may stop as soon as it knows all about that one.
+priv fn find_types_with_polarity(types: TypeStore, arena: ArenaId, scope: ScopeId, ty: TypeId, target: TypeId) -> FindTypesWithPolarity {
+    let find = FindTypesWithPolarity { scope, arena, target }
+    find.push(types, .Type(ty), Polarity.POSITIVE, false)
+    while (try find.work.pop()).ok() is .Some(item) {
+        match item.item {
+            .Type(t) => {
+                find.step_type(types, t, item.polarity, item.is_within_function)
+                if t == target {
+                    find.target_pending -= 1
+                    // It won't be visited again after it was seen in both polarities.
+                    if find.target_pending == 0 && find.seen_positive.contains_raw(t) && find.seen_negative.contains_raw(t) { return find }
+                }
+            }
+            .Pack(tp) => find.step_pack(types, tp, item.polarity, item.is_within_function)
+        }
+    }
+    find
+}
+
+priv fn FindTypesWithPolarity.push(mut find: FindTypesWithPolarity, types: TypeStore, start: TypeOrPack, polarity: Polarity, is_within_function: bool) {
+    let item = types.follow_type_or_pack(start)
+    let owner = match item {
+        .Type(ty) => types.arena_of(ty)
+        .Pack(tp) => types.arena_of_pack(tp)
+    }
+    // We should not be traversing across types that we do not own to determine polarity.
+    if owner != find.arena { return }
+    let is_new = match item {
+        .Type(ty) => {
+            let is_new_positive = polarity.is_positive() && find.seen_positive.insert_raw(ty)
+            let is_new_negative = polarity.is_negative() && find.seen_negative.insert_raw(ty)
+            is_new_positive || is_new_negative
+        }
+        .Pack(tp) => {
+            let id = TypeId { raw: tp.raw }
+            let is_new_positive = polarity.is_positive() && find.seen_packs_positive.insert_raw(id)
+            let is_new_negative = polarity.is_negative() && find.seen_packs_negative.insert_raw(id)
+            is_new_positive || is_new_negative
+        }
+    }
+    if !is_new { return }
+    find.work.push(PolarityItem { item, polarity, is_within_function })
+    if item is .Type(ty) && ty == find.target { find.target_pending += 1 }
+}
+
+priv fn count_use(old: GeneralizationParams, polarity: Polarity, outside: bool) -> GeneralizationParams {
+    GeneralizationParams {
+        use_count: old.use_count + 1, polarity: old.polarity.union(polarity), found_outside_functions: old.found_outside_functions || outside
+    }
+}
+
+priv fn FindTypesWithPolarity.record_type(mut find: FindTypesWithPolarity, ty: TypeId, polarity: Polarity, outside: bool) {
+    let old = find.types.get_cloned(ty) ?? GeneralizationParams {}
+    find.types.insert(ty, count_use(old, polarity, outside))
+}
+
+priv fn FindTypesWithPolarity.record_pack(mut find: FindTypesWithPolarity, tp: TypePackId, polarity: Polarity, outside: bool) {
+    let old = find.type_packs.get_cloned(tp) ?? GeneralizationParams {}
+    find.type_packs.insert(tp, count_use(old, polarity, outside))
+}
+
+priv fn FindTypesWithPolarity.step_type(mut find: FindTypesWithPolarity, types: TypeStore, ty: TypeId, polarity: Polarity, within: bool) {
+    match types.get(ty) {
+        .Free(f) => {
+            let free = types.frees[f.raw]
+            if types.scope_subsumes(.Some(find.scope), free.scope) { find.record_type(ty, polarity, !within) }
+            find.push(types, .Type(free.lower_bound), polarity, within)
+            find.push(types, .Type(free.upper_bound), polarity, within)
+        }
+        .Generic(_) => find.record_type(ty, polarity, false)
+        .Function(f) => {
+            find.push(types, .Pack(types.functions[f.raw].arg_types), polarity.invert(), true)
+            find.push(types, .Pack(types.functions[f.raw].ret_types), polarity, true)
+        }
+        .Table(t) => {
+            let table = types.tables[t.raw]
+            if table.state is .Free | .Unsealed && types.scope_subsumes(.Some(find.scope), table.scope) { find.unsealed_tables.insert(ty) }
+            if table.indexer is .Some(i) {
+                let p = if i.is_read_only { polarity } else { Polarity.MIXED }
+                find.push(types, .Type(i.index_result_type), p, within)
+                find.push(types, .Type(i.index_type), p, within)
+            }
+            for entry in table.props.entries {
+                let shared = entry.prop.is_shared()
+                if entry.prop.read_ty is .Some(read) { find.push(types, .Type(read), if shared { Polarity.MIXED } else { polarity }, within) }
+                if !shared && entry.prop.write_ty is .Some(write) { find.push(types, .Type(write), polarity.invert(), within) }
+            }
+        }
+        .Metatable(m) => {
+            find.push(types, .Type(m.metatable), polarity, within)
+            find.push(types, .Type(m.table), polarity, within)
+        }
+        .Union(u) => { for option in types.union_options(u) { find.push(types, .Type(option), polarity, within) } }
+        .Intersection(i) => { for part in types.intersection_parts(i) { find.push(types, .Type(part), polarity, within) } }
+        .Negation(inner) => find.push(types, .Type(inner), polarity, within)
+        .TypeFunctionInstance(t) => {
+            for x in types.instances[t.raw].type_arguments { find.push(types, .Type(x), polarity, within) }
+            for x in types.instances[t.raw].pack_arguments { find.push(types, .Pack(x), polarity, within) }
+        }
+        _ => ()
+    }
+}
+
+priv fn FindTypesWithPolarity.step_pack(mut find: FindTypesWithPolarity, types: TypeStore, tp: TypePackId, polarity: Polarity, within: bool) {
+    match types.get_pack(tp) {
+        .Free(f) => { if types.scope_subsumes(.Some(find.scope), types.free_packs[f.raw].scope) { find.record_pack(tp, polarity, !within) } }
+        .Generic(_) => find.record_pack(tp, polarity, false)
+        .Pack(p) => {
+            for ty in types.packs[p.raw].head { find.push(types, .Type(ty), polarity, within) }
+            if types.packs[p.raw].tail is .Some(tail) { find.push(types, .Pack(tail), polarity, within) }
+        }
+        .Variadic(v) => find.push(types, .Type(v.ty), polarity, within)
+        .TypeFunctionInstance(t) => {
+            for x in types.instance_packs[t.raw].type_arguments { find.push(types, .Type(x), polarity, within) }
+            for x in types.instance_packs[t.raw].pack_arguments { find.push(types, .Pack(x), polarity, within) }
+        }
+        _ => ()
+    }
+}
+
+/// `emplaceType<GenericType>(asMutable(ty), scope, polarity)`
+priv fn replace_by_generic(mut types: TypeStore, scope: ScopeId, ty: TypeId, polarity: Polarity) -> GeneralizedType {
+    types.set(ty, types.make_generic(GenericType { index: 0, scope: .Some(scope), polarity }))
+    GeneralizedType { ty, was_replaced_by_generic: true }
+}
+
+/// Replace a single free type by its bounds according to the polarity provided.
+pub fn TypeStore.generalize_type(mut types: TypeStore, arena: ArenaId, scope: ScopeId, start: TypeId, params: GeneralizationParams) -> GeneralizedType {
+    // Collapse any direct-bound cycle this free type participates in before we
+    // commit to a generalization decision.  This handles the per-call
+    // invocations from ConstraintSolver -- which bypass the batch pre-pass in
+    // generalize() -- and is a no-op when the cycle has already been collapsed
+    // by that pre-pass.  When this fires, free_ty may be re-bound to the
+    // representative of the cycle, so we re-follow it.
+    collapse_direct_bound_cycle_at(mut types, arena, start)
+    let free_ty = types.follow(start)
+    let .Free(f) = types.get(free_ty) else { return GeneralizedType { ty: free_ty } }
+
+    let has_lower_bound = !(types.followed(types.frees[f.raw].lower_bound) is .Never)
+    let has_upper_bound = !(types.followed(types.frees[f.raw].upper_bound) is .Unknown)
+    let is_within_function = !params.found_outside_functions
+
+    if !has_lower_bound && !has_upper_bound {
+        if is_within_function { return replace_by_generic(mut types, scope, free_ty, params.polarity) }
+        types.bind(free_ty, UNKNOWN_TYPE)
+    } else if params.polarity.is_positive() && !has_upper_bound {
+        // It is possible that this free type has other free types in its upper
+        // or lower bounds.  If this is the case, we must replace those
+        // references with never (for the lower bound) or unknown (for the upper
+        // bound).
+        //
+        // If we do not do this, we get tautological bounds like a <: a <: unknown.
+        let lb = types.follow(types.frees[f.raw].lower_bound)
+        remove_type(mut types, arena, lb, free_ty)
+        if types.follow(lb) != free_ty {
+            types.bind(free_ty, lb)
+        } else if is_within_function {
+            // if the lower bound is the type in question (eg 'a <: 'a), we don't actually have a lower bound.
+            return replace_by_generic(mut types, scope, free_ty, params.polarity)
+        } else {
+            types.bind(free_ty, UNKNOWN_TYPE)
+        }
+    } else {
+        let ub = types.follow(types.frees[f.raw].upper_bound)
+        // The pre-pass collapse_direct_bound_cycle_at has already collapsed any
+        // 2-cycle here, so there is no neighbor bound to forward -- just
+        // strip the free type from the upper bound.
+        remove_type(mut types, arena, ub, free_ty)
+        if types.follow(ub) != free_ty {
+            types.bind(free_ty, ub)
+        } else if !is_within_function || params.use_count == 1 {
+            // If we have some free type:
+            //
+            //  A <: 'b <: C
+            //
+            // We can approximately generalize this to the intersection of its
+            // bounds, taking care to avoid constructing a degenerate
+            // union or intersection by clipping the free type from the upper
+            // and lower bounds, then also cleaning the resulting intersection.
+            let lb = types.frees[f.raw].lower_bound
+            remove_type(mut types, arena, lb, free_ty)
+            let cleaned = types.add_intersection(arena, [lb, ub])
+            remove_type(mut types, arena, cleaned, free_ty)
+            types.bind(free_ty, cleaned)
+        } else {
+            // if the upper bound is the type in question, we don't actually have an upper bound.
+            return replace_by_generic(mut types, scope, free_ty, params.polarity)
+        }
+    }
+    GeneralizedType { ty: free_ty }
+}
+
+/// Generalize one type pack
+pub fn TypeStore.generalize_type_pack(mut types: TypeStore, arena: ArenaId, scope: ScopeId, start: TypePackId, params: GeneralizationParams) -> GeneralizedPack {
+    let tp = types.follow_pack(start)
+    let .Free(f) = types.get_pack(tp) else { return GeneralizedPack { tp } }
+    if types.arena_of_pack(tp) != arena || !types.scope_subsumes(.Some(scope), types.free_packs[f.raw].scope) { return GeneralizedPack { tp } }
+    if params.use_count == 1 {
+        types.bind_pack(tp, UNKNOWN_TYPE_PACK)
+        return GeneralizedPack { tp }
+    }
+    types.set_pack(tp, types.make_generic_pack(GenericTypePack { index: 0, scope: .Some(scope), polarity: params.polarity }))
+    GeneralizedPack { tp, was_replaced_by_generic: true }
+}
+
+pub fn TypeStore.seal_table(mut types: TypeStore, scope: ScopeId, ty: TypeId) {
+    let .Table(t) = types.followed(ty) else { return }
+    if !types.scope_subsumes(.Some(scope), types.tables[t.raw].scope) { return }
+    if types.tables[t.raw].state is .Unsealed | .Free { types.tables[t.raw].state = .Sealed }
+}
+
+/// Attempt to generalize a type.
+///
+/// If generalization_target is set, then only that type will be replaced by its
+/// bounds.  The way this is intended to be used is that ty is some function that
+/// is not fully generalized, and generalization_target is a type within its
+/// signature.  There should be no further constraints that could affect the
+/// bounds of generalization_target.
+///
+/// Upstream's answer can also be that resource limits were exceeded, but that never happens. Its parameter `cachedTypes`
+/// isn't used.
+pub fn TypeStore.generalize(mut types: TypeStore, arena: ArenaId, scope: ScopeId, start: TypeId, generalization_target: Option<TypeId>) -> TypeId {
+    let ty = types.follow(start)
+    if types.arena_of(ty) != arena || types.nodes[ty.raw].persistent { return ty }
+
+    let found = find_types_with_polarity(types, arena, scope, ty, generalization_target ?? NO_TYPE)
+    let function: Option<FunctionId> = if types.get(ty) is .Function(f) { .Some(f) } else { .None }
+
+    if generalization_target.is_none() {
+        // Batch pre-pass: collapse direct-bound cycles among the free types in the
+        // generalization frontier.  Iteration order does not matter -- once a cycle
+        // has been collapsed, subsequent walks from any member terminate immediately
+        // because the type is no longer free (it has been bound to the rep) or
+        // because the rep's bounds no longer reference cycle members.
+        for free_ty in found.types.keys_view() { collapse_direct_bound_cycle_at(mut types, arena, free_ty) }
+    }
+
+    for i in 0..found.types.len() {
+        let free_ty = found.types.keys_view()[i]
+        if generalization_target is .Some(target) && target != free_ty { continue }
+        if !(types.followed(free_ty) is .Free(_)) { continue }
+        let result = types.generalize_type(arena, scope, free_ty, found.types.values_view()[i])
+        if result.was_replaced_by_generic && function is .Some(f) { types.functions[f.raw].generics.push(result.ty) }
+    }
+
+    for table in found.unsealed_tables.items_view() {
+        if generalization_target is .Some(target) && target != table { continue }
+        types.seal_table(scope, table)
+    }
+
+    if generalization_target.is_none() {
+        for i in 0..found.type_packs.len() {
+            let result = types.generalize_type_pack(arena, scope, found.type_packs.keys_view()[i], found.type_packs.values_view()[i])
+            if result.was_replaced_by_generic && function is .Some(f) { types.functions[f.raw].generic_packs.push(result.tp) }
+        }
+    }
+    ty
+}
+
+/// Removes the generics of a function that it doesn't need: those that only appear in positive or in negative positions,
+/// and those that aren't generic any more.
+pub fn TypeStore.prune_unnecessary_generics(mut types: TypeStore, arena: ArenaId, scope: ScopeId, start: TypeId) {
+    let ty = types.follow(start)
+    if types.arena_of(ty) != arena || types.nodes[ty.raw].persistent { return }
+    let .Function(f) = types.get(ty) else { return }
+    let found = find_types_with_polarity(types, arena, scope, ty, NO_TYPE)
+
+    // It is sometimes the case that a pack in the generic list will become a
+    // pack that (transitively) has a generic tail.  If it does, we need to add
+    // that generic tail to the generic pack list.
+    let count: u64 = 0
+    while count < types.functions[f.raw].generic_packs.len() {
+        let pack = types.follow_pack(types.functions[f.raw].generic_packs[count])
+        let tail = types.tail_of(pack)
+        if tail != pack { types.functions[f.raw].generic_packs.push(tail) }
+        count += 1
+    }
+
+    let seen_types: Set<TypeId> = Set.new()
+    let generics = std.mem.replace(mut types.functions[f.raw].generics, [])
+    generics.retain { g => keep_generic(mut types, arena, found, mut seen_types, g) }
+    types.functions[f.raw].generics = move generics
+
+    let seen_packs: Set<TypePackId> = Set.new()
+    let packs = std.mem.replace(mut types.functions[f.raw].generic_packs, [])
+    packs.retain { g => keep_generic_pack(mut types, arena, found, mut seen_packs, g) }
+    types.functions[f.raw].generic_packs = move packs
+}
+
+priv fn keep_generic(mut types: TypeStore, arena: ArenaId, found: FindTypesWithPolarity, mut seen: Set<TypeId>, start: TypeId) -> bool {
+    let generic = types.follow(start)
+    // This type is no longer generic, clip it.
+    let .Generic(g) = types.get(generic) else { return false }
+    if seen.contains(generic) { return false }
+    // This was a band-aid fix that we never actually followed up on.
+    // We should never see generics from other arenas flowing
+    // into the generics of a function we're trying to generalize.
+    if types.arena_of(generic) != arena { return true }
+
+    let entry = found.types.get_cloned(generic)
+    if types.generics[g.raw].explicit_name {
+        // Well, the user said this should be generic, so it's generic.
+        seen.insert(generic)
+        if entry is .Some(params) { types.generics[g.raw].polarity = params.polarity }
+        return true
+    }
+    // We didn't see this generic ... at all ... so clip it.
+    let .Some(params) = entry else { return false }
+    if params.polarity == Polarity.POSITIVE {
+        // If we've only seen this generic in a positive position, then we can clip it to `never`.
+        types.bind(generic, NEVER_TYPE)
+        return false
+    }
+    if params.polarity == Polarity.NEGATIVE {
+        // If we've only seen this generic in a negative position, then we can clip it to `unknown`.
+        types.bind(generic, UNKNOWN_TYPE)
+        return false
+    }
+    if params.polarity == Polarity.MIXED {
+        types.generics[g.raw].polarity = Polarity.MIXED
+        seen.insert(generic)
+    }
+    true
+}
+
+priv fn keep_generic_pack(mut types: TypeStore, arena: ArenaId, found: FindTypesWithPolarity, mut seen: Set<TypePackId>, start: TypePackId) -> bool {
+    let generic = types.follow_pack(start)
+    let .Generic(g) = types.get_pack(generic) else { return false }
+    if seen.contains(generic) { return false }
+    if types.arena_of_pack(generic) != arena { return true }
+
+    let entry = found.type_packs.get_cloned(generic)
+    if types.generic_packs[g.raw].explicit_name {
+        seen.insert(generic)
+        if entry is .Some(params) { types.generic_packs[g.raw].polarity = params.polarity }
+        return true
+    }
+    let .Some(params) = entry else { return false }
+    if params.polarity == Polarity.POSITIVE || params.polarity == Polarity.NEGATIVE {
+        // We *could* use `never...` as the pack here, not much of a point.
+        types.bind_pack(generic, UNKNOWN_TYPE_PACK)
+        return false
+    }
+    if params.polarity == Polarity.MIXED {
+        types.generic_packs[g.raw].polarity = Polarity.MIXED
+        seen.insert(generic)
+    }
+    true
+}

@@ -1,0 +1,542 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.native
+
+/// Host functions of the tests
+const FN_IS_NATIVE: u32 = 65536
+const FN_YIELD: u32 = 65537
+const FN_COLLECT: u32 = 65538
+const FN_BREAKPOINT: u32 = 65539
+
+struct TestState { promotion: Promotion, yielded: bool = false }
+
+layer TestHost(state: std.sync.Mutex<TestState>): luau.vm.Host needs { Engine } {
+    fn has_machine_code() -> bool { true }
+    fn enter_machine_code(mut vm: luau.vm.Vm, mut frame: luau.vm.MachineFrame) -> u32 { Engine.enter(mut vm, mut frame) }
+    fn examine_function(mut vm: luau.vm.Vm, id: luau.vm.ProtoId) { state.with { s => examine(mut s.promotion, mut vm, id) } }
+    fn commit_functions(mut vm: luau.vm.Vm) { provide { TestHost(state) } { commit_all(mut vm, state) } }
+    fn call(mut vm: luau.vm.Vm, id: u32) -> i32 fails { luau.vm.LuaError } { provide { TestHost(state) } { test_function(mut vm, id)? } }
+    fn interrupt(mut vm: luau.vm.Vm, gc: i32) fails { luau.vm.LuaError } {
+        // Every other interrupt yields: the instruction runs again after that, and it has another interrupt first
+        // (a coroutine would yield to whoever resumed it)
+        if gc >= 0 || vm.cur_id.raw != vm.mainthread.raw { return }
+        let yields = state.with { s =>
+            s.yielded = !s.yielded
+            s.yielded
+        }
+        if yields && vm.is_yieldable() { let _ = vm.yield_results(0)? }
+    }
+}
+
+fn commit_all(mut vm: luau.vm.Vm, state: std.sync.Mutex<TestState>) needs { Engine, luau.vm.Host } {
+    let s = state.with { s => std.mem.replace(mut s.promotion, Promotion.new()) }
+    provide { luau.codegen.HostIrHooks.Plain } { let _ = commit(mut s, mut vm, settings()) }
+    state.with { slot => slot.promotion = move s }
+}
+
+fn test_function(mut vm: luau.vm.Vm, id: u32) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    match id {
+        FN_IS_NATIVE => {
+            vm.push_boolean(vm.is_native(1))?
+            1
+        }
+        FN_YIELD => vm.yield_results(vm.get_top().to_u64())?
+        FN_COLLECT => {
+            vm.gc(luau.vm.LUA_GCCOLLECT, 0)
+            0
+        }
+        _ => {
+            vm.breakpoint(1, vm.check_integer(2)?, true)?
+            0
+        }
+    }
+}
+
+fn settings() -> luau.codegen.CompilationOptions { luau.codegen.CompilationOptions { flags: luau.codegen.CODEGEN_COLD_FUNCTIONS, runtime_feedback: true } }
+
+/// How a test runs its script.
+@derive(Copy)
+struct Setup {
+    optimization: u32 = 1
+    stress: luau.vm.Stress = .Off
+    shuffle: luau.vm.Shuffle = .Off
+    /// Interrupts yield, and the script is resumed until it ends.
+    interrupt: bool = false
+    /// Leave functions interpreted until they have run enough.
+    lazy: bool = false
+}
+
+/// Runs a script with every function as machine code and returns what it returned as text.
+fn run_script(source: str, setup: Setup) -> str needs { Engine } {
+    let state = std.sync.Mutex.new(TestState { promotion: Promotion.new(if setup.lazy { .All } else { .Recompile }) })
+    let out = run_with(source, setup, state)
+    let _ = std.sync.Mutex.into_inner(move state)
+    out
+}
+
+fn run_with(source: str, setup: Setup, state: std.sync.Mutex<TestState>) -> str needs { Engine } {
+    provide { TestHost(state), luau.codegen.HostIrHooks.Plain } {
+        let vm = luau.vm.Vm.new()
+        let out = try { execute(mut vm, source, setup)? } catch { luau.vm.LuaError { status } => "error $status: ${top_text(mut vm)}" }
+        vm.validate_heap()
+        close(mut vm)
+        out
+    }
+}
+
+fn execute(mut vm: luau.vm.Vm, source: str, setup: Setup) -> str needs { Engine, luau.vm.Host, luau.codegen.HostIrHooks } fails { luau.vm.LuaError } {
+    vm.open_libs()?
+    for (name, id) in [("is_native", FN_IS_NATIVE), ("yield", FN_YIELD), ("collect", FN_COLLECT), ("breakpoint", FN_BREAKPOINT)] {
+        vm.push_cfunction(id, name)?
+        vm.set_global(name)?
+    }
+    // machine code for builtins needs an environment that nobody changes
+    vm.sandbox()?
+    vm.sandbox_thread()?
+    assert create(mut vm)
+    vm.set_stress(setup.stress)
+    vm.heap.shuffle = setup.shuffle
+    vm.hooks.interrupt = setup.interrupt
+    let bytecode = luau.compiler.compile(std.bytes.of_str(source), luau.compiler.CompileOptions { optimization_level: setup.optimization, type_info_level: 1 })
+    if !vm.load("=test", bytecode, 0)? { return "does not load: ${top_text(mut vm)}" }
+    if !setup.lazy {
+        let outcome = compile(mut vm, vm.at(-1).as_closure(), settings())
+        assert outcome.result == .Success && outcome.failures.is_empty()
+    }
+    let main_id = vm.mainthread
+    let status = vm.resume(main_id, false, 0)
+    while status == luau.vm.LUA_YIELD { status = vm.resume(main_id, false, 0) }
+    if status == luau.vm.LUA_OK { top_text(mut vm) } else { "error: ${top_text(mut vm)}" }
+}
+
+/// The string or number on top of the stack.
+fn top_text(mut vm: luau.vm.Vm) -> str needs { luau.vm.Host } {
+    let .Some(id) = vm.to_string(-1) else { return "(${vm.at(-1).tag})" }
+    std.sys.decode_utf8_lossy(vm.str_bytes(id).to_vec())
+}
+
+/// Runs a script in all the ways that must not make a difference.
+fn check_everywhere(source: str, expected: str) needs { Engine } {
+    for setup in [Setup { optimization: 0 }, Setup {}, Setup { optimization: 2, shuffle: .On }, Setup { interrupt: true }] {
+        let found = run_script(source, setup)
+        if found != expected { dbg(found.clone()) }
+        assert found == expected
+    }
+}
+
+test "machine code: numbers and loops" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        check_everywhere("return 1 + 2", "3")
+        check_everywhere("local s = 0 for i = 1, 100 do s += i * 2 end return s", "10100")
+        check_everywhere("local s, n = 0, 10 while n > 0 do s += n % 3 n -= 1 end return s", "10")
+        check_everywhere("local s = 0 for i = 10, 1, -3 do s = s * 10 + i end return s", "10741")
+        check_everywhere("local f = function(a, b) return a // b, a % b, a ^ b, -a end return table.concat({f(7, -2)}, ' ')", "-4 -1 0.02040816326530612 -7")
+    } }
+}
+
+test "machine code: a function knows that it is native" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        assert run_script("return tostring(is_native())", Setup {}) == "true"
+        assert run_script("return tostring(is_native())", Setup { lazy: true }) == "false"
+    } }
+}
+
+test "machine code: calls, results and variable arguments" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        check_everywhere("""
+            local function fib(n) return if n < 2 then n else fib(n - 1) + fib(n - 2) end
+            return fib(15)
+            """, "610")
+        check_everywhere("""
+            local function count(...) return select('#', ...) end
+            local function pass(...) return ... end
+            local function first(a, b, c) return tostring(a) .. tostring(b) .. tostring(c) end
+            return count(pass(1, nil, 3, nil)) .. first(pass(1, 2)) .. first(pass(1, 2, 3, 4)) .. count((pass(1, 2)))
+            """, "412nil1231")
+        check_everywhere("""
+            local function deep(n) if n == 0 then return 0 end return 1 + deep(n - 1) end
+            return deep(5000)
+            """, "5000")
+        check_everywhere("""
+            local callable = setmetatable({}, {__call = function(self, a, b) return a * b end})
+            return callable(6, 7)
+            """, "42")
+    } }
+}
+
+test "machine code: upvalues that are open, closed and shared" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        check_everywhere("""
+            local function counter()
+                local n = 0
+                return function() n += 1 return n end, function() return n end
+            end
+            local up, get = counter()
+            for i = 1, 5 do up() end
+            local list = {}
+            for i = 1, 3 do local j = i * 10 list[i] = function() j += 1 return j end end
+            return get() .. ' ' .. list[1]() .. ' ' .. list[1]() .. ' ' .. list[3]()
+            """, "5 11 12 31")
+        // the variable is on the stack of another thread
+        check_everywhere("""
+            local n = 1
+            local co = coroutine.wrap(function() for i = 1, 3 do n = n * 2 + i coroutine.yield(n) end end)
+            local a, b = co(), co()
+            n = 100
+            return a .. ' ' .. b .. ' ' .. co() .. ' ' .. n
+            """, "3 8 203 203")
+    } }
+}
+
+test "machine code: tables, metatables and lookups" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        check_everywhere("""
+            local Point = {} Point.__index = Point
+            function Point.new(x, y) return setmetatable({x = x, y = y}, Point) end
+            function Point:sum() return self.x + self.y end
+            Point.__add = function(a, b) return Point.new(a.x + b.x, a.y + b.y) end
+            Point.__eq = function(a, b) return a.x == b.x end
+            Point.__lt = function(a, b) return a.x < b.x end
+            Point.__len = function(p) return p.x end
+            Point.__concat = function(a, b) return tostring(a.x) .. tostring(b) end
+            local Point3 = setmetatable({}, Point) Point3.__index = Point3
+            local p = Point.new(1, 2) + Point.new(3, 4)
+            local q = setmetatable({x = 4, y = 0}, Point3)
+            return p:sum() .. tostring(p == Point.new(4, 9)) .. tostring(p < Point.new(5, 0)) .. #p .. (p .. 'z') .. q:sum() .. tostring(q.missing)
+            """, "10truetrue44z4nil")
+        check_everywhere("""
+            local log = {}
+            local t = setmetatable({}, {
+                __index = function(t, k) log[#log + 1] = 'get ' .. tostring(k) return k end,
+                __newindex = function(t, k, v) log[#log + 1] = 'set ' .. tostring(k) rawset(t, k, v) end})
+            t.a = t.b
+            t.a = 5
+            t[1] = t[2]
+            local k = 'c'
+            t[k] = t[k]
+            return table.concat(log, ',') .. ' ' .. t.a .. t[1] .. t.c
+            """, "get b,set a,get 2,set 1,get c,set c 52c")
+        // the length after appending, removing and leaving a hole at the end
+        check_everywhere("""
+            local t, r = {}, {}
+            for i = 1, 20 do t[#t + 1] = i r[#r + 1] = #t end
+            for i = 1, 5 do t[#t] = nil r[#r + 1] = #t end
+            table.insert(t, 7) r[#r + 1] = #t
+            return table.concat(r, ' ')
+            """, "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 19 18 17 16 15 16")
+        check_everywhere("""
+            local keys, t = {}, {10, 20, a = 1, b = 2, [3.5] = 3, [true] = 4}
+            for k, v in t do keys[#keys + 1] = tostring(k) .. v end
+            for k, v in pairs(t) do keys[#keys + 1] = v end
+            for i, v in ipairs(t) do keys[#keys + 1] = i * v end
+            table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+            return table.concat(keys, ' ')
+            """, "1 10 10 110 2 20 220 3 3.53 4 40 a1 b2 true4")
+        // the fallback of a guard goes on with the value that it needed before
+        check_everywhere("""
+            local list, places = {}, {}
+            local function place(n)
+                if places[n] == nil then
+                    table.insert(list, n)
+                    places[n] = #list - 1
+                end
+                return places[n]
+            end
+            local s = ''
+            for _, n in {5, 7, 5, 100, 7, 3} do s ..= place(n) end
+            return s
+            """, "010213")
+    } }
+}
+
+test "machine code: errors have their lines, and pcall gets them" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        check_everywhere("""
+            local function fails(kind)
+                if kind == 1 then return nil + 1 end
+                if kind == 2 then return ({}).x.y end
+                if kind == 3 then return kind() end
+                if kind == 4 then return {} < {} end
+                if kind == 5 then return #kind end
+                if kind == 6 then error('mine', 1) end
+                if kind == 7 then return 'a' .. {} end
+                if kind == 8 then for i = 1, 'x' do end end
+                return (nil):method()
+            end
+            local out = {}
+            for i = 1, 9 do
+                local ok, message = pcall(fails, i)
+                out[i] = message:match(':(%d+):')
+            end
+            return table.concat(out, ' ')
+            """, "2 3 4 5 6 7 8 9 10")
+        check_everywhere("""
+            local function level(n) if n == 0 then error({code = 7}) end level(n - 1) end
+            local ok, e = xpcall(level, function(e) return e.code + 1 end, 20)
+            local ok2, e2 = pcall(pcall, error, 'x')
+            local ok3, a, b = pcall(function(...) return ... end, 1, 2)
+            return tostring(ok) .. e .. tostring(ok2) .. tostring(e2) .. tostring(ok3) .. a .. b
+            """, "false8truefalsetrue12")
+        assert run_script("local t = nil\nlocal x = 1\nreturn t[x]", Setup {}) == "error: test:3: attempt to index nil with number"
+        // too many calls
+        check_everywhere("""
+            local function forever() return 1 + forever() end
+            local ok, e = pcall(forever)
+            return tostring(ok) .. ' ' .. e:match('stack overflow')
+            """, "false stack overflow")
+    } }
+}
+
+test "machine code: coroutines yield from calls, loops and host functions" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        check_everywhere("""
+            local function range(n) return coroutine.wrap(function() for i = 1, n do coroutine.yield(i) end end) end
+            local s = 0
+            for i in range(10) do s += i end
+            local co = coroutine.create(function(a)
+                local ok, e = pcall(function() local b = coroutine.yield(a + 1) error('got ' .. b, 0) end)
+                local c = yield(e)
+                return c * 2
+            end)
+            local _, one = coroutine.resume(co, 1)
+            local _, two = coroutine.resume(co, 'b')
+            local _, three = coroutine.resume(co, 21)
+            return s .. ' ' .. one .. ' ' .. two .. ' ' .. three .. ' ' .. coroutine.status(co)
+            """, "55 2 got b 42 dead")
+    } }
+}
+
+test "machine code: strings, buffers and vectors" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        check_everywhere("""
+            local s = 'hello'
+            local sum = 0
+            for i = 1, #s do sum += string.byte(s, i) end
+            return sum .. s:upper() .. s:byte(-1) .. select('#', s:byte(9)) .. (s < 'help' and 'less' or 'more') .. `{sum}!`
+            """, "532HELLO1110less532!")
+        check_everywhere("""
+            local b = buffer.create(32)
+            buffer.writei32(b, 0, -5) buffer.writef64(b, 8, 1.5) buffer.writeu8(b, 31, 255)
+            local ok = pcall(buffer.readi32, b, 30)
+            local ok2 = pcall(function(at) return buffer.readi32(b, at) end, 29)
+            return buffer.readi32(b, 0) .. ' ' .. buffer.readf64(b, 8) .. ' ' .. buffer.readi8(b, 31) .. tostring(ok) .. tostring(ok2)
+            """, "-5 1.5 -1falsefalse")
+        check_everywhere("""
+            local v = vector.create(1, 2, 3) * 2 + vector.one
+            return tostring(v) .. ' ' .. v.X + v.y .. ' ' .. vector.dot(v, v) .. ' ' .. math.abs(-3) .. ' ' .. math.max(1, 9, 4) .. ' ' .. bit32.bxor(5, 3, 1)
+            """, "3, 5, 7 8 83 3 9 7")
+    } }
+}
+
+test "machine code: the collector runs at every safe point" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        assert run_script("""
+            local list = {}
+            for i = 1, 5 do list[i] = {name = 'n' .. i, f = function() return i end} end
+            local s = ''
+            for _, t in list do s ..= t.name .. t.f() end
+            return s
+            """, Setup { stress: .Full, shuffle: .On }) == "n11n22n33n44n55"
+    } }
+}
+
+test "machine code: values keep across the collector" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        check_everywhere("""
+            local keep = {}
+            for i = 1, 50 do
+                local t = {i, name = 'n' .. i, f = function() return i end}
+                keep[i % 7 + 1] = t
+                keep['k' .. i % 5] = {inner = {t}}
+                if i % 10 == 0 then collect() end
+            end
+            local s = 0
+            for _, t in keep do s += (t.inner and t.inner[1] or t).f() end
+            return s
+            """, "569")
+    } }
+}
+
+test "machine code: a breakpoint makes a function interpreted" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        assert run_script("""
+            local function f(x)
+                local native = is_native()
+                return x + 1, native
+            end
+            local a, before = f(1)
+            breakpoint(f, 3)
+            local b, after = f(2)
+            return a .. b .. tostring(before) .. tostring(after) .. tostring(is_native())
+            """, Setup {}) == "23truefalsetrue"
+    } }
+}
+
+test "machine code: functions are compiled once they have run a lot" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        assert run_script("""
+            local function hot(n) local s = 0 for i = 1, n do s += i end return s, is_native() end
+            local function cold() return is_native() end
+            local _, before = hot(30000)
+            cold()
+            collect()
+            local s, after = hot(10)
+            return s .. tostring(before) .. tostring(after) .. tostring(cold())
+            """, Setup { lazy: true }) == "55falsetruefalse"
+    } }
+}
+
+test "machine code: a function is compiled again for the types it sees" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        // the old version finishes its call, and the closure gets the new one
+        assert run_script("""
+            local function scale(list, n)
+                for round = 1, 30 do
+                    for i = 1, #list do list[i] = list[i] * n end
+                    if round == 15 then collect() end
+                end
+                return is_native()
+            end
+            local list = table.create(1000, vector.one)
+            local first = scale(list, 1)
+            collect()
+            local second = scale(list, 2)
+            return tostring(first) .. tostring(second) .. tostring(list[1] == vector.one * 2 ^ 30)
+            """, Setup {}) == "truetruetrue"
+    } }
+}
+
+/// How many functions of a script are compiled.
+fn count_compiled(source: str, flags: u32, instruction_limit: u32) -> str needs { Engine } {
+    let state = std.sync.Mutex.new(TestState { promotion: Promotion.new() })
+    let out = count_with(source, flags, instruction_limit, state)
+    let _ = std.sync.Mutex.into_inner(move state)
+    out
+}
+
+fn count_with(source: str, flags: u32, instruction_limit: u32, state: std.sync.Mutex<TestState>) -> str needs { Engine } {
+    provide { TestHost(state), luau.codegen.HostIrHooks.Plain } {
+        let vm = luau.vm.Vm.new()
+        let text = try {
+            vm.open_libs()?
+            assert create(mut vm)
+            assert vm.load("=test", luau.compiler.compile(std.bytes.of_str(source), luau.compiler.CompileOptions {}), 0)?
+            let options = luau.codegen.CompilationOptions { flags }
+            let outcome = compile_with_limit(mut vm, vm.at(-1).as_closure(), options, instruction_limit)
+            "${outcome.functions_compiled} of ${outcome.functions_total}, ${outcome.result.text()}${if outcome.failures.is_empty() { "" } else { ", line ${outcome.failures[0].line} ${outcome.failures[0].result.text()}" }}"
+        } catch { luau.vm.LuaError { .. } => "error" }
+        close(mut vm)
+        text
+    }
+}
+
+test "native attributes and comments choose the functions" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        let limit = luau.codegen.HEURISTICS_INSTRUCTION_LIMIT
+        let cold = luau.codegen.CODEGEN_COLD_FUNCTIONS
+        // upstream's test "NativeAttribute"
+        assert count_compiled("""
+            @native
+            local function sum(x, y)
+                local function sumHelper(z)
+                    return (x+y+z)
+                end
+                return sumHelper
+            end
+
+            local function sub(x, y)
+                @native
+                local function subHelper(z)
+                    return (x+y-z)
+                end
+                return subHelper
+            end
+            """, cold, limit) == "2 of 2, Success"
+        let plain = "local function f(x) for i = 1, x do x += i end return x end return f(2)"
+        assert count_compiled(plain, cold, limit) == "2 of 2, Success"
+        assert count_compiled(plain, 0, limit) == "1 of 1, Success"
+        assert count_compiled(plain, luau.codegen.CODEGEN_ONLY_NATIVE_MODULES, limit) == "0 of 0, NotNativeModule"
+        assert count_compiled("--!native\n$plain", luau.codegen.CODEGEN_ONLY_NATIVE_MODULES | cold, limit) == "2 of 2, Success"
+    } }
+}
+
+test "a function that is too large stays interpreted" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        let source = "local function small() return 1 end local function large(a, b) return {a * 1, b + 1, a * 2, b + 2, a * 3, b + 3, a * 4, b + 4} end return small, large"
+        let text = count_compiled(source, luau.codegen.CODEGEN_COLD_FUNCTIONS, 60)
+        assert text == "2 of 3, Success, line 1 CodeGenOverflowInstructionLimit"
+    } }
+}
+
+/// Loads and compiles a script many times.
+fn compile_and_forget(state: std.sync.Mutex<TestState>) needs { Engine } {
+    provide { TestHost(state), luau.codegen.HostIrHooks.Plain } {
+        let vm = luau.vm.Vm.new()
+        assert create(mut vm)
+        let blocks = vm.heap.code_blocks.len()
+        for _ in 0..20 {
+            let loaded = vm.load("=test", luau.compiler.compile(b"local function f() return 1 end return f()", luau.compiler.CompileOptions {}), 0) ?? false
+            assert loaded
+            let outcome = compile(mut vm, vm.at(-1).as_closure(), settings())
+            assert outcome.functions_compiled == 2
+            vm.call(0, 0) ?? { assert false }
+            vm.gc(luau.vm.LUA_GCCOLLECT, 0)
+        }
+        // the last one is released at the next compilation
+        assert vm.heap.code_blocks.len() <= blocks + 2
+        close(mut vm)
+        assert vm.heap.code_blocks.is_empty() && vm.machine.gate == 0
+    }
+}
+
+test "memory of machine code is released with its functions" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        let state = std.sync.Mutex.new(TestState { promotion: Promotion.new() })
+        compile_and_forget(state)
+        let _ = std.sync.Mutex.into_inner(move state)
+    } }
+}
+
+/// Puts different values in fields that are next to each other and reads them with machine code.
+fn check_layout() needs { Engine, luau.vm.Host } {
+    let vm = luau.vm.Vm.new()
+    vm.open_libs() ?? { assert false }
+    let build = luau.codegen.AssemblyBuilderX64.new(false, .SystemV, 0)
+    luau.codegen.build_bluau_gate_x64(mut build)
+    let peek = luau.codegen.build_peek_x64(mut build)
+    assert build.finalize()
+    let place = Engine.place([], build.code)
+    let .Some((block, start)) = place else {
+        assert false
+        return
+    }
+    let t = vm.heap.new_table(3)
+    vm.heap.tables[t.raw].tmcache = 0x5a
+    vm.heap.tables[t.raw].readonly = 2
+    vm.heap.tables[t.raw].lsizenode = 9
+    vm.heap.tables[t.raw].nodemask8 = 0x77
+    vm.heap.tables[t.raw].lastfree = -12345
+    vm.heap.tables[t.raw].metatable = luau.vm.TableId { raw: 0x1234 }
+    vm.heap.table_slots.marks[t.raw] = 6
+    vm.cur.nccalls = 11
+    vm.cur.baseccalls = 22
+    vm.hooks.interrupt = true
+    for i in 0u32..13 { vm.mt[i] = luau.vm.TableId { raw: 1000 + i } }
+    let _ = vm.find_upval(1)
+    let _ = vm.heap.new_udata([1u8, 2, 3], 44, 0)
+    let _ = vm.heap.new_buffer(Vec.filled(77, 1u8), 0)
+    let p = vm.new_proto().raw
+    vm.heap.protos[p].numparams = 7
+    vm.heap.protos[p].is_vararg = true
+    vm.heap.protos[p].k = Vec.filled(5, luau.vm.NIL)
+    vm.heap.protos[p].code = Vec.filled(6, 0u32)
+    vm.heap.protos[p].execdata = Vec.filled(8, 0u32)
+    vm.heap.protos[p].exectarget = 0x1122334455667788
+    vm.heap.protos[p].funid = 0x87654321
+    vm.heap.protos[p].optimized = luau.vm.ProtoId { raw: 0x11111111 }
+    let ci = vm.cur.ci
+    vm.cur.base_ci[ci] = luau.vm.CallInfo { base: 1, func: 2, top: 3, p: luau.vm.ProtoId { raw: 4 }, savedpc: 5, nresults: -6, flags: 7, dest: 8 }
+    assert verify_layout(mut vm, start + peek.to_u64())
+    Engine.release(block)
+}
+
+test "machine code finds every field of the VM" { provide { std.Unsafe } { provide { Machine, Engine.X64 } { provide { luau.vm.NoHost } { check_layout() } } } }

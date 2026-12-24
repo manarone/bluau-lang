@@ -1,0 +1,450 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.ast
+
+priv fn compound_op(k: Token) -> Option<BinaryOp> {
+    match k {
+        .AddAssign => .Some(.Add)
+        .SubAssign => .Some(.Sub)
+        .MulAssign => .Some(.Mul)
+        .DivAssign => .Some(.Div)
+        .FloorDivAssign => .Some(.FloorDiv)
+        .ModAssign => .Some(.Mod)
+        .PowAssign => .Some(.Pow)
+        .ConcatAssign => .Some(.Concat)
+        _ => .None
+    }
+}
+
+priv fn binary_op(mut p: Parser, limit: u32) -> Option<BinaryOp> fails { ParseAbort } {
+    match p.l.current.kind {
+        .Char('+') => .Some(.Add)
+        .Char('-') => .Some(.Sub)
+        .Char('*') => .Some(.Mul)
+        .Char('/') => .Some(.Div)
+        .FloorDiv => .Some(.FloorDiv)
+        .Char('%') => .Some(.Mod)
+        .Char('^') => .Some(.Pow)
+        .Dot2 => .Some(.Concat)
+        .NotEqual => .Some(.CompareNe)
+        .Equal => .Some(.CompareEq)
+        .Char('<') => .Some(.CompareLt)
+        .LessEqual => .Some(.CompareLe)
+        .Char('>') => .Some(.CompareGt)
+        .GreaterEqual => .Some(.CompareGe)
+        .ReservedAnd => .Some(.And)
+        .ReservedOr => .Some(.Or)
+        .Char('&') | .Char('|') | .Char('!') => {
+            let start = p.l.current.loc
+            let after = look_token(mut p)
+            if start.end != after.loc.begin { return .None }
+            let (op, wrong) = match p.l.current.kind {
+                .Char('&') if after.kind == .Char('&') && limit < 2 => (BinaryOp.And, "&&")
+                .Char('|') if after.kind == .Char('|') && limit < 1 => (BinaryOp.Or, "||")
+                .Char('!') if after.kind == .Char('=') && limit < 3 => (BinaryOp.CompareNe, "!=")
+                _ => return .None
+            }
+            next_lexeme(mut p)
+            report(mut p, Location.join(start, after.loc), "Unexpected '$wrong'; did you mean '${op.spelling()}'?")?
+            .Some(op)
+        }
+        _ => .None
+    }
+}
+
+priv fn priorities(op: BinaryOp) -> (u32, u32) {
+    match op {
+        .Or => (1, 1)
+        .And => (2, 2)
+        .Concat => (5, 4)
+        .Add | .Sub => (6, 6)
+        .Mul | .Div | .Mod | .FloorDiv => (7, 7)
+        .Pow => (10, 9)
+        _ => (3, 3)
+    }
+}
+
+priv fn expression(mut p: Parser, limit: u32) -> ExprId fails { ParseAbort } {
+    let old = p.depth
+    recurse(mut p, "expression")?
+    let start = p.l.current.loc
+    let unary: Option<UnaryOp> = match p.l.current.kind {
+        .ReservedNot => .Some(.Not)
+        .Char('-') => .Some(.Minus)
+        .Char('#') => .Some(.Len)
+        .Char('!') => {
+            report(mut p, start, "Unexpected '!'; did you mean 'not'?")?
+            .Some(.Not)
+        }
+        _ => .None
+    }
+    let left = if unary is .Some(op) {
+        next_lexeme(mut p)
+        let expr = expression(mut p, 8)?
+        unary_expr(mut p, start, op, expr)
+    } else {
+        let expr = simple_expr(mut p)?
+        if p.l.current.kind == .DoubleColon {
+            let pos = p.l.current.loc.begin
+            next_lexeme(mut p)
+            let annotation = type_annotation(mut p, false)?
+            type_assertion(mut p, start, expr, annotation, pos)
+        } else { expr }
+    }
+    let binary = binary_op(mut p, limit)?
+    while binary is .Some(op) {
+        let (l, r) = priorities(op)
+        if l <= limit { break }
+        let pos = p.l.current.loc.begin
+        next_lexeme(mut p)
+        let right = expression(mut p, r)?
+        left = binary_expr(mut p, start, op, left, right, pos)
+        binary = binary_op(mut p, limit)?
+        // Iterative parsing still produces recursive structures.
+        recurse(mut p, "expression")?
+    }
+    p.depth = old
+    left
+}
+
+// Keep the temporary Expr and CstNode variants off the recursive path.
+@inline(never)
+priv fn unary_expr(mut p: Parser, start: Location, op: UnaryOp, expr: ExprId) -> ExprId {
+    let id = p.ast.add_expr(Location.join(start, p.ast.expr(expr).loc), .Unary { op, expr })
+    if p.options.store_cst_data { p.cst.nodes.insert(.Expr(id), .ExprOp(start.begin)) }
+    id
+}
+
+@inline(never)
+priv fn binary_expr(mut p: Parser, start: Location, op: BinaryOp, left: ExprId, right: ExprId, pos: Position) -> ExprId {
+    let id = p.ast.add_expr(Location.join(start, p.ast.expr(right).loc), .Binary { op, left, right })
+    if p.options.store_cst_data { p.cst.nodes.insert(.Expr(id), .ExprOp(pos)) }
+    id
+}
+
+@inline(never)
+priv fn type_assertion(mut p: Parser, start: Location, expr: ExprId, annotation: TypeId, pos: Position) -> ExprId {
+    let id = p.ast.add_expr(Location.join(start, p.ast.ty(annotation).loc), .TypeAssertion { expr, annotation })
+    if p.options.store_cst_data { p.cst.nodes.insert(.Expr(id), .ExprTypeAssertion(pos)) }
+    id
+}
+
+priv fn name_expr(mut p: Parser, context: str) -> ExprId fails { ParseAbort } {
+    let .Some(n) = parse_name_opt(mut p, context)? else {
+        return p.ast.add_expr(p.l.current.loc, .Error { expressions: List {}, message_index: p.errors.len().to_u32() - 1 })
+    }
+    if p.local_map.lookup(n.name) is .Some(local) {
+        let depth = p.ast.local(local).function_depth
+        if depth < p.type_function_depth {
+            return expr_error(mut p, p.l.current.loc, [], "Type function cannot reference outer local '${p.ast.names.text(n.name)}'")?
+        }
+        return p.ast.add_expr(n.loc, .Local { local, upvalue: depth != p.scopes.len() - 1 })
+    }
+    p.ast.add_expr(n.loc, .Global(n.name))
+}
+
+priv fn prefix_expr(mut p: Parser) -> ExprId fails { ParseAbort } {
+    let open = p.l.current
+    if !consume(mut p, .Char('(')) { return name_expr(mut p, "expression")? }
+    let expr = expression(mut p, 0)?
+    finish_group(mut p, open, expr)?
+}
+
+@inline(never)
+priv fn finish_group(mut p: Parser, open: Lexeme, expr: ExprId) -> ExprId fails { ParseAbort } {
+    let closed = consume(mut p, .Char(')'))
+    if !closed {
+        let hint = if p.l.current.kind == .Char('=') { "; did you mean to use '{' when defining a table?" } else { "" }
+        mismatch(mut p, .Char(')'), open, hint)?
+    }
+    let id = p.ast.add_expr(Location.join(open.loc, p.l.previous), .Group(expr))
+    if p.options.store_cst_data { p.cst.nodes.insert(.Expr(id), .ExprGroup(stored_pos(closed, p.l.previous.begin))) }
+    id
+}
+
+priv const AMBIGUOUS_CALL: str = "Ambiguous syntax: this looks like an argument list for a function call, but could also be a start of new statement; use ';' to separate statements"
+
+priv fn primary_expr(mut p: Parser, statement: bool) -> ExprId fails { ParseAbort } {
+    let begin = p.l.current.loc.begin
+    let expr = prefix_expr(mut p)?
+    let old = p.depth
+    loop {
+        let open = p.l.current
+        match p.l.current.kind {
+            .Char('.') | .Char(':') => {
+                let method = p.l.current.kind == .Char(':')
+                expr = index_name(mut p, expr, begin, open.loc.begin, method)?
+                if method { expr = function_args(mut p, expr, true)? }
+            }
+            .Char('[') => {
+                next_lexeme(mut p)
+                let index = expression(mut p, 0)?
+                expr = finish_index(mut p, expr, begin, open, index)?
+            }
+            .Char('(') | .Char('{') | .QuotedString | .RawString => {
+                if !statement && p.l.current.kind == .Char('(') && p.ast.expr(expr).loc.end.line != p.l.current.loc.begin.line {
+                    report(mut p, p.l.current.loc, AMBIGUOUS_CALL.clone())?
+                    break
+                }
+                expr = function_args(mut p, expr, false)?
+            }
+            .Char('<') => {
+                if look_token(mut p).kind != .Char('<') { break }
+                expr = instantiate_expr(mut p, expr, begin)?
+            }
+            _ => break
+        }
+        recurse(mut p, "expression")?
+    }
+    p.depth = old
+    expr
+}
+
+@inline(never)
+priv fn index_name(mut p: Parser, expr: ExprId, begin: Position, op_position: Position, method: bool) -> ExprId fails { ParseAbort } {
+    next_lexeme(mut p)
+    let n = parse_index_name(mut p, if method { "method name" } else { "" }, op_position)?
+    let private_access = p.in_class_method && private_field(p, n.name)
+    p.ast.add_expr(Location { begin, end: n.loc.end }, .IndexName {
+        expr, private_access, index: n.name, index_position: n.loc.begin, op_position, op: if method { ':' } else { '.' }
+    })
+}
+
+@inline(never)
+priv fn finish_index(mut p: Parser, expr: ExprId, begin: Position, open: Lexeme, index: ExprId) -> ExprId fails { ParseAbort } {
+    let end = p.l.current.loc
+    let closed = expect_match(mut p, ']', open, false)?
+    let node = p.ast.add_expr(Location { begin, end: end.end }, .IndexExpr { expr, index })
+    if p.options.store_cst_data {
+        p.cst.nodes.insert(.Expr(node), .ExprIndexExpr {
+            open_bracket_position: open.loc.begin, close_bracket_position: stored_pos(closed, end.begin)
+        })
+    }
+    node
+}
+
+@inline(never)
+priv fn instantiate_expr(mut p: Parser, expr: ExprId, begin: Position) -> ExprId fails { ParseAbort } {
+    let inst = type_instantiation(mut p)?
+    let node = p.ast.add_expr(Location { begin, end: inst.end }, .Instantiate { expr, type_arguments: p.ast.add_list(inst.args) })
+    if p.options.store_cst_data { p.cst.nodes.insert(.Expr(node), .ExprExplicitTypeInstantiation(inst.syntax)) }
+    node
+}
+
+priv fn simple_expr(mut p: Parser) -> ExprId fails { ParseAbort } {
+    match p.l.current.kind {
+        .Attribute | .AttributeOpen | .ReservedFunction => function_expr(mut p)?
+        .Char('{') => table_constructor(mut p)?
+        .ReservedIf => if_else_expr(mut p)?
+        .InterpStringBegin => interp_string(mut p)?
+        .Char('(') | .Name => primary_expr(mut p, false)?
+        _ => literal_expr(mut p)?
+    }
+}
+
+@inline(never)
+priv fn literal_expr(mut p: Parser) -> ExprId fails { ParseAbort } {
+    let start = p.l.current.loc
+    match p.l.current.kind {
+        .ReservedNil => {
+            next_lexeme(mut p)
+            p.ast.add_expr(start, .ConstantNil)
+        }
+        .ReservedTrue | .ReservedFalse => {
+            let value = p.l.current.kind == .ReservedTrue
+            next_lexeme(mut p)
+            p.ast.add_expr(start, .ConstantBool(value))
+        }
+        .Number => parse_number(mut p)?
+        .RawString | .QuotedString | .InterpStringSimple => parse_string(mut p)?
+        .BrokenString => {
+            next_lexeme(mut p)
+            expr_error(mut p, start, [], BROKEN_STRING.clone())?
+        }
+        .BrokenInterpDoubleBrace => {
+            next_lexeme(mut p)
+            expr_error(mut p, start, [], DOUBLE_BRACE.clone())?
+        }
+        .Dot3 => {
+            next_lexeme(mut p)
+            if p.scopes[p.scopes.len() - 1].vararg { p.ast.add_expr(start, .Varargs) }
+            else { expr_error(mut p, start, [], "Cannot use '...' outside of a vararg function")? }
+        }
+        _ => primary_expr(mut p, false)?
+    }
+}
+
+priv struct ExprList {
+    values: Vec<ExprId> = []
+    commas: Vec<Position> = []
+}
+
+priv fn expr_list(mut p: Parser) -> ExprList fails { ParseAbort } {
+    let list = ExprList {}
+    list.values.push(expression(mut p, 0)?)
+    while p.l.current.kind == .Char(',') {
+        if p.options.store_cst_data { list.commas.push(p.l.current.loc.begin) }
+        next_lexeme(mut p)
+        if p.l.current.kind == .Char(')') {
+            report(mut p, p.l.current.loc, "Expected expression after ',' but got ')' instead")?
+            break
+        }
+        list.values.push(expression(mut p, 0)?)
+    }
+    list
+}
+
+priv struct CallList {
+    args: Vec<ExprId>
+    loc: Location
+    end: Location
+    open: Position = MISSING
+    close: Position = MISSING
+    commas: Vec<Position> = []
+}
+
+priv fn has_call_args(k: Token) -> bool {
+    k is .Char('(') | .Char('{') | .RawString | .QuotedString
+}
+
+priv fn call_list(mut p: Parser, attribute: bool) -> CallList fails { ParseAbort } {
+    let t = p.l.current
+    if consume(mut p, .Char('(')) {
+        let list = if p.l.current.kind == .Char(')') { ExprList {} } else { expr_list(mut p)? }
+        let end = p.l.current.loc
+        let closed = expect_match(mut p, ')', t, false)?
+        let close = stored_pos(closed, if attribute { end.begin } else { p.l.previous.begin })
+        return CallList { args: list.values, commas: list.commas, loc: Location { begin: t.loc.end, end: end.end },
+            end, open: t.loc.begin, close }
+    }
+    if p.l.current.kind == .Char('{') {
+        let x = table_constructor(mut p)?
+        return CallList { args: [x], loc: Location { begin: t.loc.end, end: p.l.previous.end }, end: p.ast.expr(x).loc }
+    }
+    let x = parse_string(mut p)?
+    CallList { args: [x], loc: t.loc, end: p.ast.expr(x).loc }
+}
+
+priv fn function_args(mut p: Parser, func: ExprId, method: bool) -> ExprId fails { ParseAbort } {
+    let inst = if method && p.l.current.kind == .Char('<') && look_token(mut p).kind == .Char('<') {
+        type_instantiation(mut p)?
+    } else { Instantiation {} }
+    let start = p.ast.expr(func).loc
+    if !has_call_args(p.l.current.kind) {
+        if method && p.l.current.loc.begin.line != start.end.line {
+            return expr_error(mut p, start, [func], "Expected function call arguments after '('")?
+        }
+        return expr_error(mut p, Location { begin: start.begin, end: p.l.current.loc.begin }, [func],
+            "Expected '(', '{' or <string> when parsing function call, got ${describe(p)}")?
+    }
+    if p.l.current.kind == .Char('(') && start.end.line != p.l.current.loc.begin.line { report(mut p, p.l.current.loc, AMBIGUOUS_CALL.clone())? }
+    let table_call = p.l.current.kind == .Char('{')
+    let list = call_list(mut p, false)?
+    finish_call(mut p, func, method, table_call, move inst, move list)
+}
+
+@inline(never)
+priv fn finish_call(mut p: Parser, func: ExprId, method: bool, table_call: bool, move inst: Instantiation, move list: CallList) -> ExprId {
+    let start = p.ast.expr(func).loc
+    let node = p.ast.add_expr(Location.join(start, list.end), .Call {
+        func, args: p.ast.add_list(list.args), r#self: method, table_call, type_arguments: p.ast.add_call_types(inst.args),
+        arg_position: list.loc.begin
+    })
+    if p.options.store_cst_data {
+        p.cst.nodes.insert(.Expr(node), .ExprCall { open_parens: list.open, close_parens: list.close,
+            comma_positions: list.commas, explicit_types: if method { .Some(inst.syntax) } else { .None } })
+    }
+    node
+}
+
+priv fn separator(k: Token) -> Separator {
+    match k { .Char(',') => .Comma, .Char(';') => .Semicolon, _ => .Missing }
+}
+
+priv fn table_constructor(mut p: Parser) -> ExprId fails { ParseAbort } {
+    let open = p.l.current
+    next_lexeme(mut p)
+    let items: Vec<TableItem> = []
+    let syntax: Vec<CstTableItem> = []
+    while p.l.current.kind != .Char('}') {
+        let field = p.l.current
+        let item = CstTableItem {}
+        if consume(mut p, .Char('[')) {
+            item.indexer_open_position = field.loc.begin
+            let key = expression(mut p, 0)?
+            if expect_match(mut p, ']', field, false)? { item.indexer_close_position = p.l.previous.begin }
+            if expect(mut p, .Char('='), "table field")? { item.equals_position = p.l.previous.begin }
+            let value = expression(mut p, 0)?
+            items.push(TableItem { kind: .General, key: .Some(key), value })
+        } else if p.l.current.kind == .Name && look_token(mut p).kind == .Char('=') {
+            next_lexeme(mut p)
+            item.equals_position = p.l.current.loc.begin
+            next_lexeme(mut p)
+            let value = p.ast.names.name_text(field.name)
+            let key = p.ast.add_expr(field.loc, .ConstantString { value, quote_style: .Unquoted })
+            let value = expression(mut p, 0)?
+            if p.ast.expr_kind(value) is .Function(f) { p.ast.functions[f.raw].debugname = field.name }
+            items.push(TableItem { kind: .Record, key: .Some(key), value })
+        } else {
+            items.push(TableItem { kind: .List, value: expression(mut p, 0)? })
+        }
+        let sep = separator(p.l.current.kind)
+        if p.options.store_cst_data {
+            item.separator = sep
+            item.separator_position = stored_pos(sep != .Missing, p.l.current.loc.begin)
+            syntax.push(item)
+        }
+        if sep != .Missing { next_lexeme(mut p) }
+        else if p.l.current.kind is .Char('[') | .Name { report(mut p, p.l.current.loc, "Expected ',' after table constructor element")? }
+        else { break }
+    }
+    let end = p.l.current.loc
+    if !expect_match(mut p, '}', open, false)? { end = p.l.previous }
+    finish_table(mut p, Location.join(open.loc, end), move items, move syntax)
+}
+
+@inline(never)
+priv fn finish_table(mut p: Parser, loc: Location, move items: Vec<TableItem>, move syntax: Vec<CstTableItem>) -> ExprId {
+    let node = p.ast.add_expr(loc, .Table(p.ast.add_list(items)))
+    if p.options.store_cst_data { p.cst.nodes.insert(.Expr(node), .ExprTable(syntax)) }
+    node
+}
+
+@inline(never)
+priv fn expect_if_keyword(mut p: Parser, kind: Token) -> bool fails { ParseAbort } {
+    expect(mut p, kind, "if then else expression")?
+}
+
+priv fn if_else_expr(mut p: Parser) -> ExprId fails { ParseAbort } {
+    let start = p.l.current.loc.begin
+    next_lexeme(mut p)
+    let base = p.locals.len()
+    let cond = Condition {}
+    let condition = condition_binding(mut p, "if", mut cond)?
+    let has_then = expect_if_keyword(mut p, .ReservedThen)?
+    let then_position = stored_pos(has_then, p.l.previous.begin)
+    let true_expr = expression(mut p, 0)?
+    restore_locals(mut p, base)
+    let else_position = p.l.current.loc.begin
+    let is_else_if = p.l.current.kind == .ReservedElseif
+    let has_else = is_else_if || expect_if_keyword(mut p, .ReservedElse)?
+    let false_expr = if is_else_if {
+        let old = p.depth
+        recurse(mut p, "expression")?
+        let x = if_else_expr(mut p)?
+        p.depth = old
+        x
+    } else { expression(mut p, 0)? }
+    finish_if_expr(mut p, start, condition, cond, has_then, true_expr, has_else, false_expr, then_position, else_position, is_else_if)
+}
+
+@inline(never)
+priv fn finish_if_expr(mut p: Parser, start: Position, condition: ExprId, cond: Condition, has_then: bool, true_expr: ExprId, has_else: bool,
+    false_expr: ExprId, then_position: Position, else_position: Position, is_else_if: bool) -> ExprId {
+    let id = p.ast.add_expr(Location { begin: start, end: p.ast.expr(false_expr).loc.end }, .IfElse {
+        condition, has_then, true_expr, has_else, false_expr, condition_local: cond.local
+    })
+    if p.options.store_cst_data {
+        p.cst.nodes.insert(.Expr(id), .ExprIfElse { then_position, else_position, is_else_if, annotation_colon_position: cond.colon })
+    }
+    id
+}

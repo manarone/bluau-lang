@@ -1,0 +1,263 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+@derive(Copy, Eq, Ord)
+priv enum Termination { Unknown, Continue, Break, Return, Error }
+
+/// LintUnreachableCode: the statement at `i` never goes on to the next one.
+priv fn lint_unreachable(mut c: LintContext, tree: luau.ast.Ast, body: [luau.ast.StatId], i: u64, step: Termination) {
+    let next = tree.stat(body[i + 1]).loc
+    // silence the warning for common pattern of Error (coming from error()) + Return
+    if step == .Error && tree.stat_kind(body[i]) is .Expr(_) && tree.stat_kind(body[i + 1]) is .Return(_) && i + 2 == body.len() { return }
+    let reason = match step {
+        .Continue => "continues"
+        .Break => "breaks"
+        .Return => "returns"
+        .Error => "errors"
+        .Unknown => "unknown"
+    }
+    lint_warn(mut c, .UnreachableCode, next, "Unreachable code (previous statement always $reason)")
+}
+
+pub fn has_break(tree: luau.ast.Ast, id: luau.ast.StatId) -> bool {
+    match tree.stat_kind(id) {
+        .Block { body, .. } => {
+            for s in tree.list(body) { if has_break(tree, s) { return true } }
+            false
+        }
+        .Break => true
+        .If { thenbody, elsebody, .. } => has_break(tree, thenbody) || (elsebody is .Some(s) && has_break(tree, s))
+        _ => false
+    }
+}
+
+/// TypeInfer.cpp's fallthrough query returns the last reachable statement.
+pub fn get_fallthrough(tree: luau.ast.Ast, id: luau.ast.StatId) -> Option<luau.ast.StatId> {
+    match tree.stat_kind(id) {
+        .Block { body, .. } => {
+            let last = id
+            for child in tree.list(body) { last = get_fallthrough(tree, child)? }
+            return .Some(last)
+        }
+        .If { thenbody, elsebody, .. } => {
+            if get_fallthrough(tree, thenbody) is .Some(s) { return .Some(s) }
+            if elsebody is .Some(s) { return get_fallthrough(tree, s) }
+        }
+        .Return(_) => return .None
+        .Expr(e) if does_call_error(tree, e) => return .None
+        .While { condition, body, .. } => {
+            if tree.expr_kind(condition) is .ConstantBool(true) && !has_break(tree, body) { return .None }
+        }
+        .Repeat { condition, body, .. } => {
+            if tree.expr_kind(condition) is .ConstantBool(false) && !has_break(tree, body) { return .None }
+            let _ = get_fallthrough(tree, body)?
+        }
+        _ => ()
+    }
+    .Some(id)
+}
+
+/// LintImplicitReturn, for a function whose first `return` with a value is `s`.
+priv fn lint_implicit_return(mut c: LintContext, tree: luau.ast.Ast, id: luau.ast.FunctionId, s: luau.ast.StatId) {
+    let f = tree.function(id)
+    let .Some(last) = get_fallthrough(tree, f.body) else { return }
+    let line = tree.stat(s).loc.begin.line + 1
+    let loc = tree.stat(last).loc
+    if loc.begin.line != loc.end.line && !(tree.stat_kind(last) is .Expr(_) | .Assign { .. } | .Local { .. }) {
+        loc.begin = luau.ast.Position { line: loc.end.line, column: loc.end.column.saturating_sub(3) }
+    }
+    let name = if f.debugname == luau.ast.NO_NAME { "" } else { " '${tree.names.text(f.debugname)}'" }
+    lint_warn(mut c, .ImplicitReturn, loc, "Function$name can implicitly return no values even though there's an explicit return at line $line; add explicit return to silence")
+}
+
+priv fn lint_function_name(tree: luau.ast.Ast, expr: luau.ast.ExprId) -> str {
+    match tree.expr_kind(expr) {
+        .Local { local, .. } => tree.names.text(tree.local(local).name)
+        .Global(n) => tree.names.text(n)
+        .IndexName { expr: base, index, .. } => {
+            let prefix = lint_function_name(tree, base)
+            if prefix.is_empty() { "" } else { "$prefix.${tree.names.text(index)}" }
+        }
+        _ => ""
+    }
+}
+
+/// The rules that look at all statements of a block.
+priv fn lint_block(mut l: Linter, tree: luau.ast.Ast, body: [luau.ast.StatId]) {
+    let functions: u64 = 0
+    let previous_end = NO_NODE
+    for i in 0..body.len() {
+        let loc = tree.stat(body[i]).loc
+        if loc.begin.line == previous_end && i > 0 { lint_same_line(mut l, tree, body[i - 1], body[i]) }
+        previous_end = loc.end.line
+        if tree.stat_kind(body[i]) is .Function { .. } | .LocalFunction { .. } { functions += 1 }
+    }
+    if functions > 1 && l.rules.duplicate_function { lint_duplicate_functions(mut l, tree, body, functions) }
+}
+
+/// LintSameLineStatement, for a statement that starts on the line where the one before it ends.
+priv fn lint_same_line(mut l: Linter, tree: luau.ast.Ast, before: luau.ast.StatId, after: luau.ast.StatId) {
+    let loc = tree.stat(after).loc
+    // We warn once per line with multiple statements
+    if loc.begin.line == l.last_line { return }
+    // There's a common pattern where local variables are computed inside a do block that starts on the same line; we white-list this pattern
+    if tree.stat_kind(before) is .Local { .. } && tree.stat_kind(after) is .Block { .. } { return }
+    // Another common pattern is using multiple statements on the same line with semi-colons on each of them. White-list this pattern too.
+    if tree.stat(before).has_semicolon { return }
+    lint_warn(mut l.c, .SameLineStatement, loc, "A new statement is on the same line; add semi-colon on previous statement to silence")
+    l.last_line = loc.begin.line
+}
+
+/// A key for the name of a function that is the same for the same name. 0 if it has none.
+@overflow(wrap)
+priv fn function_name_key(tree: luau.ast.Ast, expr: luau.ast.ExprId) -> u64 {
+    match tree.expr_kind(expr) {
+        .Local { local, .. } => tree.local(local).name.raw.to_u64() + 1
+        .Global(n) => n.raw.to_u64() + 1
+        .IndexName { expr: base, index, .. } => {
+            let key = function_name_key(tree, base)
+            if key == 0 { 0 } else { ((key ^ (key >> 29)) * 0x9e3779b97f4a7c15 + index.raw.to_u64() + 1) | (1 << 63) }
+        }
+        _ => 0
+    }
+}
+
+/// LintDuplicateFunction
+priv fn lint_duplicate_functions(mut l: Linter, tree: luau.ast.Ast, body: [luau.ast.StatId], count: u64) {
+    start_keys(mut l.keys, count)
+    let are_distinct = true
+    for id in body {
+        let key = match tree.stat_kind(id) {
+            .Function { name, .. } => function_name_key(tree, name)
+            .LocalFunction { name, .. } => tree.local(name).name.raw.to_u64() + 1
+            _ => continue
+        }
+        if key != 0 && !insert_key(mut l.keys, key) { are_distinct = false }
+    }
+    if are_distinct { return }
+
+    let functions: Map<str, u32> = Map.new()
+    for id in body {
+        let pair = match tree.stat_kind(id) {
+            .Function { name, .. } => (lint_function_name(tree, name), tree.expr(name).loc)
+            .LocalFunction { name, .. } => (tree.names.text(tree.local(name).name), tree.local(name).loc)
+            _ => continue
+        }
+        let (name, loc) = move pair
+        if name.is_empty() { continue }
+        if functions.lookup(name) is .Some(line) {
+            lint_warn(mut l.c, .DuplicateFunction, loc, "Duplicate function definition: '$name' also defined on line $line")
+        } else { functions.insert(move name, loc.begin.line + 1) }
+    }
+}
+
+priv fn lint_duplicate_locals(mut c: LintContext, tree: luau.ast.Ast, vars: [luau.ast.LocalId], receiver: Option<luau.ast.LocalId>, param: bool) {
+    if !c.options.is_enabled(.DuplicateLocal) || (vars.len() < 2 && receiver.is_none()) { return }
+    let what = if param { "Function parameter" } else { "Variable" }
+    for v in vars {
+        let l = tree.local(v)
+        let .Some(shadow) = l.shadow else { continue }
+        let name = tree.names.text(l.name)
+        if name == "_" { continue }
+        if receiver == .Some(shadow) {
+            lint_warn(mut c, .DuplicateLocal, l.loc, "Function parameter 'self' already defined implicitly")
+        } else if lint_contains(vars, shadow) {
+            let old = tree.local(shadow).loc.begin
+            let position = if old.line == l.loc.begin.line { "column ${old.column + 1}" } else { "line ${old.line + 1}" }
+            lint_warn(mut c, .DuplicateLocal, l.loc, "$what '$name' already defined on $position")
+        }
+    }
+}
+
+priv fn lint_multireturn(tree: luau.ast.Ast, e: luau.ast.ExprId) -> bool {
+    tree.expr_kind(e) is .Call { .. } | .Varargs
+}
+
+priv fn lint_assignment(mut c: LintContext, tree: luau.ast.Ast, loc: luau.ast.Location, vars: u64, values: [luau.ast.ExprId]) {
+    let n = values.len()
+    if n == 0 || vars == n { return }
+    if n > vars {
+        lint_warn(mut c, .UnbalancedAssignment, loc, "Assigning $n values to $vars variables leaves some values unused")
+    } else if !lint_multireturn(tree, values[n - 1]) && !(tree.expr_kind(values[n - 1]) is .ConstantNil) {
+        lint_warn(mut c, .UnbalancedAssignment, loc, "Assigning $n values to $vars variables initializes extra variables with nil; add 'nil' to value list to silence")
+    }
+}
+
+priv fn lint_for_range(mut c: LintContext, tree: luau.ast.Ast, start: luau.ast.ExprId, end: luau.ast.ExprId) {
+    let a = tree.expr(start)
+    let b = tree.expr(end)
+    let loc = luau.ast.Location.join(a.loc, b.loc)
+    let backwards = "For loop should iterate backwards; did you forget to specify -1 as step?"
+    if a.kind is .ConstantNumber { value: x, .. } {
+        if b.kind is .ConstantNumber { value: y, .. } {
+            let last = x + std.f64.floor(y - x)
+            if x > y { lint_warn(mut c, .ForRange, loc, backwards) }
+            else if last != y {
+                lint_warn(mut c, .ForRange, loc, "For loop ends at ${lint_number(last)} instead of ${lint_number(y)}; did you forget to specify step?")
+            }
+        } else if x == 0.0 && b.kind is .Unary { op: .Len, .. } {
+            lint_warn(mut c, .ForRange, loc, "For loop starts at 0, but arrays start at 1")
+        }
+    } else if a.kind is .Unary { op: .Len, .. } && b.kind is .ConstantNumber { value: y, .. } {
+        if y == 1.0 { lint_warn(mut c, .ForRange, loc, backwards) }
+        else if y == 0.0 { lint_warn(mut c, .ForRange, loc, "$backwards Also consider changing 0 to 1 since arrays start at 1") }
+    }
+}
+
+// printf %g with round-to-nearest-even. Blood's scientific formatter rounds
+// exact midpoints away from zero. The scaled significand is a midpoint iff
+// cancelling powers of two leaves 2 as the only denominator.
+priv fn lint_decimal_half(x: f64, scale: i64) -> bool {
+    let bits = x.to_bits()
+    let exp = ((bits >> 52) & 2047).to_i64()
+    let m = bits & 0xfffffffffffff
+    if exp != 0 { m |= 1 << 52 }
+    let power = std.num.max(exp, 1) - 1075 + m.trailing_zeros().to_i64()
+    if power + scale != -1 { return false }
+    let i = scale
+    while i < 0 {
+        if m % 5 != 0 { return false }
+        m /= 5
+        i += 1
+    }
+    true
+}
+
+priv fn lint_number(x: f64) -> str {
+    let precision: u64 = 6
+    if x.is_nan() { return "nan" }
+    if x.is_infinite() { return if x < 0.0 { "-inf" } else { "inf" } }
+    if x == 0.0 { return if x.to_bits() >> 63 != 0 { "-0" } else { "0" } }
+    if x < 0.0 { return "-${lint_number(-x)}" }
+    let sci = std.text.fmt_f64_sci(x, precision - 1)
+    let e = sci.find("e") ?? sci.len()
+    if e == sci.len() { return sci }
+    let exponent = std.num.parse_i64(sci[e + 2..]) ?? 0
+    if sci.byte(e + 1) == '-' { exponent = -exponent }
+    let digits: Vec<u8> = [sci.byte(0)]
+    for i in 2..e { digits.push(sci.byte(i)) }
+    if digits[precision - 1] % 2 != 0 && lint_decimal_half(x, precision.to_i64() - 1 - exponent) {
+        digits[precision - 1] -= 1
+    }
+    while digits.len() > 1 && digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
+    let out: Vec<u8> = []
+    if exponent < -4 || exponent >= precision.to_i64() {
+        out.push(digits[0])
+        if digits.len() > 1 {
+            out.push('.')
+            out.push_bytes(digits.view_of()[1..])
+        }
+        out.push_str(sci[e..])
+    } else if exponent < 0 {
+        out.push_str("0.")
+        for i in 0..(-exponent - 1).to_u64() { out.push('0') }
+        out.append_copy(digits)
+    } else {
+        let point = exponent.to_u64() + 1
+        for i in 0..std.num.max(point, digits.len()) {
+            if i == point { out.push('.') }
+            out.push(if i < digits.len() { digits[i] } else { '0' })
+        }
+    }
+    out.to_str() ?? ""
+}

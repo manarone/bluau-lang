@@ -1,0 +1,393 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+pub struct TypeRehydrationOptions {
+    /// Tables with these names are written out.
+    pub banned_names: Set<Name> = Set.new()
+    pub expand_extern_type_props: bool = false
+}
+
+// An annotation writes out a type at every place where it occurs, so a file can ask for more of it than there is memory.
+// Upstream has no limit and crashes then. Here an annotation that is too large is left out. No script of upstream's that
+// it can annotate needs more than 140,000 types.
+
+/// How many types one annotation may have.
+const MAX_ANNOTATION_TYPES: u64 = 1_000_000
+/// How many types may be written for a whole file, counting the ones that were left out in the end.
+const MAX_FILE_TYPES: u64 = 4_000_000
+/// An annotation up to this size is always there, however many came before it.
+const SMALL_ANNOTATION_TYPES: u64 = 1_000
+/// How deep the types in an annotation may be nested, so that a table that is its own type argument ends.
+const MAX_ANNOTATION_DEPTH: u64 = 2_000
+
+/// Turns types into annotations of a syntax tree.
+priv struct Rehydrator {
+    options: TypeRehydrationOptions = TypeRehydrationOptions {}
+    /// The names of generics.
+    synthetic_names: Map<TypeOrPack, luau.ast.Name> = Map.new()
+    /// How deep we were when we first got to a type.
+    seen: Map<TypeId, u32> = Map.new()
+    count: u32 = 0
+    /// The types that we are inside of and that `seen` doesn't know, each with `count` at that time.
+    open: Vec<(TypeId, u32)> = []
+    /// How many types the tree may have, and whether an annotation needed more.
+    limit: u64 = std.u64.MAX
+    over: bool = false
+}
+
+/// Where the annotations of a tree end, to take back one that is too large.
+@derive(Copy)
+priv struct TreeMark { types: u64, type_packs: u64, generics: u64, generic_packs: u64 }
+
+priv fn TreeMark.of(tree: luau.ast.Ast) -> TreeMark {
+    TreeMark { types: tree.types.len(), type_packs: tree.type_packs.len(), generics: tree.generics.len(), generic_packs: tree.generic_packs.len() }
+}
+
+priv fn TreeMark.restore(m: TreeMark, mut tree: luau.ast.Ast) {
+    tree.types.truncate(m.types)
+    tree.type_packs.truncate(m.type_packs)
+    tree.generics.truncate(m.generics)
+    tree.generic_packs.truncate(m.generic_packs)
+}
+
+/// Starts an annotation of a file in which `spent` types have been written so far.
+priv fn Rehydrator.begin(mut r: Rehydrator, tree: luau.ast.Ast, spent: u64) {
+    r.restart()
+    let left = std.num.min(MAX_ANNOTATION_TYPES, MAX_FILE_TYPES.saturating_sub(spent))
+    r.limit = tree.types.len() + std.num.max(SMALL_ANNOTATION_TYPES, left)
+    r.over = false
+}
+
+/// Forgets which types were seen: each annotation spells out its types again.
+priv fn Rehydrator.restart(mut r: Rehydrator) {
+    r.seen.clear()
+    r.count = 0
+    r.open.clear()
+}
+
+priv fn Rehydrator.has_seen(mut r: Rehydrator, ty: TypeId) -> bool {
+    if r.seen.get_cloned(ty) is .Some(count) && count < r.count { return true }
+    r.seen.insert(ty, r.count)
+    false
+}
+
+/// Whether a union, an intersection, a negation or a metatable contains itself without a table or a function in between.
+/// `seen` doesn't cover those, and upstream overflows its stack.
+priv fn Rehydrator.enter(mut r: Rehydrator, ty: TypeId) -> bool {
+    if r.open.contains((ty, r.count)) { return false }
+    r.open.push((ty, r.count))
+    true
+}
+
+/// Upstream passes its strings to the syntax tree as `const char*`, so they end at the first zero byte.
+priv fn until_zero(text: [u8]) -> [u8] from text {
+    for i in 0..text.len() { if text[i] == 0 { return text[..i] } }
+    text
+}
+
+priv fn tree_name(mut tree: luau.ast.Ast, types: TypeStore, name: Name) -> luau.ast.Name { tree.names.intern(until_zero(types.names.bytes(name))) }
+
+priv fn add_reference(mut tree: luau.ast.Ast, name: luau.ast.Name, parameters: [luau.ast.TypeOrPack]) -> luau.ast.TypeId {
+    tree.add_ty(luau.ast.Location {}, .Reference {
+        has_parameter_list: !parameters.is_empty(), prefix: .None
+        name, name_location: luau.ast.Location {}, parameters: tree.add_list(parameters)
+    })
+}
+
+priv fn add_named_type(mut tree: luau.ast.Ast, name: str) -> luau.ast.TypeId { add_reference(mut tree, tree.names.intern(name), []) }
+
+priv fn add_named_pack(mut tree: luau.ast.Ast, generic_name: luau.ast.Name) -> luau.ast.TypePackId {
+    tree.add_type_pack(luau.ast.Location {}, .Generic { generic_name })
+}
+
+/// `getName`: the generic's own name, or one that depends on how many generics came before it.
+priv fn Rehydrator.generic_name(mut r: Rehydrator, mut tree: luau.ast.Ast, types: TypeStore, generic: TypeOrPack, explicit: Option<Name>) -> luau.ast.Name {
+    if r.synthetic_names.get_cloned(generic) is .Some(name) { return name }
+    let name = if explicit is .Some(own) {
+        tree_name(mut tree, types, own)
+    } else {
+        tree.names.intern(generate_name(r.synthetic_names.len(), true))
+    }
+    r.synthetic_names.insert(generic, name)
+    name
+}
+
+/// The annotation for a type. Unlike most code it doesn't follow what is bound in ways other than `.Bound`.
+priv fn Rehydrator.annotation(mut r: Rehydrator, mut tree: luau.ast.Ast, types: TypeStore, ty: TypeId) -> luau.ast.TypeId {
+    // once it is too large nothing more is added, and the caller takes back what there is
+    if tree.types.len() >= r.limit || r.count.to_u64() + r.open.len() > MAX_ANNOTATION_DEPTH { r.over = true }
+    if r.over { return luau.ast.TypeId { raw: 0 } }
+    match types.get(ty) {
+        .Bound(target) => r.annotation(mut tree, types, target)
+        .Primitive(p) => add_named_type(mut tree, p.kind.name())
+        .Blocked(_) => add_named_type(mut tree, "*blocked*")
+        .PendingExpansion(_) => add_named_type(mut tree, "*pending-expansion*")
+        .Any => add_named_type(mut tree, "any")
+        .NoRefine => add_named_type(mut tree, "*no-refine*")
+        .Error(_) => add_named_type(mut tree, "Unifiable<Error>")
+        .Free(_) => add_named_type(mut tree, "free")
+        .Unknown => add_named_type(mut tree, "unknown")
+        .Never => add_named_type(mut tree, "never")
+        .TypeFunctionInstance(i) => add_named_type(mut tree, types.instances[i.raw].function.name())
+        .Singleton(.Bool(value)) => tree.add_ty(luau.ast.Location {}, .SingletonBool { value })
+        .Singleton(.String(value)) => tree.add_ty(luau.ast.Location {}, .SingletonString { value: tree.add_text(until_zero(types.names.bytes(value))) })
+        .Generic(g) => {
+            let explicit: Option<Name> = if types.generics[g.raw].explicit_name { .Some(types.generics[g.raw].name) } else { .None }
+            let name = r.generic_name(mut tree, types, .Type(ty), explicit)
+            add_reference(mut tree, name, [])
+        }
+        .Metatable(_) | .Negation(_) | .Union(_) | .Intersection(_) => {
+            if !r.enter(ty) { return add_named_type(mut tree, "<Cycle>") }
+            let result = r.composite(mut tree, types, ty)
+            r.open.truncate(r.open.len() - 1)
+            result
+        }
+        .Table(t) => {
+            r.count += 1
+            let result = r.table(mut tree, types, ty, types.tables[t.raw])
+            r.count -= 1
+            result
+        }
+        .Extern(e) => {
+            r.count += 1
+            let class = types.externs[e.raw]
+            let result = if !r.options.expand_extern_type_props || r.has_seen(ty) || r.count > 1 {
+                add_reference(mut tree, tree_name(mut tree, types, class.name), [])
+            } else {
+                let props = r.props(mut tree, types, class.props)
+                let indexer = r.indexer(mut tree, types, class.indexer)
+                tree.add_ty(luau.ast.Location {}, .Table { props: tree.add_list(props), indexer })
+            }
+            r.count -= 1
+            result
+        }
+        .Function(f) => {
+            r.count += 1
+            let result = if r.has_seen(ty) { add_named_type(mut tree, "<Cycle>") } else { r.function(mut tree, types, types.functions[f.raw]) }
+            r.count -= 1
+            result
+        }
+    }
+}
+
+/// The types made of others that `seen` leaves out.
+priv fn Rehydrator.composite(mut r: Rehydrator, mut tree: luau.ast.Ast, types: TypeStore, ty: TypeId) -> luau.ast.TypeId {
+    match types.get(ty) {
+        .Metatable(m) => r.annotation(mut tree, types, m.table)
+        .Negation(inner) => {
+            let parameter = r.annotation(mut tree, types, inner)
+            add_reference(mut tree, tree.names.intern("negate"), [.Type(parameter)])
+        }
+        .Union(u) => {
+            let options = r.annotations(mut tree, types, types.unions[u.raw].options)
+            tree.add_ty(luau.ast.Location {}, .Union { types: options })
+        }
+        .Intersection(i) => {
+            let parts = r.annotations(mut tree, types, types.intersections[i.raw].parts)
+            tree.add_ty(luau.ast.Location {}, .Intersection { types: parts })
+        }
+        _ => add_named_type(mut tree, "<Cycle>")
+    }
+}
+
+priv fn Rehydrator.annotations(mut r: Rehydrator, mut tree: luau.ast.Ast, types: TypeStore, list: [TypeId]) -> luau.ast.List<luau.ast.TypeId> {
+    let annotations: Vec<luau.ast.TypeId> = [r.annotation(mut tree, types, ty) for ty in list]
+    tree.add_list(annotations)
+}
+
+priv fn Rehydrator.table(mut r: Rehydrator, mut tree: luau.ast.Ast, types: TypeStore, ty: TypeId, table: TableType) -> luau.ast.TypeId {
+    if table.name is .Some(name) && !r.options.banned_names.contains(name) {
+        let parameters: Vec<luau.ast.TypeOrPack> = [.Type(r.annotation(mut tree, types, p)) for p in table.instantiated_type_params]
+        // Upstream writes the packs over the types, and past the end of the list if there are more packs than types.
+        for i in 0..table.instantiated_type_pack_params.len() {
+            let pack = r.pack_annotation(mut tree, types, table.instantiated_type_pack_params[i])
+            if pack is .Some(tp) && i < parameters.len() { parameters[i] = .TypePack(tp) }
+        }
+        return add_reference(mut tree, tree_name(mut tree, types, name), parameters)
+    }
+
+    if r.has_seen(ty) {
+        if table.name is .Some(name) { return add_reference(mut tree, tree_name(mut tree, types, name), []) }
+        return add_named_type(mut tree, "<Cycle>")
+    }
+
+    r.count += 1
+    let props = r.props(mut tree, types, table.props)
+    r.count -= 1
+    let indexer = r.indexer(mut tree, types, table.indexer)
+    tree.add_ty(luau.ast.Location {}, .Table { props: tree.add_list(props), indexer })
+}
+
+/// Upstream makes room for one entry per property, and writes past the end of the list if one of them has two types.
+priv fn Rehydrator.props(mut r: Rehydrator, mut tree: luau.ast.Ast, types: TypeStore, props: Props) -> Vec<luau.ast.TableProp> {
+    let out: Vec<luau.ast.TableProp> = []
+    for p in props.entries {
+        let name = tree_name(mut tree, types, p.name)
+        let loc = luau.ast.Location {}
+        if p.prop.read_ty is .Some(read) {
+            let access: luau.ast.TableAccess = if p.prop.is_shared() { .ReadWrite } else { .Read }
+            out.push(luau.ast.TableProp { name, loc, ty: r.annotation(mut tree, types, read), access })
+        }
+        if p.prop.write_ty is .Some(write) && !p.prop.is_shared() {
+            out.push(luau.ast.TableProp { name, loc, ty: r.annotation(mut tree, types, write), access: .Write })
+        }
+    }
+    out
+}
+
+priv fn Rehydrator.indexer(mut r: Rehydrator, mut tree: luau.ast.Ast, types: TypeStore, indexer: Option<TableIndexer>) -> Option<luau.ast.TableIndexerId> {
+    let i = indexer?
+    r.count += 1
+    let index_type = r.annotation(mut tree, types, i.index_type)
+    let result_type = r.annotation(mut tree, types, i.index_result_type)
+    r.count -= 1
+    .Some(tree.add_indexer(luau.ast.TableIndexer { index_type, result_type, loc: luau.ast.Location {} }))
+}
+
+priv fn Rehydrator.function(mut r: Rehydrator, mut tree: luau.ast.Ast, types: TypeStore, f: FunctionType) -> luau.ast.TypeId {
+    let loc = luau.ast.Location {}
+    let generics: Vec<luau.ast.GenericTypeId> = []
+    for g in f.generics {
+        let .Generic(id) = types.followed(g) else { continue }
+        let name = tree_name(mut tree, types, types.generics[id.raw].name)
+        generics.push(tree.add_generic_type(luau.ast.GenericType { loc, name }))
+    }
+    let generic_packs: Vec<luau.ast.GenericTypePackId> = []
+    for g in f.generic_packs {
+        let .Generic(id) = types.followed_pack(g) else { continue }
+        let name = tree_name(mut tree, types, types.generic_packs[id.raw].name)
+        generic_packs.push(tree.add_generic_type_pack(luau.ast.GenericTypePack { loc, name }))
+    }
+
+    let arg_types = r.type_list(mut tree, types, f.arg_types)
+    let arg_names: Vec<Option<luau.ast.ArgumentName>> = []
+    for a in f.arg_names {
+        if a is .Some(arg) {
+            arg_names.push(.Some(luau.ast.ArgumentName { name: tree_name(mut tree, types, arg.name), loc }))
+        } else {
+            arg_names.push(.None)
+        }
+    }
+    let type_list = r.type_list(mut tree, types, f.ret_types)
+    let return_types = tree.add_type_pack(loc, .Explicit { type_list })
+    tree.add_ty(loc, .Function { attributes: luau.ast.List {}, generics: tree.add_list(generics), generic_packs: tree.add_list(generic_packs),
+        arg_types, arg_names: tree.add_list(arg_names), return_types })
+}
+
+/// The arguments or results of a function type.
+priv fn Rehydrator.type_list(mut r: Rehydrator, mut tree: luau.ast.Ast, types: TypeStore, tp: TypePackId) -> luau.ast.TypeList {
+    let (head, tail) = types.flatten(tp)
+    r.count += 1
+    let list = r.annotations(mut tree, types, head)
+    r.count -= 1
+    let tail_type: Option<luau.ast.TypePackId> = if tail is .Some(t) { r.pack_annotation(mut tree, types, t) } else { .None }
+    luau.ast.TypeList { types: list, tail_type }
+}
+
+/// `rehydrate`: nothing for a variadic that is hidden.
+priv fn Rehydrator.pack_annotation(mut r: Rehydrator, mut tree: luau.ast.Ast, types: TypeStore, tp: TypePackId) -> Option<luau.ast.TypePackId> {
+    let loc = luau.ast.Location {}
+    match types.get_pack(tp) {
+        .Bound(target) => r.pack_annotation(mut tree, types, target)
+        .Pack(p) => {
+            let head = r.annotations(mut tree, types, types.packs[p.raw].head)
+            let tail_type: Option<luau.ast.TypePackId> = if types.packs[p.raw].tail is .Some(t) { r.pack_annotation(mut tree, types, t) } else { .None }
+            .Some(tree.add_type_pack(loc, .Explicit { type_list: luau.ast.TypeList { types: head, tail_type } }))
+        }
+        .Variadic(v) => {
+            if v.hidden { return .None }
+            let variadic_type = r.annotation(mut tree, types, v.ty)
+            .Some(tree.add_type_pack(loc, .Variadic { variadic_type }))
+        }
+        .Generic(g) => {
+            let explicit: Option<Name> = if types.generic_packs[g.raw].explicit_name { .Some(types.generic_packs[g.raw].name) } else { .None }
+            let name = r.generic_name(mut tree, types, .Pack(tp), explicit)
+            .Some(add_named_pack(mut tree, name))
+        }
+        .Blocked(_) => .Some(add_named_pack(mut tree, tree.names.intern("*blocked*")))
+        .Free(_) => .Some(add_named_pack(mut tree, tree.names.intern("free")))
+        .Error(_) => .Some(add_named_pack(mut tree, tree.names.intern("Unifiable<Error>")))
+        .TypeFunctionInstance(i) => .Some(add_named_pack(mut tree, tree.names.intern(types.instance_packs[i.raw].function.name())))
+    }
+}
+
+/// `rehydrateAnnotation`: adds an annotation for this type to the syntax tree.
+pub fn TypeStore.rehydrate_annotation(types: TypeStore, mut tree: luau.ast.Ast, ty: TypeId, options: TypeRehydrationOptions) -> luau.ast.TypeId {
+    let r = Rehydrator { options: TypeRehydrationOptions { banned_names: options.banned_names.clone(), expand_extern_type_props: options.expand_extern_type_props } }
+    r.annotation(mut tree, types, ty)
+}
+
+/// The innermost scope around a location.
+priv fn enclosing_scope(module: Module, loc: luau.ast.Location) -> Option<ScopeId> {
+    let best: Option<(luau.ast.Location, ScopeId)> = .None
+    for s in module.scopes {
+        if s.0.encloses(loc) && (best is .None || best is .Some(b) && b.0.encloses(s.0)) { best = .Some(s) }
+    }
+    .Some(best?.1)
+}
+
+/// Where the inferred types go: what the source has no annotation for.
+@derive(Copy)
+priv enum Unannotated { Local(luau.ast.LocalId), Returns(luau.ast.FunctionId) }
+
+/// `attachTypeData`: adds the types that were inferred for locals, arguments and results to the syntax tree.
+pub fn attach_type_data(mut types: TypeStore, mut tree: luau.ast.Ast, root: luau.ast.StatId, module: Module) {
+    let places: Vec<Unannotated> = []
+    tree.visit(.Stat(root)) { id =>
+        match id {
+            .Stat(s) => match tree.stat_kind(s) {
+                .Local { vars, .. } | .ForIn { vars, .. } => for v in tree.list(vars) { places.push(.Local(v)) }
+                .For { var, .. } => places.push(.Local(var))
+                _ => ()
+            }
+            .Expr(e) => match tree.expr_kind(e) {
+                .Local { local, .. } => places.push(.Local(local))
+                // TODO: add generics if the inferred type of the function is generic CLI-39908
+                .Function(f) => {
+                    for a in tree.list(tree.function(f).args) { places.push(.Local(a)) }
+                    places.push(.Returns(f))
+                }
+                _ => ()
+            }
+            .Type(_) | .TypePack(_) => return false
+            _ => ()
+        }
+        true
+    }
+
+    let r = Rehydrator {}
+    let spent: u64 = 0
+    // every use of a local asks for its annotation again
+    let left_out: Set<luau.ast.LocalId> = Set.new()
+    for place in places {
+        let mark = TreeMark.of(tree)
+        match place {
+            .Local(local) => {
+                if tree.local(local).annotation.is_some() || left_out.contains(local) { continue }
+                let .Some(scope) = enclosing_scope(module, tree.local(local).loc) else { continue }
+                let .Some(ty) = scope.lookup(types, types.symbol_of_local(tree, local)) else { continue }
+                r.begin(tree, spent)
+                let annotation = r.annotation(mut tree, types, ty)
+                if r.over { let _ = left_out.insert(local) } else { tree.locals[local.raw].annotation = .Some(annotation) }
+            }
+            .Returns(f) => {
+                if tree.function(f).return_annotation.is_some() { continue }
+                let .Some(scope) = enclosing_scope(module, tree.stat(tree.function(f).body).loc) else { continue }
+                let (head, tail) = types.flatten(types.scopes[scope.raw].return_type)
+                r.begin(tree, spent)
+                let tail_type: Option<luau.ast.TypePackId> = if tail is .Some(t) { r.pack_annotation(mut tree, types, t) } else { .None }
+                let list: Vec<luau.ast.TypeId> = []
+                for ty in head {
+                    r.restart()
+                    list.push(r.annotation(mut tree, types, ty))
+                }
+                if !r.over {
+                    let type_list = luau.ast.TypeList { types: tree.add_list(list), tail_type }
+                    tree.functions[f.raw].return_annotation = .Some(tree.add_type_pack(luau.ast.Location {}, .Explicit { type_list }))
+                }
+            }
+        }
+        spent += tree.types.len() - mark.types
+        if r.over { mark.restore(mut tree) }
+    }
+}

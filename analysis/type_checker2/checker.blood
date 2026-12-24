@@ -1,0 +1,239 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// `TypeChecker2`: checks a module whose types were inferred, and reports what is wrong with it.
+///
+/// Its functions start with `tc_` and are in the files of this folder. They all take the checker, the store and the
+/// syntax tree. Upstream's debug flags are off, so `_luau_print` and its like are ordinary names here.
+priv struct TypeChecker2 {
+    module: Module
+    runtime: TypeFunctionRuntime
+    limits: TypeCheckLimits
+    /// `module->internalTypes`, where everything that the checker makes goes.
+    arena: ArenaId
+    normalizer: Normalizer
+    subtyping: Subtyping
+    context: TypeContext = .Default
+    /// The scopes that we are inside of. The last one is the current one.
+    stack: Vec<ScopeId> = []
+    function_decl_stack: Vec<TypeId> = []
+    seen_type_function_instances: Set<TypeId> = Set.new()
+    type_function_absence_cache: TypeFunctionAbsenceCache = TypeFunctionAbsenceCache {}
+    /// Outside of the constraint solver nothing waits for constraints any more.
+    no_constraints: ConstraintGraph = ConstraintGraph {}
+    /// Avoid duplicate warnings being emitted for the same global variable.
+    warned_globals: Set<Name> = Set.new()
+    /// The instance types of the classes that we are inside of.
+    class_stack: Set<ExternId> = Set.new()
+}
+
+/// Checks a solved module in strict mode, and adds what it finds to `module.errors`. Definition files are checked by
+/// this too.
+///
+/// The types in all of the module's errors are then copies in `module.interface_types`.
+pub fn check(mut types: TypeStore, mut runtime: TypeFunctionRuntime, limits: TypeCheckLimits, tree: luau.ast.Ast, root: luau.ast.StatId, mut module: Module,
+    options: TypeInferOptions = TypeInferOptions {}) fails { InternalCompilerError } {
+    let c = tc_begin(mut runtime, limits, mut module, options)
+    let done = try tc_stat(mut c, mut types, tree, root)
+    tc_end(move c, mut runtime, mut module)
+    done?
+    types.copy_errors(mut module.errors, module.interface_types)
+}
+
+/// The module and the runtime move into the checker while it works.
+priv fn tc_begin(mut runtime: TypeFunctionRuntime, limits: TypeCheckLimits, mut module: Module, options: TypeInferOptions) -> TypeChecker2 {
+    let arena = module.internal_types
+    let subtyping = Subtyping.new(arena)
+    subtyping.limits = limits
+    let normalizer = Normalizer.new(arena, .New, true)
+    options.configure_normalizer(mut normalizer)
+    let placeholder = Module { name: module.name, interface_types: module.interface_types, internal_types: arena }
+    TypeChecker2 {
+        module: std.mem.replace(mut module, move placeholder)
+        runtime: std.mem.replace(mut runtime, TypeFunctionRuntime {})
+        limits, arena, normalizer: move normalizer, subtyping: move subtyping
+    }
+}
+
+priv fn tc_end(move c: TypeChecker2, mut runtime: TypeFunctionRuntime, mut module: Module) {
+    runtime = std.mem.replace(mut c.runtime, TypeFunctionRuntime {})
+    let placeholder = Module { name: module.name, interface_types: module.interface_types, internal_types: module.internal_types }
+    module = std.mem.replace(mut c.module, move placeholder)
+}
+
+// Scopes
+
+/// `stack.back()`
+@inline
+priv fn tc_scope(c: TypeChecker2) -> ScopeId { c.stack[c.stack.len() - 1] }
+
+/// `pushStack`: enters the scope of the node if it has one. Leave it with `c.stack.truncate(..)` of the answer.
+priv fn tc_enter(mut c: TypeChecker2, node: luau.ast.NodeId) -> u64 {
+    let depth = c.stack.len()
+    if c.module.types.ast_scopes.get_cloned(node) is .Some(scope) { c.stack.push(scope) }
+    depth
+}
+
+// Reporting
+
+priv fn tc_report(mut c: TypeChecker2, types: TypeStore, location: luau.ast.Location, move data: TypeErrorData) {
+    let error = TypeError { location, module_name: c.module.name, data: diagnose_missing_table_key(types, move data) }
+    c.module.errors.push(move error)
+}
+
+/// `reportErrors`, for errors that are all about this location.
+priv fn tc_report_all_at(mut c: TypeChecker2, types: TypeStore, location: luau.ast.Location, move errors: Vec<TypeError>) {
+    for e in move errors { tc_report(mut c, types, location, move e.data) }
+}
+
+priv fn tc_report_all(mut c: TypeChecker2, types: TypeStore, move errors: Vec<TypeError>) {
+    for e in move errors {
+        let location = e.location
+        tc_report(mut c, types, location, move e.data)
+    }
+}
+
+priv fn tc_generic_error(mut c: TypeChecker2, types: TypeStore, location: luau.ast.Location, message: [u8]) {
+    tc_report(mut c, types, location, .GenericError(message.to_vec()))
+}
+
+/// An unknown property that only differs in case from one that exists gets another message.
+priv fn diagnose_missing_table_key(types: TypeStore, move data: TypeErrorData) -> TypeErrorData {
+    let .UnknownProperty { table, key } = data else { return data }
+    let candidates: Vec<Name> = []
+    if types.get_table_type(table) is .Some(t) {
+        accumulate_like_props(types, types.tables[t.raw].props, key, mut candidates)
+    } else if types.followed(table) is .Extern(e) {
+        let current = e
+        loop {
+            accumulate_like_props(types, types.externs[current.raw].props, key, mut candidates)
+            let .Some(parent) = types.externs[current.raw].parent else { break }
+            // Upstream doesn't follow the parent here, and asserts that it is an extern type.
+            let .Extern(next) = types.get(parent) else { break }
+            current = next
+        }
+    }
+    if candidates.is_empty() { return data }
+    candidates.sort_by { a, b => types.names.cmp(a, b) }
+    .UnknownPropButFoundLikeProp { table, key, candidates: move candidates }
+}
+
+priv fn accumulate_like_props(types: TypeStore, props: Props, key: Name, mut candidates: Vec<Name>) {
+    let text = types.names.bytes(key)
+    for p in props.entries {
+        if p.name != key && equals_lower(text, types.names.bytes(p.name)) && !candidates.contains(p.name) { candidates.push(p.name) }
+    }
+}
+
+/// `equalsLower`: whether the texts only differ in the case of ASCII letters.
+priv fn equals_lower(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if lower_byte(a[i]) != lower_byte(b[i]) { return false } }
+    true
+}
+
+priv fn lower_byte(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+// Error suppression
+
+/// `isErrorSuppressing(Location, TypeId)`
+priv fn tc_suppresses(mut c: TypeChecker2, mut types: TypeStore, location: luau.ast.Location, ty: TypeId) -> bool fails { InternalCompilerError } {
+    let answer = c.normalizer.should_suppress_errors(mut types, ty)?
+    if answer == .NormalizationFailed { tc_report(mut c, types, location, .NormalizationTooComplex) }
+    answer == .Suppress
+}
+
+priv fn tc_suppresses_pack(mut c: TypeChecker2, mut types: TypeStore, location: luau.ast.Location, tp: TypePackId) -> bool fails { InternalCompilerError } {
+    let answer = c.normalizer.should_suppress_pack_errors(mut types, tp)?
+    if answer == .NormalizationFailed { tc_report(mut c, types, location, .NormalizationTooComplex) }
+    answer == .Suppress
+}
+
+/// Reports an error about a type unless the type suppresses errors. If normalizing fails, it reports that too.
+priv fn tc_report_unless_suppressed(mut c: TypeChecker2, mut types: TypeStore, location: luau.ast.Location, ty: TypeId, move data: TypeErrorData) fails { InternalCompilerError } {
+    if !tc_suppresses(mut c, mut types, location, ty)? { tc_report(mut c, types, location, move data) }
+}
+
+// Looking types up
+
+/// `checkForTypeFunctionInhabitance`: reports the type functions in a type that can't reduce.
+priv fn tc_reduce(mut c: TypeChecker2, mut types: TypeStore, instance: TypeId, location: luau.ast.Location) -> TypeId fails { InternalCompilerError } {
+    if !c.seen_type_function_instances.insert(instance) { return instance }
+    let context = TypeFunctionContext { arena: c.arena, scope: tc_scope(c), limits: c.limits }
+    let result = reduce_type_functions_cached(
+        mut types, mut c.normalizer, mut c.subtyping, mut c.runtime, c.no_constraints, context, .Type(instance), location, true, mut c.type_function_absence_cache
+    )?
+    if !tc_suppresses(mut c, mut types, location, instance)? { tc_report_all(mut c, types, move result.errors) }
+    instance
+}
+
+/// If a type isn't in the type graph, it probably means that a recursion limit was exceeded.
+/// We'll just return any in these cases.  Typechecking against any is very fast and this
+/// allows us not to think about this very much in the actual typechecking logic.
+priv fn tc_lookup_pack(c: TypeChecker2, types: TypeStore, expr: luau.ast.ExprId) -> TypePackId {
+    if c.module.types.ast_type_packs.get_cloned(expr) is .Some(tp) { types.follow_pack(tp) } else { ANY_TYPE_PACK }
+}
+
+/// `lookupType`. See `tc_lookup_pack` for why it answers `any` if there is no type.
+priv fn tc_lookup(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, expr: luau.ast.ExprId) -> TypeId fails { InternalCompilerError } {
+    let location = tree.expr(expr).loc
+    if c.module.types.ast_types.get_cloned(expr) is .Some(ty) { return tc_reduce(mut c, mut types, types.follow(ty), location)? }
+    if c.module.types.ast_type_packs.get_cloned(expr) is .Some(tp) {
+        let ty = tc_flatten_pack(mut c, mut types, tp)
+        return tc_reduce(mut c, mut types, ty, location)?
+    }
+    ANY_TYPE
+}
+
+/// `lookupAnnotation`
+priv fn tc_lookup_annotation(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, annotation: luau.ast.TypeId) -> TypeId fails { InternalCompilerError } {
+    // Upstream asserts that there is one if constraint generation completed.
+    let .Some(ty) = c.module.types.ast_resolved_types.get_cloned(annotation) else { return ANY_TYPE }
+    tc_reduce(mut c, mut types, types.follow(ty), tree.ty(annotation).loc)?
+}
+
+/// `flattenPack`: the type of an expression that has a pack.
+priv fn tc_flatten_pack(mut c: TypeChecker2, mut types: TypeStore, start: TypePackId) -> TypeId {
+    if flatten_pack(mut types, c.arena, start) is .Some(ty) { return ty }
+    tc_report(mut c, types, luau.ast.Location {}, .InternalError(b"flattenPack got a weird pack!"))
+    ERROR_TYPE
+}
+
+/// The first type of a pack, which is `nil` if it has none. Nothing if it is unknown what is in the pack.
+priv fn flatten_pack(mut types: TypeStore, arena: ArenaId, start: TypePackId) -> Option<TypeId> {
+    let pack = types.follow_pack(start)
+    let first = types.first_of_pack(pack, false)
+    if first.is_some() { return first }
+    match types.get_pack(pack) {
+        .Free(f) => {
+            let scope = types.free_packs[f.raw].scope
+            let result = types.fresh_type(arena, scope, Polarity.UNKNOWN)
+            let free_tail = types.fresh_type_pack(arena, scope, Polarity.UNKNOWN)
+            types.set_pack(pack, types.make_pack([result], .Some(free_tail)))
+            .Some(result)
+        }
+        .Error(_) => .Some(ERROR_TYPE)
+        // `(f())` where `f()` returns no values is coerced into `nil`
+        _ => if types.is_finite_pack(pack) && types.pack_size(pack) == 0 { .Some(NIL_TYPE) } else { .None }
+    }
+}
+
+/// `getIdentifierOfBaseVar`
+priv fn identifier_of_base_var(tree: luau.ast.Ast, start: luau.ast.ExprId) -> Option<Vec<u8>> {
+    let expr = start
+    loop {
+        match tree.expr_kind(expr) {
+            .Global(name) => return .Some(tree.names.bytes(name).to_vec())
+            .Local { local, .. } => return .Some(tree.names.bytes(tree.local(local).name).to_vec())
+            .IndexExpr { expr: inner, .. } => expr = inner
+            .IndexName { expr: inner, .. } => expr = inner
+            _ => return .None
+        }
+    }
+}
+
+/// `getLocation(AstArray<AstExpr*>)`
+priv fn location_of_exprs(tree: luau.ast.Ast, exprs: [luau.ast.ExprId]) -> luau.ast.Location {
+    if exprs.is_empty() { return luau.ast.Location {} }
+    luau.ast.Location.join(tree.expr(exprs[0]).loc, tree.expr(exprs[exprs.len() - 1]).loc)
+}

@@ -1,0 +1,219 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+@derive(Copy, Eq)
+priv enum LintAccess { Read, Write }
+
+@derive(Copy, Eq)
+priv enum LintEventKind {
+    /// The start and the end of a function
+    Enter
+    Leave
+    Read
+    Write
+    /// A write that doesn't happen each time the function runs
+    ConditionalWrite
+    /// The name in `function name() .. end`
+    Function
+}
+
+/// What happens to globals, in the order of upstream's LintGlobalLocal.
+@derive(Copy)
+priv struct LintEvent { expr: u32, name: u32 = NO_NODE, kind: LintEventKind }
+
+/// Puts the events from `middle` on in front of those from `start` on.
+priv fn swap_events(mut events: Vec<LintEvent>, start: u64, middle: u64) {
+    let moved = events.view_of()[start..middle].to_vec()
+    let rest = events.len() - middle
+    for i in 0..rest { events[start + i] = events[middle + i] }
+    for i in 0..moved.len() { events[start + rest + i] = moved[i] }
+}
+
+/// A function with the function around it.
+@derive(Copy)
+priv struct LintFunction { expr: u32, parent: u32, depth: u32 }
+
+priv struct LintGlobalUse {
+    name: u32
+    first: u32
+    /// The narrowest function that contains every reference to this global
+    function: u32
+    assigned: bool = false
+    module_scope: bool = false
+    read_before_write: bool = false
+}
+
+priv struct LintGlobals {
+    uses: Vec<LintGlobalUse> = []
+    functions: Vec<LintFunction> = []
+    /// The function that we are inside of
+    current: u32 = NO_NODE
+    /// The globals that a function has certainly written, with the function
+    dominated: Set<(u32, u32)> = Set.new()
+}
+
+/// The narrowest function that both are in.
+priv fn common_function(functions: [LintFunction], first: u32, second: u32) -> u32 {
+    let a = first
+    let b = second
+    while a != b {
+        if a == NO_NODE || b == NO_NODE { return NO_NODE }
+        if functions[a].depth >= functions[b].depth { a = functions[a].parent } else { b = functions[b].parent }
+    }
+    a
+}
+
+priv fn lint_placeholder(mut c: LintContext, tree: luau.ast.Ast, e: luau.ast.ExprId) {
+    lint_warn(mut c, .PlaceholderRead, tree.expr(e).loc, "Placeholder value '_' is read here; consider using a named variable")
+}
+
+/// An event with a builtin global.
+priv fn track_builtin(mut c: LintContext, tree: luau.ast.Ast, env: LintEnvironment, event: LintEvent) {
+    let name = luau.ast.Name { raw: event.name }
+    let loc = tree.expr(luau.ast.ExprId { raw: event.expr }).loc
+    if event.kind != .Read {
+        lint_warn(mut c, .BuiltinGlobalWrite, loc, "Built-in global '${tree.names.text(name)}' is overwritten here; consider using a local or changing the name")
+    }
+    if env.globals.get_view(name) is .Some(binding) && binding.deprecated is .Some(use) {
+        let suggestion = if use.is_empty() { "" } else { ", use '$use' instead" }
+        lint_warn(mut c, .DeprecatedGlobal, loc, "Global '${tree.names.text(name)}' is deprecated$suggestion")
+    }
+}
+
+priv fn track_global(mut names: Vec<LintName>, mut p: LintGlobals, event: LintEvent) {
+    if names[event.name].use == 0 {
+        p.uses.push(LintGlobalUse { name: event.name, first: event.expr, function: p.current })
+        names[event.name].use = p.uses.len().to_u32()
+    }
+    let index = names[event.name].use - 1
+    let current = p.current
+    if p.uses[index].function != current { p.uses[index].function = common_function(p.functions, p.uses[index].function, current) }
+    if event.kind == .Read {
+        if current != NO_NODE && (p.dominated.is_empty() || !p.dominated.contains((current, event.name))) { p.uses[index].read_before_write = true }
+        return
+    }
+    p.uses[index].assigned = true
+    if event.kind == .Function { p.uses[index].module_scope = current == NO_NODE } else if current == NO_NODE { p.uses[index].module_scope = true }
+    if event.kind == .Write && current != NO_NODE { let _ = p.dominated.insert((current, event.name)) }
+}
+
+/// LintGlobalLocal
+priv fn lint_globals(mut l: Linter, tree: luau.ast.Ast, env: LintEnvironment) {
+    let has_deprecated = env.globals.values_view().any({ g => g.deprecated.is_some() })
+    let p = LintGlobals {}
+    for event in l.events {
+        match event.kind {
+            .Enter => {
+                let depth = if p.current == NO_NODE { 0 } else { p.functions[p.current].depth + 1 }
+                p.functions.push(LintFunction { expr: event.expr, parent: p.current, depth })
+                p.current = p.functions.len().to_u32() - 1
+            }
+            .Leave => p.current = p.functions[p.current].parent
+            _ => {
+                if !l.names[event.name].is_builtin { track_global(mut l.names, mut p, event) }
+                else if event.kind != .Read || has_deprecated { track_builtin(mut l.c, tree, env, event) }
+            }
+        }
+    }
+
+    if l.c.options.is_enabled(.UnknownGlobal) {
+        for event in l.events {
+            if event.kind is .Enter | .Leave || l.names[event.name].is_builtin || p.uses[l.names[event.name].use - 1].assigned { continue }
+            let name = tree.names.text(luau.ast.Name { raw: event.name })
+            lint_warn(mut l.c, .UnknownGlobal, tree.expr(luau.ast.ExprId { raw: event.expr }).loc, "Unknown global '$name'; consider assigning to it first")
+        }
+    }
+    if !l.c.options.is_enabled(.GlobalUsedAsLocal) { return }
+    for g in p.uses {
+        if !g.assigned || g.name == l.known.placeholder.raw { continue }
+        let name = tree.names.text(luau.ast.Name { raw: g.name })
+        let loc = tree.expr(luau.ast.ExprId { raw: g.first }).loc
+        if g.function != NO_NODE {
+            let top = luau.ast.ExprId { raw: p.functions[g.function].expr }
+            let .Function(f) = tree.expr_kind(top) else { continue }
+            let debugname = tree.function(f).debugname
+            let label = if debugname != luau.ast.NO_NAME { "'${tree.names.text(debugname)}'" } else { "defined at line ${tree.expr(top).loc.begin.line + 1}" }
+            lint_warn(mut l.c, .GlobalUsedAsLocal, loc, "Global '$name' is only used in the enclosing function $label; consider changing it to local")
+        } else if !g.read_before_write && !g.module_scope {
+            lint_warn(mut l.c, .GlobalUsedAsLocal, loc, "Global '$name' is never read before being written. Consider changing it to local")
+        }
+    }
+}
+
+/// What a `local` statement says about its variables.
+priv fn lint_defined_locals(mut l: Linter, tree: luau.ast.Ast, id: luau.ast.StatId, vars: [luau.ast.LocalId], values: [luau.ast.ExprId]) {
+    for v in vars {
+        l.locals[v.raw].defined = id.raw
+        l.locals[v.raw].present = true
+    }
+    if vars.len() == 1 && values.len() == 1 && tree.expr_kind(values[0]) is .Call { func, .. } && tree.expr_kind(func) is .Global(name) && name == l.known.require {
+        l.locals[vars[0].raw].imported = true
+        l.names[tree.local(vars[0]).name.raw].imported = vars[0].raw
+    }
+}
+
+priv fn lint_new_locals(mut l: Linter, tree: luau.ast.Ast, id: luau.ast.StatId, vars: [luau.ast.LocalId], values: [luau.ast.ExprId]) {
+    lint_duplicate_locals(mut l.c, tree, vars, .None, false)
+    if vars.len() != values.len() {
+        lint_assignment(mut l.c, tree, tree.stat(id).loc, vars.len(), values)
+        if values.is_empty() || !lint_multireturn(tree, values[values.len() - 1]) {
+            for i in values.len()..vars.len() { l.locals[vars[i].raw].empty = true }
+        }
+    }
+    lint_defined_locals(mut l, tree, id, vars, values)
+}
+
+/// LintLocalHygiene
+priv fn lint_local_hygiene(mut l: Linter, tree: luau.ast.Ast) {
+    for i in 0..l.locals.len() {
+        let info = l.locals[i]
+        if !info.present { continue }
+        let local = tree.locals[i]
+        if !info.used {
+            if info.defined == NO_NODE || tree.names.bytes(local.name).starts_with("_") { continue }
+            let name = tree.names.text(local.name)
+            if info.function { lint_warn(mut l.c, .FunctionUnused, local.loc, "Function '$name' is never used; prefix with '_' to silence") }
+            else if info.imported { lint_warn(mut l.c, .ImportUnused, local.loc, "Import '$name' is never used; prefix with '_' to silence") }
+            else { lint_warn(mut l.c, .LocalUnused, local.loc, "Variable '$name' is never used; prefix with '_' to silence") }
+        } else if local.shadow is .Some(x) {
+            let other = l.locals[x.raw]
+            // LintDuplicateFunctions and LintDuplicateLocal catch these.
+            if other.present && ((l.c.options.is_enabled(.DuplicateFunction) && info.function && other.function) ||
+                (l.c.options.is_enabled(.DuplicateLocal) && other.defined == info.defined)) { continue }
+            let old = tree.local(x)
+            // don't warn on inter-function shadowing since it is much more fragile wrt refactoring
+            if local.function_depth == old.function_depth {
+                let name = tree.names.text(local.name)
+                lint_warn(mut l.c, .LocalShadow, local.loc, "Variable '$name' shadows previous declaration at line ${old.loc.begin.line + 1}")
+            }
+        } else if l.names[local.name.raw].first != NO_NODE && !l.names[local.name.raw].is_builtin {
+            // there are many builtins with common names like 'table'; some of them are deprecated as well
+            let first = tree.expr(luau.ast.ExprId { raw: l.names[local.name.raw].first }).loc
+            let name = tree.names.text(local.name)
+            lint_warn(mut l.c, .LocalShadow, local.loc, "Variable '$name' shadows a global variable used at line ${first.begin.line + 1}")
+        }
+    }
+}
+
+/// LintUnusedFunction
+priv fn lint_unused_functions(mut l: Linter, tree: luau.ast.Ast) {
+    for i in 0..l.names.len() {
+        let info = l.names[i]
+        if info.definition == NO_NODE || info.is_used { continue }
+        let name = tree.names.text(luau.ast.Name { raw: i.to_u32() })
+        if name.starts_with("_") { continue }
+        lint_warn(mut l.c, .FunctionUnused, tree.expr(luau.ast.ExprId { raw: info.definition }).loc, "Function '$name' is never used; prefix with '_' to silence")
+    }
+}
+
+/// LintUninitializedLocal
+priv fn lint_uninitialized(mut l: Linter, tree: luau.ast.Ast) {
+    for i in 0..l.locals.len() {
+        let info = l.locals[i]
+        if !info.empty || info.assigned || info.first == NO_NODE { continue }
+        let local = tree.locals[i]
+        let name = tree.names.text(local.name)
+        lint_warn(mut l.c, .UninitializedLocal, tree.expr(luau.ast.ExprId { raw: info.first }).loc,
+            "Variable '$name' defined at line ${local.loc.begin.line + 1} is never initialized or assigned; initialize with 'nil' to silence")
+    }
+}

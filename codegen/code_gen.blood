@@ -1,0 +1,119 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+/// This limits the number of IR instructions in functions that are compiled together.
+pub const HEURISTICS_INSTRUCTION_LIMIT: u32 = 1048576
+
+@derive(Copy, Eq)
+pub enum CodeGenCompilationResult {
+    /// Successfully generated code for at least one function
+    Success
+    /// There were no new functions to compile
+    NothingToCompile
+    /// Module does not have `--!native` comment
+    NotNativeModule
+    /// Native codegen system is not initialized
+    CodeGenNotInitialized
+    CodeGenOverflowInstructionLimit
+    CodeGenOverflowBlockLimit
+    CodeGenOverflowBlockInstructionLimit
+    CodeGenAssemblerFinalizationFailure
+    CodeGenLoweringFailure
+    /// Native codegen failed due to an allocation error
+    AllocationFailed
+}
+
+pub fn CodeGenCompilationResult.text(r: CodeGenCompilationResult) -> str {
+    match r {
+        .Success => "Success"
+        .NothingToCompile => "NothingToCompile"
+        .NotNativeModule => "NotNativeModule"
+        .CodeGenNotInitialized => "CodeGenNotInitialized"
+        .CodeGenOverflowInstructionLimit => "CodeGenOverflowInstructionLimit"
+        .CodeGenOverflowBlockLimit => "CodeGenOverflowBlockLimit"
+        .CodeGenOverflowBlockInstructionLimit => "CodeGenOverflowBlockInstructionLimit"
+        .CodeGenAssemblerFinalizationFailure => "CodeGenAssemblerFinalizationFailure"
+        .CodeGenLoweringFailure => "CodeGenLoweringFailure"
+        .AllocationFailed => "AllocationFailed"
+    }
+}
+
+/// The machine code of one function.
+pub struct CompiledFunction {
+    pub result: CodeGenCompilationResult = .Success
+    /// Where it starts in the code of the block
+    pub entry: u32 = 0
+    /// Where each instruction of the bytecode starts from there on, or `std.u32.MAX` if execution can't go on at it
+    pub positions: Vec<u32> = []
+    /// Counters that the code keeps, which it expects behind the positions: kind, position in the bytecode, and two words of data each
+    pub counters: Vec<u32> = []
+    pub ir_inst_count: u32 = 0
+}
+
+/// The machine code of functions that were compiled together. It has to be placed at an address that is a multiple of 32, and the
+/// data directly in front of it.
+pub struct CompiledBlock {
+    pub data: Vec<u8> = []
+    pub code: Vec<u8> = []
+    pub functions: Vec<CompiledFunction> = []
+}
+
+/// Blood compiles for x86-64-v3, so the processor has what the features stand for, and upstream would use them as well.
+priv fn new_builder() -> AssemblyBuilderX64 { AssemblyBuilderX64.new(false, .SystemV, FEATURE_X64_FMA3 | FEATURE_X64_AVX) }
+
+/// Compiles functions for execution in this port's VM on x64 Linux.
+pub fn compile_for_bluau_x64(
+    move protos: Vec<Proto>,
+    environment: VmEnvironmentInfo,
+    options: AssemblyOptions,
+    instruction_limit: u32,
+    feedbacks: [BytecodeFeedback]
+) -> CompiledBlock needs { HostIrHooks } {
+    let block = CompiledBlock {}
+    assert options.layout == .Bluau
+    let build = new_builder()
+    let helpers = ModuleHelpers {}
+    assemble_bluau_helpers_x64(mut build, mut helpers)
+    let total_inst_count: u32 = 0
+    let stats = LoweringStats {}
+    for i in 0..protos.len() {
+        let ir = IrBuilder.new(environment)
+        ir.function.record_counters = options.compilation_options.record_counters
+        ir.function.record_feedback = options.compilation_options.runtime_feedback
+        if i < feedbacks.len() { ir.function.feedback = feedbacks[i].clone() }
+        ir.build_function_ir(std.mem.replace(mut protos[i], Proto {}))
+        let done = CompiledFunction { ir_inst_count: ir.function.instructions.len().to_u32() }
+        if total_inst_count + done.ir_inst_count >= instruction_limit {
+            done.result = .CodeGenOverflowInstructionLimit
+            block.functions.push(move done)
+            continue
+        }
+        total_inst_count += done.ir_inst_count
+        if prepare_function(mut ir, options, mut stats) is .Some(sorted_blocks) {
+            let f = std.mem.replace(mut ir.function, IrFunction {})
+            optimize_memory_operands_x64(mut f)
+            let l = IrLoweringX64.new(std.mem.replace(mut build, new_builder()), helpers, move f, .Bluau)
+            let lowered = lower_impl(mut l, sorted_blocks, options, [])
+            build = std.mem.replace(mut l.build, new_builder())
+            helpers = l.helpers
+            if lowered {
+                done.entry = l.function.entry_location
+                for mapping in l.function.bc_mapping {
+                    let at = mapping.asm_location
+                    done.positions.push(if at == std.u32.MAX { std.u32.MAX } else { at - done.entry })
+                }
+                done.positions[0] = 0
+                done.counters = std.mem.take(mut l.function.extra_native_data)
+            } else {
+                done.result = .CodeGenLoweringFailure
+            }
+        } else {
+            done.result = if stats.max_block_instructions >= HEURISTICS_BLOCK_INSTRUCTION_LIMIT { .CodeGenOverflowBlockInstructionLimit } else { .CodeGenOverflowBlockLimit }
+        }
+        block.functions.push(move done)
+    }
+    if !build.finalize() { for f in mut block.functions { f.result = .CodeGenAssemblerFinalizationFailure } }
+    block.data = std.mem.take(mut build.data.bytes)
+    block.code = std.mem.take(mut build.code)
+    block
+}

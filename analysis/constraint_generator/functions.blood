@@ -1,0 +1,224 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+@derive(Copy)
+priv struct FunctionSignature {
+    signature: TypeId
+    signature_scope: ScopeId
+    body_scope: ScopeId
+    body: luau.ast.StatId
+    deprecated: Option<luau.ast.AttrId>
+}
+
+@derive(Copy)
+priv struct HasFreeType { found: bool = false }
+
+impl TypeVisitor for HasFreeType {
+    fn visit(mut v: Self, types: TypeStore, ty: TypeId, walk: TypeWalk) -> Visit {
+        if types.get(ty) is .Free(_) { v.found = true }
+        if v.found || types.nodes[ty.raw].persistent || types.get(ty) is .Extern(_) { .Skip } else { .Children }
+    }
+    fn visit_pack(mut v: Self, types: TypeStore, tp: TypePackId, walk: TypeWalk) -> Visit {
+        if types.get_pack(tp) is .Free(_) { v.found = true }
+        if v.found { .Skip } else { .Children }
+    }
+}
+
+priv fn cg_has_free(types: TypeStore, ty: TypeId) -> bool fails { InternalCompilerError } {
+    let walk = TypeWalk.once("TypeOnceVisitor", true)
+    let v = HasFreeType {}
+    types.traverse(mut walk, mut v, .Type(ty))?
+    v.found
+}
+
+priv fn cg_expected_function(types: TypeStore, expected: Option<TypeId>) -> Option<FunctionId> {
+    let ty = expected?
+    if types.get(ty) is .Function(f) { return .Some(f) }
+    if types.get(ty) is .Union(u) && types.is_optional(ty) {
+        for option in types.union_options(u) {
+            if types.get(option) is .Function(f) { return .Some(f) }
+        }
+    }
+    .None
+}
+
+priv fn cg_parameter(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, mut f: FunctionType, mut args: Vec<TypeId>, local: luau.ast.LocalId, ty: TypeId) fails { InternalCompilerError } {
+    let name = types.name_of(tree, tree.local(local).name)
+    f.arg_names.push(.Some(FunctionArgument { name, location: tree.local(local).loc }))
+    args.push(ty)
+    cg_bind_local(c, mut types, tree, s, local, ty, true)?
+}
+
+priv fn cg_signature(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, parent: ScopeId, id: luau.ast.ExprId, expected: Option<TypeId>, original: Option<luau.ast.Location>,
+    instance: Option<TypeId>) -> FunctionSignature fails { InternalCompilerError } {
+    let loc = tree.expr(id).loc
+    let .Function(fid) = tree.expr_kind(id) else { fail cg_ice(c, loc, "Expected a function") }
+    let func = tree.function(fid)
+    let s = cg_child(mut c, mut types, tree, parent, .Expr(id))
+    let ret = cg_fresh_pack(mut c, mut types, s)
+    types.scopes[s.raw].return_type = ret
+    let body = cg_child(mut c, mut types, tree, s, .Stat(func.body))
+    let f = FunctionType { arg_types: NO_TYPE_PACK, ret_types: ret }
+    let wanted: Option<TypeId> = .None
+    if !func.generics.is_empty() || !func.generic_packs.is_empty() {
+        let (gens, packs) = cg_generics(mut c, mut types, tree, s, tree.list(func.generics), tree.list(func.generic_packs), false)
+        f.generics = move gens
+        f.generic_packs = move packs
+    } else if expected is .Some(t) { wanted = .Some(types.follow(t)) }
+    let expected_fn = cg_expected_function(types, wanted)
+    let expected_pack = TypePack {}
+    if expected_fn is .Some(g) {
+        let arg_types = types.functions[g.raw].arg_types
+        expected_pack = types.extend_type_pack(c.arena, arg_types, func.args.len())
+        f.generics = types.functions[g.raw].generics.clone()
+        f.generic_packs = types.functions[g.raw].generic_packs.clone()
+    }
+    let args: Vec<TypeId> = []
+    let explicit_self = instance.is_some() && !func.args.is_empty() && tree.names.bytes(tree.local(tree.list(func.args)[0]).name).eq("self")
+    f.has_self = explicit_self || func.r#self.is_some()
+    if f.has_self {
+        let ty = if instance is .Some(t) { t } else { cg_fresh(mut c, mut types, s, Polarity.NEGATIVE) }
+        let local = func.r#self ?? tree.list(func.args)[0]
+        cg_parameter(mut c, mut types, tree, s, mut f, mut args, local, ty)?
+    }
+    for i in 0..func.args.len() {
+        let local = tree.list(func.args)[i]
+        let ty = if tree.local(local).annotation is .Some(t) {
+            cg_resolve_type(mut c, mut types, tree, s, t, false, true, Polarity.NEGATIVE)?
+        } else if explicit_self && i == 0 { continue }
+        else if i < expected_pack.head.len() { expected_pack.head[i] }
+        else { cg_fresh(mut c, mut types, s, Polarity.NEGATIVE) }
+        if explicit_self && i == 0 { continue }
+        cg_parameter(mut c, mut types, tree, s, mut f, mut args, local, ty)?
+    }
+    let vararg = if func.vararg {
+        let tp = if func.vararg_annotation is .Some(p) {
+            c.polarity = Polarity.POSITIVE
+            cg_resolve_pack(mut c, mut types, tree, s, p, false, true)?
+        } else if expected_pack.tail is .Some(p) && types.get_pack(p) is .Variadic(_) { p }
+        else { ANY_TYPE_PACK }
+        types.scopes[s.raw].vararg_pack = .Some(tp)
+        types.scopes[body.raw].vararg_pack = .Some(tp)
+        tp
+    } else {
+        types.scopes[s.raw].vararg_pack = .None
+        types.scopes[body.raw].vararg_pack = .None
+        types.add_variadic_pack(c.arena, ANY_TYPE, true)
+    }
+    // Unannotated parameters are candidates. Generalization prunes any
+    // that end up concrete after solving.
+    let offset: u64 = if func.r#self.is_some() { 1 } else { 0 }
+    if offset != 0 { f.generics.push(args[0]) }
+    for i in 0..func.args.len() {
+        if tree.local(tree.list(func.args)[i]).annotation.is_none() { f.generics.push(args[offset + i]) }
+    }
+    let tail = types.follow_pack(vararg)
+    if func.vararg_annotation.is_none() { f.generic_packs.push(tail) }
+    if func.return_annotation.is_none() { f.generic_packs.push(ret) }
+    if func.return_annotation is .Some(p) {
+        c.polarity = Polarity.POSITIVE
+        let annotation = cg_resolve_pack(mut c, mut types, tree, s, p, false, true)?
+        types.bind_pack(ret, annotation)
+    } else if expected_fn is .Some(g) {
+        types.bind_pack(ret, types.functions[g.raw].ret_types)
+    }
+    f.arg_types = types.add_type_pack(c.arena, move args, .Some(tail))
+    f.definition = .Some(FunctionDefinition {
+        definition_module_name: .Some(c.module_name), definition_location: loc,
+        vararg_location: if func.vararg { .Some(func.vararg_location) } else { .None },
+        original_name_location: original ?? luau.ast.Location.span(loc.begin, 0)
+    })
+    let signature = types.add_function(c.arena, move f)
+    c.module.ast_types.insert(id, signature)
+    if wanted is .Some(t) && types.get(t) is .Free(_) { types.bind(t, signature) }
+    c.graph.scope_to_function.insert(s, signature)
+    FunctionSignature { signature, signature_scope: s, body_scope: body, body: func.body, deprecated: tree.get_attribute(tree.list(func.attributes), .Deprecated) }
+}
+
+priv fn cg_body(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, sig: FunctionSignature, id: luau.ast.ExprId) fails { InternalCompilerError } {
+    let s = sig.body_scope
+    if cg_block(mut c, mut types, tree, s, sig.body)? is .Normal {
+        cg_return(mut c, s, tree.expr(id).loc, EMPTY_TYPE_PACK, types.scopes[s.raw].return_type, false)
+    }
+}
+
+priv fn cg_generalize(mut c: ConstraintGenerator, mut types: TypeStore, sig: FunctionSignature, loc: luau.ast.Location, result: TypeId, start: u64) {
+    let end = c.graph.constraints.len()
+    let owner = cg_add(mut c, sig.signature_scope, loc, .Generalization(GeneralizationConstraint {
+        generalized_type: result, source_type: sig.signature, maybe_deprecated_attr: sig.deprecated
+    }))
+    cg_owner(mut types, result, owner)
+    cg_depend(mut c, start, end, owner, true)
+}
+
+priv fn cg_lambda(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.ExprId, expected: Option<TypeId>, generalize: bool) -> Inference fails { InternalCompilerError } {
+    let start = c.graph.constraints.len()
+    let sig = cg_signature(mut c, mut types, tree, s, id, expected, .None, .None)?
+    c.interior.push(InteriorFreeTypes {})
+    cg_body(mut c, mut types, tree, sig, id)?
+    let result = cg_blocked(mut types, c.arena)
+    cg_generalize(mut c, mut types, sig, tree.expr(id).loc, result, start)
+    cg_finish_interior(mut c, mut types, sig.signature_scope)
+    let ty = if generalize && cg_has_free(types, sig.signature)? { result } else { sig.signature }
+    Inference { ty }
+}
+
+priv fn cg_local_function(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, local: luau.ast.LocalId, id: luau.ast.ExprId) fails { InternalCompilerError } {
+    let result = cg_blocked(mut types, c.arena)
+    let loc = tree.local(local).loc
+    let sym = types.symbol_of_local(tree, local)
+    types.scopes[s.raw].bindings.insert(sym, Binding { type_id: result, location: loc })
+    let sig = cg_signature(mut c, mut types, tree, s, id, .None, .Some(loc), .None)?
+    cg_bind_local(c, mut types, tree, s, local, result, true)?
+    cg_bind_local(c, mut types, tree, sig.body_scope, local, sig.signature, true)?
+    let start = c.graph.constraints.len()
+    cg_body(mut c, mut types, tree, sig, id)?
+    cg_generalize(mut c, mut types, sig, loc, result, start)
+    c.module.ast_types.insert(id, result)
+}
+
+priv fn cg_function(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, name: luau.ast.ExprId, id: luau.ast.ExprId) fails { InternalCompilerError } {
+    let start = c.graph.constraints.len()
+    let loc = tree.expr(name).loc
+    let sig = cg_signature(mut c, mut types, tree, s, id, .None, .Some(loc), .None)?
+    let def = cg_def(c, tree, name)?
+    let symbol: Option<Symbol> = match tree.expr_kind(name) {
+        .Local { local, .. } => .Some(types.symbol_of_local(tree, local))
+        .Global(n) => .Some(types.symbol_of_global(tree, n))
+        _ => .None
+    }
+    let binding = Binding { type_id: sig.signature, location: loc }
+    if symbol is .Some(sym) {
+        types.scopes[sig.body_scope.raw].bindings.insert(sym, binding)
+        types.scopes[sig.body_scope.raw].lvalue_types.insert(def, sig.signature)
+    }
+    if symbol.is_some() || tree.expr_kind(name) is .IndexName { .. } {
+        cg_update(c, mut types, tree, sig.body_scope, def, sig.signature)
+    }
+    if tree.expr_kind(name) is .IndexName { expr, index, private_access, op, .. } {
+        let before = c.graph.constraints.len()
+        let prop = types.name_of(tree, index)
+        let expected = cg_index_name(mut c, mut types, tree, s, name, expr, prop, private_access)?.ty
+        let after = c.graph.constraints.len()
+        let push = cg_add(mut c, sig.signature_scope, tree.expr(id).loc, .PushFunctionType(PushFunctionTypeConstraint {
+            expected_function_type: expected, function_type: sig.signature, expr: id, is_self: op == ':'
+        }))
+        cg_depend(mut c, before, after, push, false)
+        let body_start = c.graph.constraints.len()
+        cg_body(mut c, mut types, tree, sig, id)?
+        cg_reverse(mut c, body_start, c.graph.constraints.len(), push)
+    } else { cg_body(mut c, mut types, tree, sig, id)? }
+    let result = cg_blocked(mut types, c.arena)
+    cg_generalize(mut c, mut types, sig, loc, result, start)
+    let previous = cg_lookup(mut c, mut types, s, def, true)?
+    if symbol is .Some(sym) {
+        if sym.local.is_some() { cg_lvalue(mut c, mut types, tree, s, name, result)? }
+        else if previous is .Some(t) { cg_initialize_global(mut c, mut types, sym.name, t, result) }
+        if sym.local.is_some() || previous.is_some() {
+            types.scopes[s.raw].bindings.insert(sym, binding)
+            types.scopes[s.raw].lvalue_types.insert(def, sig.signature)
+        }
+    } else if tree.expr_kind(name) is .IndexName { .. } { cg_lvalue(mut c, mut types, tree, s, name, result)? }
+    else { result = ERROR_TYPE }
+    cg_update(c, mut types, tree, s, def, result)
+}

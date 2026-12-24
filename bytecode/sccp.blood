@@ -1,0 +1,434 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.bytecode
+
+@derive(Copy, Eq)
+pub enum Constness { Undetermined, NotAConstant, Constant(BcOp) }
+
+@derive(Copy)
+pub struct JumpTarget { pub block: BcOp, pub dead: bool = false }
+
+pub struct Sccp {
+    priv runtime: bool = false
+    priv values: Map<BcOp, Constness> = Map.new()
+    priv visited: Set<BcOp> = Set.new()
+    priv flow: Vec<BcOp> = []
+    priv ssa: Vec<BcOp> = []
+    priv block_uses: Vec<Set<BcOp>> = []
+}
+
+pub fn Sccp.new() -> Sccp { Sccp {} }
+
+pub fn Sccp.operand_lattice(s: Sccp, op: BcOp) -> Constness {
+    if op is .Proj(_) | .VmReg(_) | .VmUpvalue(_) { return .NotAConstant }
+    s.values.lookup(op) ?? .Undetermined
+}
+
+priv fn lattice_equal(f: BcFunction, a: Constness, b: Constness) -> bool {
+    if a is .Constant(.Imm(x)) && b is .Constant(.Imm(y)) { return f.immediates[x] == f.immediates[y] }
+    a == b
+}
+
+priv fn meet(f: BcFunction, a: Constness, b: Constness) -> Constness {
+    if a == .Undetermined { return b }
+    if b == .Undetermined || lattice_equal(f, a, b) { return a }
+    .NotAConstant
+}
+
+priv fn as_constant(f: BcFunction, value: BcOp) -> Constant {
+    if value is .Imm(i) {
+        return match f.immediates[i] {
+            .Boolean(v) => .Boolean(v)
+            .Int(n) => .Number(n.to_f64().to_bits())
+            .Import(id) => .Import(id)
+        }
+    }
+    f.meta.constants[value.index()]
+}
+
+priv fn falsey(k: Constant) -> bool { k is .Nil | .Boolean(false) }
+
+priv fn find_or_add_const(mut f: BcFunction, value: Constant) -> BcOp {
+    for i in 0..f.meta.constants.len() {
+        let k = f.meta.constants[i]
+        if value is .Number(a) && k is .Number(b) {
+            if std.f64.from_bits(a) == std.f64.from_bits(b) { return .VmConst(i.to_u32()) }
+        } else if value == k { return .VmConst(i.to_u32()) }
+    }
+    f.add_const(value)
+}
+
+pub fn evaluate_number_binary_op(a: f64, b: f64, op: u32) -> Option<f64> {
+    match op {
+        LOP_ADD => .Some(a + b)
+        LOP_SUB => .Some(a - b)
+        LOP_MUL => .Some(a * b)
+        LOP_DIV => .Some(a / b)
+        LOP_MOD => .Some(a - (a / b).floor() * b)
+        LOP_POW => .Some(a.pow(b))
+        LOP_IDIV => .Some((a / b).floor())
+        _ => .None
+    }
+}
+
+// Runtime constants are TValues. Each evaluation appends a new value, even
+// when a numerically equal value (such as the other signed zero) already exists.
+priv fn Sccp.constant(s: Sccp, mut f: BcFunction, value: Constant) -> BcOp {
+    if s.runtime { f.add_const(value) } else { find_or_add_const(mut f, value) }
+}
+
+priv fn vector_operand(k: Constant) -> Option<[f32; 3]> {
+    match k {
+        .Vectorf(x, y, z, _) => .Some([std.f32.from_bits(x), std.f32.from_bits(y), std.f32.from_bits(z)])
+        .Number(n) => .Some([std.f64.from_bits(n).to_f32(); 3])
+        _ => .None
+    }
+}
+
+priv fn vector_result(a: Constant, b: Constant, op: u32) -> Option<Constant> {
+    let left = vector_operand(a)?
+    let right = vector_operand(b)?
+    let bits: [u32; 3] = [0; 3]
+    let pair = a is .Vectorf(_, _, _, _) && b is .Vectorf(_, _, _, _)
+    for i in 0..3 {
+        let x = left[i]
+        let y = right[i]
+        let v = match op {
+            LOP_ADD if pair => x + y
+            LOP_SUB if pair => x - y
+            LOP_MUL => x * y
+            LOP_DIV => x / y
+            LOP_IDIV if a is .Vectorf(_, _, _, _) && b is .Number(_) => (x.to_f64() / y.to_f64()).floor().to_f32()
+            _ => return .None
+        }
+        bits[i] = v.to_bits()
+    }
+    .Some(.Vectorf(bits[0], bits[1], bits[2], 0))
+}
+
+priv fn constant_kind(k: Constant) -> u32 {
+    match k {
+        .Nil => LBC_CONSTANT_NIL
+        .Boolean(_) => LBC_CONSTANT_BOOLEAN
+        .Number(_) => LBC_CONSTANT_NUMBER
+        .String(_) => LBC_CONSTANT_STRING
+        .Table(_) => LBC_CONSTANT_TABLE
+        .Import(_) => LBC_CONSTANT_IMPORT
+        .Closure(_) => LBC_CONSTANT_CLOSURE
+        .Vectorf(_, _, _, _) => LBC_CONSTANT_VECTOR
+        .Vectord(_, _, _, _) => LBC_CONSTANT_VECTORD
+        .ClassShape(_) => LBC_CONSTANT_CLASS_SHAPE
+    }
+}
+
+priv fn compare_constants(f: BcFunction, a: BcOp, b: BcOp, op: u32) -> Option<bool> {
+    let lhs = as_constant(f, a)
+    let rhs = as_constant(f, b)
+    let eq = false
+    let lt = false
+    let le = false
+    if lhs is .Number(x) && rhs is .Number(y) {
+        let l = std.f64.from_bits(x)
+        let r = std.f64.from_bits(y)
+        eq = l == r
+        lt = l < r
+        le = l <= r
+    } else if lhs is .String(x) && rhs is .String(y) {
+        eq = f.strings[x - 1] == f.strings[y - 1]
+        lt = f.strings[x - 1] < f.strings[y - 1]
+        le = eq || lt
+    } else {
+        if op != LOP_JUMPIFEQ && op != LOP_JUMPIFNOTEQ { return .None }
+        if lhs is .Nil && rhs is .Nil { eq = true }
+        else if lhs is .Boolean(x) && rhs is .Boolean(y) { eq = x == y }
+        else if !(a is .VmConst(_)) || !(b is .VmConst(_)) || constant_kind(lhs) == constant_kind(rhs) { return .None }
+    }
+    // Preserve the complemented comparison for NaNs.
+    .Some(match opcode_to_condition(op) {
+        .Equal => eq
+        .NotEqual => !eq
+        .Less => lt
+        .NotLess => !lt
+        .LessEqual => le
+        .NotLessEqual => !le
+    })
+}
+
+priv fn Sccp.branch(s: Sccp, f: BcFunction, ins: BcInst) -> Option<bool> {
+    let ops = ins.ops.view_of()
+    let .Constant(lhs) = s.operand_lattice(ops[0]) else { return .None }
+    match ins.op {
+        LOP_JUMPIF | LOP_JUMPIFNOT => .Some(falsey(as_constant(f, lhs)) == (ins.op == LOP_JUMPIFNOT))
+        LOP_JUMPIFEQ | LOP_JUMPIFNOTEQ | LOP_JUMPIFLT | LOP_JUMPIFNOTLT | LOP_JUMPIFLE | LOP_JUMPIFNOTLE => {
+            let .Constant(rhs) = s.operand_lattice(ops[1]) else { return .None }
+            compare_constants(f, lhs, rhs, ins.op)
+        }
+        LOP_JUMPXEQKNIL | LOP_JUMPXEQKN | LOP_JUMPXEQKS | LOP_JUMPXEQKB => {
+            let eq = if ins.op == LOP_JUMPXEQKNIL { as_constant(f, lhs) is .Nil }
+                else { compare_constants(f, lhs, ops[3], LOP_JUMPIFEQ)? }
+            .Some(eq != (f.imm_int(ops[1]) != 0))
+        }
+        _ => .None
+    }
+}
+
+pub fn Sccp.jump_targets(s: Sccp, f: BcFunction, node: BcOp) -> Vec<JumpTarget> {
+    let ins: view BcInst = f.instructions[node.index()]
+    let ops = ins.ops.view_of()
+    let target = match ins.op {
+        LOP_LOADB if ops.len() > 1 => return [JumpTarget { block: ops[1] }]
+        LOP_JUMP | LOP_JUMPBACK => return [JumpTarget { block: ops[0] }]
+        LOP_FORGPREP | LOP_FORGPREP_NEXT | LOP_FORGPREP_INEXT => return [JumpTarget { block: ops[3] }]
+        LOP_JUMPIF | LOP_JUMPIFNOT => ops[1]
+        LOP_JUMPIFEQ | LOP_JUMPIFNOTEQ | LOP_JUMPIFLT | LOP_JUMPIFNOTLT | LOP_JUMPIFLE | LOP_JUMPIFNOTLE |
+        LOP_JUMPXEQKNIL | LOP_JUMPXEQKN | LOP_JUMPXEQKS | LOP_JUMPXEQKB | LOP_CMPPROTO => ops[2]
+        LOP_FORNPREP | LOP_FORNLOOP => ops[3]
+        LOP_FORGLOOP => ops[5]
+        _ => return []
+    }
+    let taken = s.branch(f, ins)
+    let result: Vec<JumpTarget> = [JumpTarget { block: target, dead: taken == .Some(false) }]
+    for edge in f.blocks[ins.block.index()].successors {
+        if edge.kind == .Fallthrough {
+            result.push(JumpTarget { block: edge.target, dead: taken == .Some(true) })
+            break
+        }
+    }
+    result
+}
+
+priv fn Sccp.evaluate(s: Sccp, mut f: BcFunction, node: BcOp) -> Constness {
+    let idx = node.index()
+    let op = f.instructions[idx].op
+    match op {
+        LOP_LOADK | LOP_LOADKX | LOP_LOADN | LOP_LOADB => .Constant(f.instructions[idx].ops[0])
+        LOP_LOADNIL => .Constant(s.constant(mut f, .Nil))
+        LOP_MOVE => s.operand_lattice(f.instructions[idx].ops[0])
+        LOP_ADD | LOP_SUB | LOP_MUL | LOP_DIV | LOP_MOD | LOP_POW | LOP_IDIV => {
+            let lhs = s.operand_lattice(f.instructions[idx].ops[0])
+            let rhs = s.operand_lattice(f.instructions[idx].ops[1])
+            if lhs is .Constant(a) && rhs is .Constant(b) &&
+                as_constant(f, a) is .Number(x) && as_constant(f, b) is .Number(y) {
+                let value = evaluate_number_binary_op(std.f64.from_bits(x), std.f64.from_bits(y), op) ?? return .NotAConstant
+                return .Constant(s.constant(mut f, .Number(value.to_bits())))
+            }
+            if s.runtime && lhs is .Constant(.VmConst(a)) && rhs is .Constant(.VmConst(b)) &&
+                vector_result(f.meta.constants[a], f.meta.constants[b], op) is .Some(k) {
+                return .Constant(f.add_const(k))
+            }
+            if lhs == .Undetermined && rhs == .Undetermined { .Undetermined } else { .NotAConstant }
+        }
+        LOP_JUMPIF | LOP_JUMPIFNOT | LOP_JUMPIFEQ | LOP_JUMPIFNOTEQ | LOP_JUMPIFLT | LOP_JUMPIFNOTLT |
+        LOP_JUMPIFLE | LOP_JUMPIFNOTLE | LOP_JUMPXEQKNIL | LOP_JUMPXEQKN | LOP_JUMPXEQKS | LOP_JUMPXEQKB => {
+            if s.branch(f, f.instructions[idx]) is .Some(v) { return .Constant(f.add_imm_bool(v)) }
+            if s.operand_lattice(f.instructions[idx].ops[0]) == .NotAConstant { return .NotAConstant }
+            if op >= LOP_JUMPIFEQ && op <= LOP_JUMPIFNOTLT &&
+                s.operand_lattice(f.instructions[idx].ops[1]) == .NotAConstant { return .NotAConstant }
+            .Undetermined
+        }
+        _ => .NotAConstant
+    }
+}
+
+priv fn Sccp.reach(mut s: Sccp, from_block: BcOp, to: BcOp) {
+    let _ = s.block_uses[to.index()].insert(from_block)
+    if !s.visited.contains(to) { s.flow.push(to) }
+}
+
+priv fn Sccp.visit(mut s: Sccp, mut f: BcFunction, node: BcOp) {
+    let prev = s.operand_lattice(node)
+    let value = Constness.Undetermined
+    if node is .Phi(i) {
+        for v in f.phis[i].ops { value = meet(f, s.operand_lattice(v), value) }
+    } else {
+        let idx = node.index()
+        // A captured reference can be changed by SETUPVAL outside this graph.
+        if f.instructions[idx].op == LOP_CAPTURE && f.imm_int(f.instructions[idx].ops[0]).to_u32() == LCT_REF {
+            let src = f.instructions[idx].ops[1]
+            if (src is .Inst(_) | .Phi(_)) && s.operand_lattice(src) != .NotAConstant {
+                s.values.insert(src, .NotAConstant)
+                for user in f.uses_of(src) { s.ssa.push(user) }
+            }
+        }
+        let result = s.evaluate(mut f, node)
+        value = meet(f, result, prev)
+        let targets = s.jump_targets(f, node)
+        for target in targets {
+            if !target.dead { s.reach(f.instructions[idx].block, target.block) }
+        }
+    }
+    if !lattice_equal(f, value, prev) {
+        for user in f.uses_of(node) { s.ssa.push(user) }
+    }
+    s.values.insert(node, value)
+}
+
+pub fn Sccp.propagate(mut s: Sccp, mut f: BcFunction) {
+    s.block_uses = Vec.filled(f.blocks.len(), Set.new())
+    let _ = s.block_uses[f.exit_block.index()].insert(f.exit_block)
+    s.reach(f.entry_block, f.entry_block)
+    let flow: u64 = 0
+    let ssa: u64 = 0
+    while flow < s.flow.len() || ssa < s.ssa.len() {
+        while flow < s.flow.len() {
+            let block = s.flow[flow]
+            flow += 1
+            if !s.visited.insert(block) { continue }
+            let idx = block.index()
+            for i in 0..f.blocks[idx].phis.len() {
+                let node = f.blocks[idx].phis[i]
+                s.visit(mut f, node)
+            }
+            let n = f.blocks[idx].ops.len()
+            for i in 0..n {
+                let node = f.blocks[idx].ops[i]
+                s.visit(mut f, node)
+            }
+            let branch = n != 0 && !s.jump_targets(f, f.blocks[idx].ops[n - 1]).is_empty()
+            for edge in f.blocks[idx].successors {
+                if edge.kind == .Fallthrough && (!branch || s.block_uses[edge.target.index()].contains(block)) {
+                    s.reach(block, edge.target)
+                }
+            }
+        }
+        while ssa < s.ssa.len() {
+            let node = s.ssa[ssa]
+            ssa += 1
+            s.visit(mut f, node)
+        }
+    }
+}
+
+priv fn is_load(op: u32) -> bool { op is LOP_LOADK | LOP_LOADKX | LOP_LOADN | LOP_LOADB | LOP_LOADNIL }
+
+priv fn remove_dead_edges(mut block: BcBlock, targets: [JumpTarget]) {
+    let live: BcOp = .None
+    for target in targets {
+        if target.dead {
+            block.successors.retain { edge => edge.target != target.block }
+        } else { live = target.block }
+    }
+    if live == .None { return }
+    for edge in mut block.successors {
+        if edge.target == live {
+            edge.kind = .Fallthrough
+            return
+        }
+    }
+    block.successors.push(BcBlockEdge { kind: .Fallthrough, target: live })
+}
+
+priv fn Sccp.replace_uses(s: Sccp, mut f: BcFunction) {
+    for node in s.values.keys_view() {
+        let .Inst(i) = node else { continue }
+        let .Constant(value) = s.operand_lattice(node) else { continue }
+        let op = f.instructions[i].op
+        if is_load(op) { continue }
+        if is_jump_d(op) {
+            let targets = s.jump_targets(f, node)
+            let idx = f.instructions[i].block.index()
+            remove_dead_edges(mut f.blocks[idx], targets)
+            f.erase_op(node)
+        } else {
+            let load = if value is .Imm(id) {
+                if f.immediates[id] is .Boolean(_) { LOP_LOADB } else { LOP_LOADN }
+            } else { LOP_LOADK }
+            f.instructions[i].op = load
+            f.set_ops(node, [value])
+        }
+    }
+}
+
+priv fn Sccp.simplify_phis(s: Sccp, mut f: BcFunction) {
+    for block in s.visited.items_view() {
+        let id = block.index()
+        let phis = f.blocks[id].phis.clone()
+        for phi in phis {
+            let i = phi.index()
+            if f.phis[i].ops.is_empty() { continue }
+            let unique = f.phis[i].ops[0]
+            if (f.phis[i].ops.any { x => x != unique }) { continue }
+            let users = std.mem.replace(mut f.phis[i].uses, [])
+            for user in users { f.replace_operand(user, phi, unique) }
+            f.set_ops(phi, [])
+            remove_value(mut f.blocks[id].phis, phi)
+        }
+    }
+}
+
+priv fn mark_dead_blocks(mut f: BcFunction) {
+    // Use forward reachability. The order of worklist visits can leave stale block uses.
+    let live = Vec.filled<bool>(f.blocks.len(), false)
+    let work: Vec<BcOp> = [f.entry_block]
+    live[f.entry_block.index()] = true
+    live[f.exit_block.index()] = true
+    while (try work.pop()).ok() is .Some(block) {
+        for edge in f.blocks[block.index()].successors {
+            if !live[edge.target.index()] {
+                live[edge.target.index()] = true
+                work.push(edge.target)
+            }
+        }
+    }
+    for i in 0..live.len() {
+        if !live[i] { f.blocks[i].dead = true }
+    }
+}
+
+priv fn Sccp.arith_to_k(s: Sccp, mut f: BcFunction) {
+    for block in 0..f.blocks.len() {
+        if s.block_uses[block].is_empty() { continue }
+        let erase: Vec<BcOp> = []
+        for i in 0..f.blocks[block].ops.len() {
+            let node = f.blocks[block].ops[i]
+            let id = node.index()
+            let op = f.instructions[id].op
+            if op < LOP_ADD || op > LOP_POW || f.instructions[id].ops.len() != 2 { continue }
+            let left = f.instructions[id].ops[0]
+            let right = f.instructions[id].ops[1]
+            let rhs = s.operand_lattice(left) == .NotAConstant
+            let reg = if rhs { left } else { right }
+            let prev = if rhs { right } else { left }
+            if s.operand_lattice(reg) != .NotAConstant { continue }
+            // Keep compact LOADN immediates out of the constant pool.
+            let .Constant(.VmConst(k)) = s.operand_lattice(prev) else { continue }
+            let .Number(bits) = f.meta.constants[k] else { continue }
+            if !rhs && !(op is LOP_ADD | LOP_MUL | LOP_SUB | LOP_DIV) { continue }
+            let v = std.f64.from_bits(bits)
+            if (v == 0.0 && (op == LOP_ADD || (op == LOP_SUB && rhs))) ||
+                (v == 1.0 && (op == LOP_MUL || (rhs && (op == LOP_POW || op == LOP_DIV)))) {
+                f.instructions[id].op = LOP_MOVE
+                f.set_ops(node, [reg])
+            } else if v == 0.0 && (op == LOP_MUL || (op == LOP_POW && rhs)) {
+                f.instructions[id].op = LOP_LOADN
+                let imm = f.add_imm_int(if op == LOP_MUL { 0 } else { 1 })
+                f.set_ops(node, [imm])
+            } else if v != 0.0 && v != 1.0 {
+                if !rhs && (op == LOP_SUB || op == LOP_DIV) {
+                    f.instructions[id].op = if op == LOP_SUB { LOP_SUBRK } else { LOP_DIVRK }
+                    f.set_ops(node, [.VmConst(k), reg])
+                } else {
+                    f.instructions[id].op = LOP_ADDK + (op - LOP_ADD)
+                    f.set_ops(node, [reg, .VmConst(k)])
+                }
+            }
+            erase.push(prev)
+        }
+        for v in erase {
+            if v is .Inst(i) && f.instructions[i].uses.is_empty() &&
+                (is_load(f.instructions[i].op) || f.instructions[i].op == LOP_GETUPVAL) { f.erase_op(v) }
+        }
+    }
+}
+
+pub fn Sccp.rewrite(s: Sccp, mut f: BcFunction) {
+    s.arith_to_k(mut f)
+    s.replace_uses(mut f)
+    s.simplify_phis(mut f)
+    mark_dead_blocks(mut f)
+}
+
+pub fn fold_constants(mut f: BcFunction, runtime: bool = false) {
+    let s = Sccp { runtime }
+    s.propagate(mut f)
+    s.rewrite(mut f)
+}

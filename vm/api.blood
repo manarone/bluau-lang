@@ -1,0 +1,1307 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// The API for native functions and embedders (upstream `lapi.cpp`).
+///
+/// `lua_name(L, ...)` is `vm.name(...)`. Every operation works on the current thread; `enter_thread` switches
+/// to another one. An index is positive from the current function's first argument on, negative from the top of
+/// the stack, or a pseudo-index.
+///
+/// The caller handles stack reservation, by using less than `LUA_MINSTACK` slots or by calling `check_stack`.
+/// A push that has no room left raises an error, so every push can fail.
+///
+/// Operations that create objects run the collector first. An object that is only in a native function's
+/// variables, not on the stack or otherwise reachable, may be gone after that.
+namespace luau.vm
+
+pub const LUA_REGISTRYINDEX: i32 = -10000
+pub const LUA_ENVIRONINDEX: i32 = -10001
+pub const LUA_GLOBALSINDEX: i32 = -10002
+pub const LUA_NOREF: i32 = -1
+pub const LUA_REFNIL: i32 = 0
+
+/// The pseudo-index of the `i`th upvalue of the running native function.
+@inline(always) pub fn upvalue_index(i: i32) -> i32 { LUA_GLOBALSINDEX - i }
+
+/// The environment that new functions get: `getcurrenv`.
+pub fn Vm.current_env(vm: Vm) -> TableId {
+    // no enclosing function? use global table as environment
+    if vm.cur.ci == 0 { vm.cur.gt } else { vm.heap.closures[vm.current_function().raw].env }
+}
+
+/// The running function: `curr_func`.
+@inline(always)
+pub fn Vm.current_function(vm: Vm) -> ClosureId { vm.cur.stack[vm.cur.base_ci[vm.cur.ci].func].as_closure() }
+
+/// The value at an index, `.None` if there is none: `luaA_toobject`.
+@inline
+pub fn Vm.arg(vm: Vm, idx: i32) -> Option<Value> {
+    if idx > 0 {
+        let at = vm.cur.base + idx.to_u64() - 1
+        if at >= vm.cur.top { .None } else { .Some(vm.cur.stack[at]) }
+    } else if idx > LUA_REGISTRYINDEX {
+        .Some(vm.cur.stack[vm.cur.top - (0 - idx).to_u64()])
+    } else {
+        vm.pseudo_value(idx)
+    }
+}
+
+fn Vm.pseudo_value(vm: Vm, idx: i32) -> Option<Value> {
+    match idx {
+        LUA_REGISTRYINDEX => .Some(Value.table(vm.registry)),
+        LUA_ENVIRONINDEX => .Some(Value.table(vm.current_env())),
+        LUA_GLOBALSINDEX => .Some(Value.table(vm.cur.gt)),
+        _ => {
+            let f = vm.current_function()
+            let i = (LUA_GLOBALSINDEX - idx).to_u64()
+            if i <= vm.heap.closures[f.raw].nupvalues { .Some(vm.heap.closures[f.raw].upvals[i - 1]) } else { .None }
+        },
+    }
+}
+
+fn Vm.at_end(vm: Vm, idx: i32) -> Value { vm.arg(idx) ?? NIL }
+
+/// The value at an index, nil if there is none.
+@inline(always)
+pub fn Vm.at(vm: Vm, idx: i32) -> Value {
+    if idx > 0 {
+        let i = vm.cur.base + idx.to_u64() - 1
+        if i >= vm.cur.top { NIL } else { vm.cur.stack[i] }
+    } else {
+        vm.at_end(idx)
+    }
+}
+
+/// The stack slot of an index that isn't a pseudo-index.
+@inline(always)
+fn Vm.slot_of(vm: Vm, idx: i32) -> u64 { if idx > 0 { vm.cur.base + idx.to_u64() - 1 } else { vm.cur.top - (0 - idx).to_u64() } }
+
+/// The table at an index.
+@inline(always) pub fn Vm.table_at(vm: Vm, idx: i32) -> TableId { vm.at(idx).as_table() }
+
+/// Makes sure that `size` more values can be pushed, returning false if that would be too many: `lua_checkstack`.
+pub fn Vm.check_stack(mut vm: Vm, size: i32) -> bool {
+    if size.to_i64() > LUAI_MAXCSTACK.to_i64() || (vm.cur.top - vm.cur.base).to_i64() + size.to_i64() > LUAI_MAXCSTACK.to_i64() { return false } // stack overflow
+    if size > 0 {
+        let n = size.to_u64()
+        // there could be no memory to extend the stack
+        let ok = try {
+            vm.reserve_stack(n)?
+            true
+        } catch { LuaError { .. } => false }
+        if !ok { return false }
+        vm.expand_stack_limit(vm.cur.top + n)
+    }
+    true
+}
+
+/// The same without a limit: `lua_rawcheckstack`.
+pub fn Vm.raw_check_stack(mut vm: Vm, size: u64) fails { LuaError } {
+    vm.reserve_stack(size)?
+    vm.expand_stack_limit(vm.cur.top + size)
+}
+
+/// Makes room for a push: `ensure_stack`.
+@inline(always)
+pub fn Vm.ensure_stack(mut vm: Vm, size: u64) fails { LuaError } {
+    if vm.cur.top + size > vm.cur.base_ci[vm.cur.ci].top { vm.ensure_stack_slow(size)? }
+}
+
+@cold
+fn Vm.ensure_stack_slow(mut vm: Vm, size: u64) fails { LuaError } {
+    if !vm.check_stack(size.to_i32()) {
+        let s = vm.intern("stack overflow")
+        vm.cur.stack[vm.cur.top] = Value.str(s)
+        vm.cur.top += 1
+        fail LuaError { status: LUA_ERRRUN }
+    }
+}
+
+/// Pushes any value.
+@inline(always)
+pub fn Vm.push(mut vm: Vm, v: Value) fails { LuaError } {
+    vm.thread_barrier()
+    vm.ensure_stack(1)?
+    vm.cur.stack[vm.cur.top] = v
+    vm.cur.top += 1
+}
+
+/// Pushes a value that the collector doesn't manage.
+@inline(always)
+fn Vm.push_plain(mut vm: Vm, v: Value) fails { LuaError } {
+    vm.ensure_stack(1)?
+    vm.cur.stack[vm.cur.top] = v
+    vm.cur.top += 1
+}
+
+/// Moves the top `n` values of another thread to this one: `lua_xmove(from, L, n)`.
+pub fn Vm.move_from(mut vm: Vm, from: ThreadId, n: i32) fails { LuaError } {
+    if from.raw == vm.cur_id.raw { return }
+    vm.thread_barrier()
+    let count = n.to_u64()
+    vm.ensure_stack(count)?
+    let ftop = vm.heap.threads[from.raw].state.top - count
+    let top = vm.cur.top
+    if count == 1 {
+        vm.cur.stack[top] = vm.heap.threads[from.raw].state.stack[ftop]
+    } else {
+        let copied = std.slice.copy_from(mut vm.cur.stack.slice_mut(top, top + count), vm.heap.threads[from.raw].state.stack.view_of()[ftop..ftop + count])
+        assert copied == count
+    }
+    vm.heap.threads[from.raw].state.top = ftop
+    vm.cur.top += count
+}
+
+/// Moves the top `n` values of this thread to another one: `lua_xmove(L, to, n)`. An error is raised in this
+/// thread.
+pub fn Vm.move_to(mut vm: Vm, to: ThreadId, n: i32) fails { LuaError } {
+    if to.raw == vm.cur_id.raw { return }
+    let count = n.to_u64()
+    if vm.heap.threads[to.raw].state.has_room(count) {
+        if is_black(vm.heap.threads[to.raw].marked) { vm.heap.barrier_back(LUA_TTHREAD, to.raw) }
+        vm.heap.threads[to.raw].state.take_top(mut vm.cur, count)
+        return
+    }
+    let old = vm.enter_thread(to)
+    let ok = vm.cur.top + count <= vm.cur.base_ci[vm.cur.ci].top || vm.check_stack(n)
+    if ok {
+        vm.thread_barrier()
+        let ftop = vm.heap.threads[old.raw].state.top - count
+        for i in 0..count { vm.cur.stack[vm.cur.top + i] = vm.heap.threads[old.raw].state.stack[ftop + i] }
+        vm.heap.threads[old.raw].state.top = ftop
+        vm.cur.top += count
+    }
+    vm.enter_thread(old)
+    if !ok {
+        let s = vm.intern("stack overflow")
+        vm.push(Value.str(s))?
+        fail vm.raise()
+    }
+}
+
+/// Pushes a copy of a value to another thread: `lua_xpush`.
+pub fn Vm.push_to(mut vm: Vm, to: ThreadId, idx: i32) fails { LuaError } {
+    vm.push_value(idx)?
+    if to.raw != vm.cur_id.raw { vm.move_to(to, 1)? }
+}
+
+/// Creates a coroutine and pushes it: `lua_newthread`.
+pub fn Vm.new_thread(mut vm: Vm) -> ThreadId needs { Host } fails { LuaError } {
+    vm.check_gc()
+    vm.thread_barrier()
+    vm.ensure_stack(1)?
+    let id = vm.create_thread()
+    vm.push(Value.thread(id))?
+    if vm.hooks.userthread { Host.userthread(mut vm, .Some(vm.cur_id), id) }
+    id
+}
+
+// Basic stack manipulation
+
+/// `lua_absindex`.
+pub fn Vm.abs_index(vm: Vm, idx: i32) -> i32 { if idx > 0 || idx <= LUA_REGISTRYINDEX { idx } else { vm.get_top() + idx + 1 } }
+
+/// The number of values the current function has on the stack: `lua_gettop`.
+@inline(always) pub fn Vm.get_top(vm: Vm) -> i32 { (vm.cur.top - vm.cur.base).to_i32() }
+
+/// Removes values from the top or adds nils: `lua_settop`.
+pub fn Vm.set_top(mut vm: Vm, idx: i32) fails { LuaError } {
+    if idx >= 0 {
+        let to = vm.cur.base + idx.to_u64()
+        if to > vm.cur.top {
+            vm.ensure_stack(to - vm.cur.top)?
+            for i in vm.cur.top..to { vm.cur.stack[i] = NIL }
+        }
+        vm.cur.top = to
+    } else {
+        vm.pop((0 - idx - 1).to_u64())
+    }
+}
+
+/// Removes the top `n` values: `lua_pop`.
+@inline(always) pub fn Vm.pop(mut vm: Vm, n: u64) { vm.cur.top -= n }
+
+/// `lua_remove`.
+pub fn Vm.remove(mut vm: Vm, idx: i32) {
+    for i in vm.slot_of(idx) + 1..vm.cur.top { vm.cur.stack[i - 1] = vm.cur.stack[i] }
+    vm.cur.top -= 1
+}
+
+/// Moves the top value to an index, shifting up what is above: `lua_insert`.
+pub fn Vm.insert(mut vm: Vm, idx: i32) {
+    vm.thread_barrier()
+    let p = vm.slot_of(idx)
+    let v = vm.cur.stack[vm.cur.top - 1]
+    let q = vm.cur.top - 1
+    while q > p {
+        vm.cur.stack[q] = vm.cur.stack[q - 1]
+        q -= 1
+    }
+    vm.cur.stack[p] = v
+}
+
+/// Pops a value into an index: `lua_replace`.
+pub fn Vm.replace(mut vm: Vm, idx: i32) needs { Host } {
+    vm.thread_barrier()
+    let v = vm.cur.stack[vm.cur.top - 1]
+    if idx > LUA_REGISTRYINDEX {
+        vm.cur.stack[vm.slot_of(idx)] = v
+    } else if idx == LUA_ENVIRONINDEX {
+        let f = vm.current_function()
+        vm.heap.closures[f.raw].env = v.as_table()
+        vm.heap.note_env(v.as_table())
+        vm.barrier(LUA_TFUNCTION, f.raw, v)
+    } else if idx == LUA_GLOBALSINDEX {
+        vm.cur.gt = v.as_table()
+    } else if idx == LUA_REGISTRYINDEX {
+        vm.registry = v.as_table()
+    } else {
+        let f = vm.current_function()
+        vm.heap.closures[f.raw].upvals[(LUA_GLOBALSINDEX - idx - 1).to_u64()] = v
+        vm.barrier(LUA_TFUNCTION, f.raw, v)
+    }
+    vm.cur.top -= 1
+}
+
+/// Pushes a copy of the value at an index: `lua_pushvalue`.
+pub fn Vm.push_value(mut vm: Vm, idx: i32) fails { LuaError } { vm.push(vm.at(idx))? }
+
+// Access functions
+
+/// The type of a value, `LUA_TNONE` if there is none: `lua_type`.
+@inline
+pub fn Vm.type_at(vm: Vm, idx: i32) -> i32 { if vm.arg(idx) is .Some(v) { v.tag.to_i32() } else { LUA_TNONE } }
+
+@inline pub fn Vm.is_nil(vm: Vm, idx: i32) -> bool { vm.type_at(idx) == 0 }
+@inline pub fn Vm.is_none(vm: Vm, idx: i32) -> bool { vm.type_at(idx) < 0 }
+@inline pub fn Vm.is_none_or_nil(vm: Vm, idx: i32) -> bool { vm.type_at(idx) <= 0 }
+@inline pub fn Vm.is_boolean(vm: Vm, idx: i32) -> bool { vm.at(idx).tag == LUA_TBOOLEAN }
+@inline pub fn Vm.is_table(vm: Vm, idx: i32) -> bool { vm.at(idx).tag == LUA_TTABLE }
+@inline pub fn Vm.is_function(vm: Vm, idx: i32) -> bool { vm.at(idx).tag == LUA_TFUNCTION }
+@inline pub fn Vm.is_vector(vm: Vm, idx: i32) -> bool { vm.at(idx).tag == LUA_TVECTOR }
+@inline pub fn Vm.is_thread(vm: Vm, idx: i32) -> bool { vm.at(idx).tag == LUA_TTHREAD }
+@inline pub fn Vm.is_buffer(vm: Vm, idx: i32) -> bool { vm.at(idx).tag == LUA_TBUFFER }
+
+pub fn Vm.is_cfunction(vm: Vm, idx: i32) -> bool {
+    let v = vm.at(idx)
+    v.is_function() && vm.heap.closures[v.bits].is_c
+}
+
+pub fn Vm.is_lfunction(vm: Vm, idx: i32) -> bool {
+    let v = vm.at(idx)
+    v.is_function() && !vm.heap.closures[v.bits].is_c
+}
+
+/// Whether a value is a number or a string that converts to one: `lua_isnumber`.
+pub fn Vm.is_number(vm: Vm, idx: i32) -> bool { vm.to_number(idx).is_some() }
+
+/// Whether a value is a string or a number: `lua_isstring`.
+pub fn Vm.is_string(vm: Vm, idx: i32) -> bool {
+    let t = vm.at(idx).tag
+    t == LUA_TSTRING || t == LUA_TNUMBER
+}
+
+pub fn Vm.is_userdata(vm: Vm, idx: i32) -> bool {
+    let t = vm.at(idx).tag
+    t == LUA_TUSERDATA || t == LUA_TLIGHTUSERDATA
+}
+
+/// `lua_rawequal`.
+pub fn Vm.raw_equal(vm: Vm, a: i32, b: i32) -> bool {
+    if vm.arg(a) is .Some(x) { if vm.arg(b) is .Some(y) { x.raw_equal(y) } else { false } } else { false }
+}
+
+/// Compares like the `==` operator: `lua_equal`.
+pub fn Vm.equal(mut vm: Vm, a: i32, b: i32) -> bool needs { Host } fails { LuaError } {
+    let .Some(x) = vm.arg(a) else { return false }
+    let .Some(y) = vm.arg(b) else { return false }
+    x.tag == y.tag && vm.equal_val(x, y)?
+}
+
+/// Compares like the `<` operator: `lua_lessthan`.
+pub fn Vm.less_than(mut vm: Vm, a: i32, b: i32) -> bool needs { Host } fails { LuaError } {
+    let .Some(x) = vm.arg(a) else { return false }
+    let .Some(y) = vm.arg(b) else { return false }
+    vm.val_less_than(x, y)?
+}
+
+/// The number a value is or converts to: `luaV_tonumber`.
+@inline
+pub fn Vm.val_to_number(vm: Vm, v: Value) -> Option<f64> {
+    if v.is_num() { .Some(v.as_num()) } else if v.is_str() { str_to_num(vm.heap.strings[v.bits].bytes()) } else { .None }
+}
+
+/// `lua_tonumberx`.
+@inline
+pub fn Vm.to_number(vm: Vm, idx: i32) -> Option<f64> { vm.val_to_number(vm.at(idx)) }
+
+/// `lua_tointegerx`.
+pub fn Vm.to_integer(vm: Vm, idx: i32) -> Option<i32> { if vm.to_number(idx) is .Some(n) { .Some(num_to_int(n)) } else { .None } }
+
+/// `lua_tounsignedx`.
+pub fn Vm.to_unsigned(vm: Vm, idx: i32) -> Option<u32> { if vm.to_number(idx) is .Some(n) { .Some(num_to_unsigned(n)) } else { .None } }
+
+/// Whether a value is neither nil nor false: `lua_toboolean`.
+@inline
+pub fn Vm.to_boolean(vm: Vm, idx: i32) -> bool { !vm.at(idx).is_false() }
+
+/// The string at an index: `lua_tolstring`. A number is converted in place. `str_bytes` has the contents.
+pub fn Vm.to_string(mut vm: Vm, idx: i32) -> Option<StrId> needs { Host } {
+    let v = vm.at(idx)
+    if v.is_str() { return .Some(v.as_str()) }
+    if !v.is_num() { return .None }
+    vm.thread_barrier()
+    let s = vm.intern(num_to_bytes(v.as_num()))
+    if idx > LUA_REGISTRYINDEX { vm.cur.stack[vm.slot_of(idx)] = Value.str(s) }
+    vm.check_gc()
+    .Some(s)
+}
+
+/// The string at an index and its atom, `.None` for anything else: `lua_tolstringatom`.
+pub fn Vm.to_string_atom(mut vm: Vm, idx: i32) -> Option<(StrId, i16)> needs { Host } {
+    let v = vm.at(idx)
+    if !v.is_str() { return .None }
+    .Some((v.as_str(), vm.atom_of(v.as_str())))
+}
+
+/// The method a `__namecall` metamethod was called for and its atom: `lua_namecallatom`.
+pub fn Vm.namecall_atom(mut vm: Vm) -> Option<(StrId, i16)> needs { Host } {
+    let s = vm.cur.namecall
+    if s.is_none() { return .None }
+    .Some((s, vm.atom_of(s)))
+}
+
+/// `lua_objlen`.
+pub fn Vm.obj_len(mut vm: Vm, idx: i32) -> i32 {
+    let v = vm.at(idx)
+    match v.tag {
+        LUA_TSTRING => vm.heap.strings[v.bits].len.to_i32(),
+        LUA_TUSERDATA => vm.heap.udata[v.bits].data.len().to_i32(),
+        LUA_TBUFFER => vm.heap.buffers[v.bits].data.len().to_i32(),
+        LUA_TTABLE => vm.heap.tables[v.bits].length().to_i32(),
+        _ => 0,
+    }
+}
+
+/// The function id of a native function: `lua_tocfunction`.
+pub fn Vm.to_cfunction(vm: Vm, idx: i32) -> Option<u32> {
+    if vm.is_cfunction(idx) { .Some(vm.heap.closures[vm.at(idx).bits].f) } else { .None }
+}
+
+/// `lua_tolightuserdata`.
+pub fn Vm.to_light_userdata(vm: Vm, idx: i32) -> Option<u64> {
+    let v = vm.at(idx)
+    if v.tag == LUA_TLIGHTUSERDATA { .Some(v.bits) } else { .None }
+}
+
+/// `lua_tolightuserdatatagged`.
+pub fn Vm.to_light_userdata_tagged(vm: Vm, idx: i32, tag: u32) -> Option<u64> {
+    let v = vm.at(idx)
+    if v.tag == LUA_TLIGHTUSERDATA && v.extra == tag { .Some(v.bits) } else { .None }
+}
+
+/// The userdata at an index: `lua_touserdata`. Its bytes are in `vm.heap.udata`.
+pub fn Vm.to_userdata(vm: Vm, idx: i32) -> Option<UdataId> {
+    let v = vm.at(idx)
+    if v.tag == LUA_TUSERDATA { .Some(v.as_udata()) } else { .None }
+}
+
+/// `lua_touserdatatagged`.
+pub fn Vm.to_userdata_tagged(vm: Vm, idx: i32, tag: u32) -> Option<UdataId> {
+    let v = vm.at(idx)
+    if v.tag == LUA_TUSERDATA && vm.heap.udata[v.bits].tag.to_u32() == tag { .Some(v.as_udata()) } else { .None }
+}
+
+/// The tag of userdata, -1 for anything else: `lua_userdatatag`.
+pub fn Vm.userdata_tag(vm: Vm, idx: i32) -> i32 {
+    let v = vm.at(idx)
+    if v.tag == LUA_TUSERDATA { vm.heap.udata[v.bits].tag.to_i32() } else { -1 }
+}
+
+/// `lua_lightuserdatatag`.
+pub fn Vm.light_userdata_tag(vm: Vm, idx: i32) -> i32 {
+    let v = vm.at(idx)
+    if v.tag == LUA_TLIGHTUSERDATA { v.extra.to_i32() } else { -1 }
+}
+
+/// `lua_tothread`.
+pub fn Vm.to_thread(vm: Vm, idx: i32) -> Option<ThreadId> {
+    let v = vm.at(idx)
+    if v.tag == LUA_TTHREAD { .Some(v.as_thread()) } else { .None }
+}
+
+/// The buffer at an index: `lua_tobuffer`. Its bytes are in `vm.heap.buffers`.
+pub fn Vm.to_buffer(vm: Vm, idx: i32) -> Option<BufferId> {
+    let v = vm.at(idx)
+    if v.tag == LUA_TBUFFER { .Some(v.as_buffer()) } else { .None }
+}
+
+/// A number that identifies an object while it lives, like an address: `lua_topointer`.
+pub fn Vm.to_pointer(vm: Vm, idx: i32) -> u64 { vm.at(idx).address() }
+
+pub fn Value.address(v: Value) -> u64 {
+    if v.tag == LUA_TLIGHTUSERDATA { v.bits } else if v.is_collectable() { 0x500000000000 + (v.tag.to_u64() << 36) + v.bits * 16 } else { 0 }
+}
+
+// Push functions
+
+@inline pub fn Vm.push_nil(mut vm: Vm) fails { LuaError } { vm.push_plain(NIL)? }
+@inline pub fn Vm.push_number(mut vm: Vm, n: f64) fails { LuaError } { vm.push_plain(Value.num(n))? }
+@inline pub fn Vm.push_integer(mut vm: Vm, n: i32) fails { LuaError } { vm.push_plain(Value.num(n.to_f64()))? }
+@inline pub fn Vm.push_unsigned(mut vm: Vm, n: u32) fails { LuaError } { vm.push(Value.num(n.to_f64()))? }
+@inline pub fn Vm.push_boolean(mut vm: Vm, b: bool) fails { LuaError } { vm.push_plain(Value.boolean(b))? }
+@inline pub fn Vm.push_vector(mut vm: Vm, x: f32, y: f32, z: f32) fails { LuaError } { vm.push_plain(Value.vector(x, y, z))? }
+
+fn Vm.check_string_size(mut vm: Vm, len: u64) fails { LuaError } {
+    if len > MAXSSIZE { fail vm.too_big_error("string too big", MAXSSIZE) }
+    vm.check_alloc(len)?
+}
+
+/// Pushes a string: `lua_pushlstring`.
+pub fn Vm.push_string(mut vm: Vm, s: [u8]) needs { Host } fails { LuaError } {
+    vm.check_gc()
+    vm.check_string_size(s.len())?
+    let id = vm.intern(s)
+    vm.push(Value.str(id))?
+}
+
+/// Pushes a string that was built in a buffer, taking the buffer.
+pub fn Vm.push_string_from(mut vm: Vm, move s: Vec<u8>) needs { Host } fails { LuaError } {
+    vm.check_gc()
+    vm.check_string_size(s.len())?
+    let id = vm.intern_from(move s)
+    vm.push(Value.str(id))?
+}
+
+/// Pushes a formatted message, which upstream cuts off at 511 bytes: `lua_pushfstring`.
+pub fn Vm.push_message(mut vm: Vm, s: [u8]) needs { Host } fails { LuaError } { vm.push_string(cut_message(s))? }
+
+/// The part of a formatted message that fits upstream's buffer.
+pub fn cut_message(s: [u8]) -> [u8] { if s.len() >= LUA_BUFFERSIZE { s[..LUA_BUFFERSIZE - 1] } else { s } }
+
+/// Pushes a native function that takes the top `nup` values as upvalues: `lua_pushcclosurek`. An empty
+/// `debugname` stands for none, and `cont` 0 for no continuation.
+pub fn Vm.push_cclosure(mut vm: Vm, f: u32, debugname: [u8], nup: u8, cont: u32) needs { Host } fails { LuaError } {
+    vm.check_gc()
+    vm.thread_barrier()
+    vm.ensure_stack(1)?
+    let name = if debugname.len() > 0 { vm.intern(debugname) } else { NO_STR }
+    let env = vm.current_env()
+    let cl = vm.new_cclosure(nup, env, f, cont, name)
+    vm.cur.top -= nup.to_u64()
+    for i in 0..nup.to_u64() { vm.heap.closures[cl.raw].upvals[i] = vm.cur.stack[vm.cur.top + i] }
+    vm.push(Value.closure(cl))?
+}
+
+/// `lua_pushcfunction`.
+pub fn Vm.push_cfunction(mut vm: Vm, f: u32, debugname: [u8]) needs { Host } fails { LuaError } { vm.push_cclosure(f, debugname, 0, 0)? }
+
+/// `lua_pushlightuserdatatagged`.
+pub fn Vm.push_light_userdata(mut vm: Vm, p: u64, tag: u32) fails { LuaError } { vm.push_plain(Value.light(p, tag))? }
+
+/// Pushes the current thread. Returns whether it is the main thread: `lua_pushthread`.
+pub fn Vm.push_thread(mut vm: Vm) -> bool fails { LuaError } {
+    vm.push(Value.thread(vm.cur_id))?
+    vm.cur_id.raw == vm.mainthread.raw
+}
+
+// Get functions
+
+/// Replaces the key on top by the value of that field, with metamethods: `lua_gettable`. Returns the type.
+pub fn Vm.get_table(mut vm: Vm, idx: i32) -> i32 needs { Host } fails { LuaError } {
+    vm.thread_barrier()
+    let t = vm.at(idx)
+    let key = vm.cur.stack[vm.cur.top - 1]
+    let v = vm.val_get(t, key)?
+    vm.cur.stack[vm.cur.top - 1] = v
+    v.tag.to_i32()
+}
+
+/// Pushes the value of a field: `lua_getfield`. Returns the type.
+pub fn Vm.get_field(mut vm: Vm, idx: i32, k: [u8]) -> i32 needs { Host } fails { LuaError } {
+    vm.thread_barrier()
+    vm.ensure_stack(1)?
+    let t = vm.at(idx)
+    let key = Value.str(vm.intern(k))
+    let v = vm.val_get(t, key)?
+    vm.push(v)?
+    v.tag.to_i32()
+}
+
+/// `lua_getglobal`.
+pub fn Vm.get_global(mut vm: Vm, k: [u8]) -> i32 needs { Host } fails { LuaError } { vm.get_field(LUA_GLOBALSINDEX, k)? }
+
+/// `lua_rawgetfield`.
+pub fn Vm.raw_get_field(mut vm: Vm, idx: i32, k: [u8]) -> i32 fails { LuaError } {
+    let t = vm.table_at(idx)
+    let key = vm.intern(k)
+    let v = vm.heap.tables[t.raw].get_str(key, vm.heap.strings[key.raw].hash)
+    vm.push(v)?
+    v.tag.to_i32()
+}
+
+/// `lua_rawget`.
+pub fn Vm.raw_get(mut vm: Vm, idx: i32) -> i32 {
+    vm.thread_barrier()
+    let t = vm.table_at(idx)
+    let v = vm.heap.tables[t.raw].get(vm.heap.strings, vm.cur.stack[vm.cur.top - 1])
+    vm.cur.stack[vm.cur.top - 1] = v
+    v.tag.to_i32()
+}
+
+/// `lua_rawgeti`.
+pub fn Vm.raw_geti(mut vm: Vm, idx: i32, n: i32) -> i32 fails { LuaError } {
+    let t = vm.table_at(idx)
+    let v = vm.heap.tables[t.raw].get_num(n)
+    vm.push(v)?
+    v.tag.to_i32()
+}
+
+/// `lua_rawgetptagged`.
+pub fn Vm.raw_getp(mut vm: Vm, idx: i32, p: u64, tag: u32) -> i32 fails { LuaError } {
+    let t = vm.table_at(idx)
+    let v = vm.heap.tables[t.raw].slot_value(vm.heap.tables[t.raw].find_light(p, tag))
+    vm.push(v)?
+    v.tag.to_i32()
+}
+
+/// Pushes a new table: `lua_createtable`.
+pub fn Vm.create_table(mut vm: Vm, narray: u64, nrec: u64) needs { Host } fails { LuaError } {
+    vm.check_gc()
+    vm.thread_barrier()
+    vm.ensure_stack(1)?
+    let t = vm.table_new(narray, nrec)?
+    vm.push(Value.table(t))?
+}
+
+/// `lua_newtable`.
+pub fn Vm.new_table(mut vm: Vm) needs { Host } fails { LuaError } { vm.create_table(0, 0)? }
+
+/// `lua_setreadonly`.
+pub fn Vm.set_readonly(mut vm: Vm, idx: i32, enabled: bool) { vm.table_set_readonly(vm.table_at(idx), enabled) }
+
+/// `lua_getreadonly`.
+pub fn Vm.get_readonly(vm: Vm, idx: i32) -> bool { vm.heap.tables[vm.table_at(idx).raw].readonly != 0 }
+
+/// `lua_setsafeenv`.
+pub fn Vm.set_safeenv(mut vm: Vm, idx: i32, enabled: bool) {
+    vm.heap.tables[vm.table_at(idx).raw].safeenv = enabled
+    if !enabled { vm.heap.safe_envs = false }
+}
+
+/// Pushes the metatable of a value, or nothing if it has none: `lua_getmetatable`.
+pub fn Vm.get_metatable(mut vm: Vm, idx: i32) -> bool fails { LuaError } {
+    let v = vm.at(idx)
+    // the metatable of a class object stays hidden
+    let mt = if v.tag == LUA_TCLASS { vm.mt[v.tag] } else { vm.metatable_of(v) }
+    if mt.is_none() { return false }
+    vm.push(Value.table(mt))?
+    true
+}
+
+/// `lua_getfenv`.
+pub fn Vm.get_fenv(mut vm: Vm, idx: i32) fails { LuaError } {
+    let v = vm.at(idx)
+    vm.push(match v.tag {
+        LUA_TFUNCTION => Value.table(vm.heap.closures[v.bits].env),
+        LUA_TTHREAD => Value.table(vm.thread(v.as_thread()).gt),
+        _ => NIL,
+    })?
+}
+
+// Set functions
+
+/// Assigns the value on top to the key below it, with metamethods, and pops both: `lua_settable`.
+pub fn Vm.set_table(mut vm: Vm, idx: i32) needs { Host } fails { LuaError } {
+    let t = vm.at(idx)
+    vm.val_set(t, vm.cur.stack[vm.cur.top - 2], vm.cur.stack[vm.cur.top - 1])?
+    vm.cur.top -= 2 // pop index and value
+}
+
+/// Pops a value into a field: `lua_setfield`.
+pub fn Vm.set_field(mut vm: Vm, idx: i32, k: [u8]) needs { Host } fails { LuaError } {
+    let t = vm.at(idx)
+    let key = Value.str(vm.intern(k))
+    vm.val_set(t, key, vm.cur.stack[vm.cur.top - 1])?
+    vm.cur.top -= 1
+}
+
+/// `lua_setglobal`.
+pub fn Vm.set_global(mut vm: Vm, k: [u8]) needs { Host } fails { LuaError } { vm.set_field(LUA_GLOBALSINDEX, k)? }
+
+/// `lua_rawsetfield`.
+pub fn Vm.raw_set_field(mut vm: Vm, idx: i32, k: [u8]) needs { Host } fails { LuaError } {
+    let t = vm.table_at(idx)
+    if vm.heap.tables[t.raw].is_readonly() { fail vm.readonly_error() }
+    let key = vm.intern(k)
+    vm.table_set(t, Value.str(key), vm.cur.stack[vm.cur.top - 1])?
+    vm.cur.top -= 1
+}
+
+/// `lua_rawset`.
+pub fn Vm.raw_set(mut vm: Vm, idx: i32) needs { Host } fails { LuaError } {
+    let t = vm.table_at(idx)
+    if vm.heap.tables[t.raw].is_readonly() { fail vm.readonly_error() }
+    vm.table_set(t, vm.cur.stack[vm.cur.top - 2], vm.cur.stack[vm.cur.top - 1])?
+    vm.cur.top -= 2
+}
+
+/// `lua_rawseti`.
+pub fn Vm.raw_seti(mut vm: Vm, idx: i32, n: i32) needs { Host } fails { LuaError } {
+    let t = vm.table_at(idx)
+    if vm.heap.tables[t.raw].is_readonly() { fail vm.readonly_error() }
+    vm.table_set_num(t, n, vm.cur.stack[vm.cur.top - 1])?
+    vm.cur.top -= 1
+}
+
+/// `lua_rawsetptagged`.
+pub fn Vm.raw_setp(mut vm: Vm, idx: i32, p: u64, tag: u32) needs { Host } fails { LuaError } {
+    let t = vm.table_at(idx)
+    if vm.heap.tables[t.raw].is_readonly() { fail vm.readonly_error() }
+    let v = vm.cur.stack[vm.cur.top - 1]
+    let slot = vm.table_slot(t, Value.light(p, tag), false)?
+    vm.heap.tables[t.raw].set_slot_value(slot, v)
+    vm.barrier_table(t, v)
+    vm.cur.top -= 1
+}
+
+/// Pops a table or nil and makes it the metatable of a value: `lua_setmetatable`.
+pub fn Vm.set_metatable(mut vm: Vm, idx: i32) needs { Host } fails { LuaError } {
+    let v = vm.at(idx)
+    let top = vm.cur.stack[vm.cur.top - 1]
+    let mt = if top.is_nil() { NO_TABLE } else { top.as_table() }
+    match v.tag {
+        LUA_TTABLE => {
+            if vm.heap.tables[v.bits].is_readonly() { fail vm.readonly_error() }
+            vm.heap.tables[v.bits].metatable = mt
+            vm.barrier(v.tag, v.bits.to_u32(), top)
+        },
+        LUA_TUSERDATA => {
+            vm.heap.udata[v.bits].metatable = mt
+            vm.barrier(v.tag, v.bits.to_u32(), top)
+        },
+        _ => { vm.mt[v.tag] = mt },
+    }
+    vm.cur.top -= 1
+}
+
+/// Pops a table and makes it the environment of a function or thread: `lua_setfenv`.
+pub fn Vm.set_fenv(mut vm: Vm, idx: i32) -> bool needs { Host } {
+    let v = vm.at(idx)
+    let env = vm.cur.stack[vm.cur.top - 1]
+    let ok = true
+    match v.tag {
+        LUA_TFUNCTION => {
+            vm.heap.closures[v.bits].env = env.as_table()
+            vm.heap.note_env(env.as_table())
+        },
+        LUA_TTHREAD => { if v.as_thread().raw == vm.cur_id.raw { vm.cur.gt = env.as_table() } else { vm.heap.threads[v.bits].state.gt = env.as_table() } },
+        _ => { ok = false },
+    }
+    if ok { vm.barrier(v.tag, v.bits.to_u32(), env) }
+    vm.cur.top -= 1
+    ok
+}
+
+// Calls
+
+/// Calls the function below `nargs` arguments on the stack, which are replaced by `nresults` results, or by all
+/// of them for `LUA_MULTRET`: `lua_call`.
+pub fn Vm.call(mut vm: Vm, nargs: i32, nresults: i32) needs { Host } fails { LuaError } {
+    if nresults > nargs + 1 { vm.ensure_stack((nresults - (nargs + 1)).to_u64())? }
+    vm.call_at(vm.cur.top - (nargs + 1).to_u64(), nresults)?
+    if nresults == LUA_MULTRET { vm.expand_stack_limit(vm.cur.top) }
+}
+
+/// The same, but catches errors: `lua_pcall`. After an error, the error object is on the stack, or what the
+/// handler at index `errfunc` returned for it (0 for no handler). Returns the status.
+pub fn Vm.pcall(mut vm: Vm, nargs: i32, nresults: i32, errfunc: i32) -> u8 needs { Host } fails { LuaError } {
+    if nresults > nargs + 1 { vm.ensure_stack((nresults - (nargs + 1)).to_u64())? }
+    let ef: u64 = if errfunc != 0 { vm.slot_of(errfunc) } else { 0 }
+    let status = vm.pcall_at(vm.cur.top - (nargs + 1).to_u64(), nresults, false, ef)
+    if nresults == LUA_MULTRET { vm.expand_stack_limit(vm.cur.top) }
+    status
+}
+
+fn Vm.call_native(mut vm: Vm, f: u32, p: u64) needs { Host } fails { LuaError } {
+    if !vm.check_stack(2) { fail vm.run_error("stack limit") }
+    vm.push_cfunction(f, "")?
+    vm.push(Value.light(p, 0))?
+    vm.call_at(vm.cur.top - 2, 0)?
+}
+
+/// Calls a native function in protected mode with a light userdata as its only argument: `lua_cpcall`. Returns the status; after
+/// an error, the error object is on the stack.
+pub fn Vm.cpcall(mut vm: Vm, f: u32, p: u64) -> u8 needs { Host } {
+    let saved = vm.save_point()
+    let oldtop = vm.cur.top
+    let status = try {
+        vm.call_native(f, p)?
+        LUA_OK
+    } catch { LuaError { status: s } => s }
+    if status == LUA_OK { LUA_OK } else { vm.recover(saved, status, oldtop, 0) }
+}
+
+/// Calls a function from a native function with a continuation, which has to return the result of this:
+/// `lua_callyieldable`. The continuation runs when the call is done, now or after a yield.
+pub fn Vm.call_yieldable(mut vm: Vm, nargs: i32, nresults: i32) -> i32 needs { Host } fails { LuaError } {
+    let cont = vm.heap.closures[vm.current_function().raw].cont
+    vm.call(nargs, nresults)?
+    // yielding means we need to propagate yield; resume will call continuation function later
+    if vm.cur.is_yielded() { return C_CALL_YIELD }
+    vm.run_continuation(cont, LUA_OK)?
+}
+
+/// The same, but the continuation also gets the status of an error: `lua_pcallyieldable`.
+pub fn Vm.pcall_yieldable(mut vm: Vm, nargs: i32, nresults: i32, errfunc: i32) -> i32 needs { Host } fails { LuaError } {
+    let cont = vm.heap.closures[vm.current_function().raw].cont
+    let ci = vm.cur.ci
+    vm.cur.base_ci[ci].savedpc = errfunc.to_u32() // 0 means no error function
+    vm.cur.base_ci[ci].flags |= LUA_CALLINFO_HANDLE
+    let ef: u64 = if errfunc != 0 { vm.cur.base + errfunc.to_u64() - 1 } else { 0 }
+    let status = vm.pcall_at(vm.cur.top - (nargs + 1).to_u64(), nresults, vm.is_yieldable(), ef)
+    // necessary to accommodate functions that return lots of values
+    vm.expand_stack_limit(vm.cur.top)
+    // yielding means we need to propagate yield; resume will call continuation function later
+    if status == LUA_OK && vm.cur.is_yielded() { return C_CALL_YIELD }
+    // the called function has completed synchronously, continuation can use non-protected calls again
+    vm.cur.base_ci[ci].flags &= ~LUA_CALLINFO_HANDLE
+    vm.run_continuation(cont, status)?
+}
+
+// Coroutines
+
+/// `lua_status`.
+pub fn Vm.status(vm: Vm) -> u8 { vm.cur.status }
+
+// lua_CoStatus
+pub const LUA_CORUN: u32 = 0
+pub const LUA_COSUS: u32 = 1
+pub const LUA_CONOR: u32 = 2
+pub const LUA_COFIN: u32 = 3
+pub const LUA_COERR: u32 = 4
+
+/// The state of a coroutine as seen from the current thread: `lua_costatus`.
+pub fn Vm.co_status(vm: Vm, co: ThreadId) -> u32 {
+    if co.raw == vm.cur_id.raw { return LUA_CORUN }
+    let th = vm.heap.threads[co.raw].state
+    if th.status == LUA_YIELD { return LUA_COSUS }
+    if th.status == LUA_BREAK { return LUA_CONOR }
+    if th.status != LUA_OK { return LUA_COERR } // some error occurred
+    if th.ci != 0 { return LUA_CONOR } // does it have frames?
+    if th.top == th.base { return LUA_COFIN }
+    LUA_COSUS // initial state
+}
+
+/// Registers the value at an index to be called when a coroutine is done: `lua_addfinalizer`.
+pub fn Vm.add_finalizer(mut vm: Vm, co: ThreadId, idx: i32) needs { Host } fails { LuaError } {
+    if co.raw == vm.mainthread.raw { fail vm.run_error("cannot register a finalizer on the main thread") }
+    let status = vm.co_status(co)
+    if status == LUA_COFIN || status == LUA_COERR { fail vm.run_error("cannot register a finalizer on dead coroutine") }
+    if vm.hooks.userfinalizer { Host.userfinalizer(mut vm, co)? }
+    let cb = vm.at(idx)
+    // create a callback table if it's not ready
+    let list = vm.thread(co).finalizers
+    if list.is_none() {
+        list = vm.table_new(1, 0)?
+        if co.raw == vm.cur_id.raw { vm.cur.finalizers = list } else { vm.heap.threads[co.raw].state.finalizers = list }
+        vm.barrier(LUA_TTHREAD, co.raw, Value.table(list))
+    }
+    // add a new item
+    let n = vm.heap.tables[list.raw].length().to_i32()
+    vm.table_set_num(list, n + 1, cb)?
+}
+
+/// Pushes a function that runs the finalizers of a finished or, with `toclose`, a cancelled coroutine:
+/// `lua_pushfinalizerfunction`.
+pub fn Vm.push_finalizer_function(mut vm: Vm, co: ThreadId, toclose: bool) needs { Host } fails { LuaError } {
+    vm.push(Value.thread(co))?
+    let ok = vm.thread(co).status == LUA_OK
+    vm.push_integer(if toclose { FINALLY_CANCELLED } else if ok { FINALLY_FINISHED } else { FINALLY_ERROR })?
+    vm.push_cclosure(FN_RUN_FINALIZER, "finalize", 2, CONT_RUN_FINALIZER)?
+}
+
+fn Vm.run_finalizer_y(mut vm: Vm) -> i32 needs { Host } fails { LuaError } {
+    let result = vm.to_integer(upvalue_index(2)) ?? 0
+    let .Some(co) = vm.to_thread(upvalue_index(1)) else { fail vm.run_error("finalizer function has already been called") }
+    if co.raw == vm.cur_id.raw { fail vm.run_error("cannot finalize running thread") }
+    if vm.thread(co).finalizers.is_none() { fail vm.run_error("coroutine has no pending finalizers") }
+    // run_finalizers expects a thread, followed by the finalizer state
+    vm.set_top(0)?
+    vm.push_value(upvalue_index(1))?
+    // clear the thread upvalue so that future calls will error immediately
+    let f = vm.current_function()
+    vm.heap.closures[f.raw].upvals[0] = NIL
+    if result == FINALLY_CANCELLED {
+        vm.prepare_finalize_state(co, result)
+        let old = vm.enter_thread(co)
+        vm.reset_thread()
+        vm.enter_thread(old)
+    } else {
+        vm.prepare_finalize(co, result)?
+    }
+    vm.run_finalizers(false)?
+}
+
+fn Vm.run_finalizer_cont(mut vm: Vm, status: i32) -> i32 needs { Host } fails { LuaError } {
+    if status != LUA_OK.to_i32() { fail LuaError { status: status.to_u8() } }
+    vm.run_finalizers(false)?
+}
+
+// Garbage collection
+
+pub const LUA_GCSTOP: u32 = 0
+pub const LUA_GCRESTART: u32 = 1
+pub const LUA_GCCOLLECT: u32 = 2
+pub const LUA_GCCOUNT: u32 = 3
+pub const LUA_GCCOUNTB: u32 = 4
+pub const LUA_GCISRUNNING: u32 = 5
+pub const LUA_GCSTEP: u32 = 6
+pub const LUA_GCSETGOAL: u32 = 7
+pub const LUA_GCSETSTEPMUL: u32 = 8
+pub const LUA_GCSETSTEPSIZE: u32 = 9
+pub const LUA_GCISPAUSED: u32 = 10
+
+/// Controls the collector: `lua_gc`.
+@overflow(wrap)
+pub fn Vm.gc(mut vm: Vm, what: u32, data: i32) -> i32 needs { Host } {
+    let res: i32 = 0
+    match what {
+        LUA_GCSTOP => { vm.heap.gcthreshold = std.u64.MAX },
+        LUA_GCRESTART => { vm.heap.gcthreshold = vm.heap.totalbytes },
+        LUA_GCCOLLECT => { if vm.heap.gcdisabled == 0 { vm.full_gc() } },
+        LUA_GCCOUNT => { res = (vm.heap.totalbytes >> 10).to_i32() }, // GC values are expressed in Kbytes: #bytes/2^10
+        LUA_GCCOUNTB => { res = (vm.heap.totalbytes & 1023).to_i32() },
+        LUA_GCISRUNNING => { res = if vm.heap.gcthreshold != std.u64.MAX { 1 } else { 0 } },
+        LUA_GCSTEP => {
+            if vm.heap.gcdisabled != 0 { return 0 }
+            let amount = data.to_i64().to_u64() << 10
+            let oldcredit: i64 = if vm.heap.gcstate == GCS_PAUSE { 0 } else { (vm.heap.gcthreshold - vm.heap.totalbytes).to_i64() }
+            // temporarily adjust the threshold so that we can perform GC work
+            vm.heap.gcthreshold = if amount <= vm.heap.totalbytes { vm.heap.totalbytes - amount } else { 0 }
+            // track how much work the loop will actually perform
+            let actualwork: u64 = 0
+            while vm.heap.gcthreshold <= vm.heap.totalbytes {
+                actualwork += vm.gc_advance(false)
+                // end of cycle? signal it
+                if vm.heap.gcstate == GCS_PAUSE {
+                    res = 1
+                    break
+                }
+            }
+            // if cycle hasn't finished, advance threshold forward for the amount of extra work performed
+            if vm.heap.gcstate != GCS_PAUSE {
+                // if a new cycle was triggered by explicit step, old 'credit' of GC work is 0
+                let newthreshold = (vm.heap.totalbytes + actualwork).to_i64() + oldcredit
+                vm.heap.gcthreshold = if newthreshold < 0 { 0 } else { newthreshold.to_u64() }
+            }
+        },
+        LUA_GCSETGOAL => {
+            res = vm.heap.gcgoal.to_i32()
+            vm.heap.gcgoal = data.to_u64()
+        },
+        LUA_GCSETSTEPMUL => {
+            res = vm.heap.gcstepmul.to_i32()
+            vm.heap.gcstepmul = data.to_u64()
+        },
+        LUA_GCSETSTEPSIZE => {
+            res = (vm.heap.gcstepsize >> 10).to_i32()
+            vm.heap.gcstepsize = data.to_u64() << 10
+        },
+        LUA_GCISPAUSED => { res = if vm.heap.gcstate == GCS_PAUSE { 1 } else { 0 } },
+        _ => { res = -1 }, // invalid option
+    }
+    res
+}
+
+/// `lua_setmemcat`.
+pub fn Vm.set_memcat(mut vm: Vm, category: u8) { vm.cur.activememcat = category }
+
+/// The bytes allocated in a memory category, or in all for a negative one: `lua_totalbytes`.
+pub fn Vm.total_bytes(vm: Vm, category: i32) -> u64 {
+    if category < 0 { vm.heap.totalbytes } else { vm.heap.category_bytes(category.to_u64()) }
+}
+
+// Miscellaneous functions
+
+/// Raises the value on top of the stack as an error: `fail vm.raise()` is `lua_error`.
+@inline(always) pub fn Vm.raise(mut vm: Vm) -> LuaError { LuaError { status: LUA_ERRRUN } }
+
+/// Replaces the key on top by the next key and value of a table, or removes it at the end: `lua_next`.
+pub fn Vm.next(mut vm: Vm, idx: i32) -> bool fails { LuaError } {
+    vm.thread_barrier()
+    vm.ensure_stack(1)?
+    let t = vm.table_at(idx)
+    match vm.heap.tables[t.raw].next(vm.heap.strings, vm.cur.stack[vm.cur.top - 1]) {
+        .Entry { key, val } => {
+            vm.cur.stack[vm.cur.top - 1] = key
+            vm.push(val)?
+            true
+        },
+        .End => {
+            vm.cur.top -= 1 // remove key
+            false
+        },
+        .InvalidKey => fail vm.run_error("invalid key to 'next'"),
+    }
+}
+
+/// Pushes the next key and value of a table from the position `iter` on. Returns the position for the next call,
+/// -1 at the end: `lua_rawiter`.
+pub fn Vm.raw_iter(mut vm: Vm, idx: i32, iter: i32) -> i32 fails { LuaError } {
+    vm.thread_barrier()
+    vm.ensure_stack(2)?
+    let t = vm.table_at(idx)
+    let i = iter.to_u32().to_u64()
+    // first we advance iter through the array portion
+    let size = vm.heap.tables[t.raw].array.len()
+    while i < size {
+        let e = vm.heap.tables[t.raw].array[i]
+        i += 1
+        if !e.is_nil() {
+            vm.push(Value.num(i.to_f64()))?
+            vm.push(e)?
+            return i.to_i32()
+        }
+    }
+    // then we advance iter through the hash portion
+    while i - size < vm.heap.tables[t.raw].node.len() {
+        let n = vm.heap.tables[t.raw].node[i - size]
+        i += 1
+        if !n.val.is_nil() {
+            vm.push(n.key())?
+            vm.push(n.val)?
+            return i.to_i32()
+        }
+    }
+    // traversal finished
+    -1
+}
+
+/// Replaces the top `n` values by their concatenation: `lua_concat`.
+pub fn Vm.concat(mut vm: Vm, n: i32) needs { Host } fails { LuaError } {
+    if n >= 2 {
+        vm.check_gc()
+        vm.thread_barrier()
+        vm.concat_values(n.to_u64(), vm.cur.top - vm.cur.base - 1)?
+        vm.cur.top -= (n - 1).to_u64()
+    } else if n == 0 {
+        // push empty string
+        vm.push_string("")?
+    }
+    // else n == 1; nothing to do
+}
+
+/// Pushes userdata with the given bytes: `lua_newuserdatatagged`.
+pub fn Vm.new_userdata(mut vm: Vm, move data: Vec<u8>, tag: u32) -> UdataId needs { Host } fails { LuaError } {
+    vm.check_gc()
+    vm.thread_barrier()
+    vm.ensure_stack(1)?
+    if data.len() > MAXUSIZE { fail vm.too_big_error("userdata too big", MAXUSIZE) }
+    vm.check_alloc(data.len())?
+    let u = vm.heap.new_udata(move data, tag.to_u8(), vm.cur.activememcat)
+    vm.push(Value.udata(u))?
+    u
+}
+
+/// The same, with the metatable registered for the tag: `lua_newuserdatataggedwithmetatable`.
+pub fn Vm.new_userdata_with_metatable(mut vm: Vm, move data: Vec<u8>, tag: u32) -> UdataId needs { Host } fails { LuaError } {
+    let u = vm.new_userdata(move data, tag)?
+    // currently, we always allocate unmarked objects, so forward barrier can be skipped
+    vm.heap.udata[u.raw].metatable = vm.udatamt[tag]
+    u
+}
+
+/// Pushes userdata with its own destructor, an id for `Host.destroy_userdata`: `lua_newuserdatadtor`. The id is
+/// kept in the last 8 bytes.
+pub fn Vm.new_userdata_dtor(mut vm: Vm, move data: Vec<u8>, dtor: u32) -> UdataId needs { Host } fails { LuaError } {
+    data.push_u64_le(dtor.to_u64())
+    vm.new_userdata(move data, UTAG_IDTOR)?
+}
+
+/// Pushes a buffer with the given contents: `lua_newbuffer`.
+pub fn Vm.push_buffer(mut vm: Vm, move data: Vec<u8>) -> BufferId needs { Host } fails { LuaError } {
+    vm.check_gc()
+    vm.thread_barrier()
+    vm.ensure_stack(1)?
+    if data.len() > MAXSSIZE { fail vm.too_big_error("buffer too big", MAXSSIZE) }
+    vm.check_alloc(data.len())?
+    let b = vm.heap.new_buffer(move data, vm.cur.activememcat)
+    vm.push(Value.buffer(b))?
+    b
+}
+
+/// The error for an object that exceeds a size limit: `luaM_toobig`.
+pub fn Vm.too_big_error(mut vm: Vm, what: str, max: u64) -> LuaError {
+    vm.run_error("memory allocation error: $what (exceeds maximum of $max bytes)")
+}
+
+/// The name and value of the `n`th upvalue of a function; native functions have unnamed ones.
+fn Vm.aux_upvalue(vm: Vm, f: Value, n: i32) -> Option<(StrId, Value)> {
+    if !f.is_function() { return .None }
+    let c = vm.heap.closures[f.bits]
+    if n < 1 || n > c.nupvalues.to_i32() { return .None }
+    let i = n.to_u64() - 1
+    let r = c.upvals[i]
+    if c.is_c { return .Some((NO_STR, r)) }
+    let names: [StrId] = vm.heap.protos[c.p.raw].upvalues
+    let v = if r.tag == LUA_TUPVAL { vm.upval_value(r.as_upval()) } else { r }
+    // don't have a name for this upvalue?
+    .Some((if i < names.len() { names[i] } else { NO_STR }, v))
+}
+
+/// Pushes an upvalue of a function and returns its name (`NO_STR` for a nameless one), or `.None` without
+/// pushing: `lua_getupvalue`.
+pub fn Vm.get_upvalue(mut vm: Vm, funcindex: i32, n: i32) -> Option<StrId> fails { LuaError } {
+    let .Some(found) = vm.aux_upvalue(vm.at(funcindex), n) else { return .None }
+    vm.push(found.1)?
+    .Some(found.0)
+}
+
+/// Pops a value into an upvalue of a function and returns its name, or `.None` without popping:
+/// `lua_setupvalue`.
+pub fn Vm.set_upvalue(mut vm: Vm, funcindex: i32, n: i32) -> Option<StrId> needs { Host } {
+    let f = vm.at(funcindex)
+    let .Some(found) = vm.aux_upvalue(f, n) else { return .None }
+    vm.cur.top -= 1
+    let v = vm.cur.stack[vm.cur.top]
+    let r = vm.heap.closures[f.bits].upvals[n.to_u64() - 1]
+    if r.tag == LUA_TUPVAL {
+        vm.set_upval_value(r.as_upval(), v)
+        vm.barrier(LUA_TUPVAL, r.bits.to_u32(), v)
+    } else {
+        vm.heap.closures[f.bits].upvals[n.to_u64() - 1] = v
+    }
+    vm.barrier(LUA_TFUNCTION, f.bits.to_u32(), v)
+    .Some(found.0)
+}
+
+@overflow(wrap)
+fn siphash24(k0: u64, k1: u64, input: u32) -> u64 {
+    let v0 = k0 ^ 0x736f6d6570736575
+    let v1 = k1 ^ 0x646f72616e646f6d
+    let v2 = k0 ^ 0x6c7967656e657261
+    let v3 = k1 ^ 0x7465646279746573
+    let m0 = (4u64 << 56) | input.to_u64() // Top byte is the size of the input
+    v3 ^= m0
+    for i in 0..6u32 {
+        if i == 2 {
+            v0 ^= m0
+            v2 ^= 0xff
+        }
+        v0 += v1
+        v1 = v1.rotate_left(13) ^ v0
+        v0 = v0.rotate_left(32)
+        v2 += v3
+        v3 = v3.rotate_left(16) ^ v2
+        v2 += v1
+        v1 = v1.rotate_left(17) ^ v2
+        v2 = v2.rotate_left(32)
+        v0 += v3
+        v3 = v3.rotate_left(21) ^ v0
+    }
+    v0 ^ v1 ^ v2 ^ v3
+}
+
+/// Sets the key that scrambles the addresses scripts see: `lua_setpointerencodekey`.
+pub fn Vm.set_pointer_encode_key(mut vm: Vm, a: u64, b: u64, c: u64, d: u64) {
+    // Two keys have historically made the encoding an identity
+    let identity = (a == 1 && b == 0 && c == 0 && d == 0) || (a == 0 && b == 1 && c == 0 && d == 0)
+    vm.ptrencactive = !identity
+    // Derive a 512-bit key from the provided seed
+    for i in 0..4u64 {
+        vm.ptrenckey[2 * i] = siphash24(a, b, i.to_u32())
+        vm.ptrenckey[2 * i + 1] = siphash24(c, d, i.to_u32())
+    }
+    // Derive an additional key for the string interning table
+    if vm.ptrencactive {
+        let salt = siphash24(a, b, 4)
+        vm.heap.set_hash_salt(salt.to_u32(), (salt >> 32).to_u32())
+    }
+}
+
+/// `lua_encodepointer`.
+pub fn Vm.encode_pointer(vm: Vm, p: u64) -> u64 {
+    if !vm.ptrencactive { return p }
+    // Feistel cipher transforms the scrambling SipHash into a permutation
+    // Split the block into two pieces
+    let l0 = p & 0xffffffff
+    let r0 = p >> 32
+    // Perform the minimal required four rounds
+    for i in 0..4u64 {
+        let f = siphash24(vm.ptrenckey[i * 2], vm.ptrenckey[i * 2 + 1], r0.to_u32()) & 0xffffffff
+        let rnext = l0 ^ f
+        l0 = r0
+        r0 = rnext
+    }
+    (r0 << 32) | l0
+}
+
+/// Keeps a value alive and returns a number for `raw_geti(LUA_REGISTRYINDEX, ref)`: `lua_ref`.
+pub fn Vm.make_ref(mut vm: Vm, idx: i32) -> i32 needs { Host } fails { LuaError } {
+    let v = vm.at(idx)
+    if v.is_nil() { return LUA_REFNIL }
+    let reg = vm.registry
+    let r = vm.registryfree
+    if r != 0 {
+        // reuse existing slot
+        vm.registryfree = num_to_int(vm.heap.tables[reg.raw].get_num(r).as_num())
+    } else {
+        // no free elements; create new reference
+        r = vm.heap.tables[reg.raw].length().to_i32() + 1
+    }
+    vm.table_set_num(reg, r, v)?
+    r
+}
+
+/// Frees a reference: `lua_unref`.
+pub fn Vm.unref(mut vm: Vm, r: i32) -> i32 {
+    if r <= LUA_REFNIL { return LUA_NOREF }
+    let reg = vm.registry.raw
+    let slot = vm.heap.tables[reg].find_num(r)
+    // NB: no barrier needed because value isn't collectable
+    vm.heap.tables[reg].set_slot_value(slot, Value.num(vm.registryfree.to_f64()))
+    vm.registryfree = r
+    LUA_NOREF
+}
+
+/// Creates a reference that doesn't keep the value alive: `lua_weakref`.
+pub fn Vm.weak_ref(mut vm: Vm, idx: i32) -> i32 needs { Host } fails { LuaError } {
+    let v = vm.at(idx)
+    if v.is_nil() { return LUA_REFNIL }
+    let reg = vm.weakregistry
+    let r = vm.weakregistryfree
+    if r != 0 {
+        // reuse existing slot
+        vm.weakregistryfree = num_to_int(vm.heap.tables[reg.raw].get_num(r).as_num())
+    } else {
+        // no free elements
+        // must use weakregistrytop here: garbage collection may have made
+        // "holes" that are unsafe to reuse until weak_unref is called
+        vm.weakregistrytop += 1
+        r = vm.weakregistrytop
+    }
+    vm.table_set_num(reg, r, v)?
+    r
+}
+
+/// `lua_weakunref`.
+pub fn Vm.weak_unref(mut vm: Vm, r: i32) -> i32 needs { Host } fails { LuaError } {
+    if r <= LUA_REFNIL { return LUA_NOREF }
+    vm.table_set_num(vm.weakregistry, r, Value.num(vm.weakregistryfree.to_f64()))?
+    vm.weakregistryfree = r
+    LUA_NOREF
+}
+
+/// Pushes what a weak reference stands for, nil if it was collected: `lua_getweakref`.
+pub fn Vm.get_weak_ref(mut vm: Vm, r: i32) -> i32 fails { LuaError } {
+    let v = vm.heap.tables[vm.weakregistry.raw].get_num(r)
+    vm.push(v)?
+    v.tag.to_i32()
+}
+
+/// `lua_setuserdatatag`.
+pub fn Vm.set_userdata_tag(mut vm: Vm, idx: i32, tag: u32) { vm.heap.udata[vm.at(idx).bits].tag = tag.to_u8() }
+
+/// Registers a destructor id for a userdata tag, 0 for none: `lua_setuserdatadtor`.
+pub fn Vm.set_userdata_dtor(mut vm: Vm, tag: u32, dtor: u32) { vm.udatagc[tag] = dtor }
+
+/// Registers a mark function id for a userdata tag, 0 for none: `lua_setuserdatamark`.
+pub fn Vm.set_userdata_mark(mut vm: Vm, tag: u32, mark: u32) { vm.udatamark[tag] = mark }
+
+/// Pops the metatable for new userdata of a tag: `lua_setuserdatametatable`.
+pub fn Vm.set_userdata_metatable(mut vm: Vm, tag: u32) {
+    vm.cur.top -= 1
+    vm.udatamt[tag] = vm.cur.stack[vm.cur.top].as_table()
+}
+
+/// `lua_getuserdatametatable`.
+pub fn Vm.get_userdata_metatable(mut vm: Vm, tag: u32) fails { LuaError } {
+    let mt = vm.udatamt[tag]
+    vm.push(if mt.is_none() { NIL } else { Value.table(mt) })?
+}
+
+/// The `__type` of a userdata tag's metatable, or "userdata": `lua_getuserdataname`.
+pub fn Vm.userdata_name(vm: Vm, tag: u32) -> StrId {
+    let mt = vm.udatamt[tag]
+    if !mt.is_none() {
+        let name = vm.tmname[TM_TYPE]
+        let t = vm.heap.tables[mt.raw].get_str(name, vm.heap.strings[name.raw].hash)
+        if t.is_str() { return t.as_str() }
+    }
+    vm.ttname[LUA_TUSERDATA]
+}
+
+/// Registers ids for `Host.direct_access` that stand for the native `__index`, `__newindex` and `__namecall` of a
+/// userdata tag: `lua_registeruserdatadirectaccess`. Only metamethods that are present will be called directly.
+pub fn Vm.register_direct_access(mut vm: Vm, tag: u32, get: u32, set: u32, namecall: u32) -> bool {
+    let mt = vm.udatamt[tag]
+    if mt.is_none() { return false }
+    let indextm = vm.fast_tm(mt, TM_INDEX)
+    if !indextm.is_nil() {
+        vm.udatadirect[tag].indextm = indextm
+        vm.udatadirect[tag].index = get
+    }
+    let newindextm = vm.fast_tm(mt, TM_NEWINDEX)
+    if !newindextm.is_nil() {
+        vm.udatadirect[tag].newindextm = newindextm
+        vm.udatadirect[tag].newindex = set
+    }
+    let namecalltm = vm.fast_tm(mt, TM_NAMECALL)
+    if !namecalltm.is_nil() {
+        vm.udatadirect[tag].namecalltm = namecalltm
+        vm.udatadirect[tag].namecall = namecall
+    }
+    true
+}
+
+/// Registers an id for `Host.direct_field` that reads a field of a userdata tag: `lua_registeruserdatadirectfieldget`.
+pub fn Vm.register_direct_field(mut vm: Vm, tag: u32, field: [u8], id: u32) needs { Host } fails { LuaError } {
+    if vm.udatadirectfields[tag].is_none() {
+        let t = vm.table_new(0, 1)?
+        vm.udatadirectfields[tag] = t
+    }
+    let name = vm.intern(field)
+    vm.heap.fix_str(name)
+    vm.table_set(vm.udatadirectfields[tag], Value.str(name), Value.light(id.to_u64(), 0))?
+}
+
+/// `lua_setlightuserdataname`.
+pub fn Vm.set_light_userdata_name(mut vm: Vm, tag: u32, name: [u8]) {
+    let s = vm.intern(name)
+    vm.heap.fix_str(s) // never collect these names
+    vm.lightuserdataname[tag] = s
+}
+
+/// `lua_getlightuserdataname`.
+pub fn Vm.light_userdata_name(vm: Vm, tag: u32) -> StrId { vm.lightuserdataname[tag] }
+
+/// Pushes a copy of a Luau function that has the current global table as its environment: `lua_clonefunction`.
+pub fn Vm.clone_function(mut vm: Vm, idx: i32) needs { Host } fails { LuaError } {
+    vm.check_gc()
+    vm.thread_barrier()
+    vm.ensure_stack(1)?
+    let cl = vm.at(idx).as_closure()
+    let c = vm.new_lclosure(vm.heap.closures[cl.raw].nupvalues, vm.cur.gt, vm.heap.closures[cl.raw].p)
+    vm.heap.closures[c.raw].upvals = vm.heap.closures[cl.raw].upvals.clone()
+    vm.push(Value.closure(c))?
+}
+
+/// `lua_usesexport`.
+pub fn Vm.uses_export(vm: Vm, idx: i32) -> bool {
+    vm.is_lfunction(idx) && vm.heap.protos[vm.heap.closures[vm.at(idx).bits].p.raw].flags.to_u32() & luau.bytecode.LPF_USES_EXPORT != 0
+}
+
+/// `lua_cleartable`.
+pub fn Vm.clear_table(mut vm: Vm, idx: i32) fails { LuaError } {
+    let t = vm.table_at(idx)
+    if vm.heap.tables[t.raw].is_readonly() { fail vm.readonly_error() }
+    vm.heap.tables[t.raw].clear()
+}
+
+/// Pushes a copy of a table: `lua_clonetable`.
+pub fn Vm.clone_table(mut vm: Vm, idx: i32) needs { Host } fails { LuaError } {
+    vm.check_gc()
+    vm.thread_barrier()
+    vm.ensure_stack(1)?
+    let t = vm.table_clone(vm.table_at(idx))
+    vm.push(Value.table(t))?
+}

@@ -1,0 +1,933 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// Tables (upstream `ltable.cpp`).
+///
+/// Tables keep the elements in two parts: an array part and a hash part. Integer keys >=1 are all
+/// candidates to be kept in the array part. The actual size of the array is the largest n such that
+/// at least half the slots between 0 and n are in use. Hash uses a mix of chained scatter table with
+/// Brent's variation.
+///
+/// A main invariant of these tables is that, if an element is not in its main position (i.e. the
+/// original position that its hash gives to it), then the colliding element is in its own main
+/// position. Hence even when the load factor reaches 100%, performance remains good.
+///
+/// Table keys can be arbitrary values unless they contain NaN. Keys are hashed and compared using raw
+/// equality, so even if the key is a userdata with an overridden __eq, it's not used during hash
+/// lookups.
+///
+/// Each table has a "boundary", defined as the index k where t[k] ~= nil and t[k+1] == nil. The
+/// boundary can be computed using a binary search and can be adjusted when the table is modified;
+/// crucially, Luau enforces an invariant where the boundary must be in the array part - this enforces
+/// a consistent iteration order through the prefix of the table when using pairs(), and allows to
+/// implement algorithms that access elements in 1..#t range more efficiently.
+///
+/// Upstream's functions return pointers to values. Here they return a slot: the index of an array
+/// element, `NODE_SLOT` plus the index of a node, or `NO_SLOT` where upstream returns
+/// `luaO_nilobject`. A slot is good until the table is resized.
+namespace luau.vm
+
+/// Max size of both array and hash part is `2^MAXBITS`.
+pub const MAXBITS: i32 = 26
+pub const MAXSIZE: u64 = 67108864
+
+pub const NODE_SLOT: u64 = 1099511627776
+pub const NO_SLOT: u64 = std.u64.MAX
+
+/// Why a table can't grow: it would need more than `MAXSIZE` elements, or more memory than the allocation limit.
+@derive(Copy) pub struct TableOverflow { pub memory: bool }
+
+@inline(always) @overflow(wrap)
+fn hash_pointer(p: u64) -> u32 {
+    // we discard the high 32-bit portion of the pointer as it doesn't carry much entropy anyway
+    let h = p.to_u32()
+    // MurmurHash3 32-bit finalizer
+    h ^= h >> 16
+    h *= 0x85ebca6b
+    h ^= h >> 13
+    h *= 0xc2b2ae35
+    h ^ (h >> 16)
+}
+
+@inline(always) @overflow(wrap)
+fn hash_num(n: f64) -> u32 {
+    let bits = n.to_bits()
+    // mask out sign bit to make sure -0 and 0 hash to the same value
+    let h1 = bits.to_u32()
+    let h2 = (bits >> 32).to_u32() & 0x7fffffff
+    // finalizer from MurmurHash64B
+    let m: u32 = 0x5bd1e995
+    h1 ^= h2 >> 18
+    h1 *= m
+    h2 ^= h1 >> 22
+    h2 *= m
+    h1 ^= h2 >> 17
+    h1 *= m
+    h2 ^= h1 >> 19
+    h2 *= m
+    // truncated to 32-bit output (normally hash is equal to (uint64_t(h1) << 32) | h2, but we only
+    // really need the lower 32-bit half)
+    h2
+}
+
+@overflow(wrap)
+fn hash_vec(v: Value) -> u32 {
+    // convert -0 to 0 to make sure they hash to the same value
+    let x = v.bits.to_u32()
+    let y = (v.bits >> 32).to_u32()
+    let z = v.extra
+    if x == 0x80000000 { x = 0 }
+    if y == 0x80000000 { y = 0 }
+    if z == 0x80000000 { z = 0 }
+    // scramble bits to make sure that integer coordinates have entropy in lower bits
+    x ^= x >> 17
+    y ^= y >> 17
+    z ^= z >> 17
+    // Optimized Spatial Hashing for Collision Detection of Deformable Objects
+    (x * 73856093) ^ (y * 19349663) ^ (z * 83492791)
+}
+
+/// The hash whose low bits pick the main position of `key`.
+fn hash_key(strings: Vec<Str>, key: Value) -> u32 {
+    match key.tag {
+        LUA_TSTRING => strings[key.bits].hash,
+        LUA_TNUMBER => hash_num(key.as_num()),
+        LUA_TVECTOR => hash_vec(key),
+        LUA_TBOOLEAN => key.bits.to_u32(),
+        LUA_TLIGHTUSERDATA => hash_pointer(key.bits),
+        // upstream hashes the object's address; the type keeps equal handles of different pools apart
+        _ => hash_pointer(key.bits | (key.tag.to_u64() << 28)),
+    }
+}
+
+/// The integer nearest to `n` if `n` is one below 2^32; any other result differs from `n`. This is
+/// cheaper than a conversion that has to handle every input.
+@inline(always)
+fn fast_index(n: f64) -> u32 { (n + 4503599627370496.0).to_bits().to_u32() }
+
+/// The integer a key stands for, if it is appropriate for the array part, -1 otherwise.
+@inline
+fn array_index(key: f64) -> i32 {
+    let i = key.to_i32()
+    if i.to_f64() == key { i } else { -1 }
+}
+
+@inline(always) pub fn Table.size_array(t: Table) -> u64 { t.array.len() }
+/// The number of nodes, counting the shared dummy node that upstream uses for an empty hash part.
+@inline(always) pub fn Table.size_node(t: Table) -> u64 { 1u64 << t.lsizenode.to_u64() }
+
+/// The bytes upstream allocates besides the table header.
+pub fn Table.mem_bytes(t: Table) -> u64 {
+    let cache: u64 = if t.readonly & 2 != 0 { 21 * 16 } else { 0 }
+    t.array.len() * 16 + t.node.len() * 32 + cache
+}
+
+pub fn Table.slot_value(t: Table, slot: u64) -> Value {
+    if slot < NODE_SLOT { t.array[slot] } else if slot == NO_SLOT { NIL } else { t.node[slot - NODE_SLOT].val }
+}
+
+pub fn Table.set_slot_value(mut t: Table, slot: u64, v: Value) {
+    if slot < NODE_SLOT { t.array[slot] = v } else { t.node[slot - NODE_SLOT].val = v }
+}
+
+/// The cached slot number of a slot: `gval2slot`. Only the low bits matter.
+@inline(always) pub fn node_of_slot(slot: u64) -> i32 { (slot & 0x7fffffff).to_i32() }
+
+fn key_equal(n: Node, key: Value) -> bool {
+    if n.kn & 15 != key.tag { return false }
+    match key.tag {
+        LUA_TNUMBER => std.f64.from_bits(n.kbits) == key.as_num(),
+        LUA_TVECTOR => n.key().raw_equal(key),
+        LUA_TLIGHTUSERDATA => n.kbits == key.bits && n.kextra == key.extra,
+        _ => n.kbits == key.bits,
+    }
+}
+
+/// Lookup a node in the main position of the key or look through the node chain.
+@overflow(wrap)
+fn Table.chain_search(t: Table, key: Value, hash: u32) -> u64 {
+    let nodes: [Node] = t.node
+    if nodes.len() == 0 { return NO_SLOT }
+    let i = hash.to_u64() & (nodes.len() - 1)
+    loop {
+        let n = nodes[i]
+        if key_equal(n, key) { return NODE_SLOT + i }
+        let next = n.kn.to_i32() >> 4
+        if next == 0 { return NO_SLOT }
+        i += next.to_i64().to_u64()
+    }
+}
+
+/// The slot of an integer key: `luaH_getnum`.
+@overflow(wrap)
+pub fn Table.find_num(t: Table, key: i32) -> u64 {
+    let u = (key - 1).to_u32().to_u64()
+    if u < t.array.len() { return u }
+    let nodes: [Node] = t.node
+    if nodes.len() == 0 { return NO_SLOT }
+    let nk = key.to_f64()
+    let i = hash_num(nk).to_u64() & (nodes.len() - 1)
+    loop {
+        let kn = nodes[i].kn
+        if kn & 15 == LUA_TNUMBER && std.f64.from_bits(nodes[i].kbits) == nk { return NODE_SLOT + i }
+        let next = kn.to_i32() >> 4
+        if next == 0 { return NO_SLOT }
+        i += next.to_i64().to_u64()
+    }
+}
+
+/// The value of an integer key, nil when absent.
+@inline(always) @overflow(wrap)
+pub fn Table.get_num(t: Table, key: i32) -> Value {
+    let u = (key - 1).to_u32().to_u64()
+    if u < t.array.len() { t.array[u] } else { t.slot_value(t.find_num(key)) }
+}
+
+/// The slot of a string key: `luaH_getstr`.
+@overflow(wrap)
+pub fn Table.find_str(t: Table, key: StrId, hash: u32) -> u64 {
+    let nodes: [Node] = t.node
+    if nodes.len() == 0 { return NO_SLOT }
+    let bits = key.raw.to_u64()
+    let i = hash.to_u64() & (nodes.len() - 1)
+    loop {
+        let kn = nodes[i].kn
+        if kn & 15 == LUA_TSTRING && nodes[i].kbits == bits { return NODE_SLOT + i }
+        let next = kn.to_i32() >> 4
+        if next == 0 { return NO_SLOT }
+        i += next.to_i64().to_u64()
+    }
+}
+
+/// The value of a string key, nil when absent.
+@overflow(wrap)
+pub fn Table.get_str(t: Table, key: StrId, hash: u32) -> Value {
+    let nodes: [Node] = t.node
+    if nodes.len() == 0 { return NIL }
+    let bits = key.raw.to_u64()
+    let i = hash.to_u64() & (nodes.len() - 1)
+    loop {
+        let kn = nodes[i].kn
+        if kn & 15 == LUA_TSTRING && nodes[i].kbits == bits { return nodes[i].val }
+        let next = kn.to_i32() >> 4
+        if next == 0 { return NIL }
+        i += next.to_i64().to_u64()
+    }
+}
+
+/// The slot of a light userdata key: `luaH_getp`.
+pub fn Table.find_light(t: Table, p: u64, tag: u32) -> u64 { t.chain_search(Value.light(p, tag), hash_pointer(p)) }
+
+/// Main search function: `luaH_get`.
+pub fn Table.find(t: Table, strings: Vec<Str>, key: Value) -> u64 {
+    match key.tag {
+        LUA_TNIL => NO_SLOT,
+        LUA_TSTRING => t.find_str(key.as_str(), strings[key.bits].hash),
+        LUA_TNUMBER => {
+            let n = key.as_num()
+            let k = n.to_i32()
+            // index is int?
+            if k.to_f64() == n { t.find_num(k) } else { t.chain_search(key, hash_num(n)) }
+        },
+        _ => t.chain_search(key, hash_key(strings, key)),
+    }
+}
+
+/// The value of `key`, nil when absent.
+@inline pub fn Table.get(t: Table, strings: Vec<Str>, key: Value) -> Value { t.slot_value(t.find(strings, key)) }
+
+/// The index of a key for table traversals, or `.None` for a key that isn't in the table. First goes
+/// all elements in the array part, then elements in the hash part. The beginning of a traversal is
+/// signalled by nil. The result is one past the key's index.
+@overflow(wrap)
+fn Table.find_index(t: Table, strings: Vec<Str>, key: Value) -> Option<u64> {
+    if key.is_nil() { return .Some(0) } // first iteration
+    let i = if key.is_num() { array_index(key.as_num()) } else { -1 }
+    // is `key' inside array part?
+    if 0 < i && i.to_u32().to_u64() <= t.array.len() { return .Some(i.to_u32().to_u64()) }
+    let nodes: [Node] = t.node
+    if nodes.len() == 0 { return .None }
+    let at = hash_key(strings, key).to_u64() & (nodes.len() - 1)
+    loop {
+        let n = nodes[at]
+        // key may be dead already, but it is ok to use it in `next'
+        if key_equal(n, key) || (n.ktag() == LUA_TDEADKEY && n.kextra == key.tag && n.kbits == key.bits) {
+            // hash elements are numbered after array ones
+            return .Some(at + t.array.len() + 1)
+        }
+        let next = n.next()
+        if next == 0 { return .None }
+        at += next.to_i64().to_u64()
+    }
+}
+
+/// What `Table.next` found.
+@derive(Copy)
+pub enum NextEntry { Entry { key: Value, val: Value }, End, InvalidKey }
+
+/// The entry after `key` in traversal order: `luaH_next`.
+pub fn Table.next(t: Table, strings: Vec<Str>, key: Value) -> NextEntry {
+    let .Some(from) = t.find_index(strings, key) else { return .InvalidKey }
+    let i = from
+    while i < t.array.len() {
+        if !t.array[i].is_nil() { return .Entry { key: Value.num((i + 1).to_f64()), val: t.array[i] } }
+        i += 1
+    }
+    i -= t.array.len()
+    while i < t.node.len() {
+        let n = t.node[i]
+        if !n.val.is_nil() { return .Entry { key: n.key(), val: n.val } }
+        i += 1
+    }
+    .End
+}
+
+/// The index of the first element from `index` on that isn't nil, counting array elements first and then nodes, for FORGLOOP.
+@inline(never) @overflow(wrap)
+fn Table.next_used(t: Table, index: u64) -> u64 {
+    let i = index
+    let array: [Value] = t.array
+    while i < array.len() {
+        if array[i].tag != LUA_TNIL { return i }
+        i += 1
+    }
+    let nodes: [Node] = t.node
+    let at = i - array.len()
+    while at < nodes.len() {
+        if nodes[at].val.tag != LUA_TNIL { return at + array.len() }
+        at += 1
+    }
+    std.u64.MAX
+}
+
+/// The first index from `startpos` on that holds `value`, 0 if a nil comes first: `luaH_rawfind`.
+pub fn Table.raw_find(t: Table, startpos: i32, value: Value) -> i32 {
+    // If we start outside the array part, we only need to check the hash part
+    if startpos < 1 || startpos.to_u32().to_u64() > t.array.len() {
+        if t.node.len() == 0 || startpos < 1 { return 0 }
+        let i = startpos
+        while i > 0 {
+            let e = t.slot_value(t.find_num(i))
+            if e.is_nil() { return 0 }
+            if e.raw_equal(value) { return i }
+            i = i.wrapping_add(1)
+        }
+        return 0
+    }
+    if value.is_nil() { return 0 }
+    // If we started inside the array part, boundary invariant ensures that key was inside or not in
+    // the table at all
+    let i = startpos.to_u32().to_u64() - 1
+    let array: [Value] = t.array
+    if value.tag == LUA_TNUMBER {
+        let n = value.as_num()
+        while i < array.len() {
+            if array[i].tag == LUA_TNUMBER && array[i].as_num() == n { return (i + 1).to_i32() }
+            if array[i].tag == LUA_TNIL { return 0 }
+            i += 1
+        }
+        return 0
+    }
+    let tag = value.tag
+    if tag != LUA_TNIL && tag != LUA_TVECTOR && tag != LUA_TLIGHTUSERDATA {
+        // these are equal if their bits are
+        let bits = value.bits
+        while i < array.len() {
+            if array[i].bits == bits && array[i].tag == tag { return (i + 1).to_i32() }
+            if array[i].tag == LUA_TNIL { return 0 }
+            i += 1
+        }
+        return 0
+    }
+    while i < array.len() {
+        if array[i].tag == tag && array[i].raw_equal(value) { return (i + 1).to_i32() }
+        if array[i].tag == LUA_TNIL { return 0 }
+        i += 1
+    }
+    0
+}
+
+// Rehash
+
+fn Table.maybe_set_boundary(mut t: Table, boundary: u64) {
+    if t.lastfree <= 0 { t.lastfree = 0 - boundary.to_i32() }
+}
+
+fn Table.boundary(t: Table) -> u64 {
+    if t.lastfree < 0 { (0 - t.lastfree).to_u64() } else { t.array.len() }
+}
+
+/// Counts integer keys: `nums[i]` is the number of keys between `2^(i-1)` and `2^i`.
+fn count_int(key: f64, mut nums: [u64; 27]) -> u64 {
+    let k = array_index(key)
+    // is `key' an appropriate array index?
+    if 0 < k && k.to_u64() <= MAXSIZE {
+        nums[ceil_log2(k.to_u32()).to_u64()] += 1
+        1
+    } else {
+        0
+    }
+}
+
+fn Table.num_use_array(t: Table, mut nums: [u64; 27]) -> u64 {
+    let ttlg: u64 = 1 // 2^lg
+    let ause: u64 = 0 // summation of `nums'
+    let i: u64 = 1 // count to traverse all array keys
+    for lg in 0..27u64 {
+        let lc: u64 = 0
+        let lim = ttlg
+        if lim > t.array.len() {
+            lim = t.array.len() // adjust upper limit
+            if i > lim { break } // no more elements to count
+        }
+        // count elements in range (2^(lg-1), 2^lg]
+        while i <= lim {
+            if !t.array[i - 1].is_nil() { lc += 1 }
+            i += 1
+        }
+        nums[lg] += lc
+        ause += lc
+        ttlg *= 2
+    }
+    ause
+}
+
+/// Finds the optimal size for the array part. Returns that size and how many elements go there.
+fn compute_sizes(nums: [u64; 27], narray: u64) -> (u64, u64) {
+    let twotoi: u64 = 1 // 2^i
+    let a: u64 = 0 // number of elements smaller than 2^i
+    let na: u64 = 0 // number of elements to go to array part
+    let n: u64 = 0 // optimal size for array part
+    let i: u64 = 0
+    while twotoi / 2 < narray {
+        if nums[i] > 0 {
+            a += nums[i]
+            // more than half elements present?
+            if a > twotoi / 2 {
+                n = twotoi // optimal size (till now)
+                na = a // all elements smaller than n will go to array part
+            }
+        }
+        if a == narray { break } // all elements already counted
+        i += 1
+        twotoi *= 2
+    }
+    (n, na)
+}
+
+/// Resizes both parts and re-inserts every element. `limit` is the most bytes one part may take.
+fn Table.resize(mut t: Table, mut spare: SpareParts, strings: Vec<Str>, limit: u64, nasize: u64, nhsize: u64) fails { TableOverflow } {
+    if nasize > MAXSIZE || nhsize > MAXSIZE { fail TableOverflow { memory: false } }
+    // round up requested hash size
+    let lsizenode: i32 = 0
+    if nhsize != 0 { lsizenode = ceil_log2(nhsize.to_u32()) }
+    // upstream allocates the parts one after the other and undoes the first step if the second one fails
+    if nhsize != 0 && 32u64 << lsizenode.to_u64() > limit { fail TableOverflow { memory: true } }
+    if nasize != t.array.len() && nasize * 16 > limit { fail TableOverflow { memory: true } }
+    let newnode: Vec<Node> = if nhsize != 0 { spare.take_nodes(1u64 << lsizenode.to_u64()) } else { [] }
+    let oldnode = std.mem.replace(mut t.node, move newnode)
+    t.lsizenode = lsizenode.to_u8()
+    t.nodemask8 = ((1u64 << lsizenode.to_u64()) - 1).to_u8()
+    t.lastfree = t.node.len().to_i32() // all positions are free
+
+    let oldsizearray = t.array.len()
+    if nasize > oldsizearray {
+        t.extend_array(mut spare, nasize)
+    } else if nasize < oldsizearray {
+        let kept: Vec<Value> = Vec.with_capacity<Value>(nasize)
+        for i in 0..nasize { kept.push(t.array[i]) }
+        let oldarray = std.mem.replace(mut t.array, move kept)
+        // re-insert elements from vanishing array slice
+        for i in nasize..oldsizearray {
+            if !oldarray[i].is_nil() {
+                // integer number keys from a shrinking slice cannot get into the new array part
+                t.reinsert_key(strings, Value.num((i + 1).to_f64()), oldarray[i], false)
+            }
+        }
+    }
+
+    // re-insert elements from hash part
+    let i = oldnode.len()
+    while i > 0 {
+        i -= 1
+        let old = oldnode[i]
+        if !old.val.is_nil() { t.reinsert_key(strings, old.key(), old.val, true) }
+    }
+    if oldnode.len() != 0 { spare.give_nodes(move oldnode) }
+}
+
+/// Makes the array part larger. The new elements are nil.
+fn Table.extend_array(mut t: Table, mut spare: SpareParts, size: u64) {
+    let len = t.array.len()
+    if size > 16 {
+        t.array.reserve(size - len)
+        for _ in len..size { t.array.push(NIL) }
+        return
+    }
+    let array = spare.take_array(size)
+    if len != 0 { std.slice.copy_from(mut array.slice_mut(0, len), t.array) }
+    let old = std.mem.replace(mut t.array, move array)
+    if len != 0 { spare.give_array(move old) }
+}
+
+/// Makes room in the hash part for one more key that isn't an integer: what `resize` does when the array part keeps its size.
+fn Table.grow_nodes(mut t: Table, mut spare: SpareParts, strings: Vec<Str>, limit: u64) fails { TableOverflow } {
+    let used: u64 = 1
+    for n in t.node { if !n.val.is_nil() { used += 1 } }
+    if used > MAXSIZE { fail TableOverflow { memory: false } }
+    let lsize = ceil_log2(used.to_u32()).to_u64()
+    let size = 1u64 << lsize
+    if size * 32 > limit { fail TableOverflow { memory: true } }
+    let old = std.mem.replace(mut t.node, spare.take_nodes(size))
+    t.lsizenode = lsize.to_u8()
+    t.nodemask8 = (size - 1).to_u8()
+    t.lastfree = size.to_i32() // all positions are free
+    let i = old.len()
+    if i == 0 { return }
+    while i > 0 {
+        i -= 1
+        let n = old[i]
+        if !n.val.is_nil() { t.reinsert_key(strings, n.key(), n.val, true) }
+    }
+    spare.give_nodes(move old)
+}
+
+/// Makes the array part larger for the key after its last one if that is all it takes: the table is a full array without a hash
+/// part, where counting all keys would arrive at the next power of two.
+fn Table.grow_full_array(mut t: Table, mut spare: SpareParts, limit: u64) -> bool fails { TableOverflow } {
+    let len = t.array.len()
+    if t.node.len() != 0 || len >= MAXSIZE || !t.is_array_full() { return false }
+    let size = 1u64 << ceil_log2((len + 1).to_u32()).to_u64()
+    if size * 16 > limit { fail TableOverflow { memory: true } }
+    t.extend_array(mut spare, size)
+    t.lastfree = 0
+    true
+}
+
+/// The array size at least `size` whose last element is a boundary, when `extra` is about to be added.
+@overflow(wrap)
+fn Table.adjust_asize(t: Table, size: u64, extra: i32) -> u64 {
+    let tbound = t.node.len() != 0 || size < t.array.len()
+    let n = size
+    // move the array size up until the boundary is guaranteed to be inside the array part
+    while (extra > 0 && n + 1 == extra.to_u64()) || (tbound && !t.get_num((n + 1).to_i32()).is_nil()) { n += 1 }
+    n
+}
+
+pub fn Table.resize_array(mut t: Table, mut spare: SpareParts, strings: Vec<Str>, limit: u64, nasize: u64) fails { TableOverflow } {
+    if nasize > MAXSIZE { fail TableOverflow { memory: false } }
+    let asize = t.adjust_asize(nasize, -1)
+    let nsize = t.node.len()
+    t.resize(mut spare, strings, limit, asize, nsize)?
+}
+
+pub fn Table.resize_hash(mut t: Table, mut spare: SpareParts, strings: Vec<Str>, limit: u64, nhsize: u64) fails { TableOverflow } {
+    let asize = t.array.len()
+    t.resize(mut spare, strings, limit, asize, nhsize)?
+}
+
+/// Assigns consecutive elements for SETLIST. Gives false if that takes more than making the array longer.
+@inline(never) @overflow(wrap)
+fn Table.set_list(mut t: Table, mut spare: SpareParts, mut total: u64, mut memcats: Vec<u64>, limit: u64, first: u64, values: [Value]) -> bool {
+    let len = t.array.len()
+    let size = first + values.len()
+    if size > len {
+        // the hash part would be built again, which only makes no difference if it has a single key that stays there
+        let single = t.node.len() == 1 && !t.node[0].val.is_nil() && t.node[0].ktag() != LUA_TNUMBER
+        if (t.node.len() != 0 && !single) || size > MAXSIZE || size * 16 > limit { return false }
+        total += (size - len) * 16
+        memcats[t.memcat] += (size - len) * 16
+        t.extend_array(mut spare, size)
+        t.lastfree = t.node.len().to_i32()
+    }
+    let to: [Value] = t.array.slice_mut(first, size)
+    for i in 0..values.len() { to[i] = values[i] }
+    true
+}
+
+/// Copies the elements up to `end`, or all of them if it's negative, to the stack. Returns how many there are, or a larger number
+/// than `room` if they don't fit, aren't all in the array, or are about as many as a native function may use at all.
+@inline(never) @overflow(wrap)
+fn Table.unpack_to(mut t: Table, mut stack: Vec<Value>, first: u64, room: u64, end: i32) -> u64 {
+    let n = if end < 0 { t.length() } else { end.to_u64() }
+    if n > room || n > t.array.len() || n + 3 > LUAI_MAXCSTACK { return std.u64.MAX }
+    let from: [Value] = t.array
+    let to: [Value] = stack.slice_mut(first, first + n)
+    for i in 0..n { to[i] = from[i] }
+    n
+}
+
+fn Table.is_array_full(t: Table) -> bool {
+    for v in t.array { if v.tag == LUA_TNIL { return false } }
+    true
+}
+
+@cold
+fn Table.rehash(mut t: Table, mut spare: SpareParts, strings: Vec<Str>, limit: u64, is_int: bool, newintkey: i32) fails { TableOverflow } {
+    // insertions of keys that are not integer numbers do not have to rehash the array part
+    // this can mean that such key insert will not cause the sparse array/node rebalance, but this is
+    // actually less surprising
+    if !is_int {
+        t.grow_nodes(mut spare, strings, limit)?
+        return
+    }
+    if newintkey.to_u64() == t.array.len() + 1 && t.grow_full_array(mut spare, limit)? { return }
+    let nums: [u64; 27] = [0u64; 27]
+    let nasize: u64 = 0
+    let totaluse: u64 = 0
+    if t.array.len() != 0 {
+        nasize = t.num_use_array(mut nums) // count keys in array part
+        totaluse = nasize // all those keys are integer keys
+    }
+    // count keys in hash part
+    let i = t.node.len()
+    while i > 0 {
+        i -= 1
+        let n = t.node[i]
+        if !n.val.is_nil() {
+            if n.ktag() == LUA_TNUMBER { nasize += count_int(std.f64.from_bits(n.kbits), mut nums) }
+            totaluse += 1
+        }
+    }
+    // count extra key
+    if 0 < newintkey && newintkey.to_u64() <= MAXSIZE {
+        nums[ceil_log2(newintkey.to_u32()).to_u64()] += 1
+        nasize += 1
+    }
+    totaluse += 1
+
+    // compute new size for array part
+    let (asize, na) = compute_sizes(nums, nasize)
+    let nh = totaluse - na
+    // enforce the boundary invariant; for performance, only do hash lookups if we must
+    let nadjusted = t.adjust_asize(asize, newintkey)
+    // count how many extra elements belong to array part instead of hash part
+    let aextra = nadjusted - asize
+    if aextra != 0 {
+        // we no longer need to store those extra array elements in hash part
+        nh -= aextra
+        // because hash nodes are twice as large as array nodes, the memory we saved for hash parts can
+        // be used by array part; this follows the general sparse array part optimization where array is
+        // allocated when 50% occupation is reached
+        asize = nadjusted + aextra
+        // since the size was changed, it's again important to enforce the boundary invariant at the new
+        // size
+        asize = t.adjust_asize(asize, newintkey)
+    }
+    // resize the table to new computed sizes
+    t.resize(mut spare, strings, limit, asize, nh)?
+}
+
+/// The position of a free node, or `.None`.
+fn Table.free_pos(mut t: Table) -> Option<u64> {
+    while t.lastfree > 0 {
+        t.lastfree -= 1
+        let i = t.lastfree.to_u64()
+        if t.node[i].kn & 15 == LUA_TNIL { return .Some(i) }
+    }
+    .None
+}
+
+fn pack_kn(tag: u32, next: i32) -> u32 { tag | (next.to_u32() << 4) }
+
+@inline @overflow(wrap)
+fn node_add(i: u64, d: i32) -> u64 { i + d.to_i64().to_u64() }
+
+/// Makes room for a key whose main position `mp` is taken, using the free node `n`. Returns the node
+/// for the new key.
+@overflow(wrap)
+fn Table.colliding_key(mut t: Table, strings: Vec<Str>, mp: u64, n: u64) -> u64 {
+    let mpnode = t.node[mp]
+    let othern = hash_key(strings, mpnode.key()).to_u64() & (t.node.len() - 1)
+    // is colliding node out of its main position?
+    if othern != mp {
+        // yes, move colliding node into free position
+        // find previous
+        loop {
+            let nx = node_add(othern, t.node[othern].next())
+            if nx == mp { break }
+            othern = nx
+        }
+        // redo the chain with `n' in place of `mp'
+        t.node[othern].kn = pack_kn(t.node[othern].ktag(), (n - othern).to_i32())
+        // copy colliding node into free pos. (mp->next also goes)
+        t.node[n] = mpnode
+        if mpnode.next() != 0 {
+            t.node[n].kn = pack_kn(mpnode.ktag(), mpnode.next() + (mp - n).to_i32()) // correct 'next'
+            t.node[mp].kn = pack_kn(mpnode.ktag(), 0) // now 'mp' is free
+        }
+        t.node[mp].val = NIL
+        mp
+    } else {
+        // colliding node is in its own main position
+        // new node will go into free position
+        if mpnode.next() != 0 {
+            let to = node_add(mp, mpnode.next())
+            t.node[n].kn = pack_kn(t.node[n].ktag(), (to - n).to_i32()) // chain new position
+        }
+        t.node[mp].kn = pack_kn(mpnode.ktag(), (n - mp).to_i32())
+        n
+    }
+}
+
+/// Copies a key into a node, keeping the node's chain.
+@inline
+fn Table.set_node_key(mut t: Table, i: u64, key: Value) {
+    let kn = (t.node[i].kn & 0xfffffff0) | key.tag
+    t.node[i].kbits = key.bits
+    t.node[i].kextra = key.extra
+    t.node[i].kn = kn
+}
+
+/// The slot that `index_chain` gives when something other than plain tables is involved.
+pub const ASK_SLOT: u64 = std.u64.MAX - 1
+
+/// Looks up a key in a table and in the tables that `__index` leads to. Gives the table and the slot of the value; `NO_SLOT`
+/// if the result is nil; and `ASK_SLOT` if a metamethod has to be called or its absence isn't cached yet.
+///
+/// This only reads, so the interpreter loop can go on afterwards without loading its views again.
+@inline(never)
+fn index_chain(tables: Vec<Table>, strings: Vec<Str>, index: StrId, from: u64, key: Value) -> (u64, u64) {
+    let t = from
+    for _ in 0..MAXTAGLOOP {
+        let slot = tables[t].find(strings, key)
+        if slot != NO_SLOT && !tables[t].slot_value(slot).is_nil() { return (t, slot) }
+        let mt = tables[t].metatable.raw
+        if mt == NONE || tables[mt].tmcache & 1 != 0 { return (t, NO_SLOT) }
+        let tm = tables[mt].get_str(index, strings[index.raw].hash)
+        if tm.tag != LUA_TTABLE { return (t, ASK_SLOT) }
+        t = tm.bits
+    }
+    (NONE.to_u64(), ASK_SLOT) // the chain is too long
+}
+
+/// Where an assignment to a key goes when `__newindex` leads through tables. Gives the table and the slot; `NO_SLOT` if the key has
+/// to be inserted there; and `ASK_SLOT` like `index_chain`, and for tables that are read-only.
+@inline(never)
+fn newindex_chain(tables: Vec<Table>, strings: Vec<Str>, newindex: StrId, from: u64, key: Value) -> (u64, u64) {
+    let t = from
+    for _ in 0..MAXTAGLOOP {
+        let slot = tables[t].find(strings, key)
+        let mt = tables[t].metatable.raw
+        if mt == NONE || (slot != NO_SLOT && !tables[t].slot_value(slot).is_nil()) || tables[mt].tmcache & 2 != 0 {
+            return (t, if tables[t].readonly != 0 { ASK_SLOT } else { slot })
+        }
+        let tm = tables[mt].get_str(newindex, strings[newindex.raw].hash)
+        if tm.tag != LUA_TTABLE { return (t, ASK_SLOT) }
+        t = tm.bits
+    }
+    (NONE.to_u64(), ASK_SLOT) // the chain is too long
+}
+
+/// The same as `index_chain` for a string key, with a guess of the node.
+@inline(never) @overflow(wrap)
+fn index_chain_str(tables: Vec<Table>, strings: Vec<Str>, index: StrId, from: u64, key: u64, guess: u64) -> (u64, u64) {
+    let t = from
+    for _ in 0..MAXTAGLOOP {
+        let nodes: [Node] = tables[t].node
+        if guess < nodes.len() && nodes[guess].kbits == key && nodes[guess].kn & 15 == LUA_TSTRING && nodes[guess].val.tag != LUA_TNIL { return (t, NODE_SLOT + guess) }
+        if nodes.len() != 0 {
+            let i = strings[key].hash.to_u64() & (nodes.len() - 1)
+            loop {
+                let kn = nodes[i].kn
+                if kn & 15 == LUA_TSTRING && nodes[i].kbits == key {
+                    if nodes[i].val.tag != LUA_TNIL { return (t, NODE_SLOT + i) }
+                    break
+                }
+                let next = kn.to_i32() >> 4
+                if next == 0 { break }
+                i += next.to_i64().to_u64()
+            }
+        }
+        let mt = tables[t].metatable.raw
+        if mt == NONE || tables[mt].tmcache & 1 != 0 { return (t, NO_SLOT) }
+        let tm = tables[mt].get_str(index, strings[index.raw].hash)
+        if tm.tag != LUA_TTABLE { return (t, ASK_SLOT) }
+        t = tm.bits
+    }
+    (NONE.to_u64(), ASK_SLOT) // the chain is too long
+}
+
+/// Inserts a key that is not in the table like `new_key`, and accounts for the memory. Gives `NO_SLOT` for keys that aren't
+/// allowed, if the table can't grow, and in the rare cases where a number moves elements between the parts of the table. The
+/// caller applies the write barrier for the key.
+///
+/// This gets just the parts of the heap that it needs, so the interpreter loop can go on afterwards without loading its views
+/// again.
+@inline(never) @overflow(wrap)
+fn Table.insert_key(mut t: Table, mut spare: SpareParts, mut total: u64, mut memcats: Vec<u64>, strings: Vec<Str>, limit: u64, key: Value) -> u64 {
+    if key.tag == LUA_TNIL || key.tag == LUA_TVECTOR { return NO_SLOT }
+    if key.tag == LUA_TNUMBER {
+        let n = key.as_num()
+        if n.is_nan() { return NO_SLOT }
+        let len = t.array.len()
+        if n == (len + 1).to_f64() {
+            // the boundary invariant: this one goes into the array
+            let grown = t.grow_full_array(mut spare, limit) catch { TableOverflow { .. } => return NO_SLOT }
+            if !grown { return NO_SLOT }
+            let bytes = (t.array.len() - len) * 16
+            total += bytes
+            memcats[t.memcat] += bytes
+            return len
+        }
+    }
+    let hash = hash_key(strings, key).to_u64()
+    loop {
+        let len = t.node.len()
+        if len != 0 {
+            let i = hash & (len - 1)
+            if t.node[i].val.is_nil() {
+                t.set_node_key(i, key)
+                return NODE_SLOT + i
+            }
+            if t.free_pos() is .Some(n) {
+                i = t.colliding_key(strings, i, n)
+                t.set_node_key(i, key)
+                return NODE_SLOT + i
+            }
+        }
+        if key.tag == LUA_TNUMBER { return NO_SLOT }
+        t.grow_nodes(mut spare, strings, limit) catch { TableOverflow { .. } => return NO_SLOT }
+        let bytes = (t.node.len() - len) * 32
+        total += bytes
+        memcats[t.memcat] += bytes
+    }
+}
+
+/// Inserts a key that is not in the table and returns its slot: `luaH_newkey`. The key can't be nil or
+/// NaN. The caller applies the write barrier for the key.
+///
+/// First, check whether key's main position is free. If not, check whether colliding node is in its
+/// main position or not: if it is not, move colliding node to an empty place and put new key in its
+/// main position; otherwise (colliding node is in its main position), new key goes to an empty
+/// position.
+pub fn Table.new_key(mut t: Table, mut spare: SpareParts, strings: Vec<Str>, limit: u64, key: Value) -> u64 fails { TableOverflow } {
+    let is_int = false
+    let intkey: i32 = -1
+    if key.is_num() {
+        let k = key.as_num().to_i32()
+        if k.to_f64() == key.as_num() {
+            is_int = true
+            intkey = k
+        }
+    }
+    let hash = hash_key(strings, key)
+    loop {
+        // enforce boundary invariant
+        if is_int && intkey > 0 && intkey.to_u64() == t.array.len() + 1 {
+            t.rehash(mut spare, strings, limit, is_int, intkey)? // grow table
+            // after rehash, numeric keys might be located in the new array part, but won't be found in
+            // the node part
+            if intkey.to_u64() <= t.array.len() { return intkey.to_u64() - 1 }
+            continue
+        }
+        let mp: u64 = 0
+        if t.node.len() != 0 { mp = hash.to_u64() & (t.node.len() - 1) }
+        if t.node.len() == 0 || !t.node[mp].val.is_nil() {
+            let .Some(n) = t.free_pos() else {
+                t.rehash(mut spare, strings, limit, is_int, intkey)? // grow table
+                if is_int && intkey > 0 && intkey.to_u64() <= t.array.len() { return intkey.to_u64() - 1 }
+                continue
+            }
+            mp = t.colliding_key(strings, mp, n)
+        }
+        t.set_node_key(mp, key)
+        return NODE_SLOT + mp
+    }
+}
+
+/// Inserts an element while resizing, where nested rehashing can't happen. The keys were in the table
+/// before, so no barrier is needed.
+fn Table.reinsert_key(mut t: Table, strings: Vec<Str>, key: Value, val: Value, check_array: bool) {
+    if check_array && key.is_num() {
+        let k = array_index(key.as_num())
+        if k > 0 && k.to_u64() <= t.array.len() {
+            t.array[k.to_u64() - 1] = val
+            return
+        }
+    }
+    let mp = hash_key(strings, key).to_u64() & (t.node.len() - 1)
+    if !t.node[mp].val.is_nil() {
+        let .Some(n) = t.free_pos() else { return }
+        mp = t.colliding_key(strings, mp, n)
+    }
+    t.set_node_key(mp, key)
+    t.node[mp].val = val
+}
+
+fn Table.update_boundary(mut t: Table, boundary: u64) -> u64 {
+    if boundary < t.array.len() && t.array[boundary - 1].is_nil() {
+        if boundary >= 2 && !t.array[boundary - 2].is_nil() {
+            t.maybe_set_boundary(boundary - 1)
+            return boundary - 1
+        }
+    } else if boundary + 1 < t.array.len() && !t.array[boundary].is_nil() && t.array[boundary + 1].is_nil() {
+        t.maybe_set_boundary(boundary + 1)
+        return boundary + 1
+    }
+    0
+}
+
+/// Finds a boundary in the table: an integer index such that t[i] is non-nil and t[i+1] is nil (and 0
+/// if t[1] is nil). `luaH_getn`.
+pub fn Table.length(mut t: Table) -> u64 {
+    let size = t.array.len()
+    let boundary = t.boundary()
+    if boundary > 0 && size > 0 {
+        // fast-path: the end of the array in `t' already refers to a boundary
+        if t.node.len() == 0 && !t.array[size - 1].is_nil() { return size }
+        // fast-path: boundary already refers to a boundary in `t'
+        if boundary < size && !t.array[boundary - 1].is_nil() && t.array[boundary].is_nil() { return boundary }
+        let found = t.update_boundary(boundary)
+        if found > 0 { return found }
+    }
+    if size > 0 && t.array[size - 1].is_nil() {
+        // "branchless" binary search from Array Layouts for Comparison-Based Searching, Paul Khuong, Pat
+        // Morin, 2017.
+        let base: u64 = 0
+        let rest = size
+        while rest >> 1 != 0 {
+            let half = rest >> 1
+            if !t.array[base + half].is_nil() { base += half }
+            rest -= half
+        }
+        let b = if t.array[base].is_nil() { base } else { base + 1 }
+        t.maybe_set_boundary(b)
+        b
+    } else {
+        size
+    }
+}
+
+/// What a copy of a table has in common with the original besides the elements.
+@derive(Copy)
+struct TableShape { metatable: TableId, tmcache: u8, lsizenode: u8, nodemask8: u8, lastfree: i32 }
+
+fn Table.shape(t: Table) -> TableShape {
+    // a table without a hash part keeps the boundary of its array here, even if it has none itself
+    let lastfree = if t.node.len() > 0 { t.lastfree } else if t.array.len() > 0 { 0 - t.boundary().to_i32() } else { 0 }
+    TableShape { metatable: t.metatable, tmcache: t.tmcache, lsizenode: t.lsizenode, nodemask8: t.nodemask8, lastfree }
+}
+
+/// Makes a new table a copy, besides the elements: `luaH_clone`.
+@inline(always)
+fn Table.adopt(mut t: Table, shape: TableShape) {
+    t.metatable = shape.metatable
+    t.tmcache = shape.tmcache
+    t.lsizenode = shape.lsizenode
+    t.nodemask8 = shape.nodemask8
+    t.lastfree = shape.lastfree
+}
+
+/// Removes every element and keeps the memory: `luaH_clear`.
+pub fn Table.clear(mut t: Table) {
+    for e in mut t.array { e = NIL }
+    t.maybe_set_boundary(0)
+    // clear hash part
+    if t.node.len() > 0 {
+        t.lastfree = t.node.len().to_i32()
+        for n in mut t.node { n = Node.empty() }
+    }
+    // back to empty -> no tag methods present
+    t.tmcache = 0xff
+}
+
+@inline(always) pub fn Table.is_readonly(t: Table) -> bool { t.readonly != 0 }

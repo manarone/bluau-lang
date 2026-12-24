@@ -1,0 +1,395 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+pub const REQUIRE_TAG_NAME: str = "require"
+
+/// The two independent global environments share a type arena. The runtime
+/// used for type functions exposes only a subset of the standard library.
+@derive(Copy)
+pub struct GlobalTypes {
+    pub arena: ArenaId
+    pub global_scope: ScopeId
+    pub global_type_function_scope: ScopeId
+}
+
+pub fn GlobalTypes.new(mut types: TypeStore, solver: SolverMode = .New) -> GlobalTypes {
+    let arena = types.new_arena()
+    let scope = types.new_root_scope(types.fresh_type_pack(arena, .None, Polarity.NONE))
+    let environment = types.new_root_scope(types.fresh_type_pack(arena, .None, Polarity.NONE))
+    let primitives: [(str, TypeId); 9] = [
+        ("any", ANY_TYPE), ("nil", NIL_TYPE), ("number", NUMBER_TYPE), ("string", STRING_TYPE),
+        ("boolean", BOOLEAN_TYPE), ("thread", THREAD_TYPE), ("buffer", BUFFER_TYPE),
+        ("unknown", UNKNOWN_TYPE), ("never", NEVER_TYPE)
+    ]
+    for (text, ty) in primitives {
+        let name = types.names.intern(text)
+        scope.add_builtin_type_binding(mut types, name, TypeFun { ty })
+    }
+    let meta = make_string_metatable(mut types, solver)
+    types.set(STRING_TYPE, .Primitive(PrimitiveType { kind: .String, metatable: .Some(meta) }))
+    types.persist(meta)
+    GlobalTypes { arena, global_scope: scope, global_type_function_scope: environment }
+}
+
+pub fn TypeStore.make_option(mut types: TypeStore, arena: ArenaId, ty: TypeId) -> TypeId {
+    types.add_union(arena, [NIL_TYPE, ty])
+}
+
+/// Function constructor used for signatures that cannot be written in a
+/// definition file. Omitted argument names after self still occupy slots.
+pub struct BuiltinSignature {
+    pub receiver: Option<TypeId> = .None
+    pub generics: Vec<TypeId> = []
+    pub generic_packs: Vec<TypePackId> = []
+    pub params: Vec<TypeId> = []
+    pub names: Vec<Name> = []
+    pub returns: Vec<TypeId> = []
+    pub checked: bool = false
+}
+
+pub fn TypeStore.make_builtin_function(mut types: TypeStore, arena: ArenaId, move sig: BuiltinSignature) -> TypeId {
+    let args: Vec<TypeId> = []
+    let names: Vec<Option<FunctionArgument>> = []
+    if sig.receiver is .Some(ty) {
+        args.push(ty)
+        names.push(.Some(FunctionArgument { name: types.names.intern("self") }))
+    }
+    args.append_copy(sig.params)
+    for name in sig.names { names.push(.Some(FunctionArgument { name })) }
+    if sig.names.is_empty() && sig.receiver.is_some() { for _ in sig.params { names.push(.None) } }
+    let arg_types = types.add_type_pack(arena, move args, .None)
+    let ret_types = types.add_type_pack(arena, move sig.returns, .None)
+    types.add_function(arena, FunctionType { arg_types, ret_types, generics: move sig.generics,
+        generic_packs: move sig.generic_packs, arg_names: move names, has_self: sig.receiver.is_some(),
+        is_checked_function: sig.checked })
+}
+
+pub fn TypeStore.attach_magic_function(mut types: TypeStore, ty: TypeId, magic: MagicFunction) {
+    if types.get(ty) is .Function(f) { types.functions[f.raw].magic = .Some(magic) }
+}
+
+pub fn make_property(ty: TypeId, documentation_symbol: Option<Name>) -> Property {
+    Property { documentation_symbol, ..Property.rw(ty) }
+}
+
+pub fn assign_prop_documentation_symbols(mut names: NameTable, mut props: Props, base: str) {
+    for i in 0..props.len() {
+        let name = names.text(props.entries[i].name)
+        props.entries[i].prop.documentation_symbol = .Some(names.intern("${base}.${name}"))
+    }
+}
+
+pub fn ScopeId.add_global_binding(s: ScopeId, mut types: TypeStore, name: Name, type_id: TypeId, package_name: str) {
+    let text = types.names.text(name)
+    let doc = types.names.intern("${package_name}/global/${text}")
+    types.scopes[s.raw].bindings.insert(Symbol.global(name), Binding { type_id, documentation_symbol: .Some(doc) })
+}
+
+pub fn GlobalTypes.try_get_global_binding(g: GlobalTypes, types: TypeStore, name: str) -> Option<Binding> {
+    let n = types.names.find(name)?
+    types.scopes[g.global_scope.raw].bindings.lookup(Symbol.global(n))
+}
+
+pub fn GlobalTypes.get_global_binding(g: GlobalTypes, types: TypeStore, name: str) -> TypeId fails { InternalCompilerError } {
+    let .Some(b) = g.try_get_global_binding(types, name) else {
+        fail InternalCompilerError { message: "Missing builtin global ${name}" }
+    }
+    b.type_id
+}
+
+priv fn builtin_global(mut types: TypeStore, s: ScopeId, text: str, ty: TypeId) {
+    let name = types.names.intern(text)
+    s.add_global_binding(mut types, name, ty, "@luau")
+}
+
+priv fn builtin_generic(mut types: TypeStore, arena: ArenaId, scope: Option<ScopeId>, text: str, polarity: Polarity) -> TypeId {
+    let name = types.names.intern(text)
+    types.add_type(arena, types.make_named_generic(scope, name, polarity))
+}
+
+/// BuiltinTypeFunctions::addToScope. Arithmetic operations default their
+/// second operand to the first. Indexing and setmetatable require both.
+pub fn add_builtin_type_functions(mut types: TypeStore, arena: ArenaId, s: ScopeId) {
+    let functions: [TypeFunction; 18] = [.Len, .Unm, .Add, .Sub, .Mul, .Div, .Idiv, .Pow, .Mod, .Concat,
+        .Lt, .Le, .Keyof, .Rawkeyof, .Index, .Rawget, .Setmetatable, .Getmetatable]
+    for function in functions {
+        let name = types.names.intern(function.name())
+        let t = builtin_generic(mut types, arena, .None, "T", Polarity.NEGATIVE)
+        let args: Vec<TypeId> = [t]
+        let params: Vec<GenericTypeDefinition> = [GenericTypeDefinition { ty: t }]
+        if !(function is .Len | .Unm | .Keyof | .Rawkeyof | .Getmetatable) {
+            let u = builtin_generic(mut types, arena, .None, "U", Polarity.NEGATIVE)
+            let default_value: Option<TypeId> = if function is .Index | .Rawget | .Setmetatable { .None } else { .Some(t) }
+            args.push(u)
+            params.push(GenericTypeDefinition { ty: u, default_value })
+        }
+        let ty = types.add_type_function(arena, function, move args, [])
+        types.scopes[s.raw].exported_type_bindings.insert(name, TypeFun { ty, type_params: move params })
+    }
+}
+
+priv fn builtin_doc(mut types: TypeStore, ty: TypeId, base: str) {
+    if types.nodes[ty.raw].persistent { return }
+    types.nodes[ty.raw].documentation_symbol = .Some(types.names.intern(base))
+    match types.get(ty) {
+        .Table(t) => assign_prop_documentation_symbols(mut types.names, mut types.tables[t.raw].props, base)
+        .Extern(e) => assign_prop_documentation_symbols(mut types.names, mut types.externs[e.raw].props, base)
+        _ => {}
+    }
+}
+
+/// Both embedded files contain declarations and monomorphic table aliases.
+/// The only solving required for these exports is applying their names.
+priv fn load_builtin_source(mut types: TypeStore, g: GlobalTypes, s: ScopeId, source: str) fails { InternalCompilerError } {
+    let r = luau.ast.parse(source, luau.ast.ParseOptions { allow_declaration_syntax: true })
+    let .Some(root) = r.root else { fail InternalCompilerError { message: "Missing builtin definition root" } }
+    if !r.errors.is_empty() { fail InternalCompilerError { message: "Cannot parse builtin definitions" } }
+    let arena = types.new_arena()
+    let module_name = types.names.intern("@luau")
+    let dfg = build_data_flow_graph(r.ast, root, 0)
+    let c = ConstraintGenerator.new(mut types, arena, ModuleId { raw: 0 }, module_name, s, g.global_type_function_scope, move dfg)
+    c.run(mut types, r.ast, root)?
+    if !c.errors.is_empty() || !c.module.ast_type_reference_lookup_failures.is_empty() ||
+        !c.module.ast_type_pack_reference_lookup_failures.is_empty() {
+        fail InternalCompilerError { message: "Cannot resolve builtin declarations" }
+    }
+    for id in c.graph.constraints {
+        if c.graph.nodes[id.raw].c is .Name(n) && types.followed(n.named_type) is .Table(t) {
+            types.tables[t.raw].name = .Some(n.name)
+        }
+    }
+    let clones = CloneState {}
+    let exported: Vec<TypeId> = []
+    for (name, original) in c.module.declared_globals.entries() {
+        let ty = types.clone_type(g.arena, mut clones, original, .None)
+        builtin_doc(mut types, ty, "@luau/global/${types.names.text(name)}")
+        s.add_global_binding(mut types, name, ty, "@luau")
+        exported.push(ty)
+    }
+    let aliases = types.scopes[c.root_scope.raw].exported_type_bindings.entries()
+    for (name, original) in aliases {
+        let fun = types.clone_type_fun(g.arena, mut clones, original, .None)
+        fun.ty = types.follow(fun.ty)
+        builtin_doc(mut types, fun.ty, "@luau/globaltype/${types.names.text(name)}")
+        exported.push(fun.ty)
+        types.scopes[s.raw].exported_type_bindings.insert(name, move fun)
+    }
+    for ty in exported { types.persist(ty) }
+}
+
+priv fn finalize_global_bindings(mut types: TypeStore, s: ScopeId) {
+    for (sym, binding) in types.scopes[s.raw].bindings.entries() {
+        types.persist(binding.type_id)
+        if types.get(binding.type_id) is .Table(t) && types.tables[t.raw].name.is_none() {
+            let name = types.names.text(sym.name)
+            types.tables[t.raw].name = .Some(types.names.intern("typeof(${name})"))
+        }
+    }
+}
+
+priv fn string_method(mut types: TypeStore, move params: Vec<TypeId>, move returns: Vec<TypeId>, checked: bool) -> TypeId {
+    types.make_builtin_function(BUILTIN_ARENA, BuiltinSignature { receiver: .Some(STRING_TYPE),
+        params: move params, returns: move returns, checked })
+}
+
+priv fn string_property(mut types: TypeStore, mut table: TableType, name: str, ty: TypeId) {
+    let key = types.names.intern(name)
+    table.props.insert(types.names, key, Property.rw(ty))
+}
+
+pub fn make_string_metatable(mut types: TypeStore, solver: SolverMode = .New) -> TypeId {
+    let variadic = if solver is .Old { ANY_TYPE_PACK } else { UNKNOWN_TYPE_PACK }
+    let a = BUILTIN_ARENA
+    let number = types.make_option(a, NUMBER_TYPE)
+    let string = types.make_option(a, STRING_TYPE)
+    let boolean = types.make_option(a, BOOLEAN_TYPE)
+    let one = types.add_type_pack(a, [STRING_TYPE], .None)
+    let empty = types.add_type_pack(a, [], .None)
+    let strings = types.add_variadic_pack(a, STRING_TYPE, false)
+    let numbers = types.add_variadic_pack(a, NUMBER_TYPE, false)
+    let format_args = types.add_type_pack(a, [STRING_TYPE], .Some(variadic))
+    let format = types.add_function(a, FunctionType { arg_types: format_args, ret_types: one,
+        is_checked_function: true, magic: .Some(.Format) })
+    let simple = types.make_builtin_function(a, BuiltinSignature { params: [STRING_TYPE], returns: [STRING_TYPE], checked: true })
+    let mapping = types.add_table(a, TableType { state: .Generic,
+        indexer: .Some(TableIndexer { index_type: STRING_TYPE, index_result_type: STRING_TYPE }) })
+    let replace = types.make_builtin_function(a, BuiltinSignature { params: [STRING_TYPE], returns: [STRING_TYPE] })
+    let replacements = types.add_union(a, [STRING_TYPE, mapping, replace])
+    let gsub = string_method(mut types, [STRING_TYPE, replacements, number], [STRING_TYPE, NUMBER_TYPE], false)
+    let iterator = types.add_function(a, FunctionType { arg_types: empty, ret_types: strings })
+    let gmatch = string_method(mut types, [STRING_TYPE], [iterator], true)
+    types.attach_magic_function(gmatch, .Gmatch)
+    let matches = types.add_function(a, FunctionType {
+        arg_types: types.add_type_pack(a, [STRING_TYPE, STRING_TYPE, number], .None),
+        ret_types: types.add_variadic_pack(a, STRING_TYPE, false), is_checked_function: true, magic: .Some(.Match) })
+    let find = types.add_function(a, FunctionType {
+        arg_types: types.add_type_pack(a, [STRING_TYPE, STRING_TYPE, number, boolean], .None),
+        ret_types: types.add_type_pack(a, [number, number], .Some(strings)), is_checked_function: true, magic: .Some(.Find) })
+    let byte_fn = types.add_function(a, FunctionType {
+        arg_types: types.add_type_pack(a, [STRING_TYPE, number, number], .None), ret_types: numbers, is_checked_function: true })
+    let char_fn = types.add_function(a, FunctionType {
+        arg_types: numbers, ret_types: types.add_type_pack(a, [STRING_TYPE], .None), is_checked_function: true })
+    let unpack = types.add_function(a, FunctionType {
+        arg_types: types.add_type_pack(a, [STRING_TYPE, STRING_TYPE, number], .None),
+        ret_types: variadic, is_checked_function: true })
+    let pack = types.add_function(a, FunctionType {
+        arg_types: types.add_type_pack(a, [STRING_TYPE], .Some(variadic)), ret_types: one })
+    let split_list = types.add_table(a, TableType { state: .Sealed,
+        indexer: .Some(TableIndexer { index_type: NUMBER_TYPE, index_result_type: STRING_TYPE }) })
+    let lib = TableType { state: .Sealed, name: .Some(types.names.intern("typeof(string)")) }
+    string_property(mut types, mut lib, "byte", byte_fn)
+    string_property(mut types, mut lib, "char", char_fn)
+    string_property(mut types, mut lib, "find", find)
+    string_property(mut types, mut lib, "format", format)
+    string_property(mut types, mut lib, "gmatch", gmatch)
+    string_property(mut types, mut lib, "gsub", gsub)
+    string_property(mut types, mut lib, "len", string_method(mut types, [], [NUMBER_TYPE], true))
+    string_property(mut types, mut lib, "lower", simple)
+    string_property(mut types, mut lib, "match", matches)
+    string_property(mut types, mut lib, "rep", string_method(mut types, [NUMBER_TYPE], [STRING_TYPE], true))
+    string_property(mut types, mut lib, "reverse", simple)
+    string_property(mut types, mut lib, "sub", string_method(mut types, [NUMBER_TYPE, number], [STRING_TYPE], true))
+    string_property(mut types, mut lib, "upper", simple)
+    string_property(mut types, mut lib, "split", string_method(mut types, [string], [split_list], true))
+    string_property(mut types, mut lib, "pack", pack)
+    string_property(mut types, mut lib, "packsize", string_method(mut types, [], [NUMBER_TYPE], true))
+    string_property(mut types, mut lib, "unpack", unpack)
+    assign_prop_documentation_symbols(mut types.names, mut lib.props, "@luau/global/string")
+    let index = types.add_table(a, move lib)
+    let meta = TableType { state: .Sealed }
+    meta.props.insert(types.names, META_INDEX, Property.rw(index))
+    types.add_table(a, move meta)
+}
+
+priv fn vector_metatable(mut types: TypeStore, arena: ArenaId, vector: TypeId) {
+    let .Extern(e) = types.get(vector) else { return }
+    let meta = TableType { state: .Sealed }
+    let binary: [Name; 2] = [META_ADD, META_SUB]
+    for name in binary {
+        let ty = types.make_builtin_function(arena, BuiltinSignature { receiver: .Some(vector), params: [vector], returns: [vector] })
+        meta.props.insert(types.names, name, Property.rw(ty))
+    }
+    let neg = types.make_builtin_function(arena, BuiltinSignature { receiver: .Some(vector), returns: [vector] })
+    meta.props.insert(types.names, META_UNM, Property.rw(neg))
+    let v = types.make_builtin_function(arena, BuiltinSignature { receiver: .Some(vector), params: [vector], returns: [vector] })
+    let n = types.make_builtin_function(arena, BuiltinSignature { receiver: .Some(vector), params: [NUMBER_TYPE], returns: [vector] })
+    let overloads: [Name; 3] = [META_MUL, META_DIV, META_IDIV]
+    for name in overloads {
+        let ty = types.add_intersection(arena, [v, n])
+        meta.props.insert(types.names, name, Property.rw(ty))
+    }
+    let ty = types.add_table(arena, move meta)
+    types.externs[e.raw].metatable = .Some(ty)
+}
+
+priv fn builtin_table_library(mut types: TypeStore, arena: ArenaId, s: ScopeId, ty: TypeId, generic_table: Option<TypeId>) {
+    let .Table(t) = types.get(ty) else { return }
+    let generic = if generic_table is .Some(tab) { tab } else { builtin_generic(mut types, arena, .Some(s), "T", Polarity.MIXED) }
+    let pack = types.add_type_pack(arena, [generic], .None)
+    let identity: [(str, MagicFunction); 2] = [("freeze", .Freeze), ("clone", .Clone)]
+    for (text, magic) in identity {
+        let id = types.add_function(arena, FunctionType {
+            generics: if generic_table.is_some() { [] } else { [generic] }, arg_types: pack, ret_types: pack, magic: .Some(magic) })
+        let name = types.names.intern(text)
+        let doc = types.names.intern("@luau/global/table.${text}")
+        types.tables[t.raw].props.insert(types.names, name, make_property(id, .Some(doc)))
+    }
+    let deprecated: [str; 3] = ["getn", "foreach", "foreachi"]
+    for text in deprecated {
+        let name = types.names.intern(text)
+        if types.tables[t.raw].props.find(types.names, name) is .Some(i) {
+            let suggestion = if text == "getn" { types.names.intern("#") } else { EMPTY_NAME }
+            types.deprecate_property(t, i, suggestion)
+        }
+    }
+    let name = types.names.intern("pack")
+    if types.tables[t.raw].props.get(types.names, name) is .Some(prop) && prop.read_ty is .Some(read) {
+        types.attach_magic_function(read, .Pack)
+    }
+}
+
+pub fn register_builtin_globals(mut types: TypeStore, g: GlobalTypes, solver: SolverMode = .New) fails { InternalCompilerError } {
+    let a = g.arena
+    let s = g.global_scope
+    if solver is .Old { load_old_builtins(mut types, g, s, get_builtin_definition_source())? }
+    else {
+        add_builtin_type_functions(mut types, a, s)
+        load_builtin_source(mut types, g, s, get_builtin_definition_source())?
+    }
+    let k = builtin_generic(mut types, a, .Some(s), "K", Polarity.MIXED)
+    let v = builtin_generic(mut types, a, .Some(s), "V", Polarity.MIXED)
+    let map = types.add_table(a, TableType { state: .Generic, level: types.scopes[s.raw].level,
+        indexer: .Some(TableIndexer { index_type: k, index_result_type: v }) })
+    if types.get(STRING_TYPE) is .Primitive(p) && p.metatable is .Some(meta) && types.followed(meta) is .Table(t) &&
+        types.tables[t.raw].props.get(types.names, META_INDEX) is .Some(index) && index.read_ty is .Some(lib) {
+        builtin_global(mut types, s, "string", lib)
+    }
+    let vector = types.names.intern("vector")
+    if s.lookup_type(types, vector) is .Some(f) { vector_metatable(mut types, a, f.ty) }
+
+    let args = types.add_type_pack(a, [map, types.make_option(a, k)], .None)
+    let results = types.add_type_pack(a, [types.make_option(a, k), v], .None)
+    let next = types.add_function(a, FunctionType { generics: [k, v], arg_types: args, ret_types: results })
+    builtin_global(mut types, s, "next", next)
+    let iterator = types.add_function(a, FunctionType { arg_types: args, ret_types: results })
+    let pairs = types.make_builtin_function(a, BuiltinSignature {
+        generics: [k, v], params: [map], returns: [iterator, map, NIL_TYPE] })
+    builtin_global(mut types, s, "pairs", pairs)
+
+    let mt = builtin_generic(mut types, a, .Some(s), "MT", Polarity.MIXED)
+    let t = builtin_generic(mut types, a, .Some(s), "T", Polarity.MIXED)
+    let generic_table: Option<TypeId> = .None
+    let set = if solver is .Old {
+        let tab = types.add_table(a, TableType { state: .Generic, level: types.scopes[s.raw].level })
+        generic_table = .Some(tab)
+        let meta = types.add_type(a, .Metatable(MetatableType { table: tab, metatable: mt }))
+        let get = types.make_builtin_function(a, BuiltinSignature { generics: [mt], params: [meta], returns: [mt] })
+        builtin_global(mut types, s, "getmetatable", get)
+        types.make_builtin_function(a, BuiltinSignature { generics: [mt], params: [tab, mt], returns: [meta] })
+    } else {
+        let get_result = types.add_type_function(a, .Getmetatable, [t], [])
+        let get = types.make_builtin_function(a, BuiltinSignature { generics: [t], params: [t], returns: [get_result] })
+        builtin_global(mut types, s, "getmetatable", get)
+        let set_result = types.add_type_function(a, .Setmetatable, [t, mt], [])
+        types.make_builtin_function(a, BuiltinSignature { generics: [t, mt], params: [t, mt], returns: [set_result] })
+    }
+    builtin_global(mut types, s, "setmetatable", set)
+    finalize_global_bindings(mut types, s)
+    types.attach_magic_function(g.get_global_binding(types, "assert")?, .Assert)
+    types.attach_magic_function(g.get_global_binding(types, "pcall")?, .Pcall)
+
+    if solver is .New {
+        // In the new solver assert has its own signature, replacing the magic one.
+        let generic = builtin_generic(mut types, a, .Some(s), "T", Polarity.MIXED)
+        let truthy = types.add_type(a, .Negation(FALSY_TYPE))
+        let refined = types.add_type_function(a, .Intersect, [generic, truthy], [])
+        let assertion = types.make_builtin_function(a, BuiltinSignature {
+            generics: [generic], params: [generic, OPTIONAL_STRING_TYPE], returns: [refined] })
+        builtin_global(mut types, s, "assert", assertion)
+    }
+    types.attach_magic_function(set, .SetMetatable)
+    types.attach_magic_function(g.get_global_binding(types, "select")?, .Select)
+    let table = g.get_global_binding(types, "table")?
+    builtin_table_library(mut types, a, s, table, generic_table)
+    let require = g.get_global_binding(types, "require")?
+    types.attach_tag(require, types.names.intern(REQUIRE_TAG_NAME))
+    types.attach_magic_function(require, .Require)
+
+    let env = g.global_type_function_scope
+    types.scopes[env.raw].exported_type_bindings = types.scopes[s.raw].exported_type_bindings.clone()
+    types.scopes[env.raw].builtin_type_names = types.scopes[s.raw].builtin_type_names.clone()
+    let allowed: [str; 26] = ["math", "table", "string", "bit32", "utf8", "buffer", "assert", "error",
+        "print", "next", "ipairs", "pairs", "select", "unpack", "getmetatable", "setmetatable", "rawget",
+        "rawset", "rawlen", "rawequal", "tonumber", "tostring", "type", "typeof", "pcall", "xpcall"]
+    for text in allowed {
+        let sym = Symbol.global(types.names.intern(text))
+        if types.scopes[s.raw].bindings.lookup(sym) is .Some(b) { types.scopes[env.raw].bindings.insert(sym, b) }
+    }
+    if solver is .Old { load_old_builtins(mut types, g, env, get_type_function_definition_source())? }
+    else { load_builtin_source(mut types, g, env, get_type_function_definition_source())? }
+    finalize_global_bindings(mut types, env)
+}
+
+pub fn should_typestate_for_first_argument(tree: luau.ast.Ast, call: luau.ast.ExprId) -> bool {
+    match_table_freeze(tree, call)
+}

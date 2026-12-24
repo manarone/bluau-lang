@@ -1,0 +1,273 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+@derive(Copy)
+pub struct Binding {
+    pub type_id: TypeId
+    pub location: luau.ast.Location = luau.ast.Location {}
+    pub deprecated: bool = false
+    pub deprecated_suggestion: Name = EMPTY_NAME
+    pub documentation_symbol: Option<Name> = .None
+}
+
+/// Make one with `TypeStore.new_root_scope` or `TypeStore.new_child_scope`, and use the maps in place:
+/// `types.scopes[s.raw].bindings.insert(sym, binding)`. What upstream calls on a `Scope*` are methods of `ScopeId`.
+///
+/// Like upstream's, a child scope isn't added to its parent's `children`: that is up to whoever makes it.
+pub struct Scope {
+    /// Nothing for the root
+    pub parent: Option<ScopeId> = .None
+    /// All the children of this scope.
+    pub children: Vec<ScopeId> = []
+    pub bindings: Map<Symbol, Binding> = Map.new()
+    pub return_type: TypePackId
+    pub vararg_pack: Option<TypePackId> = .None
+    pub level: TypeLevel = TypeLevel {}
+    /// the spanning location associated with this scope
+    pub location: luau.ast.Location = luau.ast.Location {}
+
+    pub exported_type_bindings: Map<Name, TypeFun> = Map.new()
+    pub private_type_bindings: Map<Name, TypeFun> = Map.new()
+    pub type_alias_locations: Map<Name, luau.ast.Location> = Map.new()
+    pub type_alias_name_locations: Map<Name, luau.ast.Location> = Map.new()
+    /// Mapping from the name in the require statement to the internal moduleName.
+    pub imported_modules: Map<Name, Name> = Map.new()
+    pub imported_type_bindings: Map<Name, Map<Name, TypeFun>> = Map.new()
+    pub builtin_type_names: Set<Name> = Set.new()
+    pub private_type_pack_bindings: Map<Name, TypePackId> = Map.new()
+
+    pub refinements: Map<LValue, TypeId> = Map.new()
+    /// This can be viewed as the "unrefined" type of each binding.
+    pub lvalue_types: Map<DefId, TypeId> = Map.new()
+    /// Luau values are routinely refined more narrowly than their actual
+    /// inferred type through control flow statements.  We retain those refined
+    /// types here.
+    pub rvalue_refinements: Map<DefId, TypeId> = Map.new()
+
+    /// Track globals that should emit warnings during type checking.
+    pub globals_to_warn: Set<Name> = Set.new()
+
+    /// For mutually recursive type aliases, it's important that
+    /// they use the same types for the same names.
+    /// For instance, in `type Tree<T> { data: T, children: Forest<T> } type Forest<T> = {Tree<T>}`
+    /// we need that the generic type `T` in both cases is the same, so we use a cache.
+    pub type_alias_type_parameters: Map<Name, TypeId> = Map.new()
+    pub type_alias_type_pack_parameters: Map<Name, TypePackId> = Map.new()
+
+    pub interior_free_types: Option<Vec<TypeId>> = .None
+    pub interior_free_type_packs: Option<Vec<TypePackId>> = .None
+
+    /// Currently, Luau has a very strict restriction on recursive uses of
+    /// type aliases (see: https://github.com/luau-lang/luau/pull/68). We keep
+    /// a mapping of type aliases that violate this restriction to the location
+    /// that marked said trigger.
+    pub invalid_type_aliases: Map<Name, luau.ast.Location> = Map.new()
+}
+
+pub fn TypeStore.add_scope(mut types: TypeStore, move scope: Scope) -> ScopeId {
+    types.scopes.push(move scope)
+    ScopeId { raw: types.scopes.len().to_u32() - 1 }
+}
+
+/// `Scope{returnType}`
+pub fn TypeStore.new_root_scope(mut types: TypeStore, return_type: TypePackId) -> ScopeId { types.add_scope(Scope { return_type }) }
+
+/// `Scope{parent, subLevel}`
+pub fn TypeStore.new_child_scope(mut types: TypeStore, parent: ScopeId, sub_level: i32) -> ScopeId {
+    let return_type = types.scopes[parent.raw].return_type
+    // Upstream increments the level twice.
+    let level = TypeLevel { level: types.scopes[parent.raw].level.level + 2, sub_level }
+    types.add_scope(Scope { parent: .Some(parent), return_type, level })
+}
+
+pub fn ScopeId.parent(s: ScopeId, types: TypeStore) -> Option<ScopeId> { types.scopes[s.raw].parent }
+
+pub fn ScopeId.add_builtin_type_binding(s: ScopeId, mut types: TypeStore, name: Name, move fun: TypeFun) {
+    types.scopes[s.raw].exported_type_bindings.insert(name, move fun)
+    let _ = types.scopes[s.raw].builtin_type_names.insert(name)
+}
+
+/// `lookup(Symbol)`
+pub fn ScopeId.lookup(s: ScopeId, types: TypeStore, sym: Symbol) -> Option<TypeId> {
+    let (binding, _) = s.lookup_ex(types, sym)?
+    .Some(binding.type_id)
+}
+
+/// `lookupEx(Symbol)`: the binding and the scope it is in. To change the binding, insert into that scope.
+pub fn ScopeId.lookup_ex(s: ScopeId, types: TypeStore, sym: Symbol) -> Option<(Binding, ScopeId)> {
+    let current = Option.Some(s)
+    while current is .Some(scope) {
+        if types.scopes[scope.raw].bindings.get_cloned(sym) is .Some(binding) { return .Some((binding, scope)) }
+        current = scope.parent(types)
+    }
+    .None
+}
+
+/// `lookupEx(DefId)`. Unlike `lookup_def`, it prefers the unrefined type.
+pub fn ScopeId.lookup_def_ex(s: ScopeId, types: TypeStore, def: DefId) -> Option<(TypeId, ScopeId)> {
+    let current = Option.Some(s)
+    while current is .Some(scope) {
+        if types.scopes[scope.raw].lvalue_types.get_cloned(def) is .Some(ty) { return .Some((ty, scope)) }
+        if types.scopes[scope.raw].rvalue_refinements.get_cloned(def) is .Some(ty) { return .Some((ty, scope)) }
+        current = scope.parent(types)
+    }
+    .None
+}
+
+pub fn ScopeId.lookup_unrefined_type(s: ScopeId, types: TypeStore, def: DefId) -> Option<TypeId> {
+    let current = Option.Some(s)
+    while current is .Some(scope) {
+        if types.scopes[scope.raw].lvalue_types.get_cloned(def) is .Some(ty) { return .Some(ty) }
+        current = scope.parent(types)
+    }
+    .None
+}
+
+pub fn ScopeId.lookup_rvalue_refinement_type(s: ScopeId, types: TypeStore, def: DefId) -> Option<TypeId> {
+    let current = Option.Some(s)
+    while current is .Some(scope) {
+        if types.scopes[scope.raw].rvalue_refinements.get_cloned(def) is .Some(ty) { return .Some(ty) }
+        current = scope.parent(types)
+    }
+    .None
+}
+
+/// `lookup(DefId)`
+pub fn ScopeId.lookup_def(s: ScopeId, types: TypeStore, def: DefId) -> Option<TypeId> {
+    let current = Option.Some(s)
+    while current is .Some(scope) {
+        if types.scopes[scope.raw].rvalue_refinements.get_cloned(def) is .Some(ty) { return .Some(ty) }
+        if types.scopes[scope.raw].lvalue_types.get_cloned(def) is .Some(ty) { return .Some(ty) }
+        current = scope.parent(types)
+    }
+    .None
+}
+
+pub fn ScopeId.lookup_type(s: ScopeId, types: TypeStore, name: Name) -> Option<TypeFun> {
+    let current = Option.Some(s)
+    while current is .Some(scope) {
+        if types.scopes[scope.raw].exported_type_bindings.get_cloned(name) is .Some(f) { return .Some(f) }
+        if types.scopes[scope.raw].private_type_bindings.get_cloned(name) is .Some(f) { return .Some(f) }
+        current = scope.parent(types)
+    }
+    .None
+}
+
+pub fn ScopeId.lookup_imported_type(s: ScopeId, types: TypeStore, module_alias: Name, name: Name) -> Option<TypeFun> {
+    let current = Option.Some(s)
+    while current is .Some(scope) {
+        if types.scopes[scope.raw].imported_type_bindings.get_view(module_alias) is .Some(names) {
+            if names.get_cloned(name) is .Some(f) { return .Some(f) }
+        }
+        current = scope.parent(types)
+    }
+    .None
+}
+
+pub fn ScopeId.lookup_pack(s: ScopeId, types: TypeStore, name: Name) -> Option<TypePackId> {
+    let current = Option.Some(s)
+    while current is .Some(scope) {
+        if types.scopes[scope.raw].private_type_pack_bindings.get_cloned(name) is .Some(tp) { return .Some(tp) }
+        current = scope.parent(types)
+    }
+    .None
+}
+
+/// `linearSearchForBinding` and `linearSearchForBindingPair`: finds a local or a global by its name.
+///
+/// WARNING: This function linearly scans for a string key of equal value!  It is thus O(n**2)
+pub fn ScopeId.linear_search_for_binding(s: ScopeId, types: TypeStore, name: Name, traverse_scope_chain: bool) -> Option<(Symbol, Binding)> {
+    let current = Option.Some(s)
+    while current is .Some(scope) {
+        let symbols = types.scopes[scope.raw].bindings.keys_view()
+        // The newest one: upstream's unordered_map has new entries in front, except when two share a bucket.
+        for k in 0..symbols.len() {
+            let i = symbols.len() - 1 - k
+            if symbols[i].name == name { return .Some((symbols[i], types.scopes[scope.raw].bindings.values_view()[i])) }
+        }
+        if !traverse_scope_chain { break }
+        current = scope.parent(types)
+    }
+    .None
+}
+
+/// Updates the scope with the assignments from the `child` including ones that doesn't exist in it.
+pub fn ScopeId.inherit_assignments(s: ScopeId, mut types: TypeStore, child: ScopeId) {
+    for i in 0..types.scopes[child.raw].lvalue_types.len() {
+        let def = types.scopes[child.raw].lvalue_types.keys_view()[i]
+        let ty = types.scopes[child.raw].lvalue_types.values_view()[i]
+        types.scopes[s.raw].lvalue_types.insert(def, ty)
+    }
+}
+
+/// Updates the scope with the refinements from the `child` excluding ones that doesn't exist in it.
+pub fn ScopeId.inherit_refinements(s: ScopeId, mut types: TypeStore, child: ScopeId) {
+    for i in 0..types.scopes[child.raw].rvalue_refinements.len() {
+        let def = types.scopes[child.raw].rvalue_refinements.keys_view()[i]
+        let ty = types.scopes[child.raw].rvalue_refinements.values_view()[i]
+        if s.lookup_def(types, def).is_some() { types.scopes[s.raw].rvalue_refinements.insert(def, ty) }
+    }
+    for i in 0..types.scopes[child.raw].refinements.len() {
+        let place = types.scopes[child.raw].refinements.keys_view()[i].clone()
+        let ty = types.scopes[child.raw].refinements.values_view()[i]
+        if s.lookup(types, place.base).is_some() { types.scopes[s.raw].refinements.insert(move place, ty) }
+    }
+}
+
+pub fn ScopeId.should_warn_global(s: ScopeId, types: TypeStore, name: Name) -> bool {
+    let current = Option.Some(s)
+    while current is .Some(scope) {
+        if types.scopes[scope.raw].globals_to_warn.contains(name) { return true }
+        current = scope.parent(types)
+    }
+    false
+}
+
+pub fn ScopeId.is_invalid_type_alias(s: ScopeId, types: TypeStore, name: Name) -> Option<luau.ast.Location> {
+    let current = Option.Some(s)
+    while current is .Some(scope) {
+        if types.scopes[scope.raw].invalid_type_aliases.get_cloned(name) is .Some(loc) { return .Some(loc) }
+        current = scope.parent(types)
+    }
+    .None
+}
+
+pub fn ScopeId.find_narrowest_scope_containing(s: ScopeId, types: TypeStore, location: luau.ast.Location) -> ScopeId {
+    let best = s
+    let narrowed = true
+    while narrowed {
+        narrowed = false
+        for child in types.scopes[best.raw].children {
+            if types.scopes[child.raw].location.encloses(location) {
+                best = child
+                narrowed = true
+                break
+            }
+        }
+    }
+    best
+}
+
+/// `subsumesStrict`: whether the left scope encloses the right one.
+///
+/// Upstream's comments call a null scope the outermost, but its code answers false when either is null.
+pub fn TypeStore.scope_subsumes_strict(types: TypeStore, left: Option<ScopeId>, right: Option<ScopeId>) -> bool {
+    let .Some(l) = left else { return false }
+    let current = right
+    while current is .Some(r) {
+        current = r.parent(types)
+        if current is .Some(p) && p == l { return true }
+    }
+    false
+}
+
+/// `subsumes`: whether the left scope encloses the right one, or is the same.
+pub fn TypeStore.scope_subsumes(types: TypeStore, left: Option<ScopeId>, right: Option<ScopeId>) -> bool {
+    if left.is_none() || right.is_none() { return false }
+    left == right || types.scope_subsumes_strict(left, right)
+}
+
+/// `max(left, right)`: the inner one of two scopes.
+pub fn TypeStore.inner_scope(types: TypeStore, left: Option<ScopeId>, right: Option<ScopeId>) -> Option<ScopeId> {
+    if types.scope_subsumes(left, right) { right } else { left }
+}
