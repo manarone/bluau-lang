@@ -2,13 +2,17 @@
 
 Known gaps, with what is known about them. Delete an entry in the commit that closes it.
 
-- **Interpreter speed.** `tools/bench.sh` gives 1.29x upstream's time as the geometric mean of the 146 benchmarks that take it
-  50 ms or more. The worst are yields inside `pcall`, metatable lookups, and `table.pack` and `table.unpack`: 2 to 2.5x.
+- **Speed of scripts.** Everything else takes at most 0.6x upstream's CPU cycles in each benchmark of the suite. Scripts take 0.50x with
+  the default settings, where upstream interprets, but machine code takes 0.92x upstream's and the interpreters alone compare at 1.19x (means of 37
+  benchmarks). docs/performance/interpreter.md shows why the interpreter can't reach 0.6x everywhere, native.md what is left there.
 - **Machine code on A64.** It needs `ir_lowering_a64` with this VM's layout, like `ir_lowering_x64/bluau_*.blood`, and a machine to test it
   on. Until then `--codegen` interprets there.
 - **Collections after many objects lived at once.** A pool never gets smaller, and each cycle sweeps all of its slots. After 4 million closures
   were alive, a script that keeps 100 KB of them runs cycles that take five times as long as before (append 2e7 numbers to a table, then
   create closures, with `--codegen`). Upstream gives empty pages back.
+  After 20 stack overflows that each left some ten thousand buffers, each `collectgarbage()` takes about 0.2 ms instead of 0.014.
+- **Depth of library functions.** At the limit of nested calls, some library functions that run without a call frame, for example
+  `s:sub()`, `math.random()` and `ipairs(t)`, still work one call deeper than upstream's, so the error names another call.
 - **Stack use of `bluau-analyze`.** On a two-line strict script, varying the Linux stack limit in
   steps of 8 or 16 KiB, ten runs out of ten reported the expected error at 80 KiB, down from
   120 KiB. Upstream did so at 48 KiB. At 72 KiB the port succeeded once, at 32 KiB upstream

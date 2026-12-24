@@ -8,6 +8,16 @@ namespace luau.analysis
 /// The most threads to use unless the caller says how many.
 priv const MAX_DEFAULT_THREADS: u64 = 8
 
+// A thread has to do some work before it pays. It takes time to start, a worker of the checks needs a copy of the store, and as
+// soon as there is a second thread, all of them take longer to free memory.
+
+/// How much text to read for each thread, in bytes
+priv const TEXT_PER_THREAD: u64 = 40_000
+/// Finding, opening and reading a file takes about as long as parsing this much.
+priv const TEXT_FOR_A_FILE: u64 = 1_500
+/// How many expressions to check for each thread
+priv const EXPRS_PER_THREAD: u64 = 800
+
 priv struct LoadBoard {
     names: Vec<str> = []
     seen: Set<str> = Set.new()
@@ -16,7 +26,7 @@ priv struct LoadBoard {
     loaded: Map<str, LoadedSource> = Map.new()
 }
 
-priv fn needs_loading(f: Frontend, name: str) -> bool { if f.node(name) is .Some(node) { node.dirty_source } else { true } }
+priv fn needs_loading(f: Frontend, name: str) -> bool { if f.nodes.lookup(name) is .Some(id) { f.links[id.raw].dirty_source } else { true } }
 
 /// Adds the names that nobody has seen yet, and answers how many.
 priv fn add_names(f: Frontend, mut b: LoadBoard, names: [str]) -> u64 {
@@ -59,28 +69,39 @@ priv fn load_early(name: str) -> LoadedSource needs { FileResolver, SourceReader
     loaded
 }
 
-/// How many threads `jobs` are worth, given a limit or 0 for one per processor. The number of processors depends on several
-/// files of the system, so nobody asks for it before there are two things to do.
-priv fn threads_for(jobs: u64, limit: u64) -> u64 needs { std.tasks.Tasks } {
-    if jobs < 2 || limit == 1 { return 1 }
-    if limit == 0 { std.num.min(std.tasks.Tasks.width(), MAX_DEFAULT_THREADS) } else { limit }
+/// How many threads to use if more than `wanted` are no help, given a limit or 0 for one per processor. The number of processors
+/// depends on several files of the system, so nobody asks for it unless there is work for two.
+priv fn threads_for(wanted: u64, limit: u64) -> u64 needs { std.tasks.Tasks } {
+    if wanted < 2 || limit == 1 { return 1 }
+    std.num.min(wanted, if limit == 0 { std.num.min(std.tasks.Tasks.width(), MAX_DEFAULT_THREADS) } else { limit })
+}
+
+/// How many threads it is worth to read `names` more modules, if those that were read so far are like the others.
+priv fn reading_threads(names: u64, files: u64, text: u64, at_any_size: bool) -> u64 {
+    if at_any_size { return names }
+    // Nobody knows yet what they are like.
+    if files == 0 { return 1 }
+    std.num.min(names, 1 + names * (TEXT_FOR_A_FILE + text / files) / TEXT_PER_THREAD)
 }
 
 /// Reads the modules and everything they require.
-priv fn load_sources(mut f: Frontend, names: [str], limit: u64) needs { SourceReader, std.tasks.Tasks } {
+priv fn load_sources(mut f: Frontend, names: [str], limit: u64, at_any_size: bool) needs { SourceReader, std.tasks.Tasks } {
     if limit == 1 { return }
     let start = LoadBoard {}
     let _ = add_names(f, mut start, names)
-    // As long as only one module is known there is nothing to share, and starting threads takes longer than reading a small one.
-    while start.names.len() == 1 {
+    let files: u64 = 0
+    let text: u64 = 0
+    while reading_threads(start.names.len(), files, text, at_any_size) == 1 {
         let .Some(name) = start.names.try_pop() else { break }
         let loaded = provide { FromReader } { load_early(name) }
+        files += 1
+        text += loaded.text.len()
         if loaded.trace is .Some(trace) { for edge in trace.require_list { let _ = add_names(f, mut start, [edge.0.clone()]) } }
         start.loaded.insert(name.clone(), move loaded)
         start.left -= 1
     }
     let ready = start.names.len()
-    let threads = threads_for(ready, limit)
+    let threads = threads_for(reading_threads(ready, files, text, at_any_size), limit)
     if threads > 1 {
         let board = Mutex.new(move start)
         let work = std.sync.Semaphore.new(ready)

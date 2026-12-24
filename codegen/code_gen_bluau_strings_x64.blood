@@ -1,0 +1,238 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+// Library functions with short strings for results. Programs that take texts apart make the same few strings again and again, and the
+// VM remembers the last ones by their bytes (`StringTable.quick`). So these routines work out the bytes and look there. They never make
+// a string: if it isn't there, the VM does the call. They leave the call to the VM as well when the collector is due, like the
+// interpreter.
+
+/// Leaves the call to the VM if the collector is due. Uses rax.
+priv fn emit_check_collector(mut build: AssemblyBuilderX64, mut ask: Label) {
+    build.mov(RAX, machine_qword(VM_TOTALBYTES))
+    build.cmp(RAX, machine_qword(VM_GCTHRESHOLD))
+    build.jcc(.AboveEqual, mut ask)
+}
+
+/// The string of r11d bytes, up to 24, that are in r8, r9 and r10, with zeros behind the last one: `find_quick`. Returns its number in
+/// eax, or -1. Uses rcx and rdx.
+priv fn emit_find_recent(mut build: AssemblyBuilderX64, mut find_recent: Label) {
+    let unknown = Label {}
+    build.align(FUNCTION_ALIGNMENT_X64, .Ud2)
+    build.set_label(mut find_recent)
+    // `quick_slot`
+    build.mov(RAX, R9)
+    build.rol(RAX, 23i32)
+    build.xor_(RAX, R8)
+    build.mov(RCX, R10)
+    build.rol(RCX, 41i32)
+    build.xor_(RAX, RCX)
+    build.add(RAX, R11)
+    build.mov64(RCX, 0x9e3779b97f4a7c15u64.cast_signed())
+    build.imul(RAX, RCX)
+    build.shr(RAX, 54i32)
+    build.mov(EAX, dword(R_MACHINE_X64, VM_RECENT_STRINGS, RAX, 4))
+    build.cmp(RAX, machine_qword(VM_STRINGS + VEC_LEN))
+    build.jcc(.AboveEqual, mut unknown)
+    emit_object_address(mut build, RCX, RAX, .Str)
+    build.cmp(dword(RCX, STR_LEN), R11D)
+    build.jcc(.NotEqual, mut unknown)
+    for (i, word) in [(0i32, R8), (1, R9), (2, R10)] {
+        build.cmp(qword(RCX, STR_FEW + i * 8), word)
+        build.jcc(.NotEqual, mut unknown)
+    }
+    // the VM has to save one that was about to be freed
+    build.mov(RCX, machine_qword(VM_STRING_MARKS))
+    build.movzx(ECX, byte_ptr(RCX, 0, RAX))
+    build.movzx(EDX, byte_ptr(R_MACHINE_X64, VM_CURRENTWHITE))
+    build.not_(EDX)
+    build.and_(EDX, WHITE_MARKS)
+    build.and_(ECX, WHITE_MARKS | FIXED_MARK)
+    build.cmp(ECX, EDX)
+    build.jcc(.Equal, mut unknown)
+    build.ret()
+    build.set_label(mut unknown)
+    build.mov(EAX, -1i32)
+    build.ret()
+}
+
+/// Keeps the lowest bytes of `word`, as many as are in ecx, from 1 to 8. Uses rcx.
+priv fn emit_keep_bytes(mut build: AssemblyBuilderX64, word: RegisterX64) {
+    build.shl(ECX, 3i32)
+    build.neg(ECX) // (the processor takes this modulo 64)
+    build.shl(word, byte_reg(RCX))
+    build.shr(word, byte_reg(RCX))
+}
+
+/// `relative_position` of `at` for a string whose length is in eax. Uses r8.
+priv fn emit_relative_position(mut build: AssemblyBuilderX64, at: RegisterX64) {
+    let positive = Label {}
+    build.test_(at, at)
+    build.jcc(.GreaterEqual, mut positive)
+    build.lea(R8D, addr(at, 1, EAX))
+    build.xor_(at, at)
+    build.test_(R8D, R8D)
+    build.cmov(.Greater, at, R8D)
+    build.set_label(mut positive)
+}
+
+/// `string.sub(s, i, j)`. rsi: the address of s, ecx: i, edx: j, -1 if it is missing. Returns the string's number in eax, or -1 for a
+/// request. Uses all registers but rsi and rbx.
+priv fn emit_string_sub(mut build: AssemblyBuilderX64, mut helpers: BluauHelpers, mut find_recent: Label) {
+    let ask = Label {}
+    let starts = Label {}
+    let not_all = Label {}
+    let in_slot = Label {}
+    let loaded = Label {}
+    let one_word = Label {}
+    let two_words = Label {}
+    let nothing = Label {}
+    build.align(FUNCTION_ALIGNMENT_X64, .Ud2)
+    build.set_label(mut helpers.string_sub)
+    build.cmp(dword(RSI, TVALUE_TT), LUA_TSTRING.to_i32())
+    build.jcc(.NotEqual, mut ask)
+    emit_check_collector(mut build, mut ask)
+    build.mov(EDI, dword(RSI, TVALUE_VALUE))
+    emit_object_address(mut build, RDI, RDI, .Str)
+    build.mov(EAX, dword(RDI, STR_LEN))
+    emit_relative_position(mut build, ECX)
+    emit_relative_position(mut build, EDX)
+    build.test_(ECX, ECX)
+    build.jcc(.NotZero, mut starts)
+    build.inc(ECX)
+    build.set_label(mut starts)
+    build.cmp(EDX, EAX)
+    build.cmov(.Greater, EDX, EAX)
+    // the first byte's position from 0, and how many there are
+    build.dec(ECX)
+    build.xor_(R8D, R8D)
+    build.xor_(R9D, R9D)
+    build.xor_(R10D, R10D)
+    build.mov(R11D, EDX)
+    build.sub(R11D, ECX)
+    build.jcc(.LessEqual, mut nothing)
+    build.cmp(R11D, EAX)
+    build.jcc(.NotEqual, mut not_all)
+    build.mov(EAX, dword(RSI, TVALUE_VALUE))
+    build.ret()
+    build.set_label(mut not_all)
+    build.cmp(R11D, STR_FEW_BYTES)
+    build.jcc(.Above, mut ask)
+
+    // three words are loaded and what isn't part of it is cut off. Behind the bytes in the slot there is enough of the slot left.
+    build.cmp(EAX, STR_FEW_BYTES)
+    build.jcc(.BelowEqual, mut in_slot)
+    build.lea(EDX, addr(ECX, STR_FEW_BYTES))
+    build.cmp(EDX, EAX)
+    build.jcc(.Above, mut ask) // too close to the end of the buffer
+    build.mov(RDI, qword(RDI, STR_MANY + VEC_DATA))
+    build.add(RDI, RCX)
+    build.jmp(mut loaded)
+    build.set_label(mut in_slot)
+    build.lea(RDI, addr(RDI, STR_FEW, RCX))
+    build.set_label(mut loaded)
+    build.mov(R8, qword(RDI, 0))
+    build.mov(ECX, R11D)
+    build.cmp(ECX, 8i32)
+    build.jcc(.BelowEqual, mut one_word)
+    build.mov(R9, qword(RDI, 8))
+    build.sub(ECX, 8i32)
+    build.cmp(ECX, 8i32)
+    build.jcc(.BelowEqual, mut two_words)
+    build.mov(R10, qword(RDI, 16))
+    build.sub(ECX, 8i32)
+    emit_keep_bytes(mut build, R10)
+    build.jmp(mut find_recent)
+    build.set_label(mut two_words)
+    emit_keep_bytes(mut build, R9)
+    build.jmp(mut find_recent)
+    build.set_label(mut one_word)
+    emit_keep_bytes(mut build, R8)
+    build.jmp(mut find_recent)
+    build.set_label(mut nothing)
+    build.xor_(R11D, R11D)
+    build.jmp(mut find_recent)
+    build.set_label(mut ask)
+    build.mov(EAX, -1i32)
+    build.ret()
+}
+
+/// `string.char` of up to 8 values from rsi on, edx of them. Returns the string's number in eax, or -1 for a request.
+priv fn emit_string_char(mut build: AssemblyBuilderX64, mut helpers: BluauHelpers, mut find_recent: Label) {
+    let ask = Label {}
+    build.align(FUNCTION_ALIGNMENT_X64, .Ud2)
+    build.set_label(mut helpers.string_char)
+    emit_check_collector(mut build, mut ask)
+    build.xor_(R8D, R8D)
+    build.xor_(R9D, R9D)
+    build.xor_(R10D, R10D)
+    build.mov(R11D, EDX)
+    build.xor_(ECX, ECX)
+    let next = build.new_label()
+    build.cmp(dword(RSI, TVALUE_TT), LUA_TNUMBER.to_i32())
+    build.jcc(.NotEqual, mut ask)
+    build.vcvttsd2si(EAX, qword(RSI, TVALUE_VALUE))
+    build.cmp(EAX, 255i32)
+    build.jcc(.Above, mut ask) // an error
+    build.shl(RAX, byte_reg(RCX))
+    build.or_(R8, RAX)
+    build.add(ECX, 8i32)
+    build.add(RSI, SIZEOF_TVALUE)
+    build.dec(EDX)
+    build.jcc(.NotZero, mut next)
+    build.jmp(mut find_recent)
+    build.set_label(mut ask)
+    build.mov(EAX, -1i32)
+    build.ret()
+}
+
+/// `string.byte(s, i, j)` where exactly as many bytes are wanted as there are. rsi: the address of s, ecx: i, edx: j, rdi: where the
+/// results go, r9d: how many. Returns that in eax, or -1 for a request.
+priv fn emit_string_bytes(mut build: AssemblyBuilderX64, mut helpers: BluauHelpers) {
+    let ask = Label {}
+    let in_slot = Label {}
+    let loaded = Label {}
+    build.align(FUNCTION_ALIGNMENT_X64, .Ud2)
+    build.set_label(mut helpers.string_bytes)
+    build.cmp(dword(RSI, TVALUE_TT), LUA_TSTRING.to_i32())
+    build.jcc(.NotEqual, mut ask)
+    build.mov(ESI, dword(RSI, TVALUE_VALUE))
+    emit_object_address(mut build, RSI, RSI, .Str)
+    build.mov(R8D, dword(RSI, STR_LEN))
+    build.dec(ECX)
+    build.jcc(.Less, mut ask)
+    build.cmp(EDX, R8D)
+    build.jcc(.Greater, mut ask)
+    build.sub(EDX, ECX)
+    build.cmp(EDX, R9D)
+    build.jcc(.NotEqual, mut ask)
+    build.cmp(R8D, STR_FEW_BYTES)
+    build.jcc(.BelowEqual, mut in_slot)
+    build.mov(RSI, qword(RSI, STR_MANY + VEC_DATA))
+    build.jmp(mut loaded)
+    build.set_label(mut in_slot)
+    build.add(RSI, STR_FEW)
+    build.set_label(mut loaded)
+    build.add(RSI, RCX)
+    build.mov(EAX, R9D)
+    let next = build.new_label()
+    build.movzx(ECX, byte_ptr(RSI, 0))
+    build.vcvtsi2sd(XMM0, XMM0, ECX)
+    build.vmovsd(qword(RDI, TVALUE_VALUE), XMM0)
+    build.mov(dword(RDI, TVALUE_TT), LUA_TNUMBER.to_i32())
+    build.inc(RSI)
+    build.add(RDI, SIZEOF_TVALUE)
+    build.dec(R9D)
+    build.jcc(.NotZero, mut next)
+    build.ret()
+    build.set_label(mut ask)
+    build.mov(EAX, -1i32)
+    build.ret()
+}
+
+fn assemble_bluau_strings_x64(mut build: AssemblyBuilderX64, mut helpers: BluauHelpers) {
+    let find_recent = Label {}
+    emit_find_recent(mut build, mut find_recent)
+    emit_string_sub(mut build, mut helpers, mut find_recent)
+    emit_string_char(mut build, mut helpers, mut find_recent)
+    emit_string_bytes(mut build, mut helpers)
+}

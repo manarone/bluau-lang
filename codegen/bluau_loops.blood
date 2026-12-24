@@ -1,0 +1,375 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+// Fast loops: a second version of a loop for execution in this port's VM, which upstream doesn't have.
+//
+// All edges to the header of the loop lead to a guard block then. It checks once what the fast version relies on, mostly the types of
+// VM registers that are the same at the start of each iteration, and that no interrupt or collection is due. Then it goes to the
+// fast version, or else to the original one.
+//
+// - The bytecode position of the header belongs to the guard. So whoever enters machine code at the target of a back edge gets to the
+//   fast version too, and the original one relies on nothing that was established in front of the loop.
+// - The fast version has no positions. It is only entered from the guard. What leaves it goes to the blocks where the original version
+//   would go on, which find all values in the VM registers.
+// - It contains nothing that can run a script, collect garbage or leave machine code for good. So the environment and the hook for
+//   interrupts stay the same in all iterations.
+
+/// Limits for the time that this takes; hardly any loop reaches them.
+priv const MAX_LOOP_BLOCKS: u64 = 200
+priv const MAX_LOOP_INSTRUCTIONS: u32 = 3000
+priv const MAX_COPIED_INSTRUCTIONS: u32 = 12000
+priv const MAX_TAG_ROUNDS: u32 = 12
+
+/// Nothing is known about a register that hasn't been written since the start of the iteration.
+priv const UNTOUCHED_TAG: u8 = 0xfe
+
+@derive(Copy)
+priv struct BackEdge { header: u32, header_start: u32, latch: u32 }
+
+/// The blocks of a loop that get a fast version, in the order of the bytecode: each one comes behind those that lead to it, except for
+/// the headers of loops.
+priv struct Loop {
+    header: u32
+    blocks: Vec<u32> = []
+}
+
+/// Whether the fast version of a loop can have this instruction.
+priv fn can_be_in_fast_loop(cmd: IrCmd) -> bool {
+    match get_lowering_group(cmd) {
+        .Arithmetic | .Integer => true
+        .Memory => cmd != .GET_UPVALUE && cmd != .SET_UPVALUE
+        .Control => cmd != .CMP_ANY && cmd != .CHECK_YIELDABLE && cmd != .JUMP_CMP_PROTOID && cmd != .CHECK_FASTCALL_RES
+        .Runtime => match cmd {
+            .NOP | .MARK_USED | .MARK_DEAD | .STRING_LEN | .INTERRUPT | .SET_SAVEDPC | .BARRIER_TABLE_FORWARD | .BARRIER_TABLE_BACK | .GET_TYPE => true
+            _ => false
+        }
+    }
+}
+
+/// Instructions that the guard of a fast loop makes unnecessary.
+priv fn is_done_by_guard(cmd: IrCmd) -> bool {
+    match cmd {
+        .INTERRUPT | .CHECK_GC | .CHECK_SAFE_ENV | .SET_SAVEDPC | .NOP => true
+        _ => false
+    }
+}
+
+/// Edges to an earlier block, those of outer loops first.
+priv fn find_back_edges(f: IrFunction) -> Vec<BackEdge> {
+    let edges: Vec<BackEdge> = []
+    for latch in 0..f.blocks.len().to_u32() {
+        let block = f.blocks[latch]
+        if block.kind == .Dead || block.kind == .Fallback { continue }
+        for header in successors(f.cfg, latch) {
+            let target = f.blocks[header]
+            if target.start > block.start || target.kind == .Fallback || target.startpc == BLOCK_NO_START_PC || header == f.entry_block { continue }
+            edges.push(BackEdge { header, header_start: target.start, latch })
+        }
+    }
+    edges.sort_by_key { e => e.header_start }
+    edges
+}
+
+/// The blocks between the header and `latches` on the ways that only pass blocks which are `allowed`. The loop goes on in the original
+/// version when it gets to another one. Empty if no iteration can stay in the fast version.
+priv fn collect_loop(f: IrFunction, header: u32, latches: [u32], allowed: [bool]) -> Loop {
+    let none = Loop { header }
+    if !allowed[header] { return none }
+    let inside: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    let pending: Vec<u32> = []
+    for latch in latches {
+        if !allowed[latch] || inside[latch] { continue }
+        inside[latch] = true
+        pending.push(latch)
+    }
+    let first = f.blocks[header].start
+    while pending.try_pop() is .Some(block_idx) {
+        if block_idx == header { continue }
+        for pred in predecessors(f.cfg, block_idx) {
+            if inside[pred] || !allowed[pred] { continue }
+            if f.blocks[pred].start < first { return none } // the loop has another entry
+            inside[pred] = true
+            pending.push(pred)
+        }
+    }
+    if !inside[header] { return none }
+
+    // of those, the ones that the header leads to
+    let l = Loop { header }
+    let reached: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    reached[header] = true
+    pending.push(header)
+    while pending.try_pop() is .Some(block_idx) {
+        l.blocks.push(block_idx)
+        for succ in successors(f.cfg, block_idx) {
+            if !inside[succ] || reached[succ] { continue }
+            reached[succ] = true
+            pending.push(succ)
+        }
+    }
+    l.blocks.sort_by_key { b => f.blocks[b].start }
+    l
+}
+
+/// The loops that get a fast version. None contains another one: inner loops are part of the outer one if that can be taken.
+priv fn find_loops(f: IrFunction) -> Vec<Loop> {
+    let edges = find_back_edges(f)
+    if edges.is_empty() { return [] }
+    let allowed: Vec<bool> = Vec.with_capacity(f.blocks.len())
+    for i in 0..f.blocks.len().to_u32() {
+        let block = f.blocks[i]
+        let ok = block.kind != .Dead && block.kind != .Fallback
+        if ok { for inst in f.instructions.view_of()[block.start..=block.finish] { if !can_be_in_fast_loop(inst.cmd) { ok = false } } }
+        allowed.push(ok && is_self_contained(f, i))
+    }
+    let taken: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    let loops: Vec<Loop> = []
+    let copied: u32 = 0
+    let i: u64 = 0
+    while i < edges.len() {
+        let header = edges[i].header
+        let latches: Vec<u32> = []
+        while i < edges.len() && edges[i].header == header {
+            latches.push(edges[i].latch)
+            i += 1
+        }
+        if taken[header] { continue }
+        let l = collect_loop(f, header, latches, allowed)
+        if l.blocks.is_empty() || l.blocks.len() > MAX_LOOP_BLOCKS { continue }
+        let size: u32 = 0
+        for b in l.blocks { size += f.blocks[b].finish - f.blocks[b].start + 1 }
+        if size > MAX_LOOP_INSTRUCTIONS || copied + size > MAX_COPIED_INSTRUCTIONS { continue }
+        copied += size
+        for b in l.blocks { taken[b] = true }
+        loops.push(move l)
+    }
+    loops
+}
+
+/// Follows the tags of VM registers through a block.
+struct TagWalk {
+    tags: [u8; 256] = [UNKNOWN_TAG; 256]
+    /// How often each register was written
+    versions: [u32; 256] = [0; 256]
+    /// Tags that instructions expect of registers which nothing is known about
+    wanted: [u8; 256] = [UNKNOWN_TAG; 256]
+    /// For each instruction, the tag of the value that it loaded, and when it did
+    value_tags: Vec<u8> = []
+    value_versions: Vec<u32> = []
+}
+
+impl VmRegVisitor for TagWalk {
+    fn def_reg(mut w: TagWalk, mut f: IrFunction, op: IrOp, offset: u32) { w.set((vm_reg_op(op).to_u32() + offset) & 255, UNKNOWN_TAG) }
+    fn maybe_def(mut w: TagWalk, mut f: IrFunction, op: IrOp) { if op.kind() == .VmReg { w.def_reg(mut f, op, 0) } }
+    fn def_range(mut w: TagWalk, mut f: IrFunction, start: i32, count: i32) {
+        let end: i32 = if count == -1 { 256 } else { std.num.min(start + count, 256) }
+        for reg in start..end { w.set(reg.to_u32(), UNKNOWN_TAG) }
+    }
+
+    // Required for a full visitor interface
+    fn use_reg(mut w: TagWalk, mut f: IrFunction, op: IrOp, offset: u32) {}
+    fn maybe_use(mut w: TagWalk, mut f: IrFunction, op: IrOp) {}
+    fn use_range(mut w: TagWalk, mut f: IrFunction, start: i32, count: i32) {}
+    fn use_varargs(mut w: TagWalk, mut f: IrFunction, start: u8) {}
+    fn capture(mut w: TagWalk, mut f: IrFunction, reg: i32) {}
+}
+
+@inline priv fn TagWalk.set(mut w: TagWalk, reg: u32, tag: u8) {
+    w.tags[reg] = tag
+    w.versions[reg] += 1
+}
+
+/// An instruction only goes on if the register has this tag.
+priv fn TagWalk.expect(mut w: TagWalk, reg: u32, tag: u8) {
+    if w.tags[reg] == UNTOUCHED_TAG && w.wanted[reg] == UNKNOWN_TAG { w.wanted[reg] = tag }
+    w.tags[reg] = tag
+}
+
+/// The tag of a value that is stored, or UNKNOWN_TAG.
+priv fn TagWalk.tag_of(w: TagWalk, f: IrFunction, op: IrOp) -> u8 {
+    if op.kind() != .Inst { return UNKNOWN_TAG }
+    match f.instructions[op.index()].cmd {
+        .TAG_VECTOR => LUA_TVECTOR
+        .LOAD_TVALUE => w.value_tags[op.index()]
+        _ => UNKNOWN_TAG
+    }
+}
+
+priv fn TagWalk.walk(mut w: TagWalk, mut f: IrFunction, block_idx: u32) {
+    for index in f.blocks[block_idx].start..=f.blocks[block_idx].finish {
+        let inst = f.instructions[index]
+        match inst.cmd {
+            .LOAD_TAG => {
+                if inst.ops[0].kind() == .VmReg { w.value_versions[index] = w.versions[inst.ops[0].index()] }
+            }
+            .LOAD_TVALUE => {
+                let tag = if inst.has_op(2) { f.tag_op(inst.ops[2]) } else if inst.ops[0].kind() == .VmReg { w.tags[inst.ops[0].index()] } else { UNKNOWN_TAG }
+                w.value_tags[index] = if tag == UNTOUCHED_TAG { UNKNOWN_TAG } else { tag }
+            }
+            .CHECK_TAG => {
+                if inst.ops[0].kind() != .Inst || inst.ops[1].kind() != .Constant { continue }
+                let load = f.instructions[inst.ops[0].index()]
+                if load.cmd != .LOAD_TAG || load.ops[0].kind() != .VmReg { continue }
+                let reg = load.ops[0].index()
+                if w.value_versions[inst.ops[0].index()] == w.versions[reg] { w.expect(reg, f.tag_op(inst.ops[1])) }
+            }
+            .STORE_TAG | .STORE_SPLIT_TVALUE => { if inst.ops[0].kind() == .VmReg { w.set(inst.ops[0].index(), f.tag_op(inst.ops[1])) } }
+            .STORE_TVALUE => { if inst.ops[0].kind() == .VmReg { w.set(inst.ops[0].index(), w.tag_of(f, inst.ops[1])) } }
+            .STORE_VECTOR => {
+                if inst.has_op(4) { w.set(inst.ops[0].index(), f.tag_op(inst.ops[4])) }
+            }
+            // these change the value and leave the tag
+            .STORE_DOUBLE | .STORE_POINTER | .STORE_INT | .STORE_EXTRA => {}
+            _ => { if can_visit_registers(inst.cmd) { visit_vm_reg_defs_uses(mut w, mut f, inst) } }
+        }
+    }
+}
+
+/// The tags that are known at the start of each of a loop's blocks that is the header of a loop. The first ones are those that the
+/// guard has to check.
+priv fn find_entry_tags(mut f: IrFunction, l: Loop, numeric: [(u32, u32)], mut w: TagWalk) -> Vec<(u32, [u8; 256])> {
+    let count = l.blocks.len()
+    let regs = std.num.min(f.proto.maxstacksize, 256)
+    // the position in the loop of each block that is part of it
+    let positions: Vec<u64> = Vec.filled(f.blocks.len(), std.u64.MAX)
+    for i in 0..count { positions[l.blocks[i]] = i }
+    let entry: Vec<[u8; 256]> = Vec.filled(count, [UNKNOWN_TAG; 256])
+    let exit: Vec<[u8; 256]> = Vec.filled(count, [UNKNOWN_TAG; 256])
+    // registers whose tag isn't the same each time a header is reached
+    let varies: Vec<RegBits> = Vec.filled(count, RegBits {})
+    let is_header: Vec<bool> = Vec.filled(count, false)
+    entry[0] = [UNTOUCHED_TAG; 256]
+    is_header[0] = true
+    w.wanted = [UNKNOWN_TAG; 256]
+    for (target, first) in numeric { if target == f.blocks[l.header].startpc { for r in first..first + 3 { w.wanted[r] = LUA_TNUMBER } } }
+    for round in 0..MAX_TAG_ROUNDS {
+        for i in 0..count {
+            if i != 0 {
+                let known = [UNKNOWN_TAG; 256]
+                let first = true
+                for pred in predecessors(f.cfg, l.blocks[i]) {
+                    let p = positions[pred]
+                    if p == std.u64.MAX { continue }
+                    if p >= i {
+                        is_header[i] = true
+                        continue
+                    }
+                    if first { known = exit[p] } else { for r in 0..regs { if known[r] != exit[p][r] { known[r] = UNKNOWN_TAG } } }
+                    first = false
+                }
+                // A dead register can have another tag in memory: the store of this one may be left out
+                let live = f.cfg.in_regs[l.blocks[i]].all_regs()
+                for r in 0..regs { if varies[i].test(r) || !live.test(r) { known[r] = UNKNOWN_TAG } }
+                entry[i] = known
+            }
+            w.tags = entry[i]
+            w.walk(mut f, l.blocks[i])
+            exit[i] = w.tags
+        }
+
+        // what a header assumes has to be true at the end of each iteration
+        let changed = false
+        for i in 0..count {
+            for pred in predecessors(f.cfg, l.blocks[i]) {
+                let p = positions[pred]
+                if p == std.u64.MAX || p < i { continue }
+                for r in 0..regs {
+                    let tag = entry[i][r]
+                    if tag == UNKNOWN_TAG || tag == UNTOUCHED_TAG || exit[p][r] == tag { continue }
+                    varies[i].set(r)
+                    entry[i][r] = UNKNOWN_TAG
+                    changed = true
+                }
+            }
+        }
+        if round == 0 {
+            // from here on, the loop starts with what its instructions expect
+            let live = f.cfg.in_regs[l.header].all_regs()
+            for r in 0u32..256 { entry[0][r] = if r < regs && live.test(r) { w.wanted[r] } else { UNKNOWN_TAG } }
+            changed = true
+        }
+        if !changed { return [(l.blocks[i], entry[i]) for i in 0..count if is_header[i]] }
+    }
+    []
+}
+
+/// The first register of each numeric loop of a function, by the position that its FORNLOOP jumps back to. The bytecode makes sure that
+/// this one and the two after it hold numbers.
+priv fn find_numeric_loops(f: IrFunction) -> Vec<(u32, u32)> {
+    let found: Vec<(u32, u32)> = []
+    let pc: i32 = 0
+    while pc < f.proto.sizecode() {
+        let op = f.insn_op(pc)
+        if op == luau.bytecode.LOP_FORNLOOP { found.push(((pc + 1 + f.insn_d(pc)).to_u32(), f.insn_a(pc))) }
+        pc += luau.bytecode.get_op_length(op).to_i32()
+    }
+    found
+}
+
+/// Makes the fast version of a loop. `clones` has room for the copy of each instruction.
+priv fn add_fast_loop(mut build: IrBuilder, l: Loop, headers: [(u32, [u8; 256])], mut clones: Vec<u32>) {
+    // the copy of each block of the loop
+    let fast_blocks: Vec<IrOp> = Vec.filled(build.function.blocks.len(), IrOp {})
+    for b in l.blocks { fast_blocks[b] = build.block(.Internal) }
+    let original = build.block(.Bytecode)
+
+    // The original header moves to a new block, and the guard takes its place
+    let moved = build.function.blocks[l.header]
+    build.function.blocks[original.index()] = IrBlock { use_count: 0, flags: moved.flags | BLOCK_FLAG_CHECK_FAILED, ..moved }
+    build.function.blocks[l.header] = IrBlock { kind: moved.kind, use_count: moved.use_count, startpc: moved.startpc }
+    let needs_env = false
+    for b in l.blocks {
+        let block = if b == l.header { moved } else { build.function.blocks[b] }
+        if block.flags & BLOCK_FLAG_SAFE_ENV_CHECK != 0 { needs_env = true }
+        for i in block.start..=block.finish { if build.function.instructions[i].cmd == .CHECK_SAFE_ENV { needs_env = true } }
+    }
+    let guard = IrOp.new(.Block, l.header)
+    build.begin_block(guard)
+    let guard_start = build.function.blocks[l.header].start
+    build.emit(.CHECK_FAST_LOOP, original)
+    if needs_env { build.emit(.CHECK_SAFE_ENV, original) }
+    let assumed = headers[0].1
+    for r in 0u32..256 {
+        if assumed[r] == UNKNOWN_TAG { continue }
+        build.load_and_check_tag(IrOp.new(.VmReg, r), assumed[r], original)
+    }
+    build.emit(.JUMP, fast_blocks[l.header])
+    if moved.startpc < build.function.bc_mapping.len() && build.function.bc_mapping[moved.startpc].ir_location == moved.start {
+        build.function.bc_mapping[moved.startpc].ir_location = guard_start
+    }
+
+    for b in l.blocks {
+        let source = if b == l.header { moved } else { build.function.blocks[b] }
+        let copy = fast_blocks[b]
+        build.begin_block(copy)
+        build.function.blocks[copy.index()].flags = BLOCK_FLAG_FAST | if needs_env { BLOCK_FLAG_SAFE_ENV_KNOWN } else { 0 }
+        for index in source.start..=source.finish {
+            let inst = build.function.instructions[index]
+            if is_done_by_guard(inst.cmd) { continue }
+            for i in 0..inst.op_count {
+                let op = inst.ops[i]
+                if op.kind() == .Inst { inst.ops[i] = IrOp.new(.Inst, clones[op.index()]) }
+                else if op.kind() == .Block && fast_blocks[op.index()].kind() != .None { inst.ops[i] = fast_blocks[op.index()] }
+            }
+            clones[index] = build.function.instructions.len().to_u32()
+            build.clone_inst(inst.cmd, inst.ops)
+        }
+    }
+    build.function.entry_tags.cover(build.function.blocks.len())
+    for (block_idx, tags) in headers { build.function.entry_tags.set(fast_blocks[block_idx].index(), tags) }
+}
+
+/// Gives loops a fast version. It comes before the optimizations, which then use what is known in it.
+fn add_fast_loops(mut build: IrBuilder) {
+    if build.function.record_counters || !build.function.has_proto { return }
+    let loops = find_loops(build.function)
+    if loops.is_empty() { return }
+    let inst_count = build.function.instructions.len()
+    let w = TagWalk { value_tags: Vec.filled(inst_count, UNKNOWN_TAG), value_versions: Vec.filled(inst_count, 0) }
+    let clones: Vec<u32> = Vec.filled(inst_count, 0)
+    let numeric = find_numeric_loops(build.function)
+    let headers: Vec<Vec<(u32, [u8; 256])>> = []
+    for l in loops { headers.push(find_entry_tags(mut build.function, l, numeric, mut w)) }
+    for i in 0..loops.len() { if !headers[i].is_empty() { add_fast_loop(mut build, loops[i], headers[i], mut clones) } }
+    compute_cfg_flow(mut build.function)
+}

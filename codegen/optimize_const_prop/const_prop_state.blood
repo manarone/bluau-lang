@@ -12,8 +12,8 @@ const LIVE_SLOT_REUSE_LIMIT: i32 = 8
 /// are compared with: see `ConstPropState.clock`.
 @derive(Copy)
 struct ValueFacts {
-    /// When the link and the tag were recorded
-    chain_stamp: u32 = 0
+    /// The chain that this is from, and the instruction: see `ConstPropState.fact_key`. Links and tags hold as long as the chain
+    key: u64 = 0
     /// When `value` was recorded
     value_stamp: u32 = 0
     /// When the properties of the table were recorded
@@ -31,6 +31,13 @@ struct ValueFacts {
     /// Properties associated with a table contained in an SSA register pointer
     heap_flags: u8 = 0
 }
+
+/// How many entries the table of facts starts with
+const FIRST_FACT_COUNT: u64 = 2048
+/// How far to go to another place in the table if one is taken. Instructions with facts are close together, so the places next to
+/// it are taken as well
+const FACT_STEP: u32 = 1021
+const NO_FACTS: u32 = std.u32.MAX
 
 const FACT_LINK: u8 = 1 << 0
 const FACT_TAG: u8 = 1 << 1
@@ -205,8 +212,12 @@ pub struct ConstPropState {
     /// Whether there can be something in the caches below that calls make invalid. Chains are short, and most have nothing
     has_cached: bool = false
 
-    /// Facts about each instruction
+    /// Facts about instructions, of the current chain only: there can be far more instructions in a function. The place of one is
+    /// its number modulo the size, which is a power of two, or `FACT_STEP` further if another one of the same chain is there
     facts: Vec<ValueFacts> = []
+    fact_mask: u32 = 0
+    /// How many instructions of the current chain have facts
+    fact_count: u32 = 0
     /// Values by register and kind of load
     register_loads: [RegisterLoad; 2048] = [RegisterLoad {}; 2048]
     /// Values of all other instructions
@@ -281,11 +292,66 @@ fn argument_guards(f: IrFunction) -> Vec<u32> {
     [(a.reg.to_u32() << 8) | a.tag.to_u32() for a in s.argument_tags]
 }
 
-fn ConstPropState.drop_large_tables(mut s: ConstPropState) { if s.facts.len() > MAX_KEPT_TABLE { s.facts = [] } }
+fn ConstPropState.drop_large_tables(mut s: ConstPropState) {
+    if s.facts.len() <= MAX_KEPT_TABLE { return }
+    s.facts = []
+    s.fact_mask = 0
+}
 
-/// Makes room for facts about `inst_count` instructions, and some more. Can forget what is known.
-fn ConstPropState.start_facts(mut s: ConstPropState, inst_count: u64) {
-    if s.facts.len() < inst_count { s.facts = Vec.filled(inst_count + inst_count / 2, ValueFacts {}) }
+fn ConstPropState.set_fact_count(mut s: ConstPropState, count: u64) {
+    s.facts = Vec.filled(count, ValueFacts {})
+    s.fact_mask = count.to_u32() - 1
+}
+
+@inline(always) priv fn ConstPropState.fact_key(s: ConstPropState, inst_idx: u32) -> u64 { s.chain_start.to_u64() << 32 | inst_idx.to_u64() }
+
+/// Where the facts about an instruction are, or `NO_FACTS`.
+@inline(always) priv fn ConstPropState.find_facts(s: ConstPropState, inst_idx: u32) -> u32 {
+    let key = s.fact_key(inst_idx)
+    let at = inst_idx & s.fact_mask
+    let there = s.facts[at].key
+    if there == key { return at }
+    if (there >> 32).to_u32() != s.chain_start { NO_FACTS } else { s.find_moved_facts(at, key) }
+}
+
+priv fn ConstPropState.find_moved_facts(s: ConstPropState, taken: u32, key: u64) -> u32 {
+    let at = taken
+    loop {
+        at = (at + FACT_STEP) & s.fact_mask
+        let there = s.facts[at].key
+        if there == key { return at }
+        if (there >> 32).to_u32() != s.chain_start { return NO_FACTS }
+    }
+}
+
+/// Where facts about an instruction can be written.
+@inline(always) priv fn ConstPropState.claim_facts(mut s: ConstPropState, inst_idx: u32) -> u32 {
+    let at = s.find_facts(inst_idx)
+    if at != NO_FACTS { at } else { s.add_facts(inst_idx) }
+}
+
+priv fn ConstPropState.add_facts(mut s: ConstPropState, inst_idx: u32) -> u32 {
+    s.fact_count += 1
+    if s.fact_count > s.fact_mask / 2 { s.grow_facts() }
+    let at = s.free_place(inst_idx)
+    s.facts[at] = ValueFacts { key: s.fact_key(inst_idx) }
+    at
+}
+
+/// The first place for an instruction without facts that has none of the current chain. There always is one: the step is odd, so it
+/// gets to all places, and at most half of them are taken.
+priv fn ConstPropState.free_place(s: ConstPropState, inst_idx: u32) -> u32 {
+    let at = inst_idx & s.fact_mask
+    while (s.facts[at].key >> 32).to_u32() == s.chain_start { at = (at + FACT_STEP) & s.fact_mask }
+    at
+}
+
+@cold priv fn ConstPropState.grow_facts(mut s: ConstPropState) {
+    let old = std.mem.take(mut s.facts)
+    s.set_fact_count(std.num.max(old.len() * 2, FIRST_FACT_COUNT))
+    for i in 0..old.len() {
+        if (old[i].key >> 32).to_u32() == s.chain_start { s.facts[s.free_place((old[i].key & 0xffff_ffff).to_u32())] = old[i] }
+    }
 }
 
 @inline fn ConstPropState.note_register(mut s: ConstPropState, reg: u8) {
@@ -308,54 +374,53 @@ fn ConstPropState.start_facts(mut s: ConstPropState, inst_count: u64) {
     s.try_get_linked_register(op.index())
 }
 
-@inline(always) priv fn ConstPropState.has_chain_fact(s: ConstPropState, inst_idx: u32, flag: u8) -> bool {
-    s.facts[inst_idx].chain_stamp >= s.chain_start && s.facts[inst_idx].chain_flags & flag != 0
+@inline(always) fn ConstPropState.is_linked(s: ConstPropState, inst_idx: u32) -> bool {
+    let at = s.find_facts(inst_idx)
+    at != NO_FACTS && s.facts[at].chain_flags & FACT_LINK != 0
 }
 
 @inline fn ConstPropState.try_get_linked_register(s: ConstPropState, inst_idx: u32) -> Option<u8> {
-    if !s.has_chain_fact(inst_idx, FACT_LINK) { return .None }
+    let at = s.find_facts(inst_idx)
+    if at == NO_FACTS || s.facts[at].chain_flags & FACT_LINK == 0 { return .None }
     // Check that the target register hasn't changed the value
-    let reg = s.facts[inst_idx].link_reg
-    if s.facts[inst_idx].link_version < s.versions[reg] { return .None }
+    let reg = s.facts[at].link_reg
+    if s.facts[at].link_version < s.versions[reg] { return .None }
     .Some(reg)
 }
 
 /// The tag that was recorded for a value itself
 @inline fn ConstPropState.try_get_inst_tag(s: ConstPropState, inst_idx: u32) -> u8 {
-    if s.has_chain_fact(inst_idx, FACT_TAG) { s.facts[inst_idx].tag } else { UNKNOWN_TAG }
+    let at = s.find_facts(inst_idx)
+    if at != NO_FACTS && s.facts[at].chain_flags & FACT_TAG != 0 { s.facts[at].tag } else { UNKNOWN_TAG }
 }
 
 fn ConstPropState.set_inst_tag(mut s: ConstPropState, inst_idx: u32, tag: u8) {
-    s.start_chain_facts(inst_idx)
-    s.facts[inst_idx].tag = tag
-    s.facts[inst_idx].chain_flags |= FACT_TAG
-}
-
-@inline priv fn ConstPropState.start_chain_facts(mut s: ConstPropState, inst_idx: u32) {
-    if s.facts[inst_idx].chain_stamp < s.chain_start {
-        s.facts[inst_idx].chain_stamp = s.clock
-        s.facts[inst_idx].chain_flags = 0
-    }
+    let at = s.claim_facts(inst_idx)
+    s.facts[at].tag = tag
+    s.facts[at].chain_flags |= FACT_TAG
 }
 
 fn ConstPropState.set_inst_value(mut s: ConstPropState, inst_idx: u32, value: IrOp) {
-    s.facts[inst_idx].value_stamp = s.clock
-    s.facts[inst_idx].value = value
+    let at = s.claim_facts(inst_idx)
+    s.facts[at].value_stamp = s.clock
+    s.facts[at].value = value
 }
 
-@inline fn ConstPropState.is_not_readonly(s: ConstPropState, inst_idx: u32) -> bool {
-    s.facts[inst_idx].heap_stamp >= s.heap_since && s.facts[inst_idx].heap_flags & FACT_NOT_READONLY != 0
+/// Whether a table still has a property (`FACT_NOT_READONLY`, `FACT_NO_METATABLE`).
+@inline priv fn ConstPropState.has_heap_fact(s: ConstPropState, inst_idx: u32, property: u8) -> bool {
+    let at = s.find_facts(inst_idx)
+    at != NO_FACTS && s.facts[at].heap_stamp >= s.heap_since && s.facts[at].heap_flags & property != 0
 }
 
-@inline fn ConstPropState.has_no_metatable(s: ConstPropState, inst_idx: u32) -> bool {
-    s.facts[inst_idx].heap_stamp >= s.heap_since && s.facts[inst_idx].heap_flags & FACT_NO_METATABLE != 0
-}
+fn ConstPropState.is_not_readonly(s: ConstPropState, inst_idx: u32) -> bool { s.has_heap_fact(inst_idx, FACT_NOT_READONLY) }
+fn ConstPropState.has_no_metatable(s: ConstPropState, inst_idx: u32) -> bool { s.has_heap_fact(inst_idx, FACT_NO_METATABLE) }
 
 /// Adds properties of a table (`FACT_NOT_READONLY`, `FACT_NO_METATABLE`) to those that are known.
 fn ConstPropState.note_table(mut s: ConstPropState, inst_idx: u32, properties: u8) {
-    let known: u8 = if s.facts[inst_idx].heap_stamp >= s.heap_since { s.facts[inst_idx].heap_flags } else { 0 }
-    s.facts[inst_idx].heap_flags = known | properties
-    s.facts[inst_idx].heap_stamp = s.clock
+    let at = s.claim_facts(inst_idx)
+    let known: u8 = if s.facts[at].heap_stamp >= s.heap_since { s.facts[at].heap_flags } else { 0 }
+    s.facts[at].heap_flags = known | properties
+    s.facts[at].heap_stamp = s.clock
 }
 
 fn ConstPropState.try_get_tag(mut s: ConstPropState, op: IrOp) -> u8 {
@@ -527,11 +592,11 @@ fn ConstPropState.invalidate_table_array_size(mut s: ConstPropState) {
 
 fn ConstPropState.create_reg_link(mut s: ConstPropState, inst_idx: u32, reg_op: IrOp) {
     let reg = vm_reg_index(reg_op)
-    s.start_chain_facts(inst_idx)
-    assert s.facts[inst_idx].chain_flags & FACT_LINK == 0
-    s.facts[inst_idx].chain_flags |= FACT_LINK
-    s.facts[inst_idx].link_reg = reg
-    s.facts[inst_idx].link_version = s.versions[reg]
+    let at = s.claim_facts(inst_idx)
+    assert s.facts[at].chain_flags & FACT_LINK == 0
+    s.facts[at].chain_flags |= FACT_LINK
+    s.facts[at].link_reg = reg
+    s.facts[at].link_version = s.versions[reg]
 }
 
 // Attach register version number to the register operand in a load instruction
@@ -635,7 +700,7 @@ fn ConstPropState.substitute_or_record_vm_reg_load(mut s: ConstPropState, mut bu
     if previous is .Some(prev_idx) {
         // Previous value might not be linked to a register yet
         // For example, it could be a NEW_TABLE stored into a register and we might need to track guards made with this value
-        if !s.has_chain_fact(prev_idx, FACT_LINK) { s.create_reg_link(prev_idx, source) }
+        if !s.is_linked(prev_idx) { s.create_reg_link(prev_idx, source) }
 
         // Substitute load instruction with the previous value
         substitute(mut build.function, load_inst_idx, IrOp.new(.Inst, prev_idx))
@@ -697,8 +762,9 @@ fn ConstPropState.substitute_or_record_value_load_with_t_value_data(
     let load_inst = build.function.instructions[load_inst_idx]
     assert load_inst.ops[0].kind() == .VmReg
     if s.get_previous_versioned_load_index(mut build, .LOAD_TVALUE, load_inst.ops[0]) is .Some(prev_idx) {
-        if s.facts[prev_idx].value_stamp >= s.values_since {
-            let value_op = s.facts[prev_idx].value
+        let at = s.find_facts(prev_idx)
+        if at != NO_FACTS && s.facts[at].value_stamp >= s.values_since {
+            let value_op = s.facts[at].value
             if value_op.kind() == .Inst {
                 let value_idx = value_op.index()
                 let value = build.function.instructions[value_idx]
@@ -1367,6 +1433,8 @@ fn ConstPropState.clear(mut s: ConstPropState) {
     s.checked_gc = false
     s.marked_dead = RegBits {}
     s.chain_start = s.tick()
+    s.fact_count = 0
+    if s.facts.is_empty() { s.set_fact_count(FIRST_FACT_COUNT) }
     s.invalidate_heap()
     s.invalidate_value_propagation()
     s.has_cached = false

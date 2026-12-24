@@ -240,3 +240,9 @@ After `check`, use `f.get_module("example", false)` and
 Pass the pair and a zero-based position to `find_type_at_position` or
 `find_expected_type_at_position`. For `find_binding_at_position`, pass
 `f.types` first. Each query returns `None` when there is no matching entry.
+
+To complete while the user types, call `try_fragment_autocomplete` with the new
+text: it checks only the statement around the cursor against the last checked
+module. Read the suggestions, then return the result with
+`f.release_fragment(move result)` before the next request. Otherwise its types
+stay in memory as long as the frontend.

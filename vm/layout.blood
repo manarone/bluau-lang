@@ -1,0 +1,191 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// Numbers for the layouts of hash parts.
+///
+/// Two tables with the same `Table.layout` have the same keys in the same nodes, unless it is 0. So an instruction that remembers a
+/// layout and a node finds its field with one comparison, and one that remembers a layout without the field knows that it has to go
+/// on with the metatable.
+///
+/// A table gets its layout from how its keys were added: inserting a string from the constants of a function into a table of layout A
+/// always gives layout B, as long as all values are there. `Layouts.links` remembers these steps. What moves keys in any other way
+/// sets the layout to 0. Removing a value changes nothing: the key stays in its node until the node is used again.
+///
+/// The collector may replace a key whose value is nil by a dead one. The table keeps its layout then, although another table with this
+/// layout still has the key with a value. So whoever finds a field by the layout checks for nil, and whoever concludes from it that a
+/// key is absent has to ask `has_key_or_dead` about the table that it learns this from.
+namespace luau.vm
+
+/// The layout of tables without a hash part.
+const NO_NODES: u16 = 1
+/// The layout of tables with 2^k nodes that were never used is this plus k.
+const UNUSED_NODES: u16 = 2
+/// What instructions compare with before they have seen a table. No table has it.
+const UNSEEN: u32 = 0xffff
+/// The number of the first layout with keys.
+const FIRST_LAYOUT: u64 = 32
+/// How many layouts can come from single tables that were not made step by step, such as libraries.
+const MAX_SINGLE_LAYOUTS: u64 = 16384
+/// Tables with more nodes have no layout, because they are more likely to be used as maps.
+const MAX_LAYOUT_NODES: u64 = 512
+
+/// Adding `key` to a table of the layout `from` gives the layout `to`. `key` is `NONE` in an unused entry.
+@derive(Copy) struct LayoutLink { from: u16, to: u16, key: u32 }
+
+/// What a hash part becomes when it grows for one more name. Which nodes the names get follows from the layout before, so the next table
+/// copies them and only moves its values.
+struct Growth {
+    /// The nodes with all names, the new one included, and without values.
+    nodes: Vec<Node>,
+    /// Where each node goes.
+    moves: Vec<u8>,
+    lastfree: i32,
+    /// The node of the new name.
+    slot: u8,
+}
+
+/// Larger tables grow by hashing, and so do all if there are too many different ones.
+const MAX_GROWTH_NODES: u64 = 32
+const MAX_GROWTHS: u64 = 2048
+
+pub struct Layouts {
+    /// The number of the next layout.
+    count: u64 = FIRST_LAYOUT,
+    singles: u64 = 0,
+    /// A hash table with open addressing, whose size is a power of two.
+    links: Vec<LayoutLink> = [],
+    used: u64 = 0,
+    /// The last step from each layout: the key, and in the upper half the layout after it.
+    recent: Vec<u64> = [],
+    growths: Vec<Growth> = [],
+    /// For a layout that tables grow into, the number of its entry in `growths`, counted from 1.
+    growth_of: Vec<u16> = [],
+    /// How often an instruction met another layout than the one it remembered.
+    changes: u32 = 0,
+}
+
+@inline(always) @overflow(wrap)
+fn layout_hash(from: u16, key: u32) -> u64 { (((from.to_u64() << 32) | key.to_u64()) * 0x9e3779b97f4a7c15) >> 32 }
+
+/// A new layout for one table, 0 if there are too many.
+fn Layouts.single(mut s: Layouts) -> u16 {
+    if s.singles >= MAX_SINGLE_LAYOUTS || s.count >= UNSEEN.to_u64() { return 0 }
+    s.singles += 1
+    s.count += 1
+    (s.count - 1).to_u16()
+}
+
+/// The layout after adding a key to a table of the layout `from`, which isn't 0. Gives 0 if there are too many.
+@inline(always)
+fn Layouts.after(mut s: Layouts, from: u16, key: u32) -> u16 {
+    // (an entry that isn't used is 0, which is right for the first string, too: it only means that the layout is unknown)
+    if from.to_u64() < s.recent.len() && s.recent[from] & 0xffffffff == key.to_u64() { (s.recent[from] >> 32).to_u16() } else { s.step(from, key) }
+}
+
+@inline(never) @overflow(wrap)
+fn Layouts.step(mut s: Layouts, from: u16, key: u32) -> u16 {
+    if s.used * 2 >= s.links.len() { s.grow_links() }
+    let mask = s.links.len() - 1
+    let i = layout_hash(from, key) & mask
+    while s.links[i].key != NONE {
+        if s.links[i].key == key && s.links[i].from == from {
+            let to = s.links[i].to
+            s.note_step(from, key, to)
+            return to
+        }
+        i = (i + 1) & mask
+    }
+    if s.count >= UNSEEN.to_u64() { return 0 }
+    let to = s.count.to_u16()
+    s.count += 1
+    s.used += 1
+    s.links[i] = LayoutLink { from, to, key }
+    s.note_step(from, key, to)
+    to
+}
+
+@inline(always)
+fn Layouts.note_step(mut s: Layouts, from: u16, key: u32, to: u16) {
+    while s.recent.len() <= from.to_u64() { s.recent.push(0) }
+    s.recent[from] = key.to_u64() | (to.to_u64() << 32)
+}
+
+@cold
+fn Layouts.grow_links(mut s: Layouts) {
+    let size = if s.links.len() == 0 { 256 } else { s.links.len() * 2 }
+    let old = std.mem.replace(mut s.links, Vec.filled(size, LayoutLink { from: 0, to: 0, key: NONE }))
+    for link in old { if link.key != NONE { s.put_link(link) } }
+}
+
+fn Layouts.put_link(mut s: Layouts, link: LayoutLink) {
+    let mask = s.links.len() - 1
+    let i = layout_hash(link.from, link.key) & mask
+    while s.links[i].key != NONE { i = (i + 1) & mask }
+    s.links[i] = link
+}
+
+/// Forgets the steps with strings that are about to be freed: another string can get the same handle.
+fn Heap.forget_layouts(mut h: Heap) {
+    let dead: u64 = 0
+    for link in h.layouts.links { if link.key != NONE && h.is_dead(h.string_slots.marks[link.key]) { dead += 1 } }
+    if dead == 0 { return }
+    let size = h.layouts.links.len()
+    let old = std.mem.replace(mut h.layouts.links, Vec.filled(size, LayoutLink { from: 0, to: 0, key: NONE }))
+    h.layouts.used -= dead
+    for link in old { if link.key != NONE && !h.is_dead(h.string_slots.marks[link.key]) { h.layouts.put_link(link) } }
+    h.layouts.recent.clear()
+    h.layouts.growths.clear()
+    h.layouts.growth_of.clear()
+}
+
+/// Remembers how a hash part grew: `old` became `nodes`, with the new name in the node `slot`.
+fn Layouts.note_growth(mut s: Layouts, to: u16, old: [Node], nodes: [Node], lastfree: i32, slot: u64) {
+    let moves: Vec<u8> = []
+    for n in old {
+        for i in 0..nodes.len() { if nodes[i].kbits == n.kbits && nodes[i].kn & 15 == LUA_TSTRING { moves.push(i.to_u8()) } }
+    }
+    let names: Vec<Node> = Vec.with_capacity(nodes.len())
+    for n in nodes { names.push(Node { val: NIL, ..n }) }
+    while s.growth_of.len() <= to.to_u64() { s.growth_of.push(0) }
+    s.growths.push(Growth { nodes: move names, moves: move moves, lastfree, slot: slot.to_u8() })
+    s.growth_of[to] = s.growths.len().to_u16()
+}
+
+/// Makes the hash part of a table larger for a name that gives it the layout `to`, if that has happened before. Returns the node for the
+/// name, or `NO_SLOT` if the table has to grow by hashing.
+@inline(never) @overflow(wrap)
+fn Heap.grow_like(mut h: Heap, t: u64, to: u16) -> u64 {
+    if to.to_u64() >= h.layouts.growth_of.len() || h.layouts.growth_of[to] == 0 { return NO_SLOT }
+    let i = (h.layouts.growth_of[to] - 1).to_u64()
+    let len = h.tables[t].node.len()
+    let size = h.layouts.growths[i].nodes.len()
+    if h.layouts.growths[i].moves.len() != len || size * 32 > h.alloc_limit { return NO_SLOT }
+    for n in h.tables[t].node { if n.val.tag == LUA_TNIL { return NO_SLOT } }
+    let fresh = h.spare.copy_nodes(h.layouts.growths[i].nodes)
+    for from in 0..len { fresh[h.layouts.growths[i].moves[from]].val = h.tables[t].node[from].val }
+    let before = std.mem.replace(mut h.tables[t].node, move fresh)
+    h.tables[t].lsizenode = size.trailing_zeros().to_u8()
+    h.tables[t].nodemask8 = (size - 1).to_u8()
+    h.tables[t].lastfree = h.layouts.growths[i].lastfree
+    h.tables[t].layout = to
+    if len != 0 { h.spare.give_nodes(move before) }
+    h.charge((size - len) * 32, h.tables[t].memcat)
+    h.layouts.growths[i].slot.to_u64()
+}
+
+/// Whether a string is among the keys of a layout, going by one table that has it: also if the key is a dead one there.
+@overflow(wrap)
+fn has_key_or_dead(nodes: [Node], hash: u64, id: u64) -> bool {
+    if nodes.len() == 0 { return false }
+    let i = hash & (nodes.len() - 1)
+    loop {
+        let tag = nodes[i].kn & 15
+        // (dead keys keep their type in `kextra`)
+        if nodes[i].kbits == id && (tag == LUA_TSTRING || tag == LUA_TDEADKEY && nodes[i].kextra == LUA_TSTRING) { return true }
+        let next = nodes[i].kn.to_i32() >> 4
+        if next == 0 { return false }
+        i += next.to_i64().to_u64()
+    }
+}
+
+/// The layout of a table whose hash part was never used.
+@inline(always)
+fn unused_layout(nhash: u64) -> u16 { if nhash == 0 { NO_NODES } else { UNUSED_NODES + nhash.trailing_zeros().to_u16() } }

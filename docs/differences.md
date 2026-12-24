@@ -25,6 +25,9 @@ Everything else is meant to be identical. A difference belongs here only if it i
   file, left an error in `errno`. We don't warn.
 - **Large annotations.** `bluau-analyze --annotate` leaves out an annotation of more than 1,000,000 types, and after 4,000,000 in a
   file every one of more than 1,000. A type is written out at each use, so upstream runs out of memory on such files.
+- **Type packs in annotations.** For a table type that has type packs as parameters, upstream's `--annotate` writes them past the end
+  of a list, over the name that it allocates next. With `type a<b...> = {x: number}` and `local g: (a<T...>, T...) -> T...` in a
+  function `f<T...>` it prints `(a,...)->(...)`. Here it is `(a,T...)->(T...)`.
 - **Interactive input.** A Blood terminal editor handles history, navigation and completion. Its prompts use plain
   text and it omits isocline's syntax colors, brace highlighting and completion menu. The history file is
   `~/.bluau_history`, with the same escaping as isocline.
@@ -35,7 +38,8 @@ Everything else is meant to be identical. A difference belongs here only if it i
   build without support and interpret. The code is another one than upstream's, so `--dump-promotion` gives other sizes. Hooks that
   call C functions by their address (`CALL_ATOMIC_*`) can only be printed. A loop over `next` or a call of a builtin like `table.unpack`,
   either of them taken from a local, can use what the register held before in upstream's machine code, and even call it. Ours does
-  what the interpreter does. `math.sin` and others can differ in the last digit, with and
+  what the interpreter does. It also gives the interpreter's numbers, where upstream's can differ in the last bits: `math.lerp`,
+  `vector.lerp`, `vector.dot` and `//` with vectors. `math.sin` and others can differ in the last digit, with and
   without machine code, because they are ported too.
 - **Folder order.** A command given a folder visits its files in sorted order. Upstream visits them in the order the file
   system returns them, which differs between machines.
@@ -53,4 +57,6 @@ Everything else is meant to be identical. A difference belongs here only if it i
   inside each other, a loop over `string.gmatch` can still run where upstream already fails.
 - **When the collector runs.** A step of a collection can come a little earlier or later than upstream's, because upstream also counts
   the buffers in which it builds strings. Scripts can see it in `gcinfo()`, in weak tables before a full collection, and in where
-  a key goes that was removed and added again, which changes the order of `pairs`.
+  a key goes that was removed and added again, which changes the order of `pairs`. With the same collections at the same places the
+  order is the same. An example: after `local t = {one = 1, two = 2, three = 3} for i = 1, 2 do t.old = nil end` both list one,
+  three, two, and with `collectgarbage()` in the loop both list three, one, two.

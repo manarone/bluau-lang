@@ -15,10 +15,12 @@ that you don't trust.
 - [docs/porting.md](docs/porting.md): the design
 
 ```sh
-. tools/env.sh          # needs Blood 0.0.20
-tools/build.sh          # builds the commands into build/
-build/bluau script.luau # runs a script; without a file, starts an interactive session
+. tools/env.sh                  # needs Blood 0.0.20, and lld for the fastest build
+tools/build.sh --release        # builds the commands into build/release/
+build/release/bluau script.luau # runs a script; without a file, starts an interactive session
 ```
+
+To work on bluau, `tools/build.sh` builds into `build/`. It is much faster after an edit, and the commands are up to 10% slower.
 
 On x64 Linux, `bluau` compiles functions that run a lot to machine code. `--no-codegen` turns that off. Everywhere else it interprets.
 
@@ -38,9 +40,9 @@ At the interactive prompt, Tab completes globals and fields. The arrow keys reca
 `~/.bluau_history`. Pass `-i` to inspect the last script's globals after running it.
 
 ```sh
-build/bluau -O2 script.luau --program-args first second
-build/bluau --coverage script.luau
-build/bluau-bytecode --summary-file=counts.json script.luau
+build/release/bluau -O2 script.luau --program-args first second
+build/release/bluau --coverage script.luau
+build/release/bluau-bytecode --summary-file=counts.json script.luau
 ```
 
 Run `bluau-reduce` on a copy. It rewrites the file for each trial, replaces `{}` in the shell command with the file

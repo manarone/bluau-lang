@@ -175,6 +175,7 @@ int main(int argc, char** argv)
     Mode mode = Mode::Nonstrict;
     std::string request = "plain", name;
     size_t positions = 300, repeat = 1;
+    bool quiet = false;
     int atLine = -1, atColumn = -1;
     for (int i = 1; i < argc; ++i)
     {
@@ -189,6 +190,8 @@ int main(int argc, char** argv)
             positions = atoi(argv[i] + 12);
         else if (arg.compare(0, 9, "--repeat=") == 0)
             repeat = atoi(argv[i] + 9);
+        else if (arg == "--quiet")
+            quiet = true;
         else if (arg.compare(0, 5, "--at=") == 0)
             sscanf(argv[i] + 5, "%d,%d", &atLine, &atColumn);
         else
@@ -237,7 +240,8 @@ int main(int argc, char** argv)
             ++k;
             for (size_t r = 0; r < repeat; ++r)
             {
-                before = counters.read();
+                if (!quiet)
+                    before = counters.read();
                 size_t size = 0;
                 try
                 {
@@ -246,6 +250,8 @@ int main(int argc, char** argv)
                 catch (const InternalCompilerError&)
                 {
                 }
+                if (quiet)
+                    continue;
                 after = counters.read();
                 out += std::to_string(line) + "," + std::to_string(column) + " " + std::to_string(without(after.instructions - before.instructions, nothing.instructions)) + " " +
                        std::to_string(without(after.cycles - before.cycles, nothing.cycles)) + " " + std::to_string(after.ns - before.ns) + " " + std::to_string(size) + "\n";

@@ -9,7 +9,7 @@ and `debug.info`, and switch between functions through pcall, metamethods, corou
 import runtime
 
 EDGES = runtime.EDGES + ["0", "1", "2", "255", "256", "nil", "true", '"3"', '"x"', '""', "{}", "vector.create(1, 2, 3)", "buffer.create(3)", "print", "Object.new(3)", "coroutine.create(print)", "newproxy(false)"]
-NUMBERS = "0 1 2 3 4 5 7 8 10 16 31 32 33 64 100 255 256 -1 -2 -7 0.5 1.5 -0.5 0.1 1e10 2147483647 -2147483648 4294967295 4294967296 1e300 5e-324 (0/0) math.huge -math.huge -0".split()
+NUMBERS = "-0.0000012142656789020123 (-1/823543) 0 1 2 3 4 5 7 8 10 16 31 32 33 64 100 255 256 -1 -2 -7 0.5 1.5 -0.5 0.1 1e10 2147483647 -2147483648 4294967295 4294967296 1e300 5e-324 (0/0) math.huge -math.huge -0".split()
 EVENTS = {"__add": "a + b", "__sub": "a - b", "__mul": "a * b", "__div": "a / b", "__idiv": "a // b", "__mod": "a % b", "__pow": "a ^ b", "__concat": "a .. b", "__eq": "a == b", "__lt": "a < b", "__le": "a <= b"}
 BUFFER = [("i8", 1), ("u8", 1), ("i16", 2), ("u16", 2), ("i32", 4), ("u32", 4), ("f32", 4), ("f64", 8)]
 

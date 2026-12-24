@@ -101,7 +101,8 @@ priv fn describe_results(f: Frontend, names: [str]) -> str fails { InternalCompi
 }
 
 priv fn module_frontend(solver: SolverMode) -> Frontend fails { InternalCompilerError } {
-    let f = Frontend.new(solver, FrontendOptions { run_lint_checks: true })
+    // These modules are too small to be worth threads.
+    let f = Frontend.new(solver, FrontendOptions { run_lint_checks: true, threads_at_any_size: true })
     register_builtin_globals(mut f.types, f.globals, solver)?
     let name = f.types.names.intern("game")
     f.globals.global_scope.add_global_binding(mut f.types, name, ANY_TYPE, "@test")
@@ -186,6 +187,70 @@ priv fn check_doubles(solver: SolverMode) needs { std.tasks.Tasks } fails { Inte
     }
 }
 
+/// Everything about a module that a report can show.
+priv fn write_all(types: TypeStore, m: Module, lint: LintResult, shown_as: Name) -> str fails { InternalCompilerError } {
+    let out = "== ${types.names.text(shown_as)}, ${m.exported_type_bindings.len()} types\n"
+    let printer = MessagePrinter.new(types)
+    for e in m.errors {
+        let text: Vec<u8> = []
+        printer.write_error(types, e, mut text) { n => std.bytes.of_str(types.names.text(if n == m.name { shown_as } else { n })) }?
+        let place = if e.module_name == m.name { shown_as } else { e.module_name }
+        out.push("${types.names.text(place)}:${e.location.begin.line}: ${std.text.from_utf8_lossy(text)}\n")
+    }
+    for w in lint.warnings { out.push("lint ${w.location.begin.line}: ${w.text}\n") }
+    if m.return_type is .Some(tp) { out.push("returns ${std.text.from_utf8_lossy(types.pack_to_string(tp)?)}\n") }
+    out
+}
+
+priv layer WritingAll: FrontendCallbacks {
+    fn report(types: TypeStore, checked: Module, lint: LintResult, shown_as: Name) -> ModuleReport {
+        match (try write_all(types, checked, lint, shown_as)) {
+            .Ok(text) => ModuleReport { text: std.bytes.of_str(text), passed: checked.errors.is_empty() }
+            .Err(error) => ModuleReport { failure: .Some(error.clone()) }
+        }
+    }
+}
+
+test "reports say what the results do" {
+    provide { std.tasks.PoolTasks } { check_reports(.New)?; check_reports(.Old)? }
+}
+
+priv fn check_reports(solver: SolverMode) needs { std.tasks.Tasks } fails { InternalCompilerError } {
+    let files = doubled_modules()
+    // It leaves types behind that have a number in the messages.
+    files.insert("game/Open", "--!strict\nlocal function f(x) return x[x] + x.y.z end\nlocal t = f(f)\nlocal n: string = f\nreturn { f = f, t = t }")
+    files.insert("copy/Open", files.get_cloned("game/Open") ?? "")
+    let order: Vec<str> = ["copy/User", "game/Types", "copy/Types"]
+    for name in files.keys_view() { order.push(name.clone()) }
+    let one = module_frontend(solver)?
+    one.options.check_equal_modules_once = true
+    let names = check_all(mut one, files, order, 1)?
+    for run in 0..6u64 {
+        let f = module_frontend(solver)?
+        f.options.reports_only = true
+        f.options.check_equal_modules_once = run % 2 == 0
+        if run >= 4 { f.options.shuffle_checks = .Some(run.to_u32()) }
+        for name in order { f.queue_module_check(name) }
+        let checked = provide { FrontendFiles(files), FilesAhead(files), ConfigResolver.Default, WritingAll } { f.check_queued_modules_on(.None, 1 + run % 3)? }
+        assert checked == names
+        for name in names {
+            let .Some(report) = f.take_report(name) else { assert false; return }
+            let .Some(expected) = one.get_checked_module(name) else { assert false; return }
+            assert report.failure.is_none() && report.passed == expected.module.errors.is_empty()
+            assert std.text.from_utf8_lossy(report.text) == write_all(one.types, expected.module, expected.lint, expected.module.name)?
+            assert f.take_report(name).is_none() && f.is_dirty(name, false) && f.get_check_result(name).is_none()
+        }
+        // A normal check afterwards has everything again.
+        f.options.reports_only = false
+        let again = check_all(mut f, files, order, 2)?
+        assert again == names
+        // The numbers of types go on from the first time.
+        let rest: Vec<str> = []
+        for name in names { if !name.ends_with("/Open") { rest.push(name.clone()) } }
+        same_text("run $run", describe_results(f, rest)?, describe_results(one, rest)?)
+    }
+}
+
 test "checking again on workers uses the results that are still good" { provide { std.tasks.PoolTasks } { check_again()? } }
 
 priv fn check_again() needs { std.tasks.Tasks } fails { InternalCompilerError } {
@@ -217,12 +282,12 @@ priv fn check_rewind() needs { std.tasks.Tasks } fails { InternalCompilerError }
     assert f.types.nodes.len() > before && f.types.mark().counters.at[INDEX] > mark.counters.at[INDEX]
     f.types.rewind(mark)
     let after = f.types.mark()
-    assert after.ids.at == mark.ids.at && after.counters.at == mark.counters.at && after.tables == mark.tables && after.functions == mark.functions && after.scopes == mark.scopes &&
-        after.arenas == mark.arenas && after.packs == mark.packs && after.tag_lists == mark.tag_lists
+    assert after.pools == mark.pools && after.counters.at == mark.counters.at && after.def_entries == 0
     // A check leaves nothing in the scopes that all modules share.
     let fresh = module_frontend(.New)?
-    assert f.types.def_types.entries.len() == fresh.types.def_types.entries.len() && f.types.def_types.parents.len() == f.types.scopes.len()
-    for i in 0..mark.scopes {
+    fresh.types.truncate_scopes(fresh.types.scopes.len(), 0)
+    assert f.types.def_types.parents.len() == f.types.scopes.len()
+    for i in 0..mark.pools.at[SCOPES] {
         let a = f.types.scopes[i]
         let b = fresh.types.scopes[i]
         assert a.bindings.len() == b.bindings.len() && a.exported_type_bindings.len() == b.exported_type_bindings.len() && a.children.len() == b.children.len()
@@ -275,22 +340,23 @@ test "messages count on where the module before stopped" {
     }
 }
 
-priv fn are_chain(names: [str]) -> bool fails { InternalCompilerError } {
+priv fn threads_worth(names: [str], at_any_size: bool) -> u64 fails { InternalCompilerError } {
     let files = many_modules()
     let f = module_frontend(.New)?
     provide { FrontendFiles(files), ConfigResolver.Default } {
         let items = queue_items(mut f, names, FrontendOptions {})
         let ordered: Vec<BuildItem> = []
         for i in schedule_items(f, items, true) { ordered.push(items[i].clone()) }
-        is_chain(f, ordered)
+        checking_threads(f, ordered, at_any_size)
     }
 }
 
-test "modules that need each other in a row are not worth threads" {
+test "threads follow the work that can be done at the same time" {
     // Again requires User, which requires Shape, which requires Types
-    assert are_chain(["game/Types"])? && are_chain(["game/Shape"])? && are_chain(["game/Again"])?
-    // in any order, and with one that is in the chain already
-    assert are_chain(["game/User", "game/Again", "game/Types"])?
-    // two that know nothing of each other
-    assert !are_chain(["game/Types", "game/A"])? && !are_chain(["game/Again", "game/X"])?
+    for name in ["game/Types", "game/Shape", "game/Again"] { assert threads_worth([name.clone()], true)? == 1 }
+    assert threads_worth(["game/Again", "game/Loose"], true)? > 1 && threads_worth(["game/Again", "game/Loose"], false)? == 1
+    // Reading: nothing is known, small files, large ones, and never more threads than files.
+    assert reading_threads(200, 0, 0, false) == 1 && reading_threads(20, 1, 100, false) == 1
+    assert reading_threads(200, 2, 16_000, false) > 8 && reading_threads(3, 1, 1_000_000, false) == 3
+    assert reading_threads(2, 0, 0, true) == 2 && reading_threads(0, 5, 5, true) == 0
 }

@@ -26,6 +26,7 @@ fn Vm.set_reg(mut vm: Vm, r: u64, v: Value) { vm.cur.stack[vm.cur.base + r] = v 
 fn Vm.patch_c(mut vm: Vm, pc: u64, slot: i32) {
     let p = vm.cur.base_ci[vm.cur.ci].p.raw
     vm.heap.protos[p].code[pc - 2] = (vm.heap.protos[p].code[pc - 2] & 0x00ffffff) | (slot.to_u32() << 24)
+    if is_field_op(vm.heap.protos[p].opcode_at(pc - 2)) { vm.heap.protos[p].code[pc - 1] |= UNSEEN << 16 }
 }
 
 /// The running Luau function's code.
@@ -60,7 +61,7 @@ fn Vm.op_interrupt(mut vm: Vm, pc: u64) -> bool needs { Host } fails { LuaError 
 fn Vm.op_get_global(mut vm: Vm, insn: u32, pc: u64, cl: u32) needs { Host } fails { LuaError } {
     vm.save_pc(pc)
     let env = vm.heap.closures[cl].env
-    let key = vm.constant(vm.code_at(pc - 1))
+    let key = vm.field_name(pc)
     vm.cur.cachedslot = insn_c(insn).to_i32()
     let v = vm.val_get(Value.table(env), key)?
     vm.set_reg(insn_a(insn), v)
@@ -72,7 +73,7 @@ fn Vm.op_get_global(mut vm: Vm, insn: u32, pc: u64, cl: u32) needs { Host } fail
 fn Vm.op_set_global(mut vm: Vm, insn: u32, pc: u64, cl: u32) needs { Host } fails { LuaError } {
     vm.save_pc(pc)
     let env = vm.heap.closures[cl].env
-    let key = vm.constant(vm.code_at(pc - 1))
+    let key = vm.field_name(pc)
     vm.cur.cachedslot = insn_c(insn).to_i32()
     vm.val_set(Value.table(env), key, vm.cur.stack[vm.cur.base + insn_a(insn)])?
     vm.patch_c(pc, vm.cur.cachedslot)
@@ -109,7 +110,7 @@ fn Vm.table_behind(vm: Vm, obj: Value, event: u32) -> u64 {
 fn Vm.op_get_field(mut vm: Vm, insn: u32, pc: u64, owner: u64) -> bool needs { Host } fails { LuaError } {
     vm.save_pc(pc)
     let obj = vm.reg(insn_b(insn))
-    let key = vm.constant(vm.code_at(pc - 1))
+    let key = vm.field_name(pc)
     let a = insn_a(insn)
     let ci = vm.cur.ci
     if obj.is_table() {
@@ -121,6 +122,13 @@ fn Vm.op_get_field(mut vm: Vm, insn: u32, pc: u64, owner: u64) -> bool needs { H
         vm.set_reg(a, v)
         vm.patch_c(pc, vm.cur.cachedslot)
         return false
+    }
+    if obj.tag == LUA_TVECTOR {
+        let axis = vm.axis_of(key)
+        if axis < 3 {
+            vm.set_reg(a, Value.num(obj.component(axis.to_u64()).to_f64()))
+            return false
+        }
     }
     if obj.tag == LUA_TUSERDATA {
         // fast-path: registered direct field handler
@@ -170,7 +178,7 @@ fn Vm.op_get_field(mut vm: Vm, insn: u32, pc: u64, owner: u64) -> bool needs { H
 fn Vm.op_set_field(mut vm: Vm, insn: u32, pc: u64, owner: u64) -> bool needs { Host } fails { LuaError } {
     vm.save_pc(pc)
     let obj = vm.reg(insn_b(insn))
-    let key = vm.constant(vm.code_at(pc - 1))
+    let key = vm.field_name(pc)
     let v = vm.cur.stack[vm.cur.base + insn_a(insn)]
     if obj.tag == LUA_TUSERDATA {
         // fast-path: __newindex leads to a table
@@ -200,6 +208,19 @@ fn Vm.op_set_field(mut vm: Vm, insn: u32, pc: u64, owner: u64) -> bool needs { H
     let ci = vm.cur.ci
     vm.val_set_to(obj, key, v, 0)?
     vm.cur.ci != ci
+}
+
+/// GETTABLE of anything but a number in the array part. Returns whether a metamethod was entered.
+@inline(never)
+fn Vm.op_get_index(mut vm: Vm, insn: u32, pc: u64) -> bool needs { Host } fails { LuaError } {
+    let t = vm.reg(insn_b(insn))
+    if t.tag != LUA_TTABLE { return vm.op_get_table(insn, pc, NONE.to_u64())? }
+    let key = vm.reg(insn_c(insn))
+    // fast-path: no metamethods to call
+    let (bits, rest) = vm.heap.value_get(vm.tmkey[TM_INDEX], t.bits, key.bits, key.rest())
+    if tag_found(rest) == TAG_ASK { return vm.op_get_table(insn, pc, bits)? }
+    vm.set_reg(insn_a(insn), value_found(bits, rest))
+    false
 }
 
 @inline(never)
@@ -244,6 +265,13 @@ fn Vm.op_set_table(mut vm: Vm, insn: u32, pc: u64, owner: u64) -> bool needs { H
 fn Vm.op_get_table_n(mut vm: Vm, insn: u32, pc: u64) -> bool needs { Host } fails { LuaError } {
     vm.save_pc(pc)
     let obj = vm.reg(insn_b(insn))
+    if obj.tag == LUA_TTABLE {
+        let (bits, rest) = number_get(vm.heap.tables, vm.tmkey[TM_INDEX], obj.bits, (insn_c(insn) + 1).to_f64().to_bits())
+        if tag_found(rest) != TAG_ASK {
+            vm.set_reg(insn_a(insn), value_found(bits, rest))
+            return false
+        }
+    }
     if obj.tag == LUA_TUSERDATA {
         let behind = vm.table_behind(obj, TM_INDEX)
         if behind != NONE.to_u64() {
@@ -353,7 +381,7 @@ fn Vm.op_dup_closure(mut vm: Vm, insn: u32, pc: u64, cl: u32) -> u64 needs { Hos
 fn Vm.op_namecall(mut vm: Vm, insn: u32, pc: u64) needs { Host } fails { LuaError } {
     vm.save_pc(pc)
     let obj = vm.reg(insn_b(insn))
-    let key = vm.constant(vm.code_at(pc - 1))
+    let key = vm.field_name(pc)
     let a = insn_a(insn)
     if !obj.is_table() {
         let mt = if obj.tag == LUA_TUSERDATA { vm.heap.udata[obj.bits].metatable } else { vm.mt[obj.tag] }
@@ -430,8 +458,8 @@ fn Vm.op_call(mut vm: Vm, ra: u64, argtop: u64, nresults: i32, pc: u64) -> u32 n
         let top = argtop + vm.heap.closures[cl].stacksize.to_u64()
         if vm.heap.closures[cl].is_c && top + EXTRA_STACK < vm.cur.stacksize {
             let f = vm.heap.closures[cl].f
-            // (the loop of the interpreter has tried this already, machine code hasn't)
-            if Host.has_machine_code() && is_quick_table(f) { if vm.quick_table(f, ra, argtop - ra - 1, nresults) { return CALL_DONE } }
+            // (the loop of the interpreter has tried most of these already, machine code hasn't)
+            if is_quick_table(f) { if vm.quick_table(f, ra, argtop - ra - 1, nresults) { return CALL_DONE } }
             vm.cur.top = argtop
             if f != FN_TAB_SORT {
                 // resuming and yielding only changes the thread that the loop runs

@@ -52,11 +52,22 @@ copying the store.
 
 ## What to keep in mind
 
-- `is_closed_function` answers false for functions marked `@checked`. Upstream's copy loses the mark, and `toString` prints it.
+- `is_closed_function` answers false for functions marked `@checked`, because upstream's copy loses the mark and `toString`
+  prints it, and for those marked `@deprecated`, because the linter tells by the type whether a call is inside of the function
+  that it calls. The second was a regression in 27d90cb: replay and parity passed, only the fuzzer found it.
+- Broken expressions that come from the same syntax error have the same number, and count as the same thing when statements are
+  sorted. Leaving that out was a regression in f5eb9d4, found by the fuzzer as well.
 - `ti_instantiate` skips nothing if the instantiation limit is 48 or less, because then even simple types have to fail.
 - `instantiate_small` must make types in the order in which `Instantiation` does, because some output sorts by age. A test
   instantiates every builtin function in both ways and compares each type and pack that is made.
 - `types.logs` is a pool. `live_logs` says how many are in use, and a test checks that a call releases all of its own.
+
+## Checked at the end
+
+On f902943 with this area's last fix: replay 0 failures with both solvers; parity 806 of 806 with the old solver in nonstrict
+and strict mode; `fuzz.py run analyze` with the old solver, 215,640 runs without a difference. The same seed had 199 before: the
+two regressions above, and two ImplicitReturn warnings at the same place in the wrong order. That one is the linter's, and the
+build that was checked had a fix for it, which the area `fuzz` lands.
 
 ## What is left
 

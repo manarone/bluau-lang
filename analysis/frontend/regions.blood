@@ -1,0 +1,506 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+// A check adds to the ends of the store's pools: types, scopes and so on. What it leaves is a region. An editor checks a module
+// again after each change, and upstream then frees the old module with its arenas. Here the old region becomes a free range,
+// and the new one moves down to where it fits, so that the store stays as small as what it has to hold.
+//
+// A region is counted. It lives while a module has it as its result, while an editor holds a fragment that was checked in it,
+// and while a living region was checked against it. So types that anything can still reach stay where they are. Only the
+// results of the check that has just ended move, before anybody has seen them.
+
+priv const NO_REGION: u32 = std.u32.MAX
+
+///
+/// With full type graphs, the public interface of a module is a region of its own, after that of the rest. Other modules only
+/// use that one, so one that isn't checked again for a while doesn't keep the whole old module.
+priv struct Region {
+    first: PoolSizes
+    end: PoolSizes
+    users: u32
+    /// The region of the interface, or NO_REGION if it is in this one.
+    interface: u32 = NO_REGION
+    /// The regions whose types this one can mention
+    uses: Vec<u32> = []
+    /// The types of definitions in the module's scopes, and the first number for definitions of a fragment. Only with full
+    /// type graphs.
+    defs: DefTable = DefTable {}
+    next_def: u32 = 0
+}
+
+priv struct FreeRange { first: PoolSizes, end: PoolSizes }
+
+pub struct StoreRegions {
+    /// The regions by number, and which numbers are free
+    priv all: Vec<Region> = []
+    priv unused: Vec<u32> = []
+    /// From low ids to high ones. No two of them touch, and none is at the end of the store.
+    priv free: Vec<FreeRange> = []
+}
+
+/// What a check leaves for its modules.
+priv struct CheckOutcome {
+    first: PoolSizes
+    /// See `SolveGroup.interface_start`.
+    interface_start: Option<PoolSizes> = .None
+    /// The modules whose types the results can mention
+    used: Vec<ModuleId> = []
+    defs: DefTable = DefTable {}
+    next_def: u32 = 0
+}
+
+/// How many entries a store has in all pools, and how many of them nothing needs.
+@derive(Copy) pub struct StoreUse { pub entries: u64, pub free: u64 }
+
+pub fn Frontend.store_use(f: Frontend) -> StoreUse {
+    let free: u64 = 0
+    for range in f.regions.free { free += range.end.total() - range.first.total() }
+    StoreUse { entries: f.types.pool_sizes().total(), free }
+}
+
+pub fn PoolSizes.total(p: PoolSizes) -> u64 {
+    let sum: u64 = 0
+    for n in p.at { sum += n.to_u64() }
+    sum
+}
+
+pub fn PoolSizes.minus(a: PoolSizes, b: PoolSizes) -> PoolSizes {
+    let out = a
+    for k in 0..a.at.len() { out.at[k] = a.at[k] - b.at[k] }
+    out
+}
+
+/// Makes a region of everything in the store from `first` on, for one user.
+priv fn add_region(mut f: Frontend, first: PoolSizes, move uses: Vec<u32>) -> u32 {
+    for used in uses { f.regions.all[used].users += 1 }
+    let new = Region { first, end: f.types.pool_sizes(), users: 1, uses: move uses }
+    if f.regions.unused.try_pop() is .Some(number) {
+        f.regions.all[number] = move new
+        return number
+    }
+    f.regions.all.push(move new)
+    f.regions.all.len().to_u32() - 1
+}
+
+/// One user less. Frees the region after the last one, and then those that only it used. `above` is where the last region of the
+/// store begins, if that is about to move down.
+priv fn drop_region(mut f: Frontend, region_id: u32, above: PoolSizes) {
+    if region_id == NO_REGION { return }
+    let work: Vec<u32> = [region_id]
+    let freed = false
+    while work.try_pop() is .Some(next) {
+        f.regions.all[next].users -= 1
+        if f.regions.all[next].users > 0 { continue }
+        work.append_move(std.mem.take(mut f.regions.all[next].uses))
+        f.regions.all[next].defs = DefTable {}
+        let first = f.regions.all[next].first
+        let end = f.regions.all[next].end
+        // What is right below the new region gets overwritten or cut off in a moment.
+        if end != above && end != f.types.pool_sizes() { empty_pools(mut f.types, first, end) }
+        f.regions.add_free(first, end)
+        f.regions.unused.push(next)
+        freed = true
+    }
+    if !freed { return }
+    // Environments of type functions keep the ids of types that they have seen.
+    rt_reset(mut f.runtime)
+    f.regions.cut_end(mut f.types)
+}
+
+pub fn StoreRegions.add_free(mut r: StoreRegions, first: PoolSizes, end: PoolSizes) {
+    // What is left of a range can be empty in some pools, so only all of them together tell which one comes first.
+    let place = first.total()
+    let i: u64 = 0
+    while i < r.free.len() && r.free[i].first.total() < place { i += 1 }
+    let joins_last = i > 0 && r.free[i - 1].end == first
+    let joins_next = i < r.free.len() && r.free[i].first == end
+    if joins_last && joins_next {
+        r.free[i - 1].end = r.free[i].end
+        let _ = r.free.try_remove(i)
+    } else if joins_last { r.free[i - 1].end = end }
+    else if joins_next { r.free[i].first = first }
+    else {
+        r.free.push(FreeRange { first, end })
+        let k = r.free.len() - 1
+        while k > i { r.free.swap(k, k - 1); k -= 1 }
+    }
+}
+
+/// Frees what the entries of a free range own.
+priv fn empty_pools(mut types: TypeStore, first: PoolSizes, end: PoolSizes) {
+    for i in first.at[TYPE_FUN]..end.at[TYPE_FUN] { types.type_funs[i] = TypeFun { ty: NO_TYPE } }
+    for i in first.at[USER_FUNC]..end.at[USER_FUNC] { types.user_funcs[i] = UserDefinedFunctionData { owner: ModuleId { raw: 0 }, definition: luau.ast.StatId { raw: 0 } } }
+    for i in first.at[PENDING_EXPANSIONS]..end.at[PENDING_EXPANSIONS] { types.pending_expansions[i] = PendingExpansionType { name: EMPTY_NAME } }
+    for i in first.at[FUNCTIONS]..end.at[FUNCTIONS] { types.functions[i] = FunctionType { arg_types: NO_TYPE_PACK, ret_types: NO_TYPE_PACK } }
+    for i in first.at[TABLES]..end.at[TABLES] { types.tables[i] = TableType {} }
+    for i in first.at[EXTERNS]..end.at[EXTERNS] { types.externs[i] = ExternType { name: EMPTY_NAME } }
+    for i in first.at[UNIONS]..end.at[UNIONS] { types.unions[i] = UnionType {} }
+    for i in first.at[INTERSECTIONS]..end.at[INTERSECTIONS] { types.intersections[i] = IntersectionType {} }
+    for i in first.at[INSTANCES]..end.at[INSTANCES] { types.instances[i] = TypeFunctionInstanceType { function: .User } }
+    for i in first.at[PACKS]..end.at[PACKS] { types.packs[i] = TypePack {} }
+    for i in first.at[INSTANCE_PACKS]..end.at[INSTANCE_PACKS] { types.instance_packs[i] = TypeFunctionInstanceTypePack { function: .User } }
+    for i in first.at[ARENAS]..end.at[ARENAS] { types.arenas[i] = TypeArena {} }
+    for i in first.at[SCOPES]..end.at[SCOPES] { types.scopes[i] = Scope { return_type: NO_TYPE_PACK } }
+}
+
+/// Gives back a free range at the end of the store.
+priv fn StoreRegions.cut_end(mut r: StoreRegions, mut types: TypeStore) {
+    let n = r.free.len()
+    if n == 0 || r.free[n - 1].end != types.pool_sizes() { return }
+    types.truncate_pools(r.free[n - 1].first, types.def_entry_count())
+    r.free.truncate(n - 1)
+}
+
+/// The lowest free range that has room for a region at the end of the store. One right below it always does.
+pub fn StoreRegions.place_for(r: StoreRegions, first: PoolSizes, end: PoolSizes) -> Option<u64> {
+    for i in 0..r.free.len() {
+        if r.free[i].end == first { return .Some(i) }
+        let fits = true
+        for k in 0..r.free[i].first.at.len() {
+            if r.free[i].end.at[k] - r.free[i].first.at[k] < end.at[k] - first.at[k] { fits = false }
+        }
+        if fits { return .Some(i) }
+    }
+    .None
+}
+
+/// Records what the modules of an item got, and frees what they had before. Answers where the results are now.
+priv fn keep_results(mut f: Frontend, item: BuildItem, slot: u64, move outcome: CheckOutcome, move results: Vec<CheckedModule>) -> PoolSizes {
+    let out = move outcome
+    let checked = move results
+    let region_id = add_region(mut f, out.first, regions_of(f, out.used, slot))
+    f.regions.all[region_id].users = checked.len().to_u32()
+    f.regions.all[region_id].defs = std.mem.replace(mut out.defs, DefTable {})
+    f.regions.all[region_id].next_def = out.next_def
+    for id in item.members {
+        let old = region_of(f, id, slot)
+        if old == NO_REGION { continue }
+        forget_old_codes(mut f, id)
+        drop_region(mut f, old, out.first)
+    }
+    settle_region(mut f, region_id, out.interface_start, mut checked)
+    let i: u64 = 0
+    for result in move checked {
+        let r = move result
+        r.region_id = region_id
+        record_result(mut f, item.members[i], slot, move r)
+        i += 1
+    }
+    f.regions.all[region_id].first
+}
+
+priv fn region_of(f: Frontend, id: ModuleId, slot: u64) -> u32 {
+    let .Some(node) = f.modules[id.raw] else { return NO_REGION }
+    if cached_result(node, slot) is .Some(result) { result.region_id } else { NO_REGION }
+}
+
+/// Where the types are that others get from these modules, each region once.
+priv fn regions_of(f: Frontend, ids: [ModuleId], slot: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for id in ids {
+        let region_id = region_of(f, id, slot)
+        if region_id == NO_REGION { continue }
+        let interface = f.regions.all[region_id].interface
+        let used = if interface == NO_REGION { region_id } else { interface }
+        if !out.contains(used) { out.push(used) }
+    }
+    out
+}
+
+/// The type functions of a module are found by their statements. Those that the new text doesn't have can go.
+priv fn forget_old_codes(mut f: Frontend, id: ModuleId) {
+    let old: Vec<luau.ast.StatId> = []
+    if f.modules[id.raw] is .Some(node) {
+        let tree: view luau.ast.Ast = node.source.parsed.ast
+        for (stat, _) in runtime_codes(f.runtime, id) {
+            if stat.raw >= tree.stats.len() || !(tree.stat_kind(stat) is .TypeFunction { .. }) { old.push(stat) }
+        }
+    }
+    for stat in old { let _ = f.runtime.functions.remove((id, stat)) }
+}
+
+/// Keeps what came into the store from `first` on for as long as the module's result in `slot`, which can refer to it.
+priv fn keep_with_result(mut f: Frontend, id: ModuleId, slot: u64, first: PoolSizes) {
+    let owner = region_of(f, id, slot)
+    if owner == NO_REGION || f.types.pool_sizes() == first { return }
+    let more = add_region(mut f, first, [])
+    f.regions.all[owner].uses.push(more)
+}
+
+// Moving
+
+/// What ids become when everything from `first` on moves down by `by`, and the interface, from `middle` on, by `interface_by`.
+priv struct Slide { first: PoolSizes, middle: PoolSizes, by: PoolSizes, interface_by: PoolSizes }
+
+@inline(always)
+priv fn Slide.moved(m: Slide, pool: u64, raw: u32) -> u32 {
+    if raw < m.first.at[pool] { raw } else if raw < m.middle.at[pool] { raw - m.by.at[pool] } else { raw - m.interface_by.at[pool] }
+}
+
+@inline(always)
+priv fn Slide.scope_id(m: Slide, id: ScopeId) -> ScopeId { ScopeId { raw: m.moved(SCOPES, id.raw) } }
+priv fn Slide.arena(m: Slide, id: ArenaId) -> ArenaId { ArenaId { raw: m.moved(ARENAS, id.raw) } }
+
+impl IdMap for Slide {
+    @inline(always)
+    fn ty(mut m: Self, id: TypeId) -> TypeId { if id == NO_TYPE { id } else { TypeId { raw: m.moved(TY, id.raw) } } }
+    @inline(always)
+    fn pack(mut m: Self, id: TypePackId) -> TypePackId { if id == NO_TYPE_PACK { id } else { TypePackId { raw: m.moved(PACK, id.raw) } } }
+    fn name(mut m: Self, id: Name) -> Name { id }
+    fn tags(mut m: Self, id: Tags) -> Tags { id }
+    fn scope(mut m: Self, id: ScopeId) -> Option<ScopeId> { .Some(m.scope_id(id)) }
+    fn type_fun(mut m: Self, id: TypeFunId) -> TypeFunId { TypeFunId { raw: m.moved(TYPE_FUN, id.raw) } }
+    fn user_func(mut m: Self, id: UserFuncId) -> UserFuncId { UserFuncId { raw: m.moved(USER_FUNC, id.raw) } }
+    fn number(mut m: Self, kind: u64, i: u32) -> u32 { i }
+}
+
+/// Moves the last region of the store down as far as it fits, and gives the interface a region of its own. The two go to separate
+/// places: the interface may have to stay longer, and what is free between such interfaces is too small for both parts together.
+/// `checked` are the modules that have the region.
+priv fn settle_region(mut f: Frontend, region_id: u32, interface_start: Option<PoolSizes>, mut checked: Vec<CheckedModule>) {
+    let first = f.regions.all[region_id].first
+    let end = f.regions.all[region_id].end
+    let middle = interface_start ?? end
+    // The interface can mention type functions, and these are among the rest.
+    if first.at[TYPE_FUN] != end.at[TYPE_FUN] || first.at[USER_FUNC] != end.at[USER_FUNC] { middle = end }
+    let target = f.regions.claim(first, middle)
+    let interface_target = if middle == end { end } else { f.regions.claim(middle, end) }
+    let m = Slide { first, middle, by: first.minus(target), interface_by: middle.minus(if middle == end { middle } else { interface_target }) }
+    if target != first || interface_target != middle {
+        let new_middle = middle.minus(m.by)
+        let new_end = end.minus(m.interface_by)
+        move_pools(mut f.types, first, middle, m.by)
+        if middle != end { move_pools(mut f.types, middle, end, m.interface_by) }
+        translate_pools(mut f.types, mut m, target, new_middle)
+        if middle != end { translate_pools(mut f.types, mut m, interface_target, new_end) }
+        translate_defs(mut f.regions.all[region_id].defs, mut m)
+        for result in mut checked { translate_module(mut m, mut result.module) }
+        f.regions.cut_end(mut f.types)
+        rt_reset(mut f.runtime)
+    }
+    f.regions.all[region_id].first = target
+    f.regions.all[region_id].end = middle.minus(m.by)
+    if middle == end { return }
+    let interface = add_region(mut f, interface_target, f.regions.all[region_id].uses.clone())
+    f.regions.all[interface].end = end.minus(m.interface_by)
+    f.regions.all[region_id].interface = interface
+    f.regions.all[region_id].uses.push(interface)
+}
+
+/// Takes a place for what is between `first` and `end` out of the free ranges, or leaves it where it is. What it moves away from
+/// becomes free. Answers where it goes.
+pub fn StoreRegions.claim(mut r: StoreRegions, first: PoolSizes, end: PoolSizes) -> PoolSizes {
+    let .Some(i) = r.place_for(first, end) else { return first }
+    let target = r.free[i].first
+    let after = end.minus(first.minus(target))
+    if r.free[i].end == first {
+        r.free[i].first = after
+        r.free[i].end = end
+        return target
+    }
+    if r.free[i].end == after { let _ = r.free.try_remove(i) } else { r.free[i].first = after }
+    r.add_free(first, end)
+    target
+}
+
+/// What was at the target ends up where the entries came from.
+priv fn swap_down<T>(mut pool: Vec<T>, kind: u64, first: PoolSizes, end: PoolSizes, by: PoolSizes) {
+    let down = by.at[kind].to_u64()
+    if down == 0 { return }
+    for i in first.at[kind].to_u64()..end.at[kind].to_u64() { pool.swap(i - down, i) }
+}
+
+priv fn copy_down<T: Copy>(mut pool: Vec<T>, kind: u64, first: PoolSizes, end: PoolSizes, by: PoolSizes) {
+    let down = by.at[kind].to_u64()
+    let start = first.at[kind].to_u64()
+    if down > 0 { pool.copy_within(start - down, start, end.at[kind].to_u64() - start) }
+}
+
+priv fn move_pools(mut types: TypeStore, first: PoolSizes, end: PoolSizes, by: PoolSizes) {
+    copy_down(mut types.nodes, TY, first, end, by)
+    copy_down(mut types.pack_nodes, PACK, first, end, by)
+    copy_down(mut types.frees, FREES, first, end, by)
+    copy_down(mut types.generics, GENERICS, first, end, by)
+    copy_down(mut types.free_packs, FREE_PACKS, first, end, by)
+    copy_down(mut types.generic_packs, GENERIC_PACKS, first, end, by)
+    copy_down(mut types.def_types.parents, SCOPES, first, end, by)
+    swap_down(mut types.type_funs, TYPE_FUN, first, end, by)
+    swap_down(mut types.user_funcs, USER_FUNC, first, end, by)
+    swap_down(mut types.pending_expansions, PENDING_EXPANSIONS, first, end, by)
+    swap_down(mut types.functions, FUNCTIONS, first, end, by)
+    swap_down(mut types.tables, TABLES, first, end, by)
+    swap_down(mut types.externs, EXTERNS, first, end, by)
+    swap_down(mut types.unions, UNIONS, first, end, by)
+    swap_down(mut types.intersections, INTERSECTIONS, first, end, by)
+    swap_down(mut types.instances, INSTANCES, first, end, by)
+    swap_down(mut types.packs, PACKS, first, end, by)
+    swap_down(mut types.instance_packs, INSTANCE_PACKS, first, end, by)
+    swap_down(mut types.arenas, ARENAS, first, end, by)
+    swap_down(mut types.scopes, SCOPES, first, end, by)
+}
+
+/// Changes all ids in a region that has moved to `first`.
+priv fn translate_pools(mut types: TypeStore, mut m: Slide, first: PoolSizes, end: PoolSizes) {
+    let at = first.at
+    let to = end.at
+    for i in at[TY]..to[TY] {
+        let node = types.nodes[i]
+        node.ty = translated_type(mut m, node.ty)
+        node.bound_to = m.ty(node.bound_to)
+        node.arena = m.arena(node.arena)
+        types.nodes[i] = node
+    }
+    for i in at[PACK]..to[PACK] {
+        let node = types.pack_nodes[i]
+        node.tp = translated_pack(mut m, node.tp)
+        node.arena = m.arena(node.arena)
+        types.pack_nodes[i] = node
+    }
+    for i in at[FREES]..to[FREES] { move_free(mut m, mut types.frees[i]) }
+    for i in at[GENERICS]..to[GENERICS] { move_generic(mut m, mut types.generics[i]) }
+    for i in at[PENDING_EXPANSIONS]..to[PENDING_EXPANSIONS] { move_pending(mut m, mut types.pending_expansions[i]) }
+    for i in at[FUNCTIONS]..to[FUNCTIONS] { move_function(mut m, mut types.functions[i]) }
+    for i in at[TABLES]..to[TABLES] { move_table(mut m, mut types.tables[i]) }
+    for i in at[EXTERNS]..to[EXTERNS] { move_extern(mut m, mut types.externs[i]) }
+    for i in at[UNIONS]..to[UNIONS] { move_tys(mut m, mut types.unions[i].options) }
+    for i in at[INTERSECTIONS]..to[INTERSECTIONS] { move_tys(mut m, mut types.intersections[i].parts) }
+    for i in at[INSTANCES]..to[INSTANCES] { move_instance(mut m, mut types.instances[i]) }
+    for i in at[FREE_PACKS]..to[FREE_PACKS] { move_free_pack(mut m, mut types.free_packs[i]) }
+    for i in at[GENERIC_PACKS]..to[GENERIC_PACKS] { move_generic_pack(mut m, mut types.generic_packs[i]) }
+    for i in at[PACKS]..to[PACKS] { move_type_pack(mut m, mut types.packs[i]) }
+    for i in at[INSTANCE_PACKS]..to[INSTANCE_PACKS] {
+        move_tys(mut m, mut types.instance_packs[i].type_arguments)
+        move_packs(mut m, mut types.instance_packs[i].pack_arguments)
+    }
+    for i in at[TYPE_FUN]..to[TYPE_FUN] { move_type_fun(mut m, mut types.type_funs[i]) }
+    for i in at[USER_FUNC]..to[USER_FUNC] {
+        let moved = moved_user_func(mut m, types.user_funcs[i])
+        types.user_funcs[i] = move moved
+    }
+    for i in at[ARENAS]..to[ARENAS] {
+        translate_runs(mut types.arenas[i].types, m, TY)
+        translate_runs(mut types.arenas[i].packs, m, PACK)
+    }
+    for i in at[SCOPES]..to[SCOPES] {
+        translate_scope(mut m, mut types.scopes[i])
+        let parent = types.def_types.parents[i]
+        if parent > 0 { types.def_types.parents[i] = m.moved(SCOPES, parent - 1) + 1 }
+    }
+}
+
+/// `moved_type` for a type whose payload moved too.
+priv fn translated_type(mut m: Slide, ty: Type) -> Type {
+    match ty {
+        .Free(id) => .Free(FreeId { raw: m.moved(FREES, id.raw) })
+        .Generic(id) => .Generic(GenericId { raw: m.moved(GENERICS, id.raw) })
+        .PendingExpansion(id) => .PendingExpansion(PendingExpansionId { raw: m.moved(PENDING_EXPANSIONS, id.raw) })
+        .Function(id) => .Function(FunctionId { raw: m.moved(FUNCTIONS, id.raw) })
+        .Table(id) => .Table(TableId { raw: m.moved(TABLES, id.raw) })
+        .Extern(id) => .Extern(ExternId { raw: m.moved(EXTERNS, id.raw) })
+        .Union(id) => .Union(UnionId { raw: m.moved(UNIONS, id.raw) })
+        .Intersection(id) => .Intersection(IntersectionId { raw: m.moved(INTERSECTIONS, id.raw) })
+        .TypeFunctionInstance(id) => .TypeFunctionInstance(InstanceId { raw: m.moved(INSTANCES, id.raw) })
+        small => moved_type(mut m, small)
+    }
+}
+
+priv fn translated_pack(mut m: Slide, tp: TypePackVar) -> TypePackVar {
+    match tp {
+        .Free(id) => .Free(FreePackId { raw: m.moved(FREE_PACKS, id.raw) })
+        .Generic(id) => .Generic(GenericPackId { raw: m.moved(GENERIC_PACKS, id.raw) })
+        .Pack(id) => .Pack(PackId { raw: m.moved(PACKS, id.raw) })
+        .TypeFunctionInstance(id) => .TypeFunctionInstance(InstancePackId { raw: m.moved(INSTANCE_PACKS, id.raw) })
+        small => moved_pack_var(mut m, small)
+    }
+}
+
+/// The end of a run is one more than its last index, which can already be in the other part.
+priv fn translate_runs(mut runs: NodeRuns, m: Slide, pool: u64) {
+    if runs.first == runs.end && runs.finished.is_empty() {
+        runs.first = 0
+        runs.end = 0
+        return
+    }
+    for run in mut runs.finished { run = (m.moved(pool, run.0), m.moved(pool, run.1 - 1) + 1) }
+    let is_empty = runs.first == runs.end
+    runs.first = m.moved(pool, runs.first)
+    runs.end = if is_empty { runs.first } else { m.moved(pool, runs.end - 1) + 1 }
+}
+
+priv fn translate_scope(mut m: Slide, mut s: Scope) {
+    s.parent = moved_scope(mut m, s.parent)
+    for child in mut s.children { child = m.scope_id(child) }
+    for b in mut s.bindings.values { b.type_id = m.ty(b.type_id) }
+    s.return_type = m.pack(s.return_type)
+    s.vararg_pack = moved_pack(mut m, s.vararg_pack)
+    for map in mut s.exported_type_bindings.map { for fun in mut map.values { move_type_fun(mut m, mut fun) } }
+    for map in mut s.private_type_bindings.map { for fun in mut map.values { move_type_fun(mut m, mut fun) } }
+    for map in mut s.imported_type_bindings.map {
+        for exports in mut map.values { exports.for_each_mut { _, fun => move_type_fun(mut m, mut fun) } }
+    }
+    for map in mut s.private_type_pack_bindings.map { move_packs(mut m, mut map.values) }
+    if !s.refinements.is_empty() { s.refinements.for_each_mut { _, ty => ty = m.ty(ty) } }
+    move_tys(mut m, mut s.symbol_refinements.values)
+    for map in mut s.type_alias_type_parameters.map { move_tys(mut m, mut map.values) }
+    for map in mut s.type_alias_type_pack_parameters.map { move_packs(mut m, mut map.values) }
+    if std.mem.take(mut s.interior_free_types) is .Some(list) {
+        let tys = move list
+        move_tys(mut m, mut tys)
+        s.interior_free_types = .Some(move tys)
+    }
+    if std.mem.take(mut s.interior_free_type_packs) is .Some(list) {
+        let packs = move list
+        move_packs(mut m, mut packs)
+        s.interior_free_type_packs = .Some(move packs)
+    }
+}
+
+priv fn translate_defs(mut table: DefTable, mut m: Slide) {
+    for e in mut table.entries {
+        e.scope = m.scope_id(e.scope)
+        e.lvalue = m.ty(e.lvalue)
+        e.rvalue = m.ty(e.rvalue)
+    }
+    if table.many.is_empty() { return }
+    let many: Map<(DefId, ScopeId), u32> = Map.new()
+    table.many.for_each { key, i => many.insert((key.0, m.scope_id(key.1)), i) }
+    table.many = move many
+}
+
+/// What only the module itself has. `Module.index_scopes` comes later.
+priv fn translate_module(mut m: Slide, mut module: Module) {
+    module.interface_types = m.arena(module.interface_types)
+    module.internal_types = m.arena(module.internal_types)
+    for scope in mut module.scopes { scope.1 = m.scope_id(scope.1) }
+    module.return_type = moved_pack(mut m, module.return_type)
+    module.exported_type_bindings.for_each_mut { _, fun => move_type_fun(mut m, mut fun) }
+    if !module.upper_bound_contributors.is_empty() {
+        let moved: Map<TypeId, Vec<(luau.ast.Location, TypeId)>> = Map.new()
+        for (ty, contributors) in std.mem.replace(mut module.upper_bound_contributors, Map.new()).into_entries() {
+            let list = move contributors
+            for c in mut list { c.1 = m.ty(c.1) }
+            moved.insert(m.ty(ty), move list)
+        }
+        module.upper_bound_contributors = move moved
+    }
+    move_errors(mut m, mut module.errors)
+    translate_module_types(mut m, mut module.types)
+}
+
+priv fn translate_module_types(mut m: Slide, mut t: ModuleTypes) {
+    let (ty, ty_by) = (m.first.at[TY], m.by.at[TY])
+    let (pack, pack_by) = (m.first.at[PACK], m.by.at[PACK])
+    t.ast_types.move_down(ty, ty_by)
+    t.ast_type_packs.move_down(pack, pack_by)
+    t.ast_expected_types.move_down(ty, ty_by)
+    t.ast_original_call_types.move_down(ty, ty_by)
+    t.ast_overload_resolved_types.move_down(ty, ty_by)
+    t.ast_for_in_next_types.for_each_mut { _, id => id = m.ty(id) }
+    t.ast_compound_assign_result_types.for_each_mut { _, id => id = m.ty(id) }
+    t.ast_resolved_types.move_down(ty, ty_by)
+    t.ast_resolved_type_packs.move_down(pack, pack_by)
+    t.ast_scopes.move_down(m.first.at[SCOPES], m.by.at[SCOPES])
+    t.ast_class_instance_types.for_each_mut { _, id => id = m.ty(id) }
+    t.declared_globals.for_each_mut { _, id => id = m.ty(id) }
+    for id in mut t.type_function_aliases { id = m.type_fun(id) }
+}

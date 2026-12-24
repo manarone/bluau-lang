@@ -50,6 +50,24 @@ fn IrLoweringX64.lower_bluau_control_inst(mut l: IrLoweringX64, inst: IrInst, in
             l.build.cmp(dword(l.object_ptr(inst.ops[0], .Table), TABLE_METATABLE), -1i32)
             l.jump_or_abort_on_undef(.NotEqual, inst.ops[1], index, next)
         }
+        .CHECK_COUNTDOWN => {
+            let counter = machine_dword(MACHINE_COUNTDOWN)
+            let skip = Label {}
+            l.build.sub(counter, 1i32)
+            l.build.jcc(.NotEqual, mut skip)
+            l.build.mov(counter, l.int_op(inst.ops[1])) // the flags stay
+            l.jump_or_abort_on_undef(.Equal, inst.ops[0], index, next)
+            l.build.set_label(mut skip)
+        }
+        .CHECK_FAST_LOOP => {
+            l.build.cmp(byte_ptr(R_MACHINE_X64, VM_HOOKS_INTERRUPT), 0i32)
+            l.jump_or_abort_on_undef(.NotEqual, inst.ops[0], index, next)
+            let tmp = l.scoped_reg(.Qword)
+            defer { tmp.drop(mut l) }
+            l.build.mov(tmp.reg, machine_qword(VM_TOTALBYTES))
+            l.build.cmp(tmp.reg, machine_qword(VM_GCTHRESHOLD))
+            l.jump_or_abort_on_undef(.AboveEqual, inst.ops[0], index, next)
+        }
         .CHECK_YIELDABLE => {
             let tmp = l.scoped_reg(.Dword)
             defer { tmp.drop(mut l) }
@@ -268,7 +286,7 @@ fn IrLoweringX64.lower_bluau_runtime_inst(mut l: IrLoweringX64, inst: IrInst, in
             let ra = vm_reg_op(inst.ops[0])
             let wanted = l.int_op(inst.ops[3])
             let back = Label {}
-            l.emit_argument_count(ra, l.int_op(inst.ops[2]))
+            emit_argument_count(mut l.build, ra, l.int_op(inst.ops[2]))
             l.build.mov(EDX, wanted)
             l.build.mov(ESI, l.uint_op(inst.ops[1]).to_i32())
             l.build.lea_label(RDI, mut back)
@@ -673,32 +691,26 @@ priv fn emit_math_call(mut l: IrLoweringX64, inst: IrInst, index: u32) {
 /// code_gen_bluau_x64.blood for the registers.
 priv fn emit_bluau_call(mut l: IrLoweringX64, ra: i32, count: i32, wanted: i32) {
     let handler = CallHandlerX64 { ra, count, wanted }
-    let back = Label {}
     l.build.cmp(luau_reg_tag(ra), LUA_TFUNCTION.to_i32())
     l.build.jcc(.NotEqual, mut handler.entry)
     l.build.mov(ESI, luau_reg_value_int(ra))
     emit_object_address(mut l.build, RSI, RSI, .Closure)
-    l.emit_argument_count(ra, count)
-    l.build.mov(EDX, wanted)
-    l.build.lea_label(RDI, mut back)
-    l.build.add(R_BASE_X64, (ra + 1) * SIZEOF_TVALUE)
+    emit_call_registers(mut l.build, mut handler)
     l.build.jmp_to(qword(RSI, BLUAU_CLOSURE_ENTRY))
-
-    // the call returned, without the VM
-    l.build.set_label(mut back)
+    l.build.set_label(mut handler.back)
     l.emit_after_call(ra, wanted)
     l.call_handlers.push(handler)
 }
 
 /// Loads the number of arguments of a call at the register `ra` to ecx: `count`, or -1 for the ones up to the top of the stack.
-fn IrLoweringX64.emit_argument_count(mut l: IrLoweringX64, ra: i32, count: i32) {
+fn emit_argument_count(mut build: AssemblyBuilderX64, ra: i32, count: i32) {
     if count >= 0 {
-        l.build.mov(ECX, count)
+        build.mov(ECX, count)
         return
     }
-    l.build.mov(ECX, machine_dword(VM_TOP))
-    l.build.sub(ECX, dword(R_CALL_X64, BLUAU_CI_BASE))
-    l.build.sub(ECX, ra + 1)
+    build.mov(ECX, machine_dword(VM_TOP))
+    build.sub(ECX, dword(R_CALL_X64, BLUAU_CI_BASE))
+    build.sub(ECX, ra + 1)
 }
 
 /// Makes the registers those of the running function again after a call at the register `ra`.
@@ -752,9 +764,17 @@ priv fn emit_bluau_return_inst(mut l: IrLoweringX64, ra: i32, count: i32) {
     l.build.jmp(mut l.helpers.return_)
 }
 
+/// Everything that a call has to have in registers besides the closure.
+priv fn emit_call_registers(mut build: AssemblyBuilderX64, mut call: CallHandlerX64) {
+    emit_argument_count(mut build, call.ra, call.count)
+    build.mov(EDX, call.wanted)
+    build.lea_label(RDI, mut call.back)
+    build.add(R_BASE_X64, (call.ra + 1) * SIZEOF_TVALUE)
+}
+
 /// What is called isn't a function: the VM finds out what to do.
 @derive(Copy)
-struct CallHandlerX64 { entry: Label = Label {}, ra: i32, count: i32, wanted: i32 }
+struct CallHandlerX64 { entry: Label = Label {}, back: Label = Label {}, ra: i32, count: i32, wanted: i32 }
 
 /// Builtins that are used a lot and need little: these cases have no request. All registers are free. Jumps to `ask` for others,
 /// and to `exit` with the number of results in eax.
@@ -762,8 +782,44 @@ priv fn emit_inline_builtin(mut l: IrLoweringX64, inst: IrInst, mut ask: Label, 
     let ra = vm_reg_op(inst.ops[1])
     let arg = vm_reg_op(inst.ops[2])
     let count = l.int_op(inst.ops[5])
-    if l.int_op(inst.ops[6]) > 1 { return }
+    let wanted = l.int_op(inst.ops[6])
+    if wanted > 1 {
+        // the bytes from one position to another
+        if l.uint_op(inst.ops[0]) != luau.bytecode.LBF_STRING_BYTE || count != 3 || wanted > 8 { return }
+        l.emit_int_argument(ECX, inst.ops[3], mut ask)
+        l.emit_int_argument(EDX, third_argument(inst), mut ask)
+        l.build.lea(RSI, luau_reg_address(arg))
+        l.build.lea(RDI, luau_reg_address(ra))
+        l.build.mov(R9D, wanted)
+        l.build.call_label(mut l.helpers.lookups.string_bytes)
+        l.build.test_(EAX, EAX)
+        l.build.jcc(.GreaterEqual, mut exit)
+        return
+    }
     match l.uint_op(inst.ops[0]) {
+        luau.bytecode.LBF_STRING_SUB => {
+            if count != 2 && count != 3 { return }
+            l.emit_int_argument(ECX, inst.ops[3], mut ask)
+            if count == 3 { l.emit_int_argument(EDX, third_argument(inst), mut ask) } else { l.build.mov(EDX, -1i32) }
+            l.build.lea(RSI, luau_reg_address(arg))
+            l.build.call_label(mut l.helpers.lookups.string_sub)
+            l.emit_string_result(ra, mut ask)
+        }
+        luau.bytecode.LBF_STRING_CHAR => {
+            if count == 0 || count > 8 || !arguments_in_a_row(inst, arg, count) { return }
+            if count > 0 { l.build.mov(EDX, count) }
+            else {
+                l.build.mov(EDX, machine_dword(VM_TOP))
+                l.build.sub(EDX, dword(R_CALL_X64, BLUAU_CI_BASE))
+                l.build.sub(EDX, arg)
+                l.build.lea(EAX, addr(EDX, -1))
+                l.build.cmp(EAX, 8i32)
+                l.build.jcc(.AboveEqual, mut ask)
+            }
+            l.build.lea(RSI, luau_reg_address(arg))
+            l.build.call_label(mut l.helpers.lookups.string_char)
+            l.emit_string_result(ra, mut ask)
+        }
         // the byte at a position
         luau.bytecode.LBF_STRING_BYTE => {
             if count != 1 && count != 2 { return }
@@ -861,9 +917,7 @@ priv fn emit_inline_builtin(mut l: IrLoweringX64, inst: IrInst, mut ask: Label, 
         }
         // Any number of numbers. Code for a few that are known has no builtin any more, so mostly the last ones are what a call returned.
         luau.bytecode.LBF_BIT32_BAND | luau.bytecode.LBF_BIT32_BOR | luau.bytecode.LBF_BIT32_BXOR | luau.bytecode.LBF_MATH_MAX | luau.bytecode.LBF_MATH_MIN => {
-            if count == 0 { return }
-            if count >= 2 && (inst.ops[3].kind() != .VmReg || vm_reg_op(inst.ops[3]) != arg + 1) { return }
-            if inst.ops[4].kind() != .Undef && (inst.ops[4].kind() != .VmReg || vm_reg_op(inst.ops[4]) != arg + 2) { return }
+            if count == 0 || !arguments_in_a_row(inst, arg, count) { return }
             emit_fold_numbers(mut l.build, l.uint_op(inst.ops[0]), arg, count, mut ask)
             l.build.vmovsd(luau_reg_value(ra), XMM0)
             l.build.mov(luau_reg_tag(ra), LUA_TNUMBER.to_i32())
@@ -872,6 +926,30 @@ priv fn emit_inline_builtin(mut l: IrLoweringX64, inst: IrInst, mut ask: Label, 
     }
     l.build.mov(EAX, 1i32)
     l.build.jmp(mut exit)
+}
+
+/// Whether the arguments of a builtin are in the registers from `arg` on.
+priv fn arguments_in_a_row(inst: IrInst, arg: i32, count: i32) -> bool {
+    if count >= 2 && (inst.ops[3].kind() != .VmReg || vm_reg_op(inst.ops[3]) != arg + 1) { return false }
+    inst.ops[4].kind() == .Undef || inst.ops[4].kind() == .VmReg && vm_reg_op(inst.ops[4]) == arg + 2
+}
+
+/// The third argument of a builtin that has three. Only FASTCALL3 says where it is; else it is behind the second one.
+priv fn third_argument(inst: IrInst) -> IrOp { if inst.ops[4].kind() == .Undef { IrOp.new(.VmReg, inst.ops[3].index() + 1) } else { inst.ops[4] } }
+
+/// Loads an argument that has to be a number as an integer.
+priv fn IrLoweringX64.emit_int_argument(mut l: IrLoweringX64, to: RegisterX64, op: IrOp, mut ask: Label) {
+    l.build.cmp(l.mem_reg_tag_op(op), LUA_TNUMBER.to_i32())
+    l.build.jcc(.NotEqual, mut ask)
+    l.build.vcvttsd2si(to, if op.kind() == .VmConst { luau_constant_value(vm_const_op(op)) } else { luau_reg_value(vm_reg_op(op)) })
+}
+
+/// Stores the string whose number is in eax, or goes to `ask` if that is negative.
+priv fn IrLoweringX64.emit_string_result(mut l: IrLoweringX64, ra: i32, mut ask: Label) {
+    l.build.test_(EAX, EAX)
+    l.build.jcc(.Less, mut ask)
+    l.build.mov(luau_reg_value(ra), RAX)
+    l.build.mov(luau_reg_tag(ra), LUA_TSTRING.to_i32())
 }
 
 /// Computes a builtin of `count` numbers, or of the ones up to the top of the stack. The result is in xmm0.
@@ -1000,10 +1078,8 @@ fn IrLoweringX64.emit_bluau_handlers(mut l: IrLoweringX64) {
     for i in 0..l.call_handlers.len() {
         let handler = l.call_handlers[i]
         l.build.set_label(mut handler.entry)
-        l.build.mov(EAX, handler.ra)
-        l.build.mov(ECX, handler.count)
-        l.build.mov(EDX, handler.wanted)
-        l.build.jmp(mut l.helpers.continue_call)
+        emit_call_registers(mut l.build, mut handler)
+        l.build.jmp(mut l.helpers.ask_for_call)
     }
     for i in 0..l.exit_handlers.len() {
         let handler = l.exit_handlers[i]

@@ -19,20 +19,32 @@ import time
 import broken
 import calls
 import chaos
+import copies
 import crowds
+import events
 import fields
 import frames
 import grammar
+import grids
 import hot
+import loops
 import inferred
 import missing
 import mutate
+import numeric
+import orders
+import pools
 import projects
 import runtime
 import scenarios
+import small
+import sorts
 import switches
 import tables
+import texts
 import typed
+import unused
+import typefuns
 from reduce import reduce_source
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -72,6 +84,8 @@ class Sources:
             return grammar.program(rng)
         if kind == "typed":
             return typed.program(rng)
+        if kind == "typefuns":
+            return typefuns.program(rng)
         if kind == "inferred":
             return inferred.program(rng)
         if kind == "runtime":
@@ -80,6 +94,8 @@ class Sources:
             return broken.program(rng)
         if kind == "missing":
             return missing.program(rng)
+        if kind == "sorts":
+            return sorts.program(rng)
         if kind == "tables":
             return tables.program(rng)
         if kind == "calls":
@@ -88,12 +104,32 @@ class Sources:
             return fields.program(rng)
         if kind == "frames":
             return frames.program(rng)
+        if kind == "events":
+            return events.program(rng)
+        if kind == "texts":
+            return texts.program(rng)
+        if kind == "numeric":
+            return numeric.program(rng)
+        if kind == "orders":
+            return orders.program(rng)
+        if kind == "unused":
+            return unused.program(rng)
+        if kind == "small":
+            return small.program(rng)
+        if kind == "grids":
+            return grids.program(rng)
+        if kind == "copies":
+            return copies.program(rng)
+        if kind == "pools":
+            return pools.program(rng)
         if kind == "crowds":
             return crowds.program(rng)
         if kind == "switches":
             return switches.program(rng)
         if kind == "hot":
             return hot.program(rng)
+        if kind == "loops":
+            return loops.program(rng)
         if kind == "chaos":
             return chaos.program(rng)
         if kind == "scenario":
@@ -113,7 +149,7 @@ class Sources:
         if kind == "broken-project":
             return mutate.mutate(rng, projects.program(rng), lambda: projects.program(rng), size)
         if kind == "mixed":  # mutations of generated programs
-            base = rng.choice([grammar, typed, inferred, runtime, chaos, scenarios, hot, frames, calls, fields, switches, crowds]).program(rng)
+            base = rng.choice([grammar, typed, inferred, runtime, chaos, scenarios, hot, frames, calls, fields, switches, crowds, pools, copies, small, orders, unused, grids]).program(rng)
             return mutate.mutate(rng, base, other, size)
         raise SystemExit("fuzz: unknown source " + kind)
 
@@ -141,7 +177,9 @@ CODE = "broken broken grammar grammar typed inferred chaos runtime scenario muta
 WHEN = ["", "--codegen"] + ["--codegen-lazy BLUAU_VM_THRESHOLD=%d" % n for n in (0, 1, 2, 7, 30, 100)]
 DISTURBED = ["", "", " BLUAU_VM_STRESS=1", " BLUAU_VM_SHUFFLE=1", " BLUAU_VM_STRESS=1 BLUAU_VM_SHUFFLE=1", " BLUAU_VM_STRESS=2"]
 TIERS = ["%s | %s%s" % (o, w, d) for o in ("-O1", "-O2", "-O0", "-O2 -g2", "-O1 -g0") for w in WHEN for d in DISTURBED]
-RUNNING = "runtime runtime chaos chaos hot frames calls fields switches crowds missing tables scenario scenario mutant mixed"
+# Machine code that leaves to the interpreter at every n-th guard, although nothing is wrong
+LEAVE = ["%s | --codegen BLUAU_VM_LEAVE=%d%s" % (o, n, d) for o in ("-O1", "-O2", "-O0") for n in (1, 2, 3, 5, 11, 40, 300) for d in ("", "", " BLUAU_VM_SHUFFLE=1")]
+RUNNING = "runtime runtime chaos chaos hot grids frames calls fields switches crowds pools copies small orders unused events texts numeric missing tables sorts scenario scenario mutant mixed"
 MODES = {
     "ast": Mode("luau-ast", "bluau-ast", [""], 1, CODE),
     "binary": Mode("luau-compile --binary", "bluau-compile --binary", COMPILE, 50, CODE),
@@ -149,13 +187,17 @@ MODES = {
     "run": Mode("luau", "bluau", ["-O1", "-O0", "-O2", "-O2 -g2", "-O0 -g0", "-O1 -g2"], 20, RUNNING, run=True),
     "interpret": Mode("luau", "bluau --no-codegen", ["-O1", "-O0", "-O2", "-O2 -g2", "-O0 -g0", "-O1 -g2"], 20, RUNNING, run=True),
     "stress": Mode("luau", "bluau-vm", [""], 1, RUNNING, run=True, env={"BLUAU_VM_STRESS": "1"}, cpu=20),
-    # machine code, also with memory that moves whenever machine code asks for something
-    "native": Mode("luau --codegen-cold", "bluau --codegen-cold", ["-O1", "-O0", "-O2", "-O2 -g2", "-O0 -g0", "-O1 -g2"], 20, RUNNING, run=True),
-    "lazy": Mode("luau --codegen-lazy", "bluau --codegen-lazy", ["-O1", "-O2"], 20, RUNNING, run=True),
-    "shuffle": Mode("luau --codegen-cold", "bluau-vm --codegen", [""], 1, RUNNING, run=True, env={"BLUAU_VM_SHUFFLE": "1"}, cpu=20),
-    "native-stress": Mode("luau --codegen-cold", "bluau-vm --codegen", [""], 1, RUNNING, run=True, env={"BLUAU_VM_STRESS": "1", "BLUAU_VM_SHUFFLE": "1"}, cpu=20),
-    "tiers": Mode("luau", "bluau-vm", TIERS, 1, "hot hot hot hot frames frames calls calls calls switches switches crowds crowds crowds tables tables fields fields runtime chaos missing scenario mutant mixed", run=True, cpu=4),
-    "analyze": Mode("luau-analyze -j1", "bluau-analyze -j1", ANALYZE, 20, "broken grammar typed typed inferred inferred inferred mutant mutant mutant mixed nested", cpu=5, size=6000),
+    # Machine code, also with memory that moves whenever machine code asks for something. Compared with upstream's interpreter: ours
+    # comes from upstream's code generator, and a mistake that both have would look right.
+    "native": Mode("luau", "bluau --codegen-cold", ["-O1", "-O0", "-O2", "-O2 -g2", "-O0 -g0", "-O1 -g2"], 20, "loops loops grids " + RUNNING, run=True),
+    "lazy": Mode("luau", "bluau --codegen-lazy", ["-O1", "-O2"], 20, "loops loops grids " + RUNNING, run=True),
+    "shuffle": Mode("luau", "bluau-vm --codegen", [""], 1, "loops loops grids " + RUNNING, run=True, env={"BLUAU_VM_SHUFFLE": "1"}, cpu=20),
+    "native-stress": Mode("luau", "bluau-vm --codegen", [""], 1, "loops loops grids " + RUNNING, run=True, env={"BLUAU_VM_STRESS": "1", "BLUAU_VM_SHUFFLE": "1"}, cpu=20),
+    "tiers": Mode("luau", "bluau-vm", TIERS, 1, "hot hot hot hot loops loops grids grids frames frames calls calls calls switches switches crowds crowds pools pools copies copies small small orders sorts unused unused events texts numeric tables tables fields fields runtime chaos missing scenario mutant mixed", run=True, cpu=4),
+    "leave": Mode("luau", "bluau-vm", LEAVE, 1, "loops loops grids " + RUNNING, run=True, cpu=8),
+    # upstream's machine code against upstream's interpreter: what differs there may be a mistake that we took over
+    "upstream": Mode("luau", "luau --codegen-cold", ["-O1", "-O2", "-O0", "-O2 -g2", "-O1 -g0"], 20, "loops loops grids " + RUNNING, run=True),
+    "analyze": Mode("luau-analyze -j1", "bluau-analyze -j1", ANALYZE, 20, "broken grammar typed typed inferred inferred inferred typefuns mutant mutant mutant mixed nested", cpu=5, size=6000),
     "require": Mode("luau", "bluau", ["-O1", "-O2 -g2", "-O0"], 10, "project project project broken-project", run=True, folder=True),
     "config": Mode("luau-analyze -j1", "bluau-analyze -j1", ["", "--solver=old", "--mode=strict", "--formatter=plain", "--formatter=gnu --annotate"], 10, "project project broken-project", cpu=5, folder=True),
     # built by complete/build.sh
@@ -224,16 +266,27 @@ def rounded(r):
 
 
 GENERIC = re.compile(rb"\bg\d+\b")
+BLOCKED = re.compile(rb"\*blocked-\d+\*")
 
 
-CUT_OFF = re.compile(rb"\{#[^{}]*(?:\{[^{}]*\}[^{}]*)*\.\.\.\}")  # which entries of a large table are shown depends on their order
+TABLE = re.compile(rb"\{(#\d+)[^{}]*\}")
+
+
+def one_part(match):
+    """A table as text without braces, the same for any order of its entries. Which are shown of a large one depends on it."""
+    if b"..." in match[0]:
+        return b"<" + match[1] + b"...>"
+    return b"<" + b";".join(sorted(re.findall(rb"[^{},\s]+", match[0]))) + b">"
 
 
 def shuffled(data):
     """Each line with its parts in order, for output that lists tables or the members of a type in another order."""
     # A builtin that allocates takes the slow path while a collection is due, and its message then has no position
     data = re.sub(rb"[^ \"]*:\d+: table overflow", b"table overflow", clean(data))
-    data = CUT_OFF.sub(b"...", data)
+    data = re.sub(rb"<\d+>", b"<?>", data)  # tables that were shown before are numbered in the order they came in
+    before = None
+    while before != data:
+        before, data = data, TABLE.sub(one_part, data)
     return [sorted(re.findall(rb"[^,{}()&|\s]+", line)) for line in data.split(b"\n")]
 
 
@@ -280,8 +333,10 @@ def grouped(r):
 
 
 def renamed(r):
-    """Unnamed generics are numbered by a counter that goes on from file to file."""
-    return r._replace(out=GENERIC.sub(b"g?", r.out), err=GENERIC.sub(b"g?", r.err))
+    """Unnamed generics are numbered by a counter that goes on from file to file, and blocked types by one that counts every type."""
+    def fix(data):
+        return BLOCKED.sub(b"*blocked-?*", GENERIC.sub(b"g?", data))
+    return r._replace(out=fix(r.out), err=fix(r.err))
 
 
 REPORT = re.compile(rb"^(\S+?)\((\d+),(\d+)\): (\w+): (.*)$")
@@ -357,7 +412,7 @@ class Bench:
         if which == "ours":
             variant += " " + " ".join(x for x in own.split() if not re.match(r"[A-Z_]+=", x))
         parts = (self.mode.ref if which == "ref" else self.mode.ours).split()
-        folder = REF if which == "ref" and not parts[0].startswith("fuzz-") else OURS
+        folder = REF if (which == "ref" or self.name == "upstream") and not parts[0].startswith("fuzz-") else OURS
         return [os.path.join(folder, parts[0])] + parts[1:] + variant.split() + files
 
     def ref(self, variant, files, cpu=None):
@@ -423,6 +478,14 @@ class Bench:
             self.write(f, sources[f])
         return found
 
+    def deeper_with_leave(self, variant, name, a, b):
+        """Whether only the depth at which the stack overflows differs, because of BLUAU_VM_LEAVE: a fast call whose guard fails is a real
+        call, which needs a frame. Upstream does the same when such a guard really fails."""
+        leave = self.settings(variant).get("BLUAU_VM_LEAVE")
+        if not leave or b"stack overflow" not in a.out + a.err or b"stack overflow" not in b.out + b.err:
+            return False
+        return same(a, self.ours(variant.replace("BLUAU_VM_LEAVE=" + leave, "BLUAU_VM_LEAVE=4000000000"), [name]))
+
     def depends_on_neighbours(self, variant, files):
         """Whether upstream says something else about these files together than about each. What it keeps in hash tables of
         pointers comes in an order that depends on the memory that was used before, and is the same in every run."""
@@ -453,7 +516,7 @@ class Bench:
         # The stress mode is slower by design
         allowed = max(4, int(a.cpu * 20) + 2) if not slowed else self.mode.cpu * 3
         b = self.ours(variant, files, allowed)
-        if len(files) > 1 and self.name in ("analyze", "complete"):
+        if self.name == "complete" or len(files) > 1 and self.name == "analyze":
             a, b = renamed(a), renamed(b)
         if self.name == "complete" and not same(a, b):
             a, b = printable(a), printable(b)
@@ -518,7 +581,7 @@ def save(out, mode, variant, sig, name, source, a, b, extra):
     folder = os.path.join(out, mode, slug(sig))
     os.makedirs(folder, exist_ok=True)
     known = [f for f in os.listdir(folder) if f.endswith(".json")]
-    if len(known) >= 4:
+    if len(known) >= 100:
         return None
     base = os.path.join(folder, name)
     for suffix, data in ((".luau", source), (".ref.out", a.out), (".ref.err", a.err), (".our.out", b.out if b else b""), (".our.err", b.err if b else b"")):
@@ -530,6 +593,13 @@ def save(out, mode, variant, sig, name, source, a, b, extra):
     return base if not known else None
 
 
+def note(args, mode, verdict, variant, kind, which, sig=""):
+    """One line for whatever wasn't the same, also for what isn't saved: enough to make the program again."""
+    line = json.dumps({"mode": mode, "seed": args.seed, "source": kind, "which": which, "variant": variant, "verdict": verdict, "signature": sig})
+    with open(os.path.join(args.out, "all.jsonl"), "a") as f:
+        f.write(line + "\n")
+
+
 def worker(number, args, queue):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     limits()
@@ -538,14 +608,16 @@ def worker(number, args, queue):
     deadline = time.time() + args.time
     try:
         mode = MODES[args.mode]
-        kinds = args.sources.split(",") if args.sources else mode.sources
+        without = os.environ.get("FUZZ_WITHOUT", "").split(",")
+        kinds = args.sources.split(",") if args.sources else [k for k in mode.sources if k not in without]
         variants = args.variant.split(",") if args.variant is not None else mode.variants
         batch = args.batch or mode.batch
         bench = Bench(args.mode, os.path.join(top, "w"))
         b = number
         while time.time() < deadline and b * batch < args.count:
             first = args.start + b * batch
-            kind = kinds[b % len(kinds)]
+            # moves on by one in each round: every worker takes every len(jobs)-th batch, which could always be the same source
+            kind = kinds[(b + b // len(kinds)) % len(kinds)]
             files, sources = [], {}
             for i in range(first, first + batch):
                 source = SOURCES.make(kind, args.seed, i, mode.run, mode.size)
@@ -583,18 +655,22 @@ def check(bench, args, variant, files, sources, kind, counts, queue):
         # Together they differ, on their own they don't: something carries over
         if bench.varied and not found:
             counts["batch unstable"] += 1
+            note(args, bench.name, "batch unstable", variant, kind, files)
         elif not found and verdict in ("different", "memory", "slow"):
             again, a, b = bench.judge(variant, files)
             stable = [bench.ref(variant, files) for _ in range(4)]
             if again == "different" and bench.depends_on_neighbours(variant, files):
                 counts["batch unstable"] += 1
+                note(args, bench.name, "batch unstable", variant, kind, files)
             elif again == "different" and bench.collector_timing(variant, files, sources):
                 counts["collector timing"] += 1
+                note(args, bench.name, "batch collector timing", variant, kind, files)
             elif again in ("different", "memory", "slow") and all(same(a, c) for c in stable):
                 sig = "batch " + (signature(a, b) if again == "different" else again)
                 joined = b"".join(b"-- FILE %s\n%s\n" % (n.encode(), sources[n]) for n in files)
                 base = save(args.out, bench.name, variant, sig, stem(files[0]), joined, a, b, {"seed": args.seed, "source": kind, "files": files})
                 counts["findings"] += 1
+                note(args, bench.name, "batch " + again, variant, kind, files, sig)
                 if base:
                     queue.put(("found", sig, base))
         return
@@ -608,8 +684,11 @@ def check_one(bench, args, variant, name, source, kind, counts, queue):
         return False
     if verdict == "different" and not crashed(b) and not timed_out(b) and bench.collector_timing(variant, [name], {name: source}):
         verdict = "collector timing"
+    if verdict == "different" and bench.deeper_with_leave(variant, name, a, b):
+        verdict = "stack depth"
     counts[verdict] += 1
-    if verdict in ("collector timing", "upstream timeout", "names", "unstable", "out of memory", "stress timeout") and not args.keep_unstable:
+    note(args, bench.name, verdict, variant, kind, int(stem(name)[1:]), signature(a, b) if verdict == "different" else "")
+    if verdict in ("collector timing", "upstream timeout", "names", "unstable", "out of memory", "stress timeout", "stack depth") and not args.keep_unstable:
         return True
     sig = signature(a, b) if verdict in ("different", "crash without an answer") else verdict
     if verdict == "upstream crash":
@@ -882,7 +961,7 @@ def main():
     q.add_argument("--count", type=int, default=1 << 40)
     q.add_argument("--time", type=float, default=60, help="seconds")
     q.add_argument("--jobs", type=int, default=2)
-    q.add_argument("--sources", help="comma-separated: broken grammar typed inferred runtime chaos hot frames calls fields switches crowds missing tables scenario mutant mixed nested corpus")
+    q.add_argument("--sources", help="comma-separated: broken grammar typed typefuns inferred runtime chaos hot loops grids frames calls fields switches crowds pools copies small orders unused numeric events texts missing tables sorts scenario mutant mixed nested corpus")
     q.add_argument("--variant", help="flags to use instead of all combinations, several with commas")
     q.add_argument("--variants", type=int, default=1, help="how many combinations of flags each program gets")
     q.add_argument("--all", action="store_true", help="every combination of flags for each program")

@@ -179,6 +179,91 @@ brackets are requests per 1,000 opcodes:
 | physics | DUPTABLE (35); 38% of the time is new tables and the collector |
 
 
+## The candidate 745641b
+
+Built with tools/build.sh; the start of the phase (14d11c2) with the same aligned compiler. Cycles are the median of 5 rounds in which all versions
+took turns on a quiet core, 4 runs per program; values with * are full runs of 24, which weigh warm-up as `perfsuite` does. Single programs
+are good to 5 to 10%, the means to 2%. Against the start no program is slower there, interpreted (mean 0.85) or by default (0.47).
+
+| Program | Start | Interpreted | Instructions | Default | Instructions |
+|---|---:|---:|---:|---:|---:|
+| compiler-physics | 1.55 | 1.43 | 1.41 | 1.46* | 1.10 |
+| http | 1.51 | 1.24 | 1.31 | 1.29* | 1.21 |
+| base64 | 1.74 | 1.52 | 1.77 | 1.21* | 1.23 |
+| air | 1.69 | 1.58 | 1.57 | 1.14* | 0.70 |
+| sat | 1.50 | 1.26 | 1.50 | 1.12* | 1.00 |
+| sarcasm-med-x64 | 1.35 | 1.11 | 1.26 | 1.05 | 0.95 |
+| regex | 1.36 | 1.35 | 1.35 | 0.99* | 0.87 |
+| sql | 1.58 | 1.39 | 1.50 | 0.99* | 0.77 |
+| typeset | 1.68 | 1.59 | 1.40 | 0.98* | 0.67 |
+| raytrace | 1.72 | 1.70 | 1.52 | 0.98 | 0.45 |
+| markdown | 1.19 | 0.98 | 1.08 | 0.94 | 0.94 |
+| luau_interp | 1.52 | 1.35 | 1.68 | 0.89* | 0.94 |
+| physics | 1.74 | 1.67 | 1.38 | 0.89 | 0.58 |
+| zef | 1.75 | 1.41 | 1.68 | 0.87 | 0.74 |
+| cdx | 1.94 | 1.89 | 1.58 | 0.87* | 0.69 |
+| basic | 1.45 | 1.30 | 1.48 | 0.74 | 0.63 |
+| richards | 1.49 | 1.29 | 1.61 | 0.61 | 0.55 |
+| ppm | 1.38 | 1.28 | 1.50 | 0.61 | 0.43 |
+| vibechess | 1.45 | 1.27 | 1.48 | 0.57 | 0.45 |
+| stinky-n-body | 2.39 | 1.32 | 1.46 | 0.56 | 0.49 |
+| stinky-richards | 2.28 | 1.18 | 1.40 | 0.56 | 0.49 |
+| xz | 1.54 | 1.32 | 1.49 | 0.52 | 0.38 |
+| charonvg-scene | 1.35 | 1.06 | 1.18 | 0.51 | 0.41 |
+| deflate | 1.30 | 1.11 | 1.44 | 0.49 | 0.35 |
+| git | 1.28 | 1.13 | 1.27 | 0.42 | 0.32 |
+| noise | 1.25 | 1.21 | 1.48 | 0.40 | 0.33 |
+| neural | 1.28 | 1.23 | 1.53 | 0.37 | 0.36 |
+| erosion | 1.36 | 1.15 | 1.43 | 0.32 | 0.25 |
+| qoi | 1.46 | 1.00 | 1.26 | 0.25 | 0.17 |
+| charonvg-rgba | 1.13 | 0.91 | 1.25 | 0.25 | 0.22 |
+| **mean of the short runs** | 1.52 | 1.29 | 1.43 | 0.70 | 0.55 |
+
+### A busy machine is another matter
+
+On a PC with 50 to 100 runnable threads, upstream itself runs at 2 instructions per cycle instead of 4.4, and what we load from main memory counts.
+Medians, by default, 6 runs; loads and misses per 1,000 of upstream's instructions, ours / upstream's:
+
+| Program | Quiet | Busy | Misses of L2 | Loads from main memory |
+|---|---:|---:|---:|---:|
+| regex | 0.99 | 1.48 | 3.2 / 1.2 | 0.30 / 0.03 |
+| compiler-physics | 1.46 | 1.46 | 4.3 / 2.1 | 2.7 / 1.7 |
+| base64 | 1.21 | 1.32 | 0.7 / 0.4 | 0.01 / 0.01 |
+| sql | 0.99 | 1.26 | 2.7 / 1.3 | 0.85 / 0.27 |
+| raytrace | not run in full | 1.07 | 3.2 / 2.2 | 1.9 / 1.1 |
+| cdx | 0.87 | 1.05 | 2.7 / 1.5 | 1.3 / 0.9 |
+| typeset | 0.98 | 0.91 | 2.8 / 1.8 | 1.2 / 0.8 |
+
+f045c4f raised these loads by half for sql (0.88 to 1.33): instructions -10%, cycles +11% on the busy PC, and -7% on the quiet core. Judge changes
+to the layout of objects under load too: `tools/busy.py BUILD...` runs these seven programs in turns with upstream and counts the same events. It
+needs no `perf`.
+
+- **regex and cdx** wait for tables. Machine code alone takes as many cycles as upstream's whole loop, with 4 and 1.7 times its misses.
+- **base64** doesn't wait: 23% more instructions, for `string.byte` with four results, `string.char` with three arguments, and the strings they make.
+- **http** has 19% more instructions: `string.sub`, `table.insert`, `string.char`.
+
+## Fields 1,024 bytes apart
+
+**No field of the VM that is loaded often may be a multiple of 1,024 bytes away from one that is stored often.** After the store, the processor
+(Zen 5) restarts its pipeline at the load, for about 65 cycles, although the two have nothing to do with each other. The event is
+`bp_redirects.resync`. A test in codegen/bluau_layout_tests.blood holds the offsets that machine code uses against each other.
+
+It showed when the pools for table parts came (7d80013). The address of the node pool was at 0x620 and `VM_TOP`, which every call and return
+stores, at 0x220. With the same instructions, richards, stinky-richards and stinky-n-body took 1.6 to 1.7 times the cycles, and basic 1.3 times.
+Nothing but the distance was changed here:
+
+| Distance in bytes | Restarts in richards | Restarts in stinky-n-body |
+|---:|---:|---:|
+| 1,024 | 73 to 130 M | 81 to 88 M |
+| 2,048 | 65 to 91 M | 81 to 88 M |
+| 1,088 | 1 to 3 M | 0.8 M |
+| 1,280 | 2 to 8 M | 0.8 M |
+| 1,536 | 1 M | 0.6 M |
+
+Up to b7d9997 there was no such pair: over 28 programs, restarts take at most 3% of the cycles, with and without machine code, about as in upstream.
+A C program with one such store and load shows no restarts, so what else it takes isn't known. To look for it, sample the event: the
+instruction in front of the sampled address is most often the load.
+
 ## Tried without a win
 
 - **Runtime inliner** (`--jit-inliner`): 0.7% fewer instructions in the mean of 13 programs. basic -8.7%, vibechess -8.3%, noise -5.1%, the

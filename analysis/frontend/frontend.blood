@@ -17,9 +17,15 @@ pub struct FrontendOptions {
     /// command gets `./a.luau` and another module's `require` finds the same file by its full path.
     /// `FrontendCallbacks.custom_module_check` sees just one of them.
     pub check_equal_modules_once: bool = false
+    /// With `check_queued_modules_on`, keep only what `FrontendCallbacks.report` writes about each module: see
+    /// `Frontend.take_report`. Then no types and errors have to go from the workers to the frontend, which would be the largest
+    /// part of the work that only one thread can do. The modules count as not checked afterwards.
+    pub reports_only: bool = false
     /// Has `check_queued_modules_on` start modules that are ready in a random order, from this seed. The results are the same.
     /// It is for tests that show just that: a worker's store then has other modules in it each time.
     pub shuffle_checks: Option<u32> = .None
+    /// Has `check_queued_modules_on` use as many threads as it may, also for so little work that one is faster. For tests.
+    pub threads_at_any_size: bool = false
 }
 
 pub struct FrontendStats {
@@ -37,6 +43,14 @@ pub struct FrontendStats {
     pub time_check: f64 = 0.0
     pub time_lint: f64 = 0.0
     pub dynamic_constraints_created: u64 = 0
+}
+
+/// What `FrontendCallbacks.report` has to say about a module.
+pub struct ModuleReport {
+    pub text: Vec<u8> = []
+    pub passed: bool = true
+    /// What stopped it from writing more.
+    pub failure: Option<InternalCompilerError> = .None
 }
 
 pub struct CheckResult {
@@ -57,6 +71,9 @@ pub layer ConfigResolver.Default: ConfigResolver {
 pub shareable service FrontendCallbacks default FrontendCallbacks.Default {
     fn prepare_module_scope(mut types: TypeStore, name: Name, scope: ScopeId, for_autocomplete: bool) {}
     fn custom_module_check(types: TypeStore, source: SourceModule, checked: Module) {}
+    /// Describes a module that was checked with `reports_only`. `shown_as` is its name, or that of another module with the same
+    /// source, configuration and requires.
+    fn report(types: TypeStore, checked: Module, lint: LintResult, shown_as: Name) -> ModuleReport { ModuleReport {} }
     fn apply_builtin_definition(mut types: TypeStore, globals: GlobalTypes, scope: ScopeId, definition: str) {}
     fn on_internal_error(error: InternalCompilerError) {}
     fn cancelled() -> bool { false }
@@ -66,6 +83,8 @@ pub shareable service FrontendCallbacks default FrontendCallbacks.Default {
 pub layer FrontendCallbacks.Default: FrontendCallbacks {}
 
 pub struct CheckedModule {
+    /// What the check left in the type store: see `StoreRegions`.
+    priv region_id: u32 = NO_REGION
     pub dfg: Option<DataFlowGraph> = .None
     pub module: Module
     pub lint: LintResult = LintResult {}
@@ -80,14 +99,21 @@ pub struct SourceNode {
     pub text: Vec<u8> = []
     pub user_defined_classes: bool = false
     pub require_set: Set<str> = Set.new()
-    pub dependents: Set<str> = Set.new()
-    pub dirty_source: bool = false
-    pub dirty: [bool; 2] = [true, true]
-    pub invalid_dependency: [bool; 2] = [true, true]
     // Both cache slots contain all the type maps and the data flow graph.
     // Keep them out of the node that moves between the frontend and solver.
     pub checked: Vec<Option<CheckedModule>> = [.None, .None]
     pub autocomplete_limits_mult: f64 = 1.0
+}
+
+/// What the walks through the graph need to know about a module. They would fetch all of a `SourceNode` for it, and an editor
+/// asks for one after each key.
+priv struct ModuleLinks {
+    name: Name
+    /// The modules that require this one, in the order in which they were found
+    dependents: Set<ModuleId> = Set.new()
+    dirty_source: bool = false
+    dirty: [bool; 2] = [true, true]
+    invalid_dependency: [bool; 2] = [true, true]
 }
 
 pub struct Frontend {
@@ -103,10 +129,16 @@ pub struct Frontend {
     pub builtin_definitions: Set<str> = Set.new()
     pub nodes: Map<str, ModuleId> = Map.new()
     pub modules: Vec<Option<SourceNode>> = []
+    /// By module, also for those that are gone. A module that comes back gets a new id.
+    priv links: Vec<ModuleLinks> = []
     pub module_queue: Vec<str> = []
     /// What `load_sources` read ahead, until the walk through the graph gets there.
     priv loaded: Map<str, LoadedSource> = Map.new()
-    pub next_def: u32 = 0
+    priv regions: StoreRegions = StoreRegions {}
+    priv reports: Map<ModuleId, ModuleReport> = Map.new()
+    /// Whether a check with `reports_only` has left results that are only there because other modules needed their types. They have
+    /// no errors, so the next check begins without them.
+    priv has_partial_results: bool = false
 }
 
 pub fn Frontend.new(solver: SolverMode, options: FrontendOptions) -> Frontend {
@@ -145,9 +177,11 @@ pub fn Frontend.clear_builtin_environments(mut f: Frontend) {
 pub fn Frontend.clear_stats(mut f: Frontend) { f.stats = FrontendStats {} }
 
 pub fn Frontend.clear(mut f: Frontend) {
+    for i in 0..f.modules.len() { drop_results(mut f, ModuleId { raw: i.to_u32() }) }
     f.runtime = TypeFunctionRuntime {}
     f.nodes.clear()
     f.modules.clear()
+    f.links.clear()
 }
 
 priv fn check_slot(ac: bool) -> u64 { if ac { 1 } else { 0 } }
@@ -172,49 +206,77 @@ priv fn checked_view(entry: view Option<CheckedModule>) -> Option<view Module> {
     if entry is .Some(checked) { .Some(checked.module) } else { .None }
 }
 
+/// What was written about a module in the last `check_queued_modules_on` with `reports_only`, for the first time that somebody asks.
+pub fn Frontend.take_report(mut f: Frontend, name: str) -> Option<ModuleReport> {
+    let id = f.nodes.lookup(name)?
+    f.reports.remove(id)
+}
+
 pub fn Frontend.is_dirty(f: Frontend, name: str, ac: bool) -> bool {
-    if f.node(name) is .Some(node) { node.dirty[check_slot(ac)] } else { true }
+    if f.nodes.lookup(name) is .Some(id) { f.links[id.raw].dirty[check_slot(ac)] } else { true }
 }
 
 pub fn Frontend.all_module_dependencies_valid(f: Frontend, name: str, ac: bool) -> bool {
-    if f.node(name) is .Some(node) { !node.invalid_dependency[check_slot(ac)] } else { false }
+    if f.nodes.lookup(name) is .Some(id) { !f.links[id.raw].invalid_dependency[check_slot(ac)] } else { false }
 }
 
-pub fn Frontend.traverse_dependents(mut f: Frontend, name: str, visit: (mut SourceNode) -> bool) {
-    let stack: Vec<str> = [name.clone()]
-    while (try stack.pop()).ok() is .Some(next) {
-        let .Some(id) = f.nodes.lookup(next) else { continue }
-        let .Some(node) = std.mem.take(mut f.modules[id.raw]) else { continue }
-        if visit(mut node) { for dep in node.dependents.items_view() { stack.push(dep.clone()) } }
-        f.modules[id.raw] = .Some(move node)
+/// Whether the last look at `name` found that it requires `dep`.
+pub fn Frontend.is_dependent(f: Frontend, name: str, dep: str) -> bool {
+    let .Some(id) = f.nodes.lookup(dep) else { return false }
+    if f.nodes.lookup(name) is .Some(by) { f.links[id.raw].dependents.contains(by) } else { false }
+}
+
+/// Visits a module, and the modules that require it as long as `visit` says so for the one before.
+priv fn traverse_dependents(mut links: Vec<ModuleLinks>, id: ModuleId, visit: (mut ModuleLinks) -> bool) {
+    let stack: Vec<ModuleId> = [id]
+    while stack.try_pop() is .Some(next) {
+        if visit(mut links[next.raw]) { for by in links[next.raw].dependents.items_view() { stack.push(by) } }
     }
 }
 
+/// Has a module checked again, and all that depend on it. Answers their names. One can be there more than once.
 pub fn Frontend.mark_dirty(mut f: Frontend, name: str) -> Vec<str> {
     let marked: Vec<str> = []
-    f.traverse_dependents(name) { node =>
-        marked.push(node.source.name.clone())
-        if node.dirty_source && node.dirty[0] && node.dirty[1] { return false }
-        node.dirty_source = true
-        node.dirty = [true, true]
+    let .Some(id) = f.nodes.lookup(name) else { return marked }
+    let names: view NameTable = f.types.names
+    traverse_dependents(mut f.links, id) { module =>
+        marked.push(names.text(module.name))
+        if module.dirty_source && module.dirty[0] && module.dirty[1] { return false }
+        module.dirty_source = true
+        module.dirty = [true, true]
         true
     }
     marked
 }
 
-priv fn unlink_dependencies(mut f: Frontend, name: str, deps: Set<str>) {
-    for dep in deps.items_view() {
-        let .Some(id) = f.nodes.lookup(dep) else { continue }
-        let .Some(node) = std.mem.take(mut f.modules[id.raw]) else { continue }
-        let _ = node.dependents.remove(name)
-        f.modules[id.raw] = .Some(move node)
+priv fn unlink_dependencies(mut f: Frontend, id: ModuleId, deps: Set<str>) {
+    for name in deps.items_view() {
+        if f.nodes.lookup(name) is .Some(dep) { let _ = f.links[dep.raw].dependents.remove(id) }
     }
 }
 
 priv fn erase_source(mut f: Frontend, name: str) {
     let .Some(id) = f.nodes.remove(name) else { return }
-    if std.mem.take(mut f.modules[id.raw]) is .Some(old) { unlink_dependencies(mut f, name, old.require_set) }
+    drop_results(mut f, id)
+    if std.mem.take(mut f.modules[id.raw]) is .Some(old) { unlink_dependencies(mut f, id, old.require_set) }
+    f.links[id.raw] = ModuleLinks { name: EMPTY_NAME }
 }
+
+priv fn drop_partial_results(mut f: Frontend) {
+    if !f.has_partial_results { return }
+    f.has_partial_results = false
+    for i in 0..f.modules.len() {
+        let id = ModuleId { raw: i.to_u32() }
+        if !f.links[i].dirty[check_slot(false)] { continue }
+        drop_region(mut f, region_of(f, id, check_slot(false)), f.types.pool_sizes())
+        let .Some(node) = std.mem.take(mut f.modules[i]) else { continue }
+        node.checked[check_slot(false)] = .None
+        f.modules[i] = .Some(move node)
+    }
+}
+
+/// Frees what the checks of a module left, which goes away with it.
+priv fn drop_results(mut f: Frontend, id: ModuleId) { for slot in 0..2 { drop_region(mut f, region_of(f, id, slot), f.types.pool_sizes()) } }
 
 pub fn Frontend.clear_modules(mut f: Frontend, names: [str]) {
     for name in names { let _ = f.mark_dirty(name) }
@@ -287,7 +349,7 @@ pub fn Frontend.get_required_scripts(mut f: Frontend, name: str, limits: TypeChe
 }
 
 priv fn get_source_node(mut f: Frontend, name: str, limits: TypeCheckLimits) -> Option<ModuleId> needs { FileResolver, ConfigResolver } {
-    if f.node(name) is .Some(node) && !node.dirty_source { return .Some(node.id) }
+    if f.nodes.lookup(name) is .Some(known) && !f.links[known.raw].dirty_source { return .Some(known) }
     let loaded = f.loaded.remove(name) ?? read_module(name)
     if loaded.code.is_none() && loaded.source.is_none() {
         f.stats.add(loaded.stats)
@@ -307,14 +369,13 @@ priv fn get_source_node(mut f: Frontend, name: str, limits: TypeCheckLimits) -> 
     if id.raw == f.modules.len() {
         f.nodes.insert(name.clone(), id)
         f.modules.push(.None)
+        f.links.push(ModuleLinks { name: node.name })
     } else if std.mem.take(mut f.modules[id.raw]) is .Some(old) {
-        unlink_dependencies(mut f, name, old.require_set)
-        node.dependents = move old.dependents
+        unlink_dependencies(mut f, id, old.require_set)
         node.checked = move old.checked
-        node.dirty = old.dirty
-        node.invalid_dependency = old.invalid_dependency
         node.autocomplete_limits_mult = old.autocomplete_limits_mult
     }
+    f.links[id.raw].dirty_source = false
     f.modules[id.raw] = .Some(move node)
     .Some(id)
 }
@@ -332,13 +393,7 @@ priv fn parse_graph(mut f: Frontend, name: str, limits: TypeCheckLimits, ac: boo
         let deps = node.require_set.items_view().to_vec()
         if post {
             queue.push(id)
-            let parent = node.source.name.clone()
-            for dep in deps {
-                let .Some(idx) = f.nodes.lookup(dep) else { continue }
-                let .Some(child) = std.mem.take(mut f.modules[idx.raw]) else { continue }
-                let _ = child.dependents.insert(parent.clone())
-                f.modules[idx.raw] = .Some(move child)
-            }
+            for dep in deps { if f.nodes.lookup(dep) is .Some(child) { let _ = f.links[child.raw].dependents.insert(id) } }
         } else {
             stack.push((id, true))
             for dep in deps {
@@ -359,7 +414,7 @@ pub fn Frontend.parse(mut f: Frontend, name: str) needs { FileResolver, ConfigRe
 pub fn Frontend.parse_modules(mut f: Frontend, names: [str]) needs { FileResolver, ConfigResolver } {
     let seen: Set<ModuleId> = Set.new()
     for name in names {
-        if f.node(name) is .Some(node) && !node.dirty_source { continue }
+        if f.nodes.lookup(name) is .Some(id) && !f.links[id.raw].dirty_source { continue }
         let _ = parse_graph(mut f, name, TypeCheckLimits {}, false, mut seen)
     }
 }

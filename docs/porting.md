@@ -170,6 +170,10 @@ pub struct Vm { pub cur: Thread, pub cur_id: ThreadId, pub heap: Heap, /* global
 - **Many modules.** One thread checks them one by one in the frontend's store. With more, each worker has a copy of that store,
   and types travel between stores as a `ModuleImage` (analysis/frontend/image.blood), where every id is translated. One thread
   is the reference for what comes out, and "Threads" above says what the type checker has to do for it to stay the same.
+- **Checking again.** What a check leaves in the store is a region, and the results move down into one that isn't needed any more
+  (analysis/frontend/regions.blood). So a new field that holds an id has to be translated: in types and errors in
+  analysis/frontend/relocate.blood, in `Scope`, `Module` and `ModuleTypes` in regions.blood. An id of a type, scope or arena is
+  only good until its module is checked again.
 - **Solvers.** The new solver is the default and comes first. The old one (`TypeInfer.cpp`, `Unifier.cpp`) follows, and
   shares the store, errors and printing.
 

@@ -8,7 +8,7 @@ its registers has to survive what it enters, so it is shown again afterwards. Fu
 import runtime
 
 ARITH = {"__add": "%s + %s", "__sub": "%s - %s", "__mul": "%s * %s", "__div": "%s / %s", "__idiv": "%s // %s", "__mod": "%s %% %s", "__pow": "%s ^ %s", "__concat": "%s .. %s"}
-VALUES = ["1", "2.5", "-3", '"s"', "nil", "true", "false", "{1, 2}", "vector.one", "2^40", '"long" .. count', "0/0"]
+VALUES = ["-1/823543", "1", "2.5", "-3", '"s"', "nil", "true", "false", "{1, 2}", "vector.one", "2^40", '"long" .. count', "0/0"]
 
 HELPERS = r"""local count = 0
 local function note(...)

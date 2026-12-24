@@ -1,0 +1,129 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// `edit [--solver=old] [--forget] [--rounds=N] [--files=K] FOLDER` checks every module of a folder, and then does what an editor
+/// does while somebody types: N times it takes one of K modules, marks it as changed and checks it again. With `--forget` the
+/// modules don't keep their full types, as they do for an editor.
+///
+/// It prints instructions, cycles and nanoseconds of the first check, of marking a module and everything that needs it, of each
+/// check after that and of a check when nothing changed, and of the last and the first for all modules at once, the number of errors, and the memory in KiB before and after the rounds.
+/// upstream.cpp prints the same with upstream's libraries, and measure.py compares them.
+namespace luau.perf.edit
+
+priv struct Options {
+    solver: luau.analysis.SolverMode = .New
+    retain: bool = true
+    rounds: u64 = 40
+    files: u64 = 5
+    folder: str = "."
+}
+
+/// A module is called by its path below the folder, without `.luau`.
+priv layer Disk(folder: str): luau.analysis.FileResolver needs { std.sys.Fs } {
+    fn read_source(name: str) -> Option<luau.analysis.SourceCode> {
+        .Some(luau.analysis.SourceCode { source: (try std.sys.Fs.read("$folder/$name.luau")).ok()?, kind: .Module })
+    }
+    fn resolve_module(context: Option<luau.analysis.ModuleInfo>, tree: luau.ast.Ast, expr: luau.ast.ExprId) -> Option<luau.analysis.ModuleInfo> {
+        let .ConstantString { value, .. } = tree.expr_kind(expr) else { return .None }
+        let path = std.text.from_utf8_lossy(tree.bytes(value))
+        if !path.starts_with(".") { return .None }
+        let parts = context?.name.split("/")
+        parts.truncate(parts.len() - 1)
+        for part in path.split("/") {
+            if part == ".." { parts.truncate(std.num.max(parts.len(), 1) - 1) } else if part != "." { parts.push(part.clone()) }
+        }
+        .Some(luau.analysis.ModuleInfo { name: std.text.join(parts, "/") })
+    }
+}
+
+priv fn number(value: Option<u64>) -> u64 { value ?? 0 }
+priv fn kib(value: Option<u64>) -> u64 { number(value) / 1024 }
+
+priv fn find_modules(folder: str, prefix: str, mut names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list("$folder/$prefix")? {
+        if entry.kind is .Dir { find_modules(folder, "$prefix${entry.name}/", mut names)? }
+        else if entry.name.ends_with(".luau") { names.push("$prefix${entry.name[..entry.name.len() - 5]}") }
+    }
+}
+
+priv struct Meter { counters: std.perf.HwCounters, before: std.perf.HwSample, start: u64 = 0, out: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+priv fn Meter.begin(mut m: Meter) {
+    m.start = std.perf.now_ns()
+    m.before = m.counters.read()
+}
+
+priv fn Meter.end(mut m: Meter, what: str, result: u64) {
+    let used = std.perf.HwSample.diff(m.counters.read(), m.before)
+    let ns = std.perf.now_ns() - m.start
+    m.out.push_str("$what ${number(used.instructions)} ${number(used.cycles)} $ns $result\n")
+}
+
+priv fn run(mut f: luau.analysis.Frontend, o: Options, options: luau.analysis.FrontendOptions, mut m: Meter)
+    needs { std.sys.Fs } fails { std.sys.IoError, luau.analysis.InternalCompilerError }
+{
+    let names: Vec<str> = []
+    find_modules(o.folder, "", mut names)?
+    names.sort()
+    provide { Disk(o.folder), luau.analysis.ConfigResolver.Default, luau.analysis.FrontendCallbacks.Default } {
+        m.begin()
+        for name in names { f.queue_module_check(name) }
+        let checked = f.check_queued_modules(.Some(options))?
+        m.end("first", checked.len())
+        m.out.push_str("memory ${kib(std.perf.rss_bytes())}\n")
+        report_store(f, mut m)
+        for round in 0..o.rounds {
+            let name = names[(round % o.files) * names.len() / o.files + names.len() / (2 * o.files)].clone()
+            m.begin()
+            let marked = f.mark_dirty(name)
+            m.end("mark", marked.len())
+            m.begin()
+            let result = f.check(name, .Some(options))?
+            m.end("check", result.errors.len())
+            m.begin()
+            let again = f.check(name, .Some(options))?
+            m.end("same", again.errors.len())
+        }
+        // One of these takes hardly longer than reading the counters, so this does them for all modules at once.
+        for name in names { let _ = f.check(name, .Some(options))? }
+        let found: u64 = 0
+        m.begin()
+        for name in names { found += f.check(name, .Some(options))?.errors.len() }
+        m.end("sames", found)
+        found = 0
+        m.begin()
+        for name in names { found += f.mark_dirty(name).len() }
+        m.end("marks", found)
+    }
+    m.out.push_str("memory ${kib(std.perf.rss_bytes())}\n")
+    report_store(f, mut m)
+}
+
+/// How many entries the type store has, and how many of them nothing needs. Only ours has this line.
+priv fn report_store(f: luau.analysis.Frontend, mut m: Meter) {
+    let use = f.store_use()
+    m.out.push_str("store ${use.entries} ${use.free}\n")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let o = Options {}
+    for arg in std.os.args() {
+        if arg == "--solver=old" { o.solver = .Old }
+        else if arg == "--forget" { o.retain = false }
+        else if arg.starts_with("--rounds=") { o.rounds = std.num.parse_u64(arg[9..]) ?? 40 }
+        else if arg.starts_with("--files=") { o.files = std.num.max(std.num.parse_u64(arg[8..]) ?? 5, 1) }
+        else { o.folder = arg.clone() }
+    }
+    let options = luau.analysis.FrontendOptions { retain_full_type_graphs: o.retain, run_lint_checks: true }
+    let f = luau.analysis.Frontend.new(o.solver, options)
+    let counters = std.perf.HwCounters.open()
+    let m = Meter { before: counters.read(), counters: move counters }
+    defer { m.counters.close() }
+    try {
+        luau.analysis.register_builtin_globals(mut f.types, f.globals, f.solver)?
+        run(mut f, o, options, mut m)?
+        std.sys.Stdio.write_out(m.out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+        luau.analysis.InternalCompilerError { .. } => 1
+    }
+}

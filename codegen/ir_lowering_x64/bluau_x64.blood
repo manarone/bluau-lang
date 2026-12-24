@@ -116,6 +116,9 @@ fn IrLoweringX64.object_ptr(mut l: IrLoweringX64, op: IrOp, kind: ObjectKind) ->
     let curr = l.regs.curr_inst_idx
     if l.cached_address.inst_idx == op.index() && l.cached_address.kind == kind && op.index() != INVALID_INST_IDX && l.layout == .Bluau {
         l.cached_address.used_at = curr
+        // The object itself can have lost its register since then. After its last use, all values have to be in theirs to be freed.
+        let place = l.regs.locations[op.index()]
+        if (place.spilled || place.needs_reload) && l.function.instructions[op.index()].last_use == curr { let _ = l.reg_op(op) }
         return l.cached_address.reg
     }
     let value = l.reg_op(op)
@@ -209,6 +212,48 @@ fn IrLoweringX64.load_string_handle(mut l: IrLoweringX64, to: RegisterX64, op: I
     else { l.build.mov(to, luau_constant_value(vm_const_op(op)).sized(.Dword)) }
 }
 
+// The interpreter's numbers. What upstream's machine code does here can differ from its interpreter in the last bits. For execution, a
+// function has to give the same results before and after it is compiled.
+
+/// Whether a product and a sum can become one instruction, which rounds once and not twice.
+fn IrLoweringX64.can_fuse(l: IrLoweringX64) -> bool { l.layout == .Upstream && l.build.features & FEATURE_X64_FMA3 != 0 }
+
+/// `//` on vectors: each component is divided and rounded down as a double. `result` can be one of the operands.
+fn IrLoweringX64.floor_divide_components(mut l: IrLoweringX64, result: RegisterX64, a: RegisterX64, b: RegisterX64) {
+    let x = l.scoped_reg(.Xmmword)
+    defer { x.drop(mut l) }
+    let y = l.scoped_reg(.Xmmword)
+    defer { y.drop(mut l) }
+    let z = l.scoped_reg(.Xmmword)
+    defer { z.drop(mut l) }
+    let divisor = l.scoped_reg(.Xmmword)
+    defer { divisor.drop(mut l) }
+    for (lane, to) in [(0u8, x.reg), (1u8, y.reg), (2u8, z.reg)] {
+        l.build.vpshufps(to, a, a, lane)
+        l.build.vcvtss2sd(to, to, to)
+        l.build.vpshufps(divisor.reg, b, b, lane)
+        l.build.vcvtss2sd(divisor.reg, divisor.reg, divisor.reg)
+        l.build.vdivsd(to, to, divisor.reg)
+        l.build.vroundsd(to, to, to, .RoundToNegativeInfinity)
+        l.build.vcvtsd2ss(to, to, to)
+    }
+    l.build.vpshufps(x.reg, x.reg, y.reg, 0) // x x y y
+    l.build.vpshufps(result, x.reg, z.reg, 0x08) // x y z z
+}
+
+/// The dot product of the first three components, without adding 0 for the fourth: that would make 0 of -0.
+fn IrLoweringX64.sum_products(mut l: IrLoweringX64, result: RegisterX64, a: RegisterX64, b: RegisterX64) {
+    let products = l.scoped_reg(.Xmmword)
+    defer { products.drop(mut l) }
+    let next = l.scoped_reg(.Xmmword)
+    defer { next.drop(mut l) }
+    l.build.vmulps(products.reg, a, b)
+    l.build.vpshufps(next.reg, products.reg, products.reg, 1)
+    l.build.vaddss(result, products.reg, next.reg)
+    l.build.vpshufps(next.reg, products.reg, products.reg, 2)
+    l.build.vaddss(result, result, next.reg)
+}
+
 /// Gives the function up: it stays interpreted.
 fn IrLoweringX64.unsupported(mut l: IrLoweringX64) -> bool {
     l.regs.error = true
@@ -228,9 +273,33 @@ priv fn IrLoweringX64.emit_slot_node(mut l: IrLoweringX64, result: RegisterX64, 
     l.build.add(result, tmp)
 }
 
+/// Whether a register has a result of a call right in front of the instruction `index`, with nothing but copies in between.
+priv fn IrFunction.is_new_result(f: IrFunction, index: u32, reg: i32) -> bool {
+    let i = index
+    while i > 0 {
+        i -= 1
+        let inst = f.instructions[i]
+        match inst.cmd {
+            .CALL => { return vm_reg_op(inst.ops[0]) <= reg }
+            .LOAD_TVALUE | .STORE_TVALUE | .NOP => {}
+            _ => { return false }
+        }
+    }
+    false
+}
+
 /// Loads, stores and lookups that work differently here. Returns whether `inst` is one of them.
 fn IrLoweringX64.lower_bluau_memory_inst(mut l: IrLoweringX64, inst: IrInst, index: u32) -> bool {
     match inst.cmd {
+        .LOAD_TVALUE => {
+            // the results of a call were stored in parts just now, and a load of all 16 bytes would have to wait until these are written
+            if inst.ops[0].kind() != .VmReg || !l.function.is_new_result(index, vm_reg_op(inst.ops[0])) { return false }
+            let ri = vm_reg_op(inst.ops[0])
+            let result = l.define(index, l.alloc_reg(.Xmmword, index))
+            l.build.vmovsd(result, luau_reg_value(ri))
+            l.build.vpinsrd(result, result, luau_reg_extra(ri), 2)
+            l.build.vpinsrd(result, result, luau_reg_tag(ri), 3)
+        }
         .LOAD_ENV => {
             let result = l.define(index, l.alloc_reg(.Qword, index))
             l.load_running_closure(result)

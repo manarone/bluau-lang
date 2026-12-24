@@ -10,6 +10,8 @@ KIND is the shape of the graph of requires:
   layers     a project as people write them: layers of modules that use the ones below, with types from there
   cycles     groups of two to five modules that require each other, with modules in between
   flat       modules that require nothing
+  tiny       modules of a few lines, some of which require another one
+  uneven     one very large module next to tiny ones
   corpus     the scripts of upstream's tests and benchmarks that take a while to check (needs $LUAU_REF)
 The same arguments always give the same files. `tests/perf/parallel.sh` runs the lot.
 """
@@ -165,6 +167,13 @@ def build(kind, count, rng):
     elif kind == "flat":
         for i in range(count):
             add("m%d" % i, [], rng.randrange(4, 16))
+    elif kind in ("tiny", "uneven"):
+        if kind == "uneven":
+            add("large", [], count * 2)
+        for i in range(count - len(files)):
+            need = "local other = require(\"./t%d\")\n" % rng.randrange(i) if i and rng.random() < 0.3 else ""
+            text = "--!strict\n%slocal M = {}\nfunction M.add(x: number): number\n    return x + %d\nend\nM.size = %d\nreturn M\n" % (need, i, i)
+            files.append(("t%d.luau" % i, text))
     elif kind == "corpus":
         ref = os.environ["LUAU_REF"]
         found = sorted(f for f in glob.glob(ref + "/bench/**/*.lua*", recursive=True) + glob.glob(ref + "/tests/conformance/*.lua*") if 2000 < os.path.getsize(f) < 60000)

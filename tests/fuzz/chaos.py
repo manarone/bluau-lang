@@ -9,7 +9,7 @@ import runtime
 
 NAMES = inferred.NAMES
 KEYS = ['"x"', '"y"', '"n"', "1", "2", "0", "3", "-1", "1.5", "true", "nil"]
-VALUES = ("nil true false 0 1 2 3 -1 0.5 255 256 32768 65536 2147483647 2147483648 4294967296 9007199254740992 1e300 1e-300 (0/0) math.huge -math.huge -0 "
+VALUES = ("(-1/823543) -0.0000046705182874143545 nil true false 0 1 2 3 -1 0.5 255 256 32768 65536 2147483647 2147483648 4294967296 9007199254740992 1e300 1e-300 (0/0) math.huge -math.huge -0 "
           "\"x\" \"y\" \"n\" \"\" \"10\" \"0x1F\" \" 5 \" \"1e2\" \"abc\" \"__index\" {} {1,2,3} {x=1,y=2} {1,nil,3} {n={}} buffer.create(8) vector.create(1,2,3) vector.create(0,-1,0.5) "
           "print tick newproxy(true) coroutine.create(tick) math.floor string.rep").split(" ")
 # a value with spaces in it was cut by the split

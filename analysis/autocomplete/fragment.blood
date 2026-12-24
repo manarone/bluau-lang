@@ -19,9 +19,9 @@ pub struct FragmentTypeCheckResult {
     pub tree: luau.ast.Ast
     pub root: luau.ast.StatId
     pub ancestry: Vec<luau.ast.NodeId>
-    /// The type store before and after: see `Frontend.release_fragment`.
+    /// Its part of the type store, and the store before the check: see `Frontend.release_fragment`.
+    priv region_id: u32 = NO_REGION
     priv begin: StoreMark
-    priv end: StoreMark
 }
 
 @derive(Copy, Eq)
@@ -220,15 +220,45 @@ priv fn typecheck_parsed(mut f: Frontend, name: str, cursor: luau.ast.Position, 
     let .Some(parsed) = parse_fragment_of(node.source.parsed.ast, old_root, move fresh, src, cursor, end, opts.fragment_error_limit, user_defined_classes) else { return .None }
     if is_within_comment(parsed.comment_locations, end ?? cursor) { return .None }
     let id = node.id
-    let module_name = node.name
-    let limits = frontend_limits(opts, 1.0)
+    let owner = region_of(f, id, check_slot(ac))
     let begin = f.types.mark()
+    let table = begin.def_entries.to_u64()
+    if owner != NO_REGION {
+        f.types.put_def_table(std.mem.replace(mut f.regions.all[owner].defs, DefTable {}))
+        table = f.types.def_entry_count()
+    }
+    let used: Vec<ModuleId> = [id]
+    let outcome = try check_fragment(mut f, id, move parsed, opts, begin, user_defined_classes, mut used)
+    // Only constraint generation asks for the types of definitions, so the module can have its table back as it was.
+    f.types.truncate_scopes(f.types.scopes.len(), table)
+    if owner != NO_REGION { f.regions.all[owner].defs = f.types.take_def_table() }
+    if outcome is .Ok(.Some(_)) {
+        let result = outcome? ?? return .None
+        let uses = regions_of(f, used, check_slot(ac))
+        // It looks up what it finds around it in the scopes of the module.
+        if owner != NO_REGION && !uses.contains(owner) { uses.push(owner) }
+        result.region_id = add_region(mut f, begin.pools, move uses)
+        return .Some(move result)
+    }
+    forget_since(mut f, begin)
+    outcome?
+}
+
+/// Checks a fragment in the frontend's store, where the definitions of its module are.
+priv fn check_fragment(mut f: Frontend, id: ModuleId, move parsed: FragmentParseResult, opts: FrontendOptions, begin: StoreMark, user_defined_classes: bool,
+    mut used: Vec<ModuleId>) -> Option<FragmentTypeCheckResult> needs { FileResolver, FrontendCallbacks, FragmentReporter } fails { InternalCompilerError } {
+    let ac = opts.for_autocomplete && f.solver is .Old
+    let .Some(node) = f.modules[id.raw] else { return .None }
+    let module_name = node.name
+    let name = node.source.name.clone()
+    let owner = region_of(f, id, check_slot(ac))
+    let next_def = if owner == NO_REGION { 0u32 } else { f.regions.all[owner].next_def }
+    let limits = frontend_limits(opts, 1.0)
     let arena = f.types.new_arena()
     let interface = f.types.new_arena()
     f.types.arenas[arena.raw].owning_module = .Some(id)
     f.types.arenas[interface.raw].owning_module = .Some(id)
-    let graph = build_data_flow_graph(parsed.tree, parsed.root, f.next_def)
-    f.next_def = graph.arena.next_id()
+    let graph = build_data_flow_graph(parsed.tree, parsed.root, next_def)
     FragmentReporter.waypoint(.DfgBuildEnd)
     let trace = trace_requires(parsed.tree, parsed.root, name)
     let env = FragmentEnvironment { tree: parsed.tree, trace: move trace }
@@ -237,6 +267,7 @@ priv fn typecheck_parsed(mut f: Frontend, name: str, cursor: luau.ast.Position, 
     cg.user_defined_classes = user_defined_classes
     f.type_infer.configure_normalizer(mut cg.normalizer)
     fragment_imports(f, mut env, mut cg, ac)
+    for name in env.known.items_view() { if f.nodes.lookup(name) is .Some(dep) { used.push(dep) } }
     let .Some(source) = f.modules[id.raw] else { return .None }
     let .Some(checked) = source.checked[check_slot(ac)] else { return .None }
     if !checked.module.has_module_scope() { return .None }
@@ -269,7 +300,7 @@ priv fn typecheck_parsed(mut f: Frontend, name: str, cursor: luau.ast.Position, 
     scope.set_parent(mut f.types, closest)
     FragmentReporter.fragment(parsed.fragment_to_parse)
     .Some(FragmentTypeCheckResult { module: move module, fresh_scope: scope, tree: move parsed.tree, root: parsed.root, ancestry: move parsed.ancestry,
-        begin, end: f.types.mark() })
+        begin })
 }
 
 pub fn fragment_autocomplete(mut f: Frontend, name: str, pos: luau.ast.Position, options: Option<FrontendOptions>, src: [u8],
@@ -285,8 +316,10 @@ priv fn autocomplete_parsed(mut f: Frontend, name: str, pos: luau.ast.Position, 
         return FragmentAutocompleteResult { completion: .Some(AutocompleteResult {}) }
     }
     FragmentReporter.waypoint(.TypecheckFragmentEnd)
-    let completion = autocomplete_core(mut f.types, mut f.runtime, checked.module, checked.tree, checked.ancestry.clone(), .Some(checked.fresh_scope), pos, hot, .Fragment)?
-    checked.end = f.types.mark()
+    let outcome = try autocomplete_core(mut f.types, mut f.runtime, checked.module, checked.tree, checked.ancestry.clone(), .Some(checked.fresh_scope), pos, hot, .Fragment)
+    f.regions.all[checked.region_id].end = f.types.pool_sizes()
+    if outcome.is_err() { release_checked(mut f, checked) }
+    let completion = outcome?
     FragmentReporter.waypoint(.AutocompleteEnd)
     FragmentAutocompleteResult { checked: .Some(move checked), completion: .Some(move completion) }
 }
@@ -296,10 +329,7 @@ pub fn try_fragment_autocomplete(mut f: Frontend, name: str, pos: luau.ast.Posit
     let fresh = parse_new_text(f, name, src, pos)
     let hot = is_within_hot_comment(fresh.hotcomments, pos)
     if !hot && is_within_comment(fresh.comment_locations, pos) { return FragmentAutocompleteResult {} }
-    let begin = f.types.mark()
-    let result = autocomplete_parsed(mut f, name, pos, options, src, move fresh, end, hot) catch {
+    autocomplete_parsed(mut f, name, pos, options, src, move fresh, end, hot) catch {
         InternalCompilerError { .. } => FragmentAutocompleteResult { status: .InternalIce }
     }
-    if result.checked.is_none() { forget_since(mut f, begin) }
-    result
 }

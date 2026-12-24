@@ -1,0 +1,340 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv fn sizes(n: u32) -> PoolSizes {
+    let p = PoolSizes { at: TypeStore.new().pool_sizes().at }
+    for size in mut p.at { size = n }
+    p
+}
+
+test "free ranges that touch become one" {
+    let r = StoreRegions {}
+    r.add_free(sizes(10), sizes(20))
+    r.add_free(sizes(40), sizes(50))
+    r.add_free(sizes(25), sizes(30))
+    assert r.free.len() == 3 && r.free[1].first == sizes(25)
+    r.add_free(sizes(20), sizes(25))
+    assert r.free.len() == 2 && r.free[0].first == sizes(10) && r.free[0].end == sizes(30)
+    r.add_free(sizes(5), sizes(10))
+    r.add_free(sizes(50), sizes(60))
+    assert r.free.len() == 2 && r.free[0].first == sizes(5) && r.free[1].end == sizes(60)
+    r.add_free(sizes(30), sizes(40))
+    assert r.free.len() == 1 && r.free[0].first == sizes(5) && r.free[0].end == sizes(60)
+}
+
+test "a region goes to the lowest place that it fits into" {
+    let r = StoreRegions {}
+    r.add_free(sizes(10), sizes(12))
+    r.add_free(sizes(20), sizes(30))
+    r.add_free(sizes(40), sizes(41))
+    assert r.place_for(sizes(50), sizes(55)) == .Some(1) && r.place_for(sizes(50), sizes(52)) == .Some(0)
+    // There is always room to move into the range right below.
+    assert r.place_for(sizes(50), sizes(90)).is_none() && r.place_for(sizes(41), sizes(90)) == .Some(2)
+    // It has to fit in every pool.
+    let end = sizes(55)
+    end.at[SCOPES] = 61
+    assert r.place_for(sizes(50), end).is_none()
+}
+
+test "a place is taken out of the free ranges, and the old one goes back" {
+    let r = StoreRegions {}
+    r.add_free(sizes(10), sizes(20))
+    r.add_free(sizes(30), sizes(35))
+    // Into the first one, and what is left of it stays free.
+    assert r.claim(sizes(50), sizes(58)) == sizes(10) && r.free.len() == 3 && r.free[0].first == sizes(18) && r.free[2].first == sizes(50)
+    // Down to the place that this has left.
+    assert r.claim(sizes(58), sizes(68)) == sizes(50) && r.free.len() == 3 && r.free[2].first == sizes(60) && r.free[2].end == sizes(68)
+    // It fits exactly.
+    assert r.claim(sizes(68), sizes(70)) == sizes(18) && r.free.len() == 2 && r.free[1].first == sizes(60) && r.free[1].end == sizes(70)
+    assert r.claim(sizes(80), sizes(99)) == sizes(80) && r.free.len() == 2
+}
+
+test "taking out types of definitions leaves the others as they were" {
+    let types = TypeStore.new()
+    let root = types.new_root_scope(EMPTY_TYPE_PACK)
+    let scopes: Vec<ScopeId> = [root]
+    for i in 0..40u64 { scopes.push(types.new_child_scope(scopes[i], 0)) }
+    let few = DefId { raw: 3 }
+    let many = DefId { raw: 7 }
+    for i in 0..10u64 { scopes[i * 3].set_lvalue_type(mut types, few, TypeId { raw: i.to_u32() }) }
+    for i in 0..20u64 { scopes[i].set_lvalue_type(mut types, many, TypeId { raw: i.to_u32() }) }
+    let entries = types.def_entry_count()
+    for round in 0..3u64 {
+        let inner = types.new_child_scope(scopes[40], 0)
+        // The second definition gets so many scopes that it needs a hash table, and an older scope gets a type too.
+        for i in 20..40u64 { scopes[i].set_lvalue_type(mut types, many, NUMBER_TYPE) }
+        inner.set_lvalue_type(mut types, few, NUMBER_TYPE)
+        scopes[1].set_lvalue_type(mut types, few, STRING_TYPE)
+        inner.set_rvalue_refinement(mut types, DefId { raw: 900 }, STRING_TYPE)
+        assert inner.lookup_def(types, few) == .Some(NUMBER_TYPE) && scopes[39].lookup_def(types, many) == .Some(NUMBER_TYPE)
+        types.truncate_scopes(inner.raw.to_u64(), entries)
+        assert types.def_entry_count() == entries && types.scopes.len() == inner.raw.to_u64()
+        for i in 0..41u64 {
+            assert scopes[i].lookup_def(types, few) == .Some(TypeId { raw: (std.num.min(i, 27) / 3).to_u32() })
+            assert scopes[i].lookup_def(types, many) == .Some(TypeId { raw: std.num.min(i, 19).to_u32() })
+            assert scopes[i].own_lvalue_type(types, few).is_some() == (i % 3 == 0 && i < 30)
+        }
+    }
+    let table = types.take_def_table()
+    assert scopes[9].lookup_def(types, few).is_none()
+    scopes[9].set_lvalue_type(mut types, few, NIL_TYPE)
+    types.truncate_scopes(types.scopes.len(), 0)
+    types.put_def_table(move table)
+    assert scopes[9].lookup_def(types, few) == .Some(TypeId { raw: 3 })
+}
+
+/// What an editor makes of `text` in its `n`th change: other names, types and errors, and a size that goes up and down.
+priv fn edited(text: str, n: u64) -> str {
+    let mode = if text.starts_with("--!nocheck") { "" } else { "--!strict\n" }
+    let out = mode.clone()
+    for i in 0..n * 7 % 11 {
+        out.push("local extra$i = { a = $n, b = \"x$i\", f = function(x: number, y) return y, { x, $i } end }\n")
+        out.push("type Extra$i<T> = { T } | { [string]: T, n: \"$i\" }\n")
+        if i % 3 == 0 { out.push("print(extra$i.c, extra$i.f(\"$n\"))\n") }
+    }
+    out.push(text)
+    out
+}
+
+/// Everything about the types of a module that was checked with full type graphs.
+priv fn describe_types(mut f: Frontend, name: str) -> str fails { InternalCompilerError } {
+    let out = ""
+    let tys: Vec<(luau.ast.ExprId, TypeId)> = []
+    let packs: Vec<(luau.ast.ExprId, TypePackId)> = []
+    if f.get_module(name, false) is .Some(m) {
+        m.types.ast_types.for_each { e, ty => tys.push((e, ty)) }
+        m.types.ast_type_packs.for_each { e, tp => packs.push((e, tp)) }
+        m.types.ast_expected_types.for_each { e, ty => tys.push((e, ty)) }
+        m.types.ast_overload_resolved_types.for_each { e, ty => tys.push((e, ty)) }
+        for (loc, scope) in m.scopes {
+            let s: view Scope = f.types.scopes[scope.raw]
+            out.push("scope ${loc.begin.line}: ${s.location.begin.line} ${s.parent.is_some()} ${m.types.ast_scopes.contains(.Stat(luau.ast.StatId { raw: 0 }))}\n")
+            for i in 0..s.bindings.len() { tys.push((luau.ast.ExprId { raw: 0 }, s.bindings.values_view()[i].type_id)) }
+            packs.push((luau.ast.ExprId { raw: 0 }, s.return_type))
+        }
+    }
+    for (e, ty) in tys { out.push("${e.raw}: ${std.text.from_utf8_lossy(f.types.to_string(ty)?)}\n") }
+    for (e, tp) in packs { out.push("${e.raw}: ${std.text.from_utf8_lossy(f.types.pack_to_string(tp)?)}\n") }
+    // This shows the numbers of generic types, which go on from check to check.
+    let text = f.decorate_with_types(name) ?? []
+    let shown: Vec<u8> = []
+    for i in 0..text.len() {
+        let is_digit = text[i] >= '0' && text[i] <= '9'
+        if !is_digit || shown.is_empty() || shown[shown.len() - 1] != 'g' { shown.push(text[i]) }
+    }
+    out.push(std.text.from_utf8_lossy(shown))
+    out
+}
+
+/// Whether nothing in the store points past its end, and every region is where the frontend says.
+priv fn check_regions(f: Frontend) {
+    let end = f.types.pool_sizes()
+    for range in f.regions.free {
+        for k in 0..end.at.len() { assert range.first.at[k] <= range.end.at[k] && range.end.at[k] <= end.at[k] }
+        assert range.end != end
+    }
+    for i in 1..f.regions.free.len() {
+        for k in 0..end.at.len() { assert f.regions.free[i - 1].end.at[k] <= f.regions.free[i].first.at[k] }
+        assert f.regions.free[i - 1].end != f.regions.free[i].first
+    }
+    for node in f.modules {
+        let .Some(n) = node else { continue }
+        for slot in 0..2 {
+            let .Some(c) = n.checked[slot] else { continue }
+            let r: view Region = f.regions.all[c.region_id]
+            let i: view Region = f.regions.all[if r.interface == NO_REGION { c.region_id } else { r.interface }]
+            assert r.users > 0 && i.users > 0 && c.module.interface_types.raw >= i.first.at[ARENAS] && c.module.interface_types.raw < i.end.at[ARENAS]
+            for (_, scope) in c.module.scopes { assert scope.raw >= r.first.at[SCOPES] && scope.raw < r.end.at[SCOPES] }
+        }
+    }
+}
+
+/// Shows the first line that isn't the same.
+priv fn same_text(what: str, a: str, b: str) {
+    if a == b { return }
+    let x = a.split("\n")
+    let y = b.split("\n")
+    for i in 0..std.num.min(x.len(), y.len()) {
+        if x[i] != y[i] { let _ = dbg("$what, line $i: ${x[i]} | ${y[i]}"); break }
+    }
+    let _ = dbg("$what: ${x.len()} and ${y.len()} lines")
+    assert false
+}
+
+priv fn check_one(mut f: Frontend, files: Map<str, str>, name: str) -> CheckResult fails { InternalCompilerError } {
+    provide { FrontendFiles(files), ConfigResolver.Default, FrontendCallbacks.Default } { f.check(name, .None)? }
+}
+
+/// Checks after edits, and compares the results with those of a frontend that never saw the old text.
+priv fn compare_edits(solver: SolverMode, retain: bool) needs { std.tasks.Tasks } fails { InternalCompilerError } {
+    let original = many_modules()
+    let files = many_modules()
+    let f = module_frontend(solver)?
+    f.options.retain_full_type_graphs = retain
+    let names = check_all(mut f, files, files.keys_view(), 0)?
+    let edits: Vec<str> = ["game/User", "game/Shape", "game/X", "game/User", "game/Types", "game/A", "game/Off", "game/Again", "game/Y", "game/Types", "game/User"]
+    for n in 0..edits.len() {
+        let name = edits[n]
+        // The old solver checks these one after the other, and finds the old result of the second one while it checks the first.
+        if solver is .Old && (name == "game/X" || name == "game/Y") { continue }
+        let .Some(text) = original.get_cloned(name) else { assert false; return }
+        files.insert(name.clone(), edited(text, n + 1))
+        let _ = f.mark_dirty(name)
+        // In modules that require each other, what is found depends on which one is asked for first.
+        if name != "game/X" && name != "game/Y" { let _ = check_one(mut f, files, name)? }
+        check_regions(f)
+        // Some modules stay behind for a while, and keep the types that they were checked against.
+        if n % 3 == 1 { continue }
+        let _ = check_all(mut f, files, files.keys_view(), 0)?
+        check_regions(f)
+        let fresh = module_frontend(solver)?
+        fresh.options.retain_full_type_graphs = retain
+        let _ = check_all(mut fresh, files, files.keys_view(), 0)?
+        same_text("results after edit $n", describe_results(f, names)?, describe_results(fresh, names)?)
+        if retain { for other in names { same_text("$other after edit $n", describe_types(mut f, other)?, describe_types(mut fresh, other)?) } }
+    }
+}
+
+test "results after edits are those of the first check, with full types" {
+    provide { std.tasks.PoolTasks } { compare_edits(.New, true)?; compare_edits(.Old, true)? }
+}
+test "results after edits are those of the first check, without full types" {
+    provide { std.tasks.PoolTasks } { compare_edits(.New, false)?; compare_edits(.Old, false)? }
+}
+
+test "a module that stays behind keeps the interfaces that it was checked against" {
+    let files = many_modules()
+    let f = module_frontend(.New)?
+    f.options.retain_full_type_graphs = true
+    provide { std.tasks.PoolTasks } { let _ = check_all(mut f, files, files.keys_view(), 0)? }
+    let before = describe_types(mut f, "game/Again")?
+    let largest: u64 = 0
+    for n in 0..40u64 {
+        for name in ["game/Types", "game/Shape", "game/User"] {
+            let .Some(text) = many_modules().get_cloned(name) else { assert false; return }
+            files.insert(name.clone(), edited(text, n))
+            let _ = f.mark_dirty(name)
+        }
+        let _ = check_one(mut f, files, "game/User")?
+        check_regions(f)
+        same_text("after edit $n", describe_types(mut f, "game/Again")?, before)
+        let used = f.store_use()
+        if n < 10 { largest = std.num.max(largest, used.entries) } else { assert used.entries <= largest + largest / 10 }
+    }
+}
+
+/// An editor that stays open: hundreds of edits must not take more memory than a few.
+priv fn check_growth(solver: SolverMode, retain: bool, workers: u64) needs { std.tasks.Tasks } fails { InternalCompilerError } {
+    let original = many_modules()
+    let files = many_modules()
+    let f = module_frontend(solver)?
+    f.options.retain_full_type_graphs = retain
+    let names = check_all(mut f, files, files.keys_view(), workers)?
+    let edits: Vec<str> = ["game/User", "game/User", "game/User", "game/Shape", "game/Types", "game/Y", "game/User", "game/A"]
+    let early: u64 = 0
+    let late: u64 = 0
+    let codes: u64 = 0
+    for n in 0..400u64 {
+        let name = edits[(n / 3) % edits.len()]
+        let .Some(text) = original.get_cloned(name) else { assert false; return }
+        files.insert(name.clone(), edited(text, n))
+        let _ = f.mark_dirty(name)
+        if n % 5 == 4 { let _ = check_all(mut f, files, names, workers)? } else { let _ = check_one(mut f, files, name)? }
+        let used = f.store_use()
+        assert used.free < used.entries
+        if n < 100 { early = std.num.max(early, used.entries) } else { late = std.num.max(late, used.entries) }
+        if n == 100 { codes = f.runtime.functions.len() }
+    }
+    check_regions(f)
+    assert late <= early + early / 10
+    assert f.runtime.functions.len() <= codes + 4
+    // Without the modules, the store is as small as before the first check.
+    let empty = module_frontend(solver)?
+    f.clear()
+    assert f.store_use().entries == empty.store_use().entries && f.store_use().free == 0
+}
+
+test "hundreds of edits don't make the store grow, new solver" {
+    provide { std.tasks.PoolTasks } { check_growth(.New, true, 0)?; check_growth(.New, false, 0)?; check_growth(.New, false, 1)?; check_growth(.New, false, 3)? }
+}
+test "hundreds of edits don't make the store grow, old solver" {
+    provide { std.tasks.PoolTasks } { check_growth(.Old, true, 0)?; check_growth(.Old, false, 1)? }
+}
+
+/// Says stop from the second time on that somebody asks, when the check has begun.
+priv layer CancelLater(asked: Mutex<u64>): FrontendCallbacks {
+    fn cancelled() -> bool { asked.with { n => n += 1; n > 1 } }
+}
+
+priv fn check_and_cancel(mut f: Frontend, files: Map<str, str>, name: str, asked: Mutex<u64>) fails { InternalCompilerError } {
+    provide { FrontendFiles(files), ConfigResolver.Default, CancelLater(asked) } { let _ = f.check(name, .None)? }
+}
+
+test "a check that is cancelled leaves the old result and nothing else" {
+    let files = many_modules()
+    let f = module_frontend(.New)?
+    f.options.retain_full_type_graphs = true
+    let _ = check_one(mut f, files, "game/User")?
+    let before = describe_types(mut f, "game/User")?
+    let size = f.store_use().entries
+    let _ = f.mark_dirty("game/User")
+    let asked: Mutex<u64> = Mutex.new(0)
+    let stopped = try check_and_cancel(mut f, files, "game/User", asked)
+    assert Mutex.into_inner(move asked) > 1 && stopped.is_ok()
+    assert f.is_dirty("game/User", false) && f.store_use().entries == size && describe_types(mut f, "game/User")? == before
+    // Showing the types has put them into the new syntax tree, as annotations.
+    let _ = f.mark_dirty("game/User")
+    let _ = check_one(mut f, files, "game/User")?
+    assert !f.is_dirty("game/User", false)
+    same_text("after the next check", describe_types(mut f, "game/User")?, before)
+}
+
+/// What an editor offers at the end of `text`.
+priv fn offered(mut f: Frontend, files: Map<str, str>, name: str, text: str) -> (str, FragmentAutocompleteResult) fails { InternalCompilerError } {
+    let line: u32 = 0
+    let column: u32 = 0
+    for c in std.bytes.of_str(text) { if c == '\n' { line += 1; column = 0 } else { column += 1 } }
+    let result = provide { FrontendFiles(files), FrontendCallbacks.Default, FragmentReporter.Default, StringCompletionCallback.Default } {
+        try_fragment_autocomplete(mut f, name, luau.ast.Position { line, column }, .None, text, .None)
+    }
+    let shown: Vec<str> = []
+    if result.completion is .Some(ac) {
+        for i in 0..ac.entry_map.len() {
+            let ty = ac.entry_map.values_view()[i].ty
+            shown.push("${ac.entry_map.keys_view()[i]}: ${if ty is .Some(id) { std.text.from_utf8_lossy(f.types.to_string(id)?) } else { "" }}")
+        }
+    }
+    shown.sort()
+    (std.text.join(shown, "\n"), move result)
+}
+
+test "fragments find the definitions of a module that has moved" {
+    let original = many_modules()
+    let files = many_modules()
+    let f = module_frontend(.New)?
+    f.options.retain_full_type_graphs = true
+    let .Some(text) = original.get_cloned("game/Shape") else { assert false; return }
+    let _ = check_one(mut f, files, "game/User")?
+    let held: Vec<FragmentAutocompleteResult> = []
+    let largest: u64 = 0
+    for n in 0..60u64 {
+        files.insert("game/Shape", edited(text, n))
+        let _ = f.mark_dirty("game/Shape")
+        let _ = check_one(mut f, files, "game/Shape")?
+        let typed = "${edited(text, n).replace("return Shape", "")}\nlocal s = Shape.new(1, 2)\ns."
+        let (shown, result) = offered(mut f, files, "game/Shape", typed)?
+        let fresh = module_frontend(.New)?
+        fresh.options.retain_full_type_graphs = true
+        let _ = check_one(mut fresh, files, "game/Shape")?
+        let (expected, other) = offered(mut fresh, files, "game/Shape", typed)?
+        same_text("offered after edit $n", shown, expected)
+        if !shown.contains("grow: ") || !shown.contains("size: number") { let _ = dbg(shown); assert false }
+        fresh.release_fragment(move other)
+        // Some results are still open when the module is checked again.
+        held.push(move result)
+        if n % 4 != 3 { continue }
+        while held.try_pop() is .Some(old) { f.release_fragment(move old) }
+        check_regions(f)
+        if n < 20 { largest = std.num.max(largest, f.store_use().entries) } else { assert f.store_use().entries <= largest + largest / 10 }
+    }
+}

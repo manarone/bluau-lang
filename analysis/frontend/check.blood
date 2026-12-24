@@ -11,6 +11,8 @@ priv struct SolveGroup {
     known: Set<str> = Set.new()
     missing_names: Map<str, str> = Map.new()
     imports: Map<str, RequiredTypes> = Map.new()
+    /// The modules whose types the results can mention. Those of a cycle stand for `any`.
+    used: Vec<ModuleId> = []
     /// Requires whose modules are checked in this run too, in a store of their own: the key, the item and its member.
     pending: Vec<(str, u32, u32)> = []
     cycles: Vec<RequireCycle> = []
@@ -26,6 +28,9 @@ priv struct SolveGroup {
     /// The nodes of each public interface, and those that errors refer to.
     interfaces: Vec<NodeRange> = []
     error_nodes: NodeRange = NodeRange {}
+    /// Where in the store the public interface starts, if it is all that comes after that. Nothing in it refers to what is
+    /// before.
+    interface_start: Option<PoolSizes> = .None
 }
 
 impl SolverEnvironment for SolveGroup {
@@ -98,6 +103,7 @@ priv fn prepare_requires(f: Frontend, item: BuildItem, index: u32, members: RunM
             }
             let _ = group.known.insert(key.clone())
             let cyclic = group.cycles.any { cycle => !cycle.path.is_empty() && cycle.path[0] == dep.name }
+            if !cyclic && !item.members.contains(dep.id) { group.used.push(dep.id) }
             let import = RequiredTypes { name: dep.name, cyclic }
             if members.at.lookup(dep.id) is .Some(place) && place.0 < index { group.pending.push((key.clone(), place.0, place.1)) }
             else if dep.checked[slot] is .Some(cached) {
@@ -119,14 +125,37 @@ priv fn prepare_requires(f: Frontend, item: BuildItem, index: u32, members: RunM
     group
 }
 
-priv fn check_build_item(mut f: Frontend, item: BuildItem, options: FrontendOptions) -> Vec<CheckedModule>
+/// Checks an item in the frontend's own store and records its results. Answers whether the check came to its end.
+priv fn check_build_item(mut f: Frontend, item: BuildItem, options: FrontendOptions) -> bool
     needs { FileResolver, ConfigResolver, FrontendCallbacks } fails { InternalCompilerError } {
     let group = prepare_requires(f, item, 0, RunMembers {}, options)
     let globals = if options.for_autocomplete && f.solver is .Old { f.globals_for_autocomplete } else { f.globals }
     collect_sources(mut f, item, options, globals.global_scope, mut group)
-    let outcome = try check_prepared(mut f.types, mut f.runtime, mut f.stats, mut f.next_def, globals, f.solver, mut group, options)
+    let before = f.types.mark()
+    let next_def: u32 = 0
+    let outcome = try check_prepared(mut f.types, mut f.runtime, mut f.stats, mut next_def, globals, f.solver, mut group, options)
     restore_sources(mut f, mut group)
-    outcome?
+    let checked = finished_check(mut f, before, move outcome)?
+    if checked.is_empty() { return false }
+    let defs = if options.retain_full_type_graphs { f.types.take_def_table() } else { DefTable {} }
+    f.types.truncate_scopes(f.types.scopes.len(), 0)
+    let _ = keep_results(mut f, item, check_slot(options.for_autocomplete && f.solver is .Old),
+        CheckOutcome { first: before.pools, interface_start: if options.retain_full_type_graphs { group.interface_start } else { .None },
+            used: std.mem.take(mut group.used), defs: move defs, next_def }, move checked)
+    true
+}
+
+/// The results of a check that came to its end, or else nothing. Then the store is as before.
+priv fn finished_check(mut f: Frontend, before: StoreMark, move outcome: Result<Vec<CheckedModule>, InternalCompilerError>) -> Vec<CheckedModule>
+    fails { InternalCompilerError } {
+    if outcome is .Ok(checked) && !(checked.any { result => result.module.cancelled }) { return outcome? }
+    // The numbers of types go on, as with upstream.
+    let last = f.types.counters()
+    f.types.rewind(before)
+    f.types.set_counters(last)
+    rt_reset(mut f.runtime)
+    let _ = outcome?
+    []
 }
 
 /// Checks a prepared item. Its modules have the ids of `types`.
@@ -189,7 +218,8 @@ priv fn generate_module(mut types: TypeStore, mut runtime: TypeFunctionRuntime, 
         if expr is .Expr(e) && group.imports.lookup(info.name) is .Some(import) { cg.imports.insert(e, move import) }
     }
     FrontendCallbacks.prepare_module_scope(mut types, node.name, cg.root_scope, false)
-    let interface = types.new_arena()
+    // A single module gets it later: see `finish_module`.
+    let interface = if group.shared { types.new_arena() } else { arena }
     types.arenas[arena.raw].owning_module = .Some(node.id)
     types.arenas[interface.raw].owning_module = .Some(node.id)
     cg.run(mut types, tree, root)?
@@ -252,7 +282,9 @@ priv fn check_group(mut types: TypeStore, mut runtime: TypeFunctionRuntime, mut 
     for i in 0..checked.len() {
         let .Some(data) = (try modules.pop()).ok() else { break }
         checked[i].module.types = move data.types
-        group.interfaces.push(finish_module(mut types, mut runtime, group, i, limits, data.dfg, mut checked[i].module)?)
+        let start: Option<PoolSizes> = .None
+        group.interfaces.push(finish_module(mut types, mut runtime, group, i, limits, data.dfg, mut checked[i].module, mut start)?)
+        group.interface_start = start
         if options.retain_full_type_graphs { checked[i].dfg = .Some(move data.dfg) }
     }
     finish_group(mut types, mut stats, mut group, options, start, first_type, arena, move checked)
@@ -354,8 +386,8 @@ priv fn cyclic_access(mut types: TypeStore, group: SolveGroup, i: u64, mut m: Mo
     }
 }
 
-priv fn finish_module(mut types: TypeStore, mut runtime: TypeFunctionRuntime, group: SolveGroup, i: u64, limits: TypeCheckLimits, dfg: DataFlowGraph, mut m: Module)
-    -> NodeRange fails { InternalCompilerError } {
+priv fn finish_module(mut types: TypeStore, mut runtime: TypeFunctionRuntime, group: SolveGroup, i: u64, limits: TypeCheckLimits, dfg: DataFlowGraph, mut m: Module,
+    mut interface_start: Option<PoolSizes>) -> NodeRange fails { InternalCompilerError } {
     let source = group.sources[i].source
     let .Some(root) = source.parsed.root else { return NodeRange {} }
     let scope = m.module_scope()
@@ -372,6 +404,12 @@ priv fn finish_module(mut types: TypeStore, mut runtime: TypeFunctionRuntime, gr
     if !group.shared {
         if m.errors.len() == 1 && m.errors[0].data is .ConstraintSolvingIncompleteError { m.errors.clear() }
         visit_expected_types(mut types, m.internal_types, mut m.types, source.parsed.ast, group.scopes[i], root)?
+    }
+    if !group.shared {
+        // The interface gets an arena after all others, so that it can outlive them: see `StoreRegions`.
+        interface_start = .Some(types.pool_sizes())
+        m.interface_types = types.new_arena()
+        types.arenas[m.interface_types.raw].owning_module = .Some(group.sources[i].id)
     }
     let first = nodes_since(types, types.nodes.len(), types.pack_nodes.len())
     m.clone_public_interface(mut types, .New)?

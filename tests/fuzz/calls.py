@@ -6,11 +6,13 @@ In the middle of a chain of calls something else happens: the stack grows, a val
 yield, a collection, a look at the stack. The calls repeat, so that functions are compiled while they are on the stack.
 """
 
+import re
+
 import runtime
 
 LEAVES = ["bit32.band", "bit32.bor", "bit32.bxor", "bit32.lshift", "bit32.rshift", "bit32.extract", "bit32.bnot", "bit32.countlz", "math.max", "math.min", "math.floor", "math.abs", "select", "type", "rawequal", "tostring", "string.sub", "string.byte", "next", "rawget",
           "math.clamp", "math.sqrt", "table.unpack", "pcall", "rawlen", "string.len", "math.fmod", "vector.create", "getmetatable", "tonumber"]
-VALUES = ["1", "2", "3", "0", "-1", "2.5", '"7"', '"ab"', "nil", "true", "T", "O", "V", "0/0", "2^31", "2^53", "i", "i", "i"]
+VALUES = ["-1/823543", "1", "2", "3", "0", "-1", "2.5", '"7"', '"ab"', "nil", "true", "T", "O", "V", "0/0", "2^31", "2^53", "i", "i", "i"]
 
 HELPERS = r"""local T, V, many = {4, 5, 6}, vector.create(1, 2, 3), table.create(200, 1)
 local huge = table.create(5000, 2)
@@ -97,7 +99,7 @@ class Calls:
             return r.choice(["%s = num(%s) + 1\n", "%s = num(%s) * 2 - 1\n", "%s = %s\n"]) % (x, x)
         if c < 0.72:
             v = self.fresh("q")
-            return "for %s = 1, %d do\n%send\n" % (v, r.choice([2, 3, 8]), self.stat(have + [v], varargs))
+            return "for %s = 1, %d do\ntick()\n%send\n" % (v, r.choice([2, 3, 8]), self.stat(have + [v], varargs))
         if c < 0.86:
             return self.event(have)
         if c < 0.92 and have:
@@ -127,7 +129,8 @@ class Calls:
             body = "if depth > %d then depth = 0 return %s end\ndepth += 1\n" % (limit, ", ".join(self.values(have, 2))) + body + "return %s(%s)\n" % (name, ", ".join(self.values(params, len(params))))
             if self.chance(0.5):
                 body = body[:body.rindex("return")] + "local z1, z2 = %s(%s)\ndepth = 0\nreturn z2, z1\n" % (name, ", ".join(self.values(params, len(params))))
-        if "at(" in body or "at," in body or self.chance(0.2):  # what `at` is can lead back here
+        # these lead back here, and with a pcall each level goes on after the last
+        if re.search(r"\b(at|self)\b", body) or re.search(r"\b%s\b" % name, body) and "depth > " not in body or self.chance(0.2):
             body = "tick()\n" + body
         return "%s = function(%s)\n%send\n" % (name, ", ".join(params + ["..."] * varargs), body.replace("self(", name + "(").replace("pcall(self", "pcall(" + name))
 

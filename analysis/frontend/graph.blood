@@ -36,9 +36,7 @@ priv fn build_items(f: Frontend, queue: [ModuleId]) -> Vec<BuildItem> {
             members.push(id)
             if top_level_return(node.source) { valid = false }
             if node.require_set.contains(node.source.name) { loopback = true }
-            for parent in node.dependents.items_view() {
-                if f.nodes.lookup(parent) is .Some(p) && pending.remove(p) { stack.push(p) }
-            }
+            for parent in f.links[id.raw].dependents.items_view() { if pending.remove(parent) { stack.push(parent) } }
         }
         if members.len() > 1 || loopback {
             for id in members {
@@ -131,15 +129,15 @@ priv fn cached_result(node: SourceNode, slot: u64) -> Option<view CheckedModule>
 
 /// What `get_check_result` answers by default, without copying it.
 pub fn Frontend.get_checked_module(f: Frontend, name: str) -> Option<view CheckedModule> from f {
+    if f.is_dirty(name, false) { return .None }
     let node = f.node(name)?
-    if node.dirty[0] { return .None }
     cached_result(node, 0)
 }
 
 pub fn Frontend.get_check_result(f: Frontend, name: str, options: CheckResultOptions = CheckResultOptions {}) -> Option<CheckResult> from {} {
     let slot = check_slot(options.for_autocomplete && f.solver is .Old)
     let node = f.node(name)?
-    if node.dirty[slot] { return .None }
+    if f.links[node.id.raw].dirty[slot] { return .None }
     let checked = cached_result(node, slot)?
     let result = CheckResult { lint_result: checked.lint.clone() }
     if checked.module.timeout { result.timeout_hits.push(name.clone()) }
@@ -152,8 +150,7 @@ priv fn record_result(mut f: Frontend, id: ModuleId, slot: u64, move result: Che
     // starts at this node, whose flag is cleared once its new result is stored.
     let .Some(entry) = f.modules[id.raw] else { return }
     if entry.checked[slot].is_some() {
-        let name = entry.source.name.clone()
-        f.traverse_dependents(name) { parent =>
+        traverse_dependents(mut f.links, id) { parent =>
             let invalid = parent.invalid_dependency[slot]
             parent.invalid_dependency[slot] = true
             !invalid
@@ -162,9 +159,9 @@ priv fn record_result(mut f: Frontend, id: ModuleId, slot: u64, move result: Che
     let .Some(node) = std.mem.take(mut f.modules[id.raw]) else { return }
     result.module.index_scopes(f.types)
     node.checked[slot] = .Some(move result)
-    node.dirty[slot] = false
-    node.invalid_dependency[slot] = false
     f.modules[id.raw] = .Some(move node)
+    f.links[id.raw].dirty[slot] = false
+    f.links[id.raw].invalid_dependency[slot] = false
 }
 
 pub fn Frontend.queue_module_check(mut f: Frontend, name: str) { f.module_queue.push(name.clone()) }
@@ -181,6 +178,9 @@ priv fn frontend_limits(options: FrontendOptions, multiplier: f64) -> TypeCheckL
 
 /// Reads what changed and answers the items to check, in the order of upstream's build queue.
 priv fn queue_items(mut f: Frontend, names: [str], options: FrontendOptions) -> Vec<BuildItem> needs { FileResolver, ConfigResolver } {
+    drop_partial_results(mut f)
+    // Each module numbers its definitions from 0, so none of the environments may be left.
+    f.types.truncate_scopes(f.types.scopes.len(), 0)
     let seen: Set<ModuleId> = Set.new()
     let queue: Vec<ModuleId> = []
     let ac = options.for_autocomplete && f.solver is .Old
@@ -204,12 +204,11 @@ priv fn checked_names(f: Frontend, items: [BuildItem]) -> Vec<str> {
 priv fn run_queue(mut f: Frontend, names: [str], options: FrontendOptions, progress: bool) -> Vec<str>
     needs { FileResolver, ConfigResolver, FrontendCallbacks } fails { InternalCompilerError } {
     let items = queue_items(mut f, names, options)
-    let ac = options.for_autocomplete && f.solver is .Old
     let order = schedule_items(f, items, progress)
     for position in 0..order.len() {
         if FrontendCallbacks.cancelled() { return [] }
         let item = items[order[position]]
-        let results = check_build_item(mut f, item, options) catch {
+        let finished = check_build_item(mut f, item, options) catch {
             InternalCompilerError { kind, message, module_name, location } => {
                 let name: Option<Name> = if f.modules[item.members[0].raw] is .Some(node) { .Some(node.name) } else { module_name }
                 let error = InternalCompilerError { kind, message, module_name: name, location }
@@ -217,12 +216,7 @@ priv fn run_queue(mut f: Frontend, names: [str], options: FrontendOptions, progr
                 fail error
             }
         }
-        if (results.any { result => result.module.cancelled }) { return [] }
-        results.reverse()
-        for id in item.members {
-            let .Some(result) = (try results.pop()).ok() else { break }
-            record_result(mut f, id, check_slot(ac), move result)
-        }
+        if !finished { return [] }
         if progress && !FrontendCallbacks.progress(position + 1, items.len()) { return [] }
     }
     checked_names(f, items)
@@ -236,34 +230,54 @@ pub fn Frontend.check_queued_modules_on(mut f: Frontend, options: Option<Fronten
     let opts = options ?? f.options
     if f.solver is .New { opts.for_autocomplete = false }
     if opts.retain_full_type_graphs || opts.for_autocomplete { return f.check_queued_modules(.Some(opts))? }
+    f.reports.clear()
     let queue = std.mem.take(mut f.module_queue)
-    load_sources(mut f, queue, workers)
+    // A shuffled order needs a worker's store, also with one thread.
+    let shuffled = opts.shuffle_checks.is_some()
+    let at_any_size = opts.threads_at_any_size || shuffled
+    load_sources(mut f, queue, workers, at_any_size)
     let items = queue_items(mut f, queue, opts)
     f.loaded.clear()
     if items.is_empty() { return [] }
     let ordered: Vec<BuildItem> = []
     for i in schedule_items(f, items, true) { ordered.push(items[i].clone()) }
-    // Threads that could only wait for each other are worse than none: with a pool, all memory is freed more slowly.
-    let threads = if is_chain(f, ordered) { 1u64 } else { std.num.min(threads_for(items.len(), workers), items.len()) }
-    // A shuffled order needs a worker's store, also with one thread.
-    let here = threads == 1 && opts.shuffle_checks.is_none()
-    let done = if here { check_items_here(mut f, ordered, opts, true)? } else { check_items_apart(mut f, ordered, opts, threads, true)? }
+    let threads = threads_for(checking_threads(f, ordered, at_any_size), workers)
+    let done = if threads == 1 && !shuffled { check_items_here(mut f, ordered, opts, true)? } else { check_items_apart(mut f, ordered, opts, threads, true)? }
     if done { checked_names(f, items) } else { [] }
 }
 
-/// Whether each item requires the one before it, in the order of `schedule_items`, so that no two can be checked at the same time.
-priv fn is_chain(f: Frontend, items: [BuildItem]) -> bool {
-    for i in 1..items.len() {
-        let waits = false
+/// How many threads the checks of these items are worth, which are in the order of `schedule_items`.
+priv fn checking_threads(f: Frontend, items: [BuildItem], at_any_size: bool) -> u64 {
+    // In a chain of modules that require each other, no two can be checked at the same time.
+    let spare = spare_work(f, items)
+    if spare == 0 { return 1 }
+    std.num.min(items.len(), if at_any_size { items.len() } else { 1 + spare / EXPRS_PER_THREAD })
+}
+
+/// How many expressions can be checked while another thread goes through the longest chain of modules that require each other.
+priv fn spare_work(f: Frontend, items: [BuildItem]) -> u64 {
+    let item_of: Map<ModuleId, u64> = Map.new()
+    // By item: its own expressions, and those of the longest chain before it
+    let chains: Vec<u64> = []
+    let longest: u64 = 0
+    let all: u64 = 0
+    for i in 0..items.len() {
+        let size: u64 = 1
+        let before: u64 = 0
         for id in items[i].members {
             let .Some(node) = f.modules[id.raw] else { continue }
+            size += node.source.parsed.ast.exprs.len()
             for name in node.require_set.items_view() {
-                if f.nodes.lookup(name) is .Some(dep) && items[i - 1].members.contains(dep) { waits = true }
+                let .Some(dep) = f.nodes.lookup(name) else { continue }
+                if item_of.get_cloned(dep) is .Some(k) { before = std.num.max(before, chains[k]) }
             }
         }
-        if !waits { return false }
+        for id in items[i].members { item_of.insert(id, i) }
+        all += size
+        chains.push(before + size)
+        longest = std.num.max(longest, before + size)
     }
-    true
+    all - longest
 }
 
 pub fn Frontend.check_queued_modules(mut f: Frontend, options: Option<FrontendOptions>) -> Vec<str>

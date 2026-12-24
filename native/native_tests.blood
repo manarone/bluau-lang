@@ -70,6 +70,8 @@ struct Setup {
     interrupt: bool = false
     /// Leave functions interpreted until they have run this often.
     lazy: Option<u32> = .None
+    /// Leave machine code at every so many guards, although they hold.
+    leave_every: u32 = 0
 }
 
 /// Runs a script with every function as machine code and returns what it returned as text.
@@ -108,7 +110,9 @@ fn execute(mut vm: luau.vm.Vm, source: str, setup: Setup) -> str needs { Engine,
     let bytecode = luau.compiler.compile(std.bytes.of_str(source), luau.compiler.CompileOptions { optimization_level: setup.optimization, type_info_level: 1 })
     if !vm.load("=test", bytecode, 0)? { return "does not load: ${top_text(mut vm)}" }
     if setup.lazy.is_none() {
-        let outcome = compile(mut vm, vm.at(-1).as_closure(), settings())
+        let options = settings()
+        options.leave_every = setup.leave_every
+        let outcome = compile(mut vm, vm.at(-1).as_closure(), options)
         assert outcome.result == .Success && outcome.failures.is_empty()
     }
     let main_id = vm.mainthread
@@ -127,6 +131,8 @@ fn top_text(mut vm: luau.vm.Vm) -> str needs { luau.vm.Host } {
 fn check_everywhere(source: str, expected: str) needs { Engine } {
     for setup in [
         Setup { optimization: 0 }, Setup {}, Setup { optimization: 2, shuffle: .On }, Setup { interrupt: true },
+        // machine code hands over to the interpreter all the time
+        Setup { leave_every: 1 }, Setup { leave_every: 2 }, Setup { leave_every: 5, optimization: 2 },
         // functions start in the interpreter and go on in machine code
         Setup { lazy: .Some(0) }, Setup { lazy: .Some(1) }, Setup { optimization: 2, lazy: .Some(3), interrupt: true },
         // and here they never do
@@ -801,6 +807,40 @@ test "machine code: new tables, their elements and new closures" {
     } }
 }
 
+test "machine code: parts of strings, characters and bytes" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        check_like_interpreter("""
+            local texts = { "", "a", "hello", "exactly 24 bytes of text", "a text with more than twenty-four bytes, which has a buffer of its own" }
+            local out = {}
+            local sub, char, byte = string.sub, string.char, string.byte
+            -- each part is asked for twice, so that it is known the second time
+            for round = 1, 3 do
+                for _, s in texts do
+                    for i = -30, 75, 4 do
+                        for j = -26, 75, 5 do out[#out + 1] = sub(s, i, j) end
+                        out[#out + 1] = sub(s, i) .. "|" .. s:sub(i) .. "|" .. sub(s, i, i) .. "|" .. sub(s, i, i + 7) .. "|" .. sub(s, i + 0.5, i + 8.9) .. "|" .. sub(s, 2, -2) .. sub(s, -3)
+                    end
+                end
+                for i = 0, 255, 5 do
+                    out[#out + 1] = byte(char(i)) .. byte(char(i, 65)) .. byte(char(i, 65, 255 - i), -1)
+                    local a, b, c, d = byte(char(i, 1, 2, 3), 1, 4)
+                    local e, f = byte(char(65, 66, 67, 68, 69, 70, 71, 72), 7, 8)
+                    local g, h = byte("hello", 5, 9)
+                    out[#out + 1] = a + b + c + d + e + f .. tostring(g) .. tostring(h) .. #char(table.unpack({ 1, 2, 3, i })) .. char() .. (char(66, table.unpack({ 67, 68 })))
+                    out[#out + 1] = select("#", byte(texts[5], 1, 60)) .. ":" .. select("#", byte("ab", 3)) .. ":" .. table.concat({ byte(texts[4], 20, 24) }, ",")
+                end
+            end
+            for _, try in { function() return char(256) end, function() return char(-1, 5) end, function() return char("65", "x") end, function() return sub(5, "1", "1") end, function() return sub("abc", {}) end } do
+                local ok, message = pcall(try)
+                out[#out + 1] = tostring(ok) .. tostring(message)
+            end
+            local total = 0
+            for i, s in out do for k = 1, #s do total = (total * 31 + byte(s, k) + i) % 1000000007 end end
+            return #out .. " " .. total .. " " .. table.concat(out, ",", #out - 5)
+            """)
+    } }
+}
+
 test "machine code: strings in order" {
     provide { std.Unsafe } { provide { Machine, Engine.X64 } {
         check_like_interpreter("""
@@ -944,6 +984,37 @@ test "machine code: calls between functions" {
             end
             return table.concat(out, " ")
             """, "7 9 5 4 2147483648 15 4294967295 0 7 255 9 18 512")
+    } }
+}
+
+test "machine code: library functions come back to the caller" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        // with every number of arguments and results, after callbacks, after the stack moved, and after functions changed
+        check_like_interpreter("""
+            local out = {}
+            local function all(...) return ... end
+            local pack, unpack, insert, sort, gsub, format, rawlen, max = table.pack, table.unpack, table.insert, table.sort, string.gsub, string.format, rawlen, math.max
+            local functions = { pack, unpack, format, rawlen, max, gsub, tostring, math.random, bit32.bor, bit32.lshift, bit32.bnot, bit32.band }
+            local deep
+            function deep(n) if n == 0 then return 1 end return 1 + deep(n - 1) end
+            for i = 1, 60 do
+                local x, y, z = i, i + 1, i + 2
+                local t = pack(all(x, y, z))
+                local a, b, c, d = unpack(t, 1, 3)
+                local s, n = gsub("abc", "%w", function(l) return l .. deep(i * 3) end)
+                sort(t, function(p, q) return p > q end)
+                insert(t, 1, max(all(x, y)))
+                local r = functions[i % 12 + 1]
+                local ok, v = pcall(r, "7", 3)
+                if r ~= math.random and r ~= pack then out[#out + 1] = tostring(ok) .. tostring(v) end
+                out[#out + 1] = format("%d %d %s %s %s %d %d %d", a, b, tostring(c), tostring(d), s, n, #t, rawlen(t)) .. (all(unpack(t))) .. select("#", unpack(t, 1, i % 5))
+                rawset(t, "k", bit32.bor(all(x, y)))
+                out[#out + 1] = x + y + z + t.k + bit32.lshift(1, i % 32) + bit32.band(unpack(t, 1, 2))
+            end
+            local co = coroutine.wrap(function(...) local a = coroutine.yield(select("#", ...)) local s = gsub("xy", ".", { x = a }) return s .. deep(200) end)
+            out[#out + 1] = co(1, nil, nil) .. co("z")
+            return table.concat(out, " ")
+            """)
     } }
 }
 

@@ -63,9 +63,12 @@ const ASK_REST: u64 = 0xff00000000
 @inline(always) fn value_found(bits: u64, rest: u64) -> Value { Value { bits, extra: rest.to_u32(), tag: tag_found(rest) } }
 @inline(always) fn is_live_str(n: Node, id: u64) -> bool { n.kbits == id && n.val.tag != LUA_TNIL && n.kn & 15 == LUA_TSTRING }
 
+/// In `from` of `field_get`: one more table was searched already.
+const NEXT_TABLE: u64 = 4294967296
+
 /// The value of a string key, which has to come with its hash. The upper half of `from` counts the tables that were searched.
 ///
-/// This looks where keys mostly are: at their main position. It calls nothing that it returns from, so it needs no stack;
+/// This looks where the key mostly is: at its main position. It calls nothing that it returns from, so it needs no stack;
 /// `field_search` handles all the rest.
 @inline(never) @overflow(wrap)
 fn field_get(tables: Vec<Table>, index: u64, from: u64, key: u64) -> (u64, u64) {
@@ -84,9 +87,13 @@ fn field_get(tables: Vec<Table>, index: u64, from: u64, key: u64) -> (u64, u64) 
         let meta: [Node] = tables[mt].node
         if meta.len() == 0 { break }
         let j = (index >> 32) & (meta.len() - 1)
-        if meta[j].kbits != index & 0xffffffff || meta[j].kn & 15 != LUA_TSTRING { break }
+        while meta[j].kbits != index & 0xffffffff || meta[j].kn & 15 != LUA_TSTRING {
+            let next = meta[j].kn.to_i32() >> 4
+            if next == 0 { return (0, 0) }
+            j += next.to_i64().to_u64()
+        }
         if meta[j].val.tag != LUA_TTABLE { return (t, ASK_REST) }
-        at = (at & 0xffffffff00000000) + 4294967296 + meta[j].val.bits
+        at = (at & 0xffffffff00000000) + NEXT_TABLE + meta[j].val.bits
         if at >> 32 == MAXTAGLOOP.to_u64() { break }
     }
     field_search(tables, index, at, key)
@@ -132,26 +139,48 @@ fn number_get(tables: Vec<Table>, index: u64, from: u64, key: u64) -> (u64, u64)
 /// The index of the node for a number that isn't in the array part.
 @inline(always)
 fn Table.find_number(t: Table, key: u64) -> u64 {
-    let n = std.f64.from_bits(key)
-    // 0 and -0 are equal
-    if n == 0.0 { t.find_unusual(key, LUA_TNUMBER.to_u64() << 32) } else { find_node(t.node, hash_num(n).to_u64(), key, LUA_TNUMBER) }
-}
-
-/// The index of the node for a key that can be equal to one with other bits.
-@inline(never)
-fn Table.find_unusual(t: Table, bits: u64, rest: u64) -> u64 {
-    let key = Value.of_parts(bits, rest)
-    let slot = t.chain_search(key, hash_key(key))
-    if slot == NO_SLOT { slot } else { slot - NODE_SLOT }
+    // 0 and -0 are equal and have the hash 0
+    if key << 1 == 0 { return find_masked(t.node, 0, 0, LUA_TNUMBER.to_u64() << 32, 0x7fffffffffffffff, 0xffffffff00000000) }
+    find_node(t.node, hash_num(std.f64.from_bits(key)).to_u64(), key, LUA_TNUMBER)
 }
 
 /// The index of the node for a key that is neither a string nor a number.
-@inline(always)
+@inline(always) @overflow(wrap)
 fn Table.find_other(t: Table, bits: u64, rest: u64) -> u64 {
     let tag = (rest >> 32).to_u32()
+    if tag > LUA_TSTRING { return find_node(t.node, hash_pointer(bits | (tag.to_u64() << 28)).to_u64(), bits, tag) }
     if tag == LUA_TNIL { return NO_SLOT }
-    if tag == LUA_TVECTOR || tag == LUA_TLIGHTUSERDATA { return t.find_unusual(bits, rest) }
-    find_node(t.node, hash_key(Value.of_parts(bits, rest)).to_u64(), bits, tag)
+    if tag == LUA_TBOOLEAN { return find_node(t.node, bits, bits, tag) }
+    if tag == LUA_TLIGHTUSERDATA { return find_masked(t.node, hash_pointer(bits).to_u64(), bits, rest, std.u64.MAX, std.u64.MAX) }
+    // components that are 0 are equal to -0; NaN is in no table
+    let mask: u64 = if bits & 0x7fffffff == 0 { 0xffffffff7fffffff } else { std.u64.MAX }
+    if bits & 0x7fffffff00000000 == 0 { mask &= 0x7fffffffffffffff }
+    let restmask: u64 = if rest & 0x7fffffff == 0 { 0xffffffff7fffffff } else { std.u64.MAX }
+    find_masked(t.node, hash_vec(bits, rest.to_u32()).to_u64(), bits & mask, rest & restmask, mask, restmask)
+}
+
+/// The index of the node whose key has these two halves after the masks were applied to it.
+@inline(never) @overflow(wrap)
+fn find_masked(nodes: [Node], hash: u64, bits: u64, rest: u64, mask: u64, restmask: u64) -> u64 {
+    if nodes.len() == 0 { return NO_SLOT }
+    let i = hash & (nodes.len() - 1)
+    loop {
+        let kn = nodes[i].kn
+        if nodes[i].kbits & mask == bits && (nodes[i].kextra.to_u64() | ((kn & 15).to_u64() << 32)) & restmask == rest { return i }
+        let next = kn.to_i32() >> 4
+        if next == 0 { return NO_SLOT }
+        i += next.to_i64().to_u64()
+    }
+}
+
+/// The value of a table, a function or another object as a key, whose handle is in `bits`. This calls nothing that it returns from, like
+/// `field_get`.
+@inline(never) @overflow(wrap)
+fn object_get(tables: Vec<Table>, index: u64, from: u64, bits: u64, tag: u32) -> (u64, u64) {
+    let i = find_node(tables[from].node, hash_pointer(bits | (tag.to_u64() << 28)).to_u64(), bits, tag)
+    if i != NO_SLOT && tables[from].node[i].val.tag != LUA_TNIL { return found_at(tables[from].node[i].val, 0) }
+    if tables[from].metatable.raw == NONE { return (0, 0) }
+    other_get(tables, index, from, bits, tag.to_u64() << 32)
 }
 
 /// The value of a key that is neither a string nor a number, in two halves.
@@ -175,6 +204,7 @@ fn Heap.value_get(h: Heap, index: u64, from: u64, bits: u64, rest: u64) -> (u64,
     let tag = (rest >> 32).to_u32()
     if tag == LUA_TSTRING { return field_get(h.tables, index, from, str_key(bits, h.strings[bits].hash)) }
     if tag == LUA_TNUMBER { return number_get(h.tables, index, from, bits) }
+    if tag > LUA_TSTRING { return object_get(h.tables, index, from, bits, tag) }
     other_get(h.tables, index, from, bits, rest)
 }
 
@@ -183,6 +213,10 @@ fn Heap.value_get(h: Heap, index: u64, from: u64, bits: u64, rest: u64) -> (u64,
 fn Heap.table_written(mut h: Heap, t: u64, rest: u64) {
     if rest >= LUA_TSTRING.to_u64() << 32 && is_black(h.table_slots.marks[t]) { mark_table_again(mut h.table_slots, mut h.grayagain, t) }
 }
+
+/// In the upper half of `from` in `field_set`: the key isn't a constant. A table that gets such keys is a map, whose layout isn't worth
+/// remembering.
+const COMPUTED_KEY: u64 = 4294967296
 
 /// Assigns to a number that a table has as a key, or that it has room for. Where it takes a metamethod or a larger table, or is an error,
 /// this gives false and has changed nothing. The caller applies the write barrier.
@@ -224,7 +258,7 @@ fn can_set(tables: [Table], t: u64, i: u64) -> bool {
 fn Heap.field_set(mut h: Heap, newindex: u64, from: u64, key: u64, bits: u64, rest: u64) -> u64 {
     let id = key & 0xffffffff
     let hash = key >> 32
-    let t = from
+    let t = from & 0xffffffff
     for _ in 0..MAXTAGLOOP {
         let i = find_node(h.tables[t].node, hash, id, LUA_TSTRING)
         if i == NO_SLOT || h.tables[t].node[i].val.tag == LUA_TNIL {
@@ -237,8 +271,17 @@ fn Heap.field_set(mut h: Heap, newindex: u64, from: u64, key: u64, bits: u64, re
         }
         if h.tables[t].readonly != 0 { return ASK | t }
         if i == NO_SLOT {
-            i = h.insert_node(t, id, hash | (LUA_TSTRING.to_u64() << 32), hash)
-            if i == NO_SLOT { return ASK | t }
+            let len = h.tables[t].node.len()
+            i = hash & (len - 1)
+            if len != 0 && h.tables[t].node[i].kn == 0 {
+                // its main position was never used
+                let before = h.tables[t].layout
+                h.tables[t].layout = if before == 0 || from >= COMPUTED_KEY { 0 } else { h.layouts.after(before, id.to_u32()) }
+                h.tables[t].node[i] = Node { val: NIL, kbits: id, kextra: hash.to_u32(), kn: LUA_TSTRING }
+            } else {
+                i = if from >= COMPUTED_KEY { h.insert_node(t, id, hash | (LUA_TSTRING.to_u64() << 32), hash) } else { h.insert_field(t, id, hash) }
+                if i == NO_SLOT { return ASK | t }
+            }
             h.table_written(t, std.u64.MAX) // for the key
         }
         h.tables[t].tmcache = 0
@@ -324,13 +367,22 @@ fn Heap.table_set(mut h: Heap, stack: Vec<Value>, newindex: u64, from: u64, base
     let at = base + insn_c(insn)
     let value = base + insn_a(insn)
     let tag = stack[at].tag
-    if tag == LUA_TSTRING { return h.field_set(newindex, from, str_key(stack[at].bits, h.strings[stack[at].bits].hash), stack[value].bits, stack[value].rest()) }
+    if tag == LUA_TSTRING { return h.field_set(newindex, from | COMPUTED_KEY, str_key(stack[at].bits, h.strings[stack[at].bits].hash), stack[value].bits, stack[value].rest()) }
     if tag == LUA_TNUMBER {
         if set_number(mut h.tables, from, stack[at].bits, stack[value].bits, stack[value].rest()) {
             h.table_written(from, stack[value].rest())
             return 0
         }
         return h.number_set(newindex, from, stack[at].bits, stack[value].bits, stack[value].rest())
+    }
+    if tag > LUA_TSTRING {
+        // an object that is a key already
+        let i = find_node(h.tables[from].node, hash_pointer(stack[at].bits | (tag.to_u64() << 28)).to_u64(), stack[at].bits, tag)
+        if i != NO_SLOT && h.tables[from].node[i].val.tag != LUA_TNIL && h.tables[from].readonly == 0 {
+            h.tables[from].node[i].val = Value.of_parts(stack[value].bits, stack[value].rest())
+            h.table_written(from, stack[value].rest())
+            return i
+        }
     }
     h.other_set(stack, newindex, from, at, value)
 }
@@ -374,7 +426,7 @@ fn Heap.insert_node(mut h: Heap, t: u64, bits: u64, rest: u64, hash: u64) -> u64
             }
         }
         if (rest >> 32).to_u32() == LUA_TNUMBER { return NO_SLOT }
-        h.tables[t].grow_nodes(mut h.spare, h.alloc_limit) catch { TableOverflow { .. } => return NO_SLOT }
+        let _ = h.tables[t].grow_nodes(mut h.spare, h.alloc_limit) catch { TableOverflow { .. } => return NO_SLOT }
         h.charge((h.tables[t].node.len() - len) * 32, h.tables[t].memcat)
     }
 }
@@ -382,10 +434,432 @@ fn Heap.insert_node(mut h: Heap, t: u64, bits: u64, rest: u64, hash: u64) -> u64
 /// Assigns to any key of a table, or of one that `__newindex` leads to. Gives `ASK` like the functions above.
 fn Vm.set_quickly(mut vm: Vm, from: u64, key: Value, v: Value) -> u64 {
     let newindex = vm.tmkey[TM_NEWINDEX]
-    if key.tag == LUA_TSTRING { return vm.heap.field_set(newindex, from, str_key(key.bits, vm.heap.strings[key.bits].hash), v.bits, v.rest()) }
+    if key.tag == LUA_TSTRING { return vm.heap.field_set(newindex, from | COMPUTED_KEY, str_key(key.bits, vm.heap.strings[key.bits].hash), v.bits, v.rest()) }
     if key.tag == LUA_TNUMBER { return vm.heap.number_set(newindex, from, key.bits, v.bits, v.rest()) }
     let top = vm.cur.top
     vm.cur.stack[top] = key
     vm.cur.stack[top + 1] = v
     vm.heap.other_set(vm.cur.stack, newindex, from, top, top + 1)
+}
+
+/// Inserts a string from the constants of a function, see `insert_node`. This also finds the new layout of the table.
+@inline(never) @overflow(wrap)
+fn Heap.insert_field(mut h: Heap, t: u64, id: u64, hash: u64) -> u64 {
+    let before = h.tables[t].layout
+    let len = h.tables[t].node.len()
+    // a node that had another key before says nothing about tables where it still has that key
+    if len != 0 {
+        let first = h.tables[t].node[hash & (len - 1)]
+        if first.val.tag == LUA_TNIL && first.kn & 15 != LUA_TNIL { before = 0 }
+    }
+    let after: u16 = 0
+    if before != 0 {
+        after = h.layouts.after(before, id.to_u32())
+        let i = h.grow_like(t, after)
+        if i != NO_SLOT { return i }
+    }
+    let i = if len != 0 { h.tables[t].place(hash) } else { NO_SLOT }
+    let old: Vec<Node> = []
+    let grown = i == NO_SLOT
+    if grown {
+        if after != 0 && len <= MAX_GROWTH_NODES { old = h.tables[t].node.clone() }
+        let all = h.tables[t].grow_nodes(mut h.spare, h.alloc_limit) catch { TableOverflow { .. } => return NO_SLOT }
+        h.charge((h.tables[t].node.len() - len) * 32, h.tables[t].memcat)
+        if !all || h.tables[t].node.len() > MAX_LAYOUT_NODES { after = 0 }
+        i = h.tables[t].place(hash)
+        if i == NO_SLOT { return i }
+    }
+    let nodes: [Node] = h.tables[t].node.slice_mut(0, h.tables[t].node.len())
+    nodes[i].kbits = id
+    nodes[i].kextra = hash.to_u32()
+    nodes[i].kn = (nodes[i].kn & 0xfffffff0) | LUA_TSTRING
+    h.tables[t].layout = after
+    if grown && after != 0 && len <= MAX_GROWTH_NODES && h.layouts.growths.len() < MAX_GROWTHS { h.layouts.note_growth(after, old, h.tables[t].node, h.tables[t].lastfree, i) }
+    i
+}
+
+// Instructions that remember a layout. The loader puts them in place of Luau's; `Proto.plain_code` gives those back.
+//
+//     C    the node that had the value the last time
+//     AUX  the index of the name in the constants, and in the upper half the layout of the table that the value was looked up in
+//
+// Their arms call one function for everything that isn't a hit, with nothing but the instruction and its position: whatever else it got
+// would be prepared before a hit is ruled out, and take registers that the loop needs.
+// It saves the position, and the arm leaves the inner loop after it: nothing of the instruction has to live across the call then.
+//
+// Whoever changes one of them has to change both. One that meets tables without a layout, or many layouts, becomes Luau's again.
+
+/// GETTABLEKS where the table has the field itself. These opcodes are between Luau's and those of fast calls.
+pub const OP_GETFIELD: u32 = 100
+/// GETTABLEKS where the table doesn't have it, but perhaps one that `__index` leads to.
+const OP_GETBEHIND: u32 = 101
+/// NAMECALL, where the method is behind `__index`.
+const OP_METHOD: u32 = 102
+/// SETTABLEKS where the table has the field.
+const OP_SETFIELD: u32 = 103
+/// GETTABLEKS of a vector. C is the component.
+const OP_GETAXIS: u32 = 104
+/// GETGLOBAL and SETGLOBAL where the environment has the variable.
+const OP_GETNAME: u32 = 105
+const OP_SETNAME: u32 = 106
+/// NAMECALL where the table has the method itself, such as a module.
+const OP_OWNMETHOD: u32 = 107
+/// SETTABLEKS where the table didn't have the field, and the node for it was never used. The layout is the one before.
+const OP_ADDFIELD: u32 = 108
+
+/// GETTABLE and SETTABLE of numbers in the array part. These remember nothing; they become Luau's again where they are of no use.
+const OP_GETINDEX: u32 = 109
+const OP_SETINDEX: u32 = 110
+
+@inline(always) fn is_field_op(op: u32) -> bool { op >= OP_GETFIELD && op <= OP_ADDFIELD }
+
+/// Luau's opcode for one of these instructions.
+fn plain_access_op(op: u32) -> u32 {
+    match op {
+        OP_GETFIELD | OP_GETBEHIND | OP_GETAXIS => luau.bytecode.LOP_GETTABLEKS,
+        OP_METHOD | OP_OWNMETHOD => luau.bytecode.LOP_NAMECALL,
+        OP_SETFIELD | OP_ADDFIELD => luau.bytecode.LOP_SETTABLEKS,
+        OP_GETNAME => luau.bytecode.LOP_GETGLOBAL,
+        OP_SETNAME => luau.bytecode.LOP_SETGLOBAL,
+        OP_GETINDEX => luau.bytecode.LOP_GETTABLE,
+        OP_SETINDEX => luau.bytecode.LOP_SETTABLE,
+        _ => op,
+    }
+}
+
+/// Puts one of these instructions into the code of a function, unless the index of the constant is too large.
+fn specialize_access(mut code: Vec<u32>, i: u64) {
+    let op = match code[i] & 0xff {
+        luau.bytecode.LOP_GETTABLE => {
+            code[i] = (code[i] & 0xffffff00) | OP_GETINDEX
+            return
+        },
+        luau.bytecode.LOP_SETTABLE => {
+            code[i] = (code[i] & 0xffffff00) | OP_SETINDEX
+            return
+        },
+        luau.bytecode.LOP_GETTABLEKS => OP_GETFIELD,
+        luau.bytecode.LOP_NAMECALL => OP_METHOD,
+        luau.bytecode.LOP_SETTABLEKS => OP_SETFIELD,
+        luau.bytecode.LOP_GETGLOBAL => OP_GETNAME,
+        luau.bytecode.LOP_SETGLOBAL => OP_SETNAME,
+        _ => return,
+    }
+    if code[i + 1] >= 0x10000 { return }
+    code[i] = (code[i] & 0xffffff00) | op
+    code[i + 1] |= UNSEEN << 16
+}
+
+/// The name that the instruction in front of `pc` has in AUX.
+fn Vm.field_name(vm: Vm, pc: u64) -> Value {
+    let p = vm.running()
+    let aux = vm.heap.protos[p].code[pc - 1]
+    vm.heap.protos[p].k[if is_field_op(vm.heap.protos[p].opcode_at(pc - 2)) { aux & 0xffff } else { aux }]
+}
+
+/// The opcode of an instruction, also under a breakpoint.
+fn Proto.opcode_at(p: Proto, i: u64) -> u32 { if p.debuginsn.len() != 0 { p.debuginsn[i].to_u32() } else { p.code[i] & 0xff } }
+
+/// The layout of a table for an instruction to remember. Environments and frozen tables get one of their own if they have none.
+fn Heap.known_layout(mut h: Heap, t: u64, shared: bool) -> u32 {
+    if h.tables[t].layout == 0 && (shared || h.tables[t].readonly != 0) && h.tables[t].node.len() <= MAX_LAYOUT_NODES { h.tables[t].layout = h.layouts.single() }
+    if h.tables[t].layout == 0 { UNSEEN } else { h.tables[t].layout.to_u32() }
+}
+
+/// Whether an instruction with this AUX should give up on layouts, now that it met `layout`. It can't count how often it met another
+/// one, so one out of eight gives up, whichever it is: one that keeps changing is among them soon.
+@overflow(wrap)
+fn Layouts.gives_up(mut s: Layouts, aux: u32, layout: u32) -> bool {
+    if layout == UNSEEN || aux >> 16 == UNSEEN { return layout == aux >> 16 }
+    if layout == aux >> 16 { return false }
+    s.changes += 1
+    s.changes & 7 == 0
+}
+
+/// Changes what the instruction in front of `pc` remembers. One under a breakpoint stays as it is.
+fn Vm.remember(mut vm: Vm, pc: u64, op: u32, slot: u64, layout: u32) {
+    let p = vm.running()
+    let insn = vm.heap.protos[p].code[pc - 2]
+    let aux = vm.heap.protos[p].code[pc - 1]
+    if insn & 0xff == luau.bytecode.LOP_BREAK { return }
+    if vm.heap.layouts.gives_up(aux, layout) { return vm.forget_layout(pc, op, slot) }
+    vm.heap.protos[p].code[pc - 2] = (insn & 0x00ffff00) | op | (slot.to_u32() << 24)
+    vm.heap.protos[p].code[pc - 1] = (aux & 0xffff) | (layout << 16)
+}
+
+/// Puts Luau's instruction in place of the one in front of `pc`, with a node to look at first.
+fn Vm.forget_layout(mut vm: Vm, pc: u64, op: u32, slot: u64) {
+    let p = vm.running()
+    let insn = vm.heap.protos[p].code[pc - 2]
+    if insn & 0xff == luau.bytecode.LOP_BREAK { return }
+    vm.heap.protos[p].code[pc - 2] = (insn & 0x00ffff00) | plain_access_op(op) | (slot.to_u32() << 24)
+    vm.heap.protos[p].code[pc - 1] &= 0xffff
+}
+
+/// Changes only the node, which has to be one that the remembered layout says nothing about.
+@inline(always)
+fn Proto.patch_slot(mut p: Proto, pc: u64, slot: u64) {
+    if p.code[pc - 2] & 0xff != luau.bytecode.LOP_BREAK { p.code[pc - 2] = (p.code[pc - 2] & 0x00ffffff) | (slot.to_u32() << 24) }
+}
+
+/// The table that a metatable leads to for `event`, `ASK` if there is none.
+@inline(always) @overflow(wrap)
+fn table_of_event(tables: [Table], mt: u32, event: u64) -> u64 {
+    let nodes: [Node] = tables[mt].node
+    let i = (event >> 32) & (nodes.len() - 1)
+    // it is mostly at its main position
+    if nodes.len() != 0 && nodes[i].kbits == event & 0xffffffff && nodes[i].kn & 15 == LUA_TSTRING && nodes[i].val.tag == LUA_TTABLE { nodes[i].val.bits } else { search_event(nodes, event) }
+}
+
+@inline(never) @overflow(wrap)
+fn search_event(nodes: [Node], event: u64) -> u64 {
+    let i = find_node(nodes, event >> 32, event & 0xffffffff, LUA_TSTRING)
+    if i == NO_SLOT || nodes[i].val.tag != LUA_TTABLE { ASK } else { nodes[i].val.bits }
+}
+
+/// Whether one look at the hash part of a table shows that it doesn't have a name.
+@inline(always) @overflow(wrap)
+fn lacks_name(tables: [Table], t: u64, name: Value) -> bool {
+    let nodes: [Node] = tables[t].node
+    let i = name.extra.to_u64() & (nodes.len() - 1)
+    nodes.len() == 0 || (nodes[i].kn < 16 && nodes[i].kbits != name.bits)
+}
+
+/// Whether a table has a string key with a value in this node.
+@inline(always)
+fn has_at(tables: [Table], t: u64, slot: u64, name: u64) -> bool { slot < tables[t].node.len() && is_live_str(tables[t].node[slot], name) }
+
+/// Remembers whether the metatable of a table lacks a metamethod, for the arms that look at `Table.tmcache`.
+@inline(always)
+fn Vm.note_metamethod(mut vm: Vm, t: u64, event: u32) {
+    let mt = vm.heap.tables[t].metatable
+    if !mt.is_none() { let _ = vm.get_tm(mt, event) }
+}
+
+/// Remembers where an instruction found its field, which `rest` says like the result of `field_get`: in the table `t` or behind it.
+/// `own` and `behind` are the opcodes for that, the same if there is only one for the first.
+@overflow(wrap)
+fn Vm.remember_field(mut vm: Vm, pc: u64, t: u64, name: Value, rest: u64, own: u32, behind: u32) {
+    if tag_found(rest) == LUA_TNIL && behind != OP_GETBEHIND { return }
+    let slot = rest >> 40
+    let op = own
+    let layout = vm.heap.known_layout(t, own == OP_GETNAME)
+    if !has_at(vm.heap.tables, t, slot, name.bits) {
+        let i = find_node(vm.heap.tables[t].node, name.extra.to_u64(), name.bits, LUA_TSTRING)
+        if tag_found(rest) == LUA_TNIL && i < 256 {
+            // the table has the field, but without a value: it will often get one again
+            if vm.heap.tables[t].metatable.raw != NONE { return vm.forget_layout(pc, own, i) }
+            slot = i
+        } else {
+            op = behind
+            // no table with this layout may have the name, not even without a value
+            if own == behind || has_key_or_dead(vm.heap.tables[t].node, name.extra.to_u64(), name.bits) { layout = UNSEEN }
+        }
+    }
+    vm.remember(pc, op, slot, layout)
+}
+
+/// Whether a table has a string key in this node, with a value or without.
+@inline(always)
+fn Heap.has_key_at(h: Heap, t: u64, slot: u64, name: u64) -> bool {
+    slot < h.tables[t].node.len() && h.tables[t].node[slot].kbits == name && h.tables[t].node[slot].kn & 15 == LUA_TSTRING
+}
+
+/// Whether a table has a string key in this node and an assignment to it calls nothing. If the key has no value, that depends on the
+/// metatable. The caller has to set `tmcache` to 0, as a metamethod may be added like this.
+@inline(always)
+fn takes_value(tables: [Table], t: u64, slot: u64, name: u64) -> bool {
+    if slot >= tables[t].node.len() || tables[t].node[slot].kbits != name || tables[t].node[slot].kn & 15 != LUA_TSTRING || tables[t].readonly != 0 { return false }
+    if tables[t].node[slot].val.tag != LUA_TNIL { return true }
+    let mt = tables[t].metatable.raw
+    mt == NONE || tables[mt].tmcache & NEWINDEX_BIT != 0
+}
+
+/// GETTABLEKS where the instruction doesn't find the field by itself. Returns whether the loop has to go on in another call frame.
+@inline(never) @overflow(wrap)
+fn Vm.find_field(mut vm: Vm, insn: u32, pc: u64) -> bool needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let obj = vm.reg(insn_b(insn))
+    let name = vm.field_name(pc)
+    if obj.tag == LUA_TTABLE {
+        let (bits, rest) = field_get(vm.heap.tables, vm.tmkey[TM_INDEX], obj.bits, name.str_key())
+        if tag_found(rest) == TAG_ASK {
+            if vm.enter_index_tm(bits, name, insn_a(insn).to_u32()) { return true }
+            return vm.op_get_field(insn, pc, bits)?
+        }
+        vm.set_reg(insn_a(insn), value_found(bits, rest))
+        vm.note_metamethod(obj.bits, TM_INDEX)
+        vm.remember_field(pc, obj.bits, name, rest, OP_GETFIELD, OP_GETBEHIND)
+        return false
+    }
+    if obj.tag == LUA_TUSERDATA && vm.udatadirectfields[vm.heap.udata[obj.bits].tag].is_none() && !vm.heap.udata[obj.bits].metatable.is_none() {
+        let tm = vm.heap.tables[vm.heap.udata[obj.bits].metatable.raw].get_tm(vm.tmkey[TM_INDEX])
+        if tm.tag == LUA_TTABLE {
+            let (bits, rest) = field_get(vm.heap.tables, vm.tmkey[TM_INDEX], tm.bits, name.str_key())
+            if tag_found(rest) != TAG_ASK {
+                vm.set_reg(insn_a(insn), value_found(bits, rest))
+                return false
+            }
+        } else if vm.cur.isactive && vm.is_luau_function(tm) {
+            vm.push_tm(tm, obj, name)
+            if vm.enter_tm(vm.cur.top, tm, 2, 1, insn_a(insn).to_u32()) { return true }
+        }
+    }
+    if obj.tag == LUA_TVECTOR {
+        let axis = vm.axis_of(name)
+        if axis < 3 {
+            // (this one has no use for a layout)
+            let p = vm.running()
+            if vm.heap.protos[p].code[pc - 2] & 0xff != luau.bytecode.LOP_BREAK {
+                vm.heap.protos[p].code[pc - 2] = (vm.heap.protos[p].code[pc - 2] & 0x00ffff00) | OP_GETAXIS | (axis << 24)
+            }
+        }
+    }
+    vm.op_get_field(insn, pc, NONE.to_u64())?
+}
+
+/// The component of a vector that a name stands for: 0 to 2, or something above.
+@inline(always) @overflow(wrap)
+fn Vm.axis_of(vm: Vm, name: Value) -> u32 {
+    // quick case-insensitive comparison with "X"/"Y"/"Z"
+    if vm.heap.strings[name.bits].len == 1 { ((vm.heap.strings[name.bits].few[0] | 32) - 'x').to_u32() } else { NONE }
+}
+
+@inline(always)
+fn Value.component(v: Value, axis: u64) -> f32 { if axis == 0 { v.vec_x() } else if axis == 1 { v.vec_y() } else { v.vec_z() } }
+
+/// NAMECALL, likewise.
+@inline(never) @overflow(wrap)
+fn Vm.find_method(mut vm: Vm, insn: u32, pc: u64) needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let obj = vm.reg(insn_b(insn))
+    if obj.tag == LUA_TTABLE {
+        let name = vm.field_name(pc)
+        let (bits, rest) = field_get(vm.heap.tables, vm.tmkey[TM_INDEX], obj.bits, name.str_key())
+        if tag_found(rest) != TAG_ASK && tag_found(rest) != LUA_TNIL {
+            // note: order of copies allows us to handle when ra+1 is the object register
+            vm.set_reg(insn_a(insn) + 1, obj)
+            vm.set_reg(insn_a(insn), value_found(bits, rest))
+            vm.remember_field(pc, obj.bits, name, rest, OP_OWNMETHOD, OP_METHOD)
+            return
+        }
+    }
+    vm.op_namecall(insn, pc)?
+}
+
+/// SETTABLEKS, likewise.
+@inline(never) @overflow(wrap)
+fn Vm.put_field(mut vm: Vm, insn: u32, pc: u64) -> bool needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let obj = vm.reg(insn_b(insn))
+    let name = vm.field_name(pc)
+    let v = vm.reg(insn_a(insn))
+    if obj.tag != LUA_TTABLE {
+        if obj.tag == LUA_TUSERDATA && !vm.heap.udata[obj.bits].metatable.is_none() {
+            let tm = vm.heap.tables[vm.heap.udata[obj.bits].metatable.raw].get_tm(vm.tmkey[TM_NEWINDEX])
+            if tm.tag == LUA_TTABLE {
+                if vm.heap.field_set(vm.tmkey[TM_NEWINDEX], tm.bits, name.str_key(), v.bits, v.rest()) < ASK { return false }
+            } else if vm.cur.isactive && vm.is_luau_function(tm) {
+                let top = vm.cur.top
+                vm.push_tm(tm, obj, name)
+                vm.cur.stack[top + 3] = v
+                if vm.enter_tm(top, tm, 3, 0, 0) { return true }
+            }
+        }
+        return vm.op_set_field(insn, pc, NONE.to_u64())?
+    }
+    // where the field goes if its main position was never used
+    let len = vm.heap.tables[obj.bits].node.len()
+    let main = name.extra.to_u64() & (len - 1)
+    let fresh = len != 0 && vm.heap.tables[obj.bits].node[main].kn == 0
+    let before = vm.heap.tables[obj.bits].layout.to_u32()
+    let slot = vm.heap.field_set(vm.tmkey[TM_NEWINDEX], obj.bits, name.str_key(), v.bits, v.rest())
+    if slot >= ASK {
+        if vm.enter_newindex_tm(slot & 0xffffffff, name, v) { return true }
+        return vm.op_set_field(insn, pc, slot & 0xffffffff)?
+    }
+    let op = OP_SETFIELD
+    if vm.heap.tables[obj.bits].node.len() != len {
+        // the table has grown, and no node says anything about the next one: some of these become Luau's instruction
+        vm.heap.layouts.changes += 1
+        if vm.heap.layouts.changes & 7 == 0 { vm.forget_layout(pc, op, slot) }
+        return false
+    }
+    // the field can also belong to a table that __newindex leads to, about which a layout says nothing
+    let layout = UNSEEN
+    vm.note_metamethod(obj.bits, TM_NEWINDEX)
+    if slot < 256 && vm.heap.has_key_at(obj.bits, slot, name.bits) {
+        layout = vm.heap.known_layout(obj.bits, false)
+        if fresh && slot == main && before != 0 {
+            // the next table with the layout from before gets the field too
+            op = OP_ADDFIELD
+            layout = before
+        }
+    }
+    vm.remember(pc, op, slot, layout)
+    false
+}
+
+/// GETGLOBAL, likewise.
+@inline(never) @overflow(wrap)
+fn Vm.find_name(mut vm: Vm, insn: u32, pc: u64, cl: u32) needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let env = vm.heap.closures[cl].env.raw.to_u64()
+    let name = vm.field_name(pc)
+    let (bits, rest) = field_get(vm.heap.tables, vm.tmkey[TM_INDEX], env, name.str_key())
+    if tag_found(rest) == TAG_ASK { return vm.op_get_global(insn, pc, cl)? }
+    vm.set_reg(insn_a(insn), value_found(bits, rest))
+    vm.remember_field(pc, env, name, rest, OP_GETNAME, OP_GETNAME)
+}
+
+/// SETGLOBAL, likewise.
+@inline(never) @overflow(wrap)
+fn Vm.put_name(mut vm: Vm, insn: u32, pc: u64, cl: u32) needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let env = vm.heap.closures[cl].env.raw.to_u64()
+    let name = vm.field_name(pc)
+    let v = vm.reg(insn_a(insn))
+    let slot = vm.heap.field_set(vm.tmkey[TM_NEWINDEX], env, name.str_key(), v.bits, v.rest())
+    if slot >= ASK { return vm.op_set_global(insn, pc, cl)? }
+    vm.remember(pc, OP_SETNAME, slot, if slot < 256 && vm.heap.has_key_at(env, slot, name.bits) { vm.heap.known_layout(env, true) } else { UNSEEN })
+}
+
+/// Puts Luau's instruction back in place of the GETINDEX or SETINDEX in front of `pc` if the key isn't a number, and otherwise for one
+/// out of eight, so that it happens where numbers are often outside of the array.
+@overflow(wrap)
+fn Vm.give_up_index(mut vm: Vm, pc: u64, insn: u32, number: bool) {
+    vm.heap.layouts.changes += 1
+    let p = vm.running()
+    if (number && vm.heap.layouts.changes & 7 != 0) || vm.heap.protos[p].code[pc - 1] & 0xff == luau.bytecode.LOP_BREAK { return }
+    vm.heap.protos[p].code[pc - 1] = (insn & 0xffffff00) | plain_access_op(insn & 0xff)
+}
+
+/// GETTABLE where the value isn't in the array of a table.
+@inline(never)
+fn Vm.find_index(mut vm: Vm, insn: u32, pc: u64) -> bool needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    vm.give_up_index(pc, insn, vm.reg(insn_b(insn)).tag == LUA_TTABLE && vm.reg(insn_c(insn)).tag == LUA_TNUMBER)
+    vm.op_get_index(insn, pc)?
+}
+
+/// SETTABLE, likewise.
+@inline(never)
+fn Vm.put_index(mut vm: Vm, insn: u32, pc: u64) -> bool needs { Host } fails { LuaError } {
+    vm.save_pc(pc)
+    let obj = vm.reg(insn_b(insn))
+    vm.give_up_index(pc, insn, obj.tag == LUA_TTABLE && vm.reg(insn_c(insn)).tag == LUA_TNUMBER)
+    let owner = NONE.to_u64()
+    if obj.tag == LUA_TTABLE {
+        vm.note_metamethod(obj.bits, TM_NEWINDEX)
+        let slot = vm.heap.table_set(vm.cur.stack, vm.tmkey[TM_NEWINDEX], obj.bits, vm.cur.base, insn)
+        if slot < ASK { return false }
+        owner = slot & 0xffffffff
+    }
+    vm.op_set_table(insn, pc, owner)?
+}
+
+/// Adds a field to the table that a constructor copies, so that all tables with these fields have the same layout.
+fn Vm.set_template(mut vm: Vm, t: TableId, key: Value, v: Value) needs { Host } fails { LuaError } {
+    if key.tag == LUA_TSTRING && vm.heap.field_set(vm.tmkey[TM_NEWINDEX], t.raw.to_u64(), key.str_key(), v.bits, v.rest()) < ASK { return }
+    vm.table_set(t, key, v)?
 }

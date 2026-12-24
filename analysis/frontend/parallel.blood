@@ -14,8 +14,13 @@ namespace luau.analysis
 priv struct ItemSlot {
     /// What to check. It comes back with the sources, which belong to the frontend.
     group: Option<SolveGroup>
+    /// Not if only reports are wanted and no other item needs its types.
     image: Option<ModuleImage> = .None
     checked: Vec<CheckedModule> = []
+    /// With `FrontendOptions.reports_only`, one for each member.
+    reports: Vec<ModuleReport> = []
+    /// How many numbers of each kind the check used up.
+    counted: Counters = Counters {}
     stats: FrontendStats = FrontendStats {}
     failure: Option<InternalCompilerError> = .None
 }
@@ -27,13 +32,16 @@ priv struct WorkPlan {
     dependents: Vec<Vec<u32>> = []
     /// An earlier item whose results do for this one. See `check_equal_modules_once`.
     equals: Vec<Option<u32>> = []
+    /// The items that take over the results of this one, and their names.
+    copies: Vec<Vec<(u32, Name)>> = []
+    /// Whether others need the types of an item.
+    needed: Vec<bool> = []
     /// The work that hangs on an item: its own and that of the longest chain of items after it.
     weights: Vec<u64> = []
     globals: GlobalTypes
     solver: SolverMode
     options: FrontendOptions
     counters: ItemCounters
-    next_def: u32
     workers: u64
     progress: bool
     /// See `FrontendOptions.shuffle_checks`.
@@ -198,9 +206,9 @@ priv fn import_item(mut w: Worker, slots: Vec<Mutex<ItemSlot>>, item: u32) {
 }
 
 priv fn import_one(mut w: Worker, mut image: ModuleImage, item: u32) {
-    let first = w.types.mark().ids
+    let first = w.types.pool_sizes().ids()
     let m = import_image(mut w.types, mut w.runtime, mut image, w.placed, false)
-    let end = w.types.mark().ids
+    let end = w.types.pool_sizes().ids()
     let count = IdStart {}
     for k in 0..4 { count.at[k] = end.at[k] - first.at[k] }
     w.placed[item] = .Some(first)
@@ -220,16 +228,25 @@ priv fn copy_item(plan: WorkPlan, slots: Vec<Mutex<ItemSlot>>, item: u32, origin
     let human_readable_name = group.sources[0].source.human_readable_name.clone()
     let to = group.sources[0].name
     let done = slots[original].with { s =>
-        let copy = ItemSlot { group: .None, stats: FrontendStats { time_check: 0.0, time_lint: 0.0, ..s.stats } }
-        if s.image is .Some(image) && !s.checked.is_empty() {
+        let copy = ItemSlot { group: .None, stats: FrontendStats { time_check: 0.0, time_lint: 0.0, ..s.stats }, counted: s.counted }
+        if plan.needed[item] && s.image is .Some(image) && !s.checked.is_empty() {
             let m = Renamer { from: s.checked[0].module.name, to, old: plan.counters.start(original), counted: image.counted, new: plan.counters.start(item) }
             copy.image = .Some(renamed_image(image, mut m, owner, human_readable_name))
             copy.checked = renamed_results(s.checked, mut m, human_readable_name)
         }
         copy
     }
-    done.group = .Some(SolveGroup { sources: std.mem.take(mut group.sources) })
-    slots[item].with { s => s = move done }
+    done.group = .Some(returned_group(mut group))
+    slots[item].with { s =>
+        // They came along with those of the original.
+        done.reports = std.mem.take(mut s.reports)
+        s = move done
+    }
+}
+
+/// What the frontend still needs of a group.
+priv fn returned_group(mut group: SolveGroup) -> SolveGroup {
+    SolveGroup { sources: std.mem.take(mut group.sources), used: std.mem.take(mut group.used) }
 }
 
 /// Answers whether the check failed.
@@ -241,28 +258,61 @@ priv fn check_item(mut w: Worker, plan: WorkPlan, slots: Vec<Mutex<ItemSlot>>, i
         let m = w.members[dep][member]
         add_dependency(mut group, key, m.kind, m.human_readable_name, m.return_type, m.exported_type_bindings)
     }
-    forget_check(mut w.runtime)
+    rt_reset(mut w.runtime)
     w.types.set_counters(plan.counters.start(item))
     let start = w.types.mark()
     let stats = FrontendStats {}
-    let next_def = plan.next_def
+    let next_def: u32 = 0
     let outcome = try check_prepared(mut w.types, mut w.runtime, mut stats, mut next_def, plan.globals, plan.solver, mut group, plan.options)
     let failed = outcome.is_err()
     let done = ItemSlot { group: .None, stats }
     match move outcome {
         .Ok(checked) => {
             let results = move checked
-            done.image = .Some(export_image(mut w.types, w.runtime, w.base, start, w.base_names, group.interfaces, group.error_nodes, mut w.slots,
-                mut results, plan.owners[item]))
+            done.counted = w.types.counters().minus(start.counters)
+            if plan.options.reports_only {
+                done.reports = write_reports(w.types, results, .None)
+                for (copy, name) in plan.copies[item] {
+                    let reports = write_reports(w.types, results, .Some(name))
+                    let m = Renamer { from: name, to: name, old: start.counters, counted: done.counted, new: plan.counters.start(copy) }
+                    for r in mut reports { m.message(mut r.text) }
+                    slots[copy].with { s => s.reports = move reports }
+                }
+                drop_errors(mut group, mut results)
+            }
+            if plan.needed[item] {
+                done.image = .Some(export_image(mut w.types, w.runtime, w.base, start, w.base_names, group.interfaces, group.error_nodes, mut w.slots,
+                    mut results, plan.owners[item]))
+            }
             done.checked = move results
         }
         .Err(error) => done.failure = .Some(move error)
     }
     w.types.rewind(start)
-    // Only the sources are of use to the frontend.
-    done.group = .Some(SolveGroup { sources: std.mem.take(mut group.sources) })
+    done.group = .Some(returned_group(mut group))
     slots[item].with { s => s = move done }
     failed
+}
+
+/// `shown_as` is for another module with the same source.
+priv fn write_reports(types: TypeStore, checked: [CheckedModule], shown_as: Option<Name>) -> Vec<ModuleReport> needs { FrontendCallbacks } {
+    let out: Vec<ModuleReport> = []
+    for result in checked { out.push(FrontendCallbacks.report(types, result.module, result.lint, shown_as ?? result.module.name)) }
+    out
+}
+
+/// Once the reports are written, nobody needs the errors and their types.
+priv fn drop_errors(mut group: SolveGroup, mut checked: Vec<CheckedModule>) {
+    group.error_nodes = NodeRange {}
+    for result in mut checked { result.module.errors.clear() }
+}
+
+/// Which items' types others need: the items that require them, those that require a copy of them, or whoever asks for the results.
+priv fn needed_items(groups: [SolveGroup], equals: [Option<u32>], options: FrontendOptions) -> Vec<bool> {
+    let needed: Vec<bool> = Vec.filled(groups.len(), !options.reports_only)
+    for group in groups { for (_, dep, _) in group.pending { needed[dep] = true } }
+    for i in 0..equals.len() { if needed[i] && equals[i] is .Some(original) { needed[original] = true } }
+    needed
 }
 
 priv fn same_config(a: luau.config.Config, b: luau.config.Config) -> bool {
@@ -309,7 +359,7 @@ priv fn find_equal_items(items: [BuildItem], groups: [SolveGroup]) -> Vec<Option
 
 /// Which items wait for which. A module that requires a later one, in a cycle of modules that return, goes without it.
 priv fn plan_work(f: Frontend, items: [BuildItem], groups: [SolveGroup], globals: GlobalTypes, options: FrontendOptions, workers: u64, progress: bool) -> (WorkPlan, WorkBoard) {
-    let plan = WorkPlan { globals, solver: f.solver, options, counters: ItemCounters.new(f.types, items.len()), next_def: f.next_def, workers, progress,
+    let plan = WorkPlan { globals, solver: f.solver, options, counters: ItemCounters.new(f.types, items.len()), workers, progress,
         shuffle: options.shuffle_checks.is_some() }
     let board = WorkBoard { waiting: Vec.filled(items.len(), 0), started: Vec.filled(items.len(), false), left: items.len(), random: (options.shuffle_checks ?? 0).to_u64() }
     for item in items {
@@ -317,8 +367,11 @@ priv fn plan_work(f: Frontend, items: [BuildItem], groups: [SolveGroup], globals
         plan.dependents.push([])
     }
     plan.equals = if options.check_equal_modules_once { find_equal_items(items, groups) } else { Vec.filled(items.len(), .None) }
+    plan.needed = needed_items(groups, plan.equals, options)
+    for i in 0..groups.len() { plan.copies.push([]) }
     for i in 0..groups.len() {
         if plan.equals[i] is .Some(original) {
+            plan.copies[original].push((i.to_u32(), groups[i].sources[0].name))
             plan.dependents[original].push(i.to_u32())
             board.waiting[i] = 1
             plan.weights.push(1)
@@ -369,7 +422,15 @@ priv fn report_failure(f: Frontend, item: BuildItem, error: InternalCompilerErro
 // One thread
 
 /// What is kept of an item for those that are the same but for the name.
-priv struct KeptItem { image: ModuleImage, checked: Vec<CheckedModule>, stats: FrontendStats, first: Counters }
+priv struct KeptItem {
+    image: Option<ModuleImage> = .None
+    checked: Vec<CheckedModule> = []
+    /// For each of those items, if only reports are wanted
+    reports: Map<u32, ModuleReport> = Map.new()
+    stats: FrontendStats
+    first: Counters
+    counted: Counters
+}
 
 /// Checks the items one by one in the frontend's own store, in order, and records their results. This is what the results of
 /// several workers have to be like.
@@ -377,6 +438,7 @@ priv fn check_items_here(mut f: Frontend, items: [BuildItem], options: FrontendO
     needs { FileResolver, ConfigResolver, FrontendCallbacks } fails { InternalCompilerError } {
     let groups = prepare_items(mut f, items, options)
     let equals: Vec<Option<u32>> = if options.check_equal_modules_once { find_equal_items(items, groups) } else { Vec.filled(items.len(), .None) }
+    let needed = needed_items(groups, equals, options)
     for group in mut groups { for node in mut group.sources { node.text = [] } }
     // The keys say which items to keep.
     let kept: Map<u32, Option<KeptItem>> = Map.new()
@@ -388,21 +450,30 @@ priv fn check_items_here(mut f: Frontend, items: [BuildItem], options: FrontendO
         if !stopped && failure.is_none() && FrontendCallbacks.cancelled() { stopped = true }
         // The sources go back in any case.
         if stopped || failure.is_some() { restore_sources(mut f, mut groups[i]); continue }
-        if equals[i] is .Some(original) { copy_kept_item(mut f, mut groups[i], items[i], kept, original) }
+        if equals[i] is .Some(original) { copy_kept_item(mut f, mut groups[i], items[i], i.to_u32(), needed[i], kept, original) }
         else {
-            match (try check_item_here(mut f, mut groups[i], items[i], i.to_u32(), i + 1 == items.len(), options, mut kept)) {
+            let copies: Vec<(u32, Name)> = []
+            if options.reports_only && kept.contains(i.to_u32()) {
+                for k in i..items.len() { if equals[k] == .Some(i.to_u32()) { copies.push((k.to_u32(), groups[k].sources[0].name)) } }
+            }
+            match (try check_item_here(mut f, mut groups[i], items[i], i.to_u32(), i + 1 == items.len(), needed[i], copies, options, mut kept)) {
                 .Ok(finished) => { if !finished { stopped = true; continue } }
                 .Err(error) => { failure = .Some(error.clone()); failed = i; continue }
             }
         }
         if progress && !FrontendCallbacks.progress(i + 1, items.len()) { stopped = true }
     }
+    if options.reports_only {
+        f.has_partial_results = true
+        for item in items { for id in item.members { f.links[id.raw].dirty[check_slot(false)] = true } }
+    }
     if failure is .Some(error) { fail report_failure(f, items[failed], error) }
     !stopped
 }
 
 /// Answers whether the check came to its end. The item's types stay where the check began, without what only the check needed.
-priv fn check_item_here(mut f: Frontend, mut group: SolveGroup, item: BuildItem, index: u32, is_last: bool, options: FrontendOptions, mut kept: Map<u32, Option<KeptItem>>) -> bool
+priv fn check_item_here(mut f: Frontend, mut group: SolveGroup, item: BuildItem, index: u32, is_last: bool, is_needed: bool, copies: [(u32, Name)],
+    options: FrontendOptions, mut kept: Map<u32, Option<KeptItem>>) -> bool
     needs { FrontendCallbacks } fails { InternalCompilerError } {
     for (key, dep) in required_modules(f, group) {
         let .Some(node) = f.modules[dep.raw] else { continue }
@@ -410,30 +481,56 @@ priv fn check_item_here(mut f: Frontend, mut group: SolveGroup, item: BuildItem,
         let m = checked.module
         add_dependency(mut group, key, m.kind, m.human_readable_name, m.return_type, m.exported_type_bindings)
     }
-    forget_check(mut f.runtime)
+    rt_reset(mut f.runtime)
     let start = f.types.mark()
     let stats = FrontendStats {}
-    // The scopes that know definitions by their ids go away with the check, so every module can start with the same id.
-    let next_def = f.next_def
+    let next_def: u32 = 0
     let outcome = try check_prepared(mut f.types, mut f.runtime, mut stats, mut next_def, f.globals, f.solver, mut group, options)
     restore_sources(mut f, mut group)
     f.stats.add(stats)
-    let checked = outcome?
-    if (checked.any { result => result.module.cancelled }) { return false }
+    let checked = finished_check(mut f, start, move outcome)?
+    if checked.is_empty() { return false }
+    let last = f.types.counters()
+    let keep = KeptItem { stats, first: start.counters, counted: last.minus(start.counters) }
+    if options.reports_only {
+        for (copy, name) in copies {
+            let reports = write_reports(f.types, checked, .Some(name))
+            if reports.try_pop() is .Some(report) { keep.reports.insert(copy, move report) }
+        }
+        store_reports(mut f, item, write_reports(f.types, checked, .None))
+        drop_errors(mut group, mut checked)
+    }
+    if !is_needed {
+        f.types.rewind(start)
+        f.types.set_counters(last)
+        if kept.contains(index) { kept.insert(index, .Some(move keep)) }
+        return true
+    }
     // Moving the results pays for itself when more modules follow.
     if !is_last || kept.contains(index) {
         // All names stay, so none has to be copied.
         let base_names = f.types.names.len().to_u32()
         let slots: Vec<u32> = []
         let image = export_image(mut f.types, f.runtime, start, start, base_names, group.interfaces, group.error_nodes, mut slots, mut checked, item.members)
-        let last = f.types.mark().counters
         f.types.rewind(start)
         f.types.set_counters(last)
-        if kept.contains(index) { kept.insert(index, .Some(KeptItem { image: image.clone(), checked: checked.clone(), stats, first: start.counters })) }
+        if kept.contains(index) {
+            keep.image = .Some(image.clone())
+            keep.checked = checked.clone()
+            kept.insert(index, .Some(move keep))
+        }
         place_results(mut f, mut image, mut checked)
-    } else { f.next_def = next_def }
-    record_results(mut f, item, move checked)
+    } else { f.types.truncate_scopes(f.types.scopes.len(), 0) }
+    let _ = keep_results(mut f, item, check_slot(false), CheckOutcome { first: start.pools, used: std.mem.take(mut group.used) }, move checked)
     true
+}
+
+priv fn store_reports(mut f: Frontend, item: BuildItem, move reports: Vec<ModuleReport>) {
+    let i: u64 = 0
+    for report in move reports {
+        f.reports.insert(item.members[i], move report)
+        i += 1
+    }
 }
 
 /// Puts the types of an item into the frontend's store, and has its modules refer to them.
@@ -455,15 +552,6 @@ priv fn settle_modules(mut types: TypeStore, mut m: Importer, arena: u32, mut ch
     }
 }
 
-priv fn record_results(mut f: Frontend, item: BuildItem, move checked: Vec<CheckedModule>) {
-    let results = move checked
-    results.reverse()
-    for id in item.members {
-        let .Some(result) = (try results.pop()).ok() else { break }
-        record_result(mut f, id, check_slot(false), move result)
-    }
-}
-
 /// The modules that `group.pending` stands for.
 priv fn required_modules(f: Frontend, group: SolveGroup) -> Vec<(str, ModuleId)> {
     let out: Vec<(str, ModuleId)> = []
@@ -478,7 +566,7 @@ priv fn add_dependency(mut group: SolveGroup, key: str, kind: SourceCodeType, hu
     }
 }
 
-priv fn copy_kept_item(mut f: Frontend, mut group: SolveGroup, item: BuildItem, kept: Map<u32, Option<KeptItem>>, original: u32) {
+priv fn copy_kept_item(mut f: Frontend, mut group: SolveGroup, item: BuildItem, index: u32, is_needed: bool, kept: Map<u32, Option<KeptItem>>, original: u32) {
     let node: view SourceNode = group.sources[0]
     let owner = node.id
     let to = node.name
@@ -486,15 +574,23 @@ priv fn copy_kept_item(mut f: Frontend, mut group: SolveGroup, item: BuildItem, 
     restore_sources(mut f, mut group)
     let .Some(entry) = kept.get_view(original) else { return }
     let .Some(k) = entry else { return }
-    let last = f.types.mark().counters
-    let m = Renamer { from: k.checked[0].module.name, to, old: k.first, counted: k.image.counted, new: last }
-    let image = renamed_image(k.image, mut m, owner, human_readable_name)
-    let checked = renamed_results(k.checked, mut m, human_readable_name)
+    let first = f.types.pool_sizes()
+    let last = f.types.counters()
+    let m = Renamer { from: to, to, old: k.first, counted: k.counted, new: last }
     f.stats.add(FrontendStats { time_check: 0.0, time_lint: 0.0, ..k.stats })
+    if k.reports.get_cloned(index) is .Some(written) {
+        let report = move written
+        m.message(mut report.text)
+        store_reports(mut f, item, [move report])
+    }
+    f.types.set_counters(last.plus(k.counted))
+    let .Some(original_image) = k.image else { return }
+    if !is_needed || k.checked.is_empty() { return }
+    m.from = k.checked[0].module.name
+    let image = renamed_image(original_image, mut m, owner, human_readable_name)
+    let checked = renamed_results(k.checked, mut m, human_readable_name)
     place_results(mut f, mut image, mut checked)
-    for n in 0..5 { last.at[n] += image.counted.at[n] }
-    f.types.set_counters(last)
-    record_results(mut f, item, move checked)
+    let _ = keep_results(mut f, item, check_slot(false), CheckOutcome { first, used: std.mem.take(mut group.used) }, move checked)
 }
 
 priv fn renamed_results(checked: [CheckedModule], mut m: Renamer, human_readable_name: str) -> Vec<CheckedModule> {
@@ -529,11 +625,13 @@ priv fn check_items_apart(mut f: Frontend, items: [BuildItem], options: Frontend
     let renumber = Renumber { ranges: plan.counters, less: Vec.filled(items.len(), Counters {}) }
     slots.drain_with { move m =>
         let slot = Mutex.into_inner(move m)
-        if slot.group is .Some(_) { restore_group(mut f, mut slot) }
+        let used = restore_group(mut f, mut slot)
         if position <= over.failed && !over.cancelled { f.stats.add(slot.stats) }
-        if position < over.failed && !over.cancelled { placed[position] = merge_item(mut f, items[position], mut slot, position, placed, mut renumber) }
+        if options.reports_only {
+            if position < over.failed && !over.cancelled { count_reports(mut f, items[position], mut slot, position, mut renumber) }
+        } else if position < over.failed && !over.cancelled { placed[position] = merge_item(mut f, items[position], mut slot, move used, position, placed, mut renumber) }
         if position == over.failed && slot.failure is .Some(error) {
-            renumber.count_on(position, f.types.mark().counters)
+            renumber.count_on(position, f.types.counters())
             let message = std.bytes.of_str(error.message)
             renumber_message(mut message) { kind, i => renumber.apply(kind, i) }
             failure = .Some(InternalCompilerError { message: std.text.from_utf8_lossy(message), ..error.clone() })
@@ -546,25 +644,34 @@ priv fn check_items_apart(mut f: Frontend, items: [BuildItem], options: Frontend
     !over.cancelled
 }
 
-priv fn restore_group(mut f: Frontend, mut slot: ItemSlot) {
-    if std.mem.take(mut slot.group) is .Some(group) {
-        let g = move group
-        restore_sources(mut f, mut g)
-    }
+/// Gives the sources back, and answers which modules the item used.
+priv fn restore_group(mut f: Frontend, mut slot: ItemSlot) -> Vec<ModuleId> {
+    let .Some(group) = std.mem.take(mut slot.group) else { return [] }
+    let g = move group
+    restore_sources(mut f, mut g)
+    std.mem.take(mut g.used)
+}
+
+/// Keeps the reports of an item, with the numbers that one thread would have counted up to.
+priv fn count_reports(mut f: Frontend, item: BuildItem, mut slot: ItemSlot, position: u32, mut renumber: Renumber) {
+    let last = f.types.counters()
+    renumber.count_on(position, last)
+    for r in mut slot.reports { renumber_message(mut r.text) { kind, i => renumber.apply(kind, i) } }
+    f.types.set_counters(last.plus(slot.counted))
+    store_reports(mut f, item, std.mem.take(mut slot.reports))
 }
 
 /// Puts the results of an item into the frontend, and answers where its types start there.
-priv fn merge_item(mut f: Frontend, item: BuildItem, mut slot: ItemSlot, position: u32, placed: [Option<IdStart>], mut renumber: Renumber) -> Option<IdStart> {
+priv fn merge_item(mut f: Frontend, item: BuildItem, mut slot: ItemSlot, move used: Vec<ModuleId>, position: u32, placed: [Option<IdStart>], mut renumber: Renumber) -> Option<IdStart> {
     let .Some(image) = std.mem.take(mut slot.image) else { return .None }
-    let first = f.types.mark().ids
+    let first = f.types.pool_sizes()
     let arena = f.types.arenas.len().to_u32()
-    let last = f.types.mark().counters
+    let last = f.types.counters()
     renumber.count_on(position, last)
     let m = import_image(mut f.types, mut f.runtime, mut image, placed, true, std.mem.replace(mut renumber, Renumber {}))
-    for k in 0..5 { last.at[k] += image.counted.at[k] }
-    f.types.set_counters(last)
+    f.types.set_counters(last.plus(image.counted))
     settle_modules(mut f.types, mut m, arena, mut slot.checked)
-    record_results(mut f, item, std.mem.take(mut slot.checked))
     renumber = std.mem.replace(mut m.renumber, Renumber {})
-    .Some(first)
+    let now = keep_results(mut f, item, check_slot(false), CheckOutcome { first, used: move used }, std.mem.take(mut slot.checked))
+    .Some(now.ids())
 }

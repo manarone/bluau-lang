@@ -25,7 +25,7 @@ const LONG_LOOP: f64 = 256.0
 @derive(Copy, Eq) @repr(u8) enum Equality { No, Yes, Ask }
 
 @inline(always)
-fn quick_equal(tables: Vec<Table>, a: Value, b: Value) -> Equality {
+fn quick_equal(tables: [Table], a: Value, b: Value) -> Equality {
     if a.tag != b.tag { return .No }
     let same = match a.tag {
         LUA_TNUMBER => a.as_num() == b.as_num(),
@@ -146,7 +146,7 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                         regs[a] = value_found(bits, rest)
                         // save cachedslot to accelerate future lookups
                         if rest >> 40 != insn_c(insn) && tag_found(rest) != LUA_TNIL {
-                            vm.heap.protos[p].code[pc - 2] = (insn & 0x00ffffff) | ((rest >> 40).to_u32() << 24)
+                            vm.heap.protos[p].patch_slot(pc, rest >> 40)
                             code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
                         }
                         continue
@@ -167,7 +167,7 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                     }
                     let slot = vm.heap.field_set(vm.tmkey[TM_NEWINDEX], env, k[aux].str_key(), regs[a].bits, regs[a].rest())
                     if slot < ASK {
-                        if slot & 0xff != insn_c(insn) { vm.heap.protos[p].code[pc - 2] = (insn & 0x00ffffff) | (slot.to_u32() << 24) }
+                        if slot & 0xff != insn_c(insn) { vm.heap.protos[p].patch_slot(pc, slot & 0xff) }
                     } else {
                         // slow-path, may invoke Lua calls via __newindex metamethod
                         vm.op_set_global(insn, pc, cl)?
@@ -225,7 +225,8 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                 },
                 luau.bytecode.LOP_GETTABLEKS => {
                     let ib = insn_b(insn)
-                    let key = k[code[pc]].bits
+                    let at = code[pc]
+                    let key = k[at].bits
                     pc += 1
                     let owner = NONE.to_u64()
                     if regs[ib].tag == LUA_TTABLE {
@@ -237,26 +238,17 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                             continue
                         }
                         // fast-path: value is somewhere else in the table, or in one that __index leads to
-                        let (bits, rest) = field_get(vm.heap.tables, vm.tmkey[TM_INDEX], t, k[code[pc - 1]].str_key())
+                        let (bits, rest) = field_get(vm.heap.tables, vm.tmkey[TM_INDEX], t, k[at].str_key())
                         if tag_found(rest) != TAG_ASK {
                             regs[a] = value_found(bits, rest)
                             // save cachedslot to accelerate future lookups
                             if rest >> 40 != insn_c(insn) && tag_found(rest) != LUA_TNIL {
-                                vm.heap.protos[p].code[pc - 2] = (insn & 0x00ffffff) | ((rest >> 40).to_u32() << 24)
+                                vm.heap.protos[p].patch_slot(pc, rest >> 40)
                                 code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
                             }
                             continue
                         }
                         owner = bits
-                    } else if std.u32.black_box(regs[ib].tag) == LUA_TVECTOR && vm.heap.strings[key].len == 1 {
-                        // (`black_box` keeps the compiler from testing for the rarer vectors first)
-                        // fast-path: quick case-insensitive comparison with "X"/"Y"/"Z"
-                        let ic = (vm.heap.strings[key].few[0] | 32) - 'x'
-                        if ic < 3 {
-                            let v = regs[ib]
-                            regs[a] = Value.num((if ic == 0 { v.vec_x() } else if ic == 1 { v.vec_y() } else { v.vec_z() }).to_f64())
-                            continue
-                        }
                     }
                     if vm.op_get_field(insn, pc, owner)? { break }
                 },
@@ -269,7 +261,8 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                         // fast-path: value is in expected slot
                         let t = regs[ib].bits
                         let guess = insn_c(insn)
-                        if guess < vm.heap.tables[t].node.len() && vm.heap.tables[t].readonly == 0 && is_live_str(vm.heap.tables[t].node[guess], k[aux].bits) {
+                        if takes_value(vm.heap.tables, t, guess, k[aux].bits) {
+                            if vm.heap.tables[t].node[guess].val.tag == LUA_TNIL { vm.heap.tables[t].tmcache = 0 }
                             vm.heap.tables[t].node[guess].val = regs[a].by_parts()
                             if regs[a].tag >= LUA_TSTRING && is_black(vm.heap.table_slots.marks[t]) { mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, t) }
                             continue
@@ -278,7 +271,7 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                         slot = vm.heap.field_set(vm.tmkey[TM_NEWINDEX], t, k[aux].str_key(), regs[a].bits, regs[a].rest())
                     }
                     if slot < ASK {
-                        if slot & 0xff != insn_c(insn) { vm.heap.protos[p].code[pc - 2] = (insn & 0x00ffffff) | (slot.to_u32() << 24) }
+                        if slot & 0xff != insn_c(insn) { vm.heap.protos[p].patch_slot(pc, slot & 0xff) }
                     } else if vm.op_set_field(insn, pc, slot & 0xffffffff)? {
                         break
                     }
@@ -290,16 +283,22 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                     if regs[ib].tag == LUA_TTABLE {
                         let t = regs[ib].bits
                         if regs[ic].tag == LUA_TNUMBER {
-                            // fast-path: array lookup
-                            // index has to be an exact integer and in-bounds for the array portion
-                            let n = regs[ic].as_num()
-                            let i = fast_index(n)
-                            if i - 1 < vm.heap.tables[t].array.len() && i.to_f64() == n && vm.heap.tables[t].metatable.raw == NONE {
-                                regs[a] = vm.heap.tables[t].array[i - 1]
+                            // fast-path: array lookup, for instructions that also see other keys
+                            let at = index_of(regs[ic].as_num())
+                            if at < vm.heap.tables[t].array.len() && is_index(regs[ic].as_num()) && vm.heap.tables[t].array[at].tag != LUA_TNIL {
+                                regs[a] = vm.heap.tables[t].array[at]
+                                continue
+                            }
+                        } else if regs[ic].tag == LUA_TSTRING && vm.heap.tables[t].node.len() != 0 {
+                            // fast-path: a name at its main position
+                            let slot = vm.heap.strings[regs[ic].bits].hash.to_u64() & (vm.heap.tables[t].node.len() - 1)
+                            if is_live_str(vm.heap.tables[t].node[slot], regs[ic].bits) {
+                                regs[a] = vm.heap.tables[t].node[slot].val
                                 continue
                             }
                         }
-                        // fast-path: no metamethods to call
+                        // fast-path: no metamethods to call. (The arguments cost the lines above registers, but this is what mostly happens here:
+                        // instructions that find numbers in arrays are GETINDEX.)
                         let (bits, rest) = vm.heap.value_get(vm.tmkey[TM_INDEX], t, regs[ic].bits, regs[ic].rest())
                         if tag_found(rest) != TAG_ASK {
                             regs[a] = value_found(bits, rest)
@@ -316,12 +315,19 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                     if regs[ib].tag == LUA_TTABLE {
                         let t = regs[ib].bits
                         if regs[ic].tag == LUA_TNUMBER {
-                            // fast-path: array assign
-                            let n = regs[ic].as_num()
-                            let i = fast_index(n)
-                            let mt = vm.heap.tables[t].metatable.raw
-                            if i - 1 < vm.heap.tables[t].array.len() && i.to_f64() == n && vm.heap.tables[t].readonly == 0 && (mt == NONE || vm.heap.tables[mt].tmcache & NEWINDEX_BIT != 0) {
-                                vm.heap.tables[t].array[i - 1] = regs[a].by_parts()
+                            // fast-path: array assign, for instructions that also see other keys
+                            let at = index_of(regs[ic].as_num())
+                            if at < vm.heap.tables[t].array.len() && is_index(regs[ic].as_num()) && vm.heap.tables[t].readonly == 0
+                                && (vm.heap.tables[t].metatable.raw == NONE || vm.heap.tables[t].array[at].tag != LUA_TNIL)
+                                && (regs[a].tag < LUA_TSTRING || !is_black(vm.heap.table_slots.marks[t])) {
+                                vm.heap.tables[t].array[at] = regs[a].by_parts()
+                                continue
+                            }
+                        } else if regs[ic].tag == LUA_TSTRING && vm.heap.tables[t].node.len() != 0 && vm.heap.tables[t].readonly == 0 {
+                            // fast-path: a name at its main position
+                            let slot = vm.heap.strings[regs[ic].bits].hash.to_u64() & (vm.heap.tables[t].node.len() - 1)
+                            if is_live_str(vm.heap.tables[t].node[slot], regs[ic].bits) {
+                                vm.heap.tables[t].node[slot].val = regs[a].by_parts()
                                 if regs[a].tag >= LUA_TSTRING && is_black(vm.heap.table_slots.marks[t]) { mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, t) }
                                 continue
                             }
@@ -331,6 +337,39 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                     }
                     // slow-path: handles tables that have to grow, keys that aren't allowed and __newindex MT calls
                     if slot >= ASK { if vm.op_set_table(insn, pc, slot & 0xffffffff)? { break } }
+                },
+                OP_GETINDEX => {
+                    let ib = insn_b(insn)
+                    let ic = insn_c(insn)
+                    if regs[ib].tag == LUA_TTABLE && regs[ic].tag == LUA_TNUMBER {
+                        // index has to be an exact integer and in-bounds for the array portion
+                        let t = regs[ib].bits
+                        let n = regs[ic].as_num()
+                        let at = index_of(n)
+                        if at < vm.heap.tables[t].array.len() && is_index(n) && (vm.heap.tables[t].array[at].tag != LUA_TNIL || vm.heap.tables[t].metatable.raw == NONE) {
+                            regs[a] = vm.heap.tables[t].array[at]
+                            continue
+                        }
+                    }
+                    let _ = vm.find_index(insn, pc)?
+                    break
+                },
+                OP_SETINDEX => {
+                    let ib = insn_b(insn)
+                    let ic = insn_c(insn)
+                    if regs[ib].tag == LUA_TTABLE && regs[ic].tag == LUA_TNUMBER {
+                        let t = regs[ib].bits
+                        let n = regs[ic].as_num()
+                        let at = index_of(n)
+                        let mt = vm.heap.tables[t].metatable.raw
+                        if at < vm.heap.tables[t].array.len() && is_index(n) && vm.heap.tables[t].readonly == 0 && (mt == NONE || vm.heap.tables[mt].tmcache & NEWINDEX_BIT != 0) {
+                            vm.heap.tables[t].array[at] = regs[a].by_parts()
+                            if regs[a].tag >= LUA_TSTRING && is_black(vm.heap.table_slots.marks[t]) { mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, t) }
+                            continue
+                        }
+                    }
+                    let _ = vm.put_index(insn, pc)?
+                    break
                 },
                 luau.bytecode.LOP_GETTABLEN => {
                     let ib = insn_b(insn)
@@ -342,14 +381,9 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                             regs[a] = vm.heap.tables[t].array[i]
                             continue
                         }
-                        // fast-path: no metamethods to call
-                        let (bits, rest) = number_get(vm.heap.tables, vm.tmkey[TM_INDEX], t, (i + 1).to_f64().to_bits())
-                        if tag_found(rest) != TAG_ASK {
-                            regs[a] = value_found(bits, rest)
-                            continue
-                        }
                     }
-                    if vm.op_get_table_n(insn, pc)? { break }
+                    let _ = vm.op_get_table_n(insn, pc)?
+                    break
                 },
                 luau.bytecode.LOP_SETTABLEN => {
                     let ib = insn_b(insn)
@@ -365,7 +399,8 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                         }
                     }
                     // slow-path: handles out of bounds array assignments
-                    if vm.op_set_table_n(insn, pc)? { break }
+                    let _ = vm.op_set_table_n(insn, pc)?
+                    break
                 },
                 luau.bytecode.LOP_NEWCLOSURE => {
                     pc = vm.op_new_closure(insn, pc, cl)
@@ -379,9 +414,7 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                         // fast-path: the key can't be in the table, and its __index table has it in the expected slot
                         let mt = vm.heap.tables[t].metatable.raw
                         if mt != NONE && vm.heap.tables[mt].tmcache & INDEX_BIT == 0 {
-                            let nodes: [Node] = vm.heap.tables[t].node
-                            let i = k[aux].extra.to_u64() & (nodes.len() - 1)
-                            if nodes.len() == 0 || (nodes[i].kn < 16 && nodes[i].kbits != k[aux].bits) {
+                            if lacks_name(vm.heap.tables, t, k[aux]) {
                                 let tm = vm.heap.tables[mt].get_tm(vm.tmkey[TM_INDEX])
                                 if tm.tag == LUA_TTABLE {
                                     let guess = insn_c(insn)
@@ -400,7 +433,7 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                             regs[a + 1] = regs[ib]
                             regs[a] = value_found(bits, rest)
                             if rest >> 40 != insn_c(insn) {
-                                vm.heap.protos[p].code[pc - 2] = (insn & 0x00ffffff) | ((rest >> 40).to_u32() << 24)
+                                vm.heap.protos[p].patch_slot(pc, rest >> 40)
                                 code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
                             }
                             continue
@@ -448,7 +481,9 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                             if top + EXTRA_STACK < vm.cur.stacksize && ci + 1 < vm.cur.base_ci.len() && !vm.cur.singlestep && vm.heap.protos[q].optimized.raw == NONE {
                                 let numparams = vm.heap.protos[q].numparams.to_u64()
                                 let vararg = vm.heap.protos[q].is_vararg
-                                if Host.has_machine_code() && vm.machine.tick() { vm.hot_call(q) }
+                                if Host.has_machine_code() && vm.machine.tick() {
+                                    vm.hot_call(q)
+                                }
                                 code = vm.heap.protos[q].code
                                 k = vm.heap.protos[q].k
                                 cl = c.to_u32()
@@ -938,7 +973,9 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                         let marked = vm.heap.white()
                         let t = make_table(mut vm.heap.tables, mut vm.heap.table_slots, mut vm.heap.spare, mut vm.heap.totalbytes, mut vm.heap.memcatbytes, marked, vm.cur.activememcat, narray, nhash)
                         regs[a] = Value.table(TableId { raw: t })
-                        if vm.heap.totalbytes < vm.heap.gcthreshold { continue }
+                        if vm.heap.totalbytes < vm.heap.gcthreshold {
+                            continue
+                        }
                         vm.op_collect(pc)
                     } else {
                         vm.op_new_table(insn, pc, narray.to_u32())?
@@ -948,7 +985,9 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                     let marked = vm.heap.white()
                     let t = copy_table(mut vm.heap.tables, mut vm.heap.table_slots, mut vm.heap.spare, mut vm.heap.totalbytes, mut vm.heap.memcatbytes, marked, vm.cur.activememcat, k[insn >> 16].bits)
                     regs[a] = Value.table(TableId { raw: t })
-                    if vm.heap.totalbytes < vm.heap.gcthreshold { continue }
+                    if vm.heap.totalbytes < vm.heap.gcthreshold {
+                        continue
+                    }
                     vm.op_collect(pc)
                 },
                 luau.bytecode.LOP_SETLIST => {
@@ -1031,23 +1070,21 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                     // (the last condition always holds; a comparison is cheaper here than a check that can fail)
                     if regs[a].tag == LUA_TNIL && regs[a + 1].tag == LUA_TTABLE && t < vm.heap.tables.len() {
                         let index = regs[a + 2].bits
-                        let array: [Value] = vm.heap.tables[t].array
-                        if index < array.len() && array[index].tag != LUA_TNIL && aux.to_i32() <= 2 {
+                        if index < vm.heap.tables[t].array.len() && vm.heap.tables[t].array[index].tag != LUA_TNIL && aux.to_i32() <= 2 {
                             // the next element of the array part, for one or two variables
-                            regs[a + 4] = array[index]
+                            regs[a + 4] = vm.heap.tables[t].array[index]
                             regs[a + 3] = Value.num((index + 1).to_f64())
                             regs[a + 2].bits = index + 1
                         } else {
-                            let nodes: [Node] = vm.heap.tables[t].node
-                            let at = index - array.len()
-                            if index >= array.len() && at >= nodes.len() {
+                            let at = index - vm.heap.tables[t].array.len()
+                            if index >= vm.heap.tables[t].array.len() && at >= vm.heap.tables[t].node.len() {
                                 pc += 1
                                 continue
                             }
-                            if at < nodes.len() && nodes[at].val.tag != LUA_TNIL && aux <= 2 {
+                            if at < vm.heap.tables[t].node.len() && vm.heap.tables[t].node[at].val.tag != LUA_TNIL && aux <= 2 {
                                 // the next one of the hash part, unless this is ipairs
-                                regs[a + 4] = nodes[at].val
-                                regs[a + 3] = nodes[at].key()
+                                regs[a + 4] = vm.heap.tables[t].node[at].val
+                                regs[a + 3] = vm.heap.tables[t].node[at].key()
                                 regs[a + 2].bits = index + 1
                             } else {
                                 // skip empty slots, clear extra variables, or finish ipairs
@@ -1939,6 +1976,202 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                         continue
                     }
                 },
+                // Accesses to fields that remember the layout of the table, see vm/access.blood
+                OP_GETFIELD => {
+                    let ib = insn_b(insn)
+                    let aux = code[pc]
+                    pc += 1
+                    if regs[ib].tag == LUA_TTABLE {
+                        let t = regs[ib].bits
+                        let slot = insn_c(insn)
+                        if vm.heap.tables[t].layout.to_u32() == aux >> 16 && slot < vm.heap.tables[t].node.len() {
+                            // (nil is the value of the field if nobody else can have one)
+                            if vm.heap.tables[t].node[slot].val.tag != LUA_TNIL || vm.heap.tables[t].metatable.raw == NONE {
+                                regs[a] = vm.heap.tables[t].node[slot].val
+                                continue
+                            }
+                        } else if has_at(vm.heap.tables, t, slot, k[aux & 0xffff].bits) {
+                            // tables of different layouts often have the field in the same node
+                            regs[a] = vm.heap.tables[t].node[slot].val
+                            continue
+                        }
+                    }
+                    let _ = vm.find_field(insn, pc)?
+                    break
+                },
+                OP_GETBEHIND => {
+                    let ib = insn_b(insn)
+                    let aux = code[pc]
+                    pc += 1
+                    // the table doesn't have the field if it has the layout
+                    if regs[ib].tag == LUA_TTABLE && vm.heap.tables[regs[ib].bits].layout.to_u32() == aux >> 16 {
+                        let mt = vm.heap.tables[regs[ib].bits].metatable.raw
+                        if mt == NONE || vm.heap.tables[mt].tmcache & INDEX_BIT != 0 {
+                            regs[a] = NIL
+                            continue
+                        }
+                        let owner = table_of_event(vm.heap.tables, mt, vm.tmkey[TM_INDEX])
+                        if owner < ASK {
+                            let slot = insn_c(insn)
+                            if has_at(vm.heap.tables, owner, slot, k[aux & 0xffff].bits) {
+                                regs[a] = vm.heap.tables[owner].node[slot].val
+                                continue
+                            }
+                            // it is in another node, or further away
+                            let (bits, rest) = field_get(vm.heap.tables, vm.tmkey[TM_INDEX], owner | NEXT_TABLE, k[aux & 0xffff].str_key())
+                            if tag_found(rest) != TAG_ASK {
+                                regs[a] = value_found(bits, rest)
+                                if tag_found(rest) != LUA_TNIL && rest >> 40 != slot {
+                                    vm.heap.protos[p].patch_slot(pc, rest >> 40)
+                                    code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
+                                }
+                                continue
+                            }
+                        }
+                    }
+                    let _ = vm.find_field(insn, pc)?
+                    break
+                },
+                OP_METHOD => {
+                    let ib = insn_b(insn)
+                    let aux = code[pc]
+                    pc += 1
+                    // the table doesn't have the method if it has the layout
+                    if regs[ib].tag == LUA_TTABLE && vm.heap.tables[regs[ib].bits].layout.to_u32() == aux >> 16 && vm.heap.tables[regs[ib].bits].metatable.raw != NONE {
+                        let owner = table_of_event(vm.heap.tables, vm.heap.tables[regs[ib].bits].metatable.raw, vm.tmkey[TM_INDEX])
+                        if owner < ASK {
+                            let slot = insn_c(insn)
+                            // note: order of copies allows us to handle when ra+1 is the object register
+                            if has_at(vm.heap.tables, owner, slot, k[aux & 0xffff].bits) {
+                                regs[a + 1] = regs[ib]
+                                regs[a] = vm.heap.tables[owner].node[slot].val
+                                continue
+                            }
+                            // it is in another node, or further away
+                            let (bits, rest) = field_get(vm.heap.tables, vm.tmkey[TM_INDEX], owner | NEXT_TABLE, k[aux & 0xffff].str_key())
+                            if tag_found(rest) != TAG_ASK && tag_found(rest) != LUA_TNIL {
+                                regs[a + 1] = regs[ib]
+                                regs[a] = value_found(bits, rest)
+                                if rest >> 40 != slot {
+                                    vm.heap.protos[p].patch_slot(pc, rest >> 40)
+                                    code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
+                                }
+                                continue
+                            }
+                        }
+                    } else if regs[ib].tag == LUA_TSTRING && vm.mt[LUA_TSTRING].raw != NONE {
+                        // fast-path: strings have a metatable with nothing but __index, which has the method in the expected slot
+                        let mt = vm.mt[LUA_TSTRING].raw
+                        if vm.heap.tables[mt].node.len() == 1 && is_live_str(vm.heap.tables[mt].node[0], vm.tmname[TM_INDEX].raw.to_u64()) && vm.heap.tables[mt].node[0].val.tag == LUA_TTABLE {
+                            let methods = vm.heap.tables[mt].node[0].val.bits
+                            let guess = insn_c(insn) & vm.heap.tables[methods].nodemask8.to_u64()
+                            if guess < vm.heap.tables[methods].node.len() && is_live_str(vm.heap.tables[methods].node[guess], k[aux & 0xffff].bits) {
+                                regs[a + 1] = regs[ib]
+                                regs[a] = vm.heap.tables[methods].node[guess].val
+                                continue
+                            }
+                        }
+                    }
+                    vm.find_method(insn, pc)?
+                    break
+                },
+                OP_SETFIELD => {
+                    let ib = insn_b(insn)
+                    let aux = code[pc]
+                    pc += 1
+                    if regs[ib].tag == LUA_TTABLE {
+                        let t = regs[ib].bits
+                        let slot = insn_c(insn)
+                        // (a black table needs a barrier for objects)
+                        if vm.heap.tables[t].layout.to_u32() == aux >> 16 && slot < vm.heap.tables[t].node.len() && vm.heap.tables[t].readonly == 0 && vm.heap.tables[t].node[slot].val.tag != LUA_TNIL
+                            && (regs[a].tag < LUA_TSTRING || !is_black(vm.heap.table_slots.marks[t])) {
+                            vm.heap.tables[t].node[slot].val = regs[a].by_parts()
+                            continue
+                        }
+                        // the field is there and has no value, or the table has another layout and the field in the same node
+                        if takes_value(vm.heap.tables, t, slot, k[aux & 0xffff].bits) && (regs[a].tag < LUA_TSTRING || !is_black(vm.heap.table_slots.marks[t])) {
+                            if vm.heap.tables[t].node[slot].val.tag == LUA_TNIL { vm.heap.tables[t].tmcache = 0 }
+                            vm.heap.tables[t].node[slot].val = regs[a].by_parts()
+                            continue
+                        }
+                    }
+                    let _ = vm.put_field(insn, pc)?
+                    break
+                },
+                OP_OWNMETHOD => {
+                    let ib = insn_b(insn)
+                    let aux = code[pc]
+                    pc += 1
+                    if regs[ib].tag == LUA_TTABLE {
+                        let t = regs[ib].bits
+                        let slot = insn_c(insn)
+                        if vm.heap.tables[t].layout.to_u32() == aux >> 16 && slot < vm.heap.tables[t].node.len() && vm.heap.tables[t].node[slot].val.tag != LUA_TNIL
+                            || has_at(vm.heap.tables, t, slot, k[aux & 0xffff].bits) {
+                            regs[a + 1] = regs[ib]
+                            regs[a] = vm.heap.tables[t].node[slot].val
+                            continue
+                        }
+                    }
+                    vm.find_method(insn, pc)?
+                    break
+                },
+                OP_ADDFIELD => {
+                    let ib = insn_b(insn)
+                    let aux = code[pc]
+                    pc += 1
+                    if regs[ib].tag == LUA_TTABLE {
+                        let t = regs[ib].bits
+                        let slot = insn_c(insn)
+                        let mt = vm.heap.tables[t].metatable.raw
+                        if vm.heap.tables[t].layout.to_u32() == aux >> 16 && slot < vm.heap.tables[t].node.len() && vm.heap.tables[t].readonly == 0
+                            && (mt == NONE || vm.heap.tables[mt].tmcache & NEWINDEX_BIT != 0) && (aux >> 16).to_u64() < vm.heap.layouts.recent.len() {
+                            let step = vm.heap.layouts.recent[aux >> 16]
+                            if step & 0xffffffff == k[aux & 0xffff].bits && !is_black(vm.heap.table_slots.marks[t]) {
+                                vm.heap.tables[t].layout = (step >> 32).to_u16()
+                                vm.heap.tables[t].tmcache = 0
+                                vm.heap.tables[t].node[slot] = Node { val: regs[a].by_parts(), kbits: k[aux & 0xffff].bits, kextra: k[aux & 0xffff].extra, kn: LUA_TSTRING }
+                                continue
+                            }
+                        }
+                    }
+                    let _ = vm.put_field(insn, pc)?
+                    break
+                },
+                OP_GETAXIS => {
+                    let ib = insn_b(insn)
+                    pc += 1
+                    if regs[ib].tag == LUA_TVECTOR {
+                        regs[a] = Value.num(regs[ib].component(insn_c(insn)).to_f64())
+                        continue
+                    }
+                    let _ = vm.find_field(insn, pc)?
+                    break
+                },
+                OP_GETNAME => {
+                    let aux = code[pc]
+                    pc += 1
+                    let env = vm.heap.closures[cl].env.raw.to_u64()
+                    let slot = insn_c(insn)
+                    if vm.heap.tables[env].layout.to_u32() == aux >> 16 && slot < vm.heap.tables[env].node.len() && vm.heap.tables[env].node[slot].val.tag != LUA_TNIL {
+                        regs[a] = vm.heap.tables[env].node[slot].val
+                        continue
+                    }
+                    vm.find_name(insn, pc, cl)?
+                    break
+                },
+                OP_SETNAME => {
+                    let aux = code[pc]
+                    pc += 1
+                    let env = vm.heap.closures[cl].env.raw.to_u64()
+                    let slot = insn_c(insn)
+                    if vm.heap.tables[env].layout.to_u32() == aux >> 16 && slot < vm.heap.tables[env].node.len() && vm.heap.tables[env].readonly == 0 && vm.heap.tables[env].node[slot].val.tag != LUA_TNIL
+                        && (regs[a].tag < LUA_TSTRING || !is_black(vm.heap.table_slots.marks[env])) {
+                        vm.heap.tables[env].node[slot].val = regs[a].by_parts()
+                        continue
+                    }
+                    vm.put_name(insn, pc, cl)?
+                    break
+                },
                 OP1_UNPACK => {
                     let ib = insn_b(insn)
                     if vm.heap.safe_envs && regs[ib].tag == LUA_TTABLE {
@@ -1964,6 +2197,131 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                         regs = vm.cur.stack.slice_mut(vm.cur.base, vm.cur.base + REGISTER_WINDOW)
                         if done {
                             pc = next
+                            continue
+                        }
+                    }
+                },
+                OP_CALL_ITER => {
+                    let next = code[pc]
+                    if regs[a].tag == LUA_TFUNCTION && regs[a + 1].tag == LUA_TTABLE && vm.heap.safe_envs && !vm.hooks.interrupt {
+                        // (a debugger can have replaced the next instruction)
+                        let wanted = match next & 0xff {
+                            luau.bytecode.LOP_FORGPREP_NEXT => FN_PAIRS,
+                            luau.bytecode.LOP_FORGPREP_INEXT => FN_IPAIRS,
+                            _ => NONE,
+                        }
+                        if vm.heap.closures[regs[a].bits].is_c && vm.heap.closures[regs[a].bits].f == wanted {
+                            // ra+1 is already the table
+                            regs[a] = NIL
+                            regs[a + 2] = Value.light(0, LU_TAG_ITERATOR)
+                            pc = jump(pc + 1, insn_d(next))
+                            continue
+                        }
+                    }
+                    if vm.hooks.interrupt { if vm.op_interrupt(pc)? { return } }
+                    let how = vm.op_call(vm.cur.base + a, vm.cur.base + a + 2, 3, pc)?
+                    if how == CALL_ENTERED { break }
+                    if how == CALL_STOPPED { return }
+                    code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
+                    k = vm.heap.protos[p].k
+                    regs = vm.cur.stack.slice_mut(vm.cur.base, vm.cur.base + REGISTER_WINDOW)
+                    continue
+                },
+                OP1_TYPEOF => {
+                    let v = regs[insn_b(insn)]
+                    if vm.heap.safe_envs && v.tag != LUA_TUSERDATA && v.tag != LUA_TLIGHTUSERDATA {
+                        // the metatable of all values of a type can have another name for it; only strings have one by default
+                        let mt = vm.mt[v.tag].raw
+                        let name = vm.tmname[TM_TYPE]
+                        if mt == NONE || vm.heap.tables[mt].get_str(name, vm.heap.strings[name.raw].hash).tag == LUA_TNIL {
+                            regs[a] = Value.str(vm.ttname[v.tag])
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP1_RAWLEN => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TTABLE {
+                        let n = vm.heap.tables[regs[ib].bits].known_length()
+                        if n != NO_SLOT {
+                            regs[a] = Value.num(n.to_i64().to_f64())
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                            continue
+                        }
+                    }
+                },
+                OP1_GETMETATABLE => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TTABLE {
+                        let mt = vm.heap.tables[regs[ib].bits].metatable.raw
+                        regs[a] = NIL
+                        if mt != NONE {
+                            let name = vm.tmname[TM_METATABLE]
+                            let v = vm.heap.tables[mt].get_str(name, vm.heap.strings[name.raw].hash)
+                            regs[a] = if v.tag == LUA_TNIL { Value.table(TableId { raw: mt }) } else { v }
+                        }
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP1_CLEAR => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TTABLE && vm.heap.tables[regs[ib].bits].readonly == 0 {
+                        vm.heap.tables[regs[ib].bits].clear()
+                        pc += insn_c(insn)
+                        continue
+                    }
+                },
+                OP1_CREATE | OP2_CREATE | OPK_CREATE => {
+                    let ib = insn_b(insn)
+                    let size = num_to_int(regs[ib].as_num()).to_u32().to_u64()
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TNUMBER && size <= 1024 && vm.heap.totalbytes < vm.heap.gcthreshold && vm.heap.alloc_limit >= 65536 {
+                        let v = if insn & 0xff == OP1_CREATE { NIL } else if insn & 0xff == OPK_CREATE { k[code[pc] & 0xffff] } else { regs[(code[pc] & 0xff).to_u64()] }
+                        let marked = vm.heap.white()
+                        let t = make_table(mut vm.heap.tables, mut vm.heap.table_slots, mut vm.heap.spare, mut vm.heap.totalbytes, mut vm.heap.memcatbytes, marked, vm.cur.activememcat, size, 0)
+                        if v.tag != LUA_TNIL { fill_values(mut vm.heap.tables[t].array, v.bits, v.extra, v.tag) }
+                        regs[a] = Value.table(TableId { raw: t })
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP2_RAWGET | OPK_RAWGET => {
+                    let ib = insn_b(insn)
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TTABLE {
+                        let key = if insn & 0xff == OPK_RAWGET { k[code[pc] & 0xffff] } else { regs[(code[pc] & 0xff).to_u64()] }
+                        let slot = vm.heap.tables[regs[ib].bits].find(vm.heap.strings, key)
+                        regs[a] = vm.heap.tables[regs[ib].bits].slot_value(slot)
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP2_RAWEQUAL => {
+                    if vm.heap.safe_envs {
+                        regs[a] = Value.boolean(regs[insn_b(insn)].raw_equal(regs[(code[pc] & 0xff).to_u64()]))
+                        pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
+                        continue
+                    }
+                },
+                OP3_RAWSET => {
+                    let ib = insn_b(insn)
+                    let ic = (code[pc] & 0xff).to_u64()
+                    // (in parts, because a load of 16 bytes would have to wait if a loop has just stored them in parts)
+                    let from = regs[((code[pc] >> 8) & 0xff).to_u64()]
+                    let v = Value { bits: from.bits, extra: from.extra, tag: from.tag }
+                    if vm.heap.safe_envs && regs[ib].tag == LUA_TTABLE && vm.heap.tables[regs[ib].bits].readonly == 0 {
+                        let t = regs[ib].bits
+                        let slot = vm.heap.tables[t].find(vm.heap.strings, regs[ic])
+                        if slot == NO_SLOT {
+                            // (this refuses keys that aren't allowed)
+                            slot = vm.heap.insert_key(t, regs[ic])
+                        }
+                        if slot != NO_SLOT {
+                            vm.heap.tables[t].tmcache = 0
+                            vm.heap.tables[t].set_slot_value(slot, v)
+                            if (v.tag >= LUA_TSTRING || regs[ic].tag >= LUA_TSTRING) && is_black(vm.heap.table_slots.marks[t]) { mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, t) }
+                            regs[a] = regs[ib]
+                            pc = after_special(mut vm.cur.top, vm.cur.base, insn, pc)
                             continue
                         }
                     }
@@ -2120,7 +2478,8 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                 },
             }
             // whatever gets here used all of the VM; everything else has continued already
-            if insn & 0xff >= OP_SPECIAL { pc = vm.fast_call(insn, pc, cl)? }
+            // (`black_box`, or the compiler keeps the opcode from the top of the loop in a register for this, through all arms)
+            if std.u32.black_box(insn) & 0xff >= OP_SPECIAL { pc = vm.fast_call(insn, pc, cl)? }
             code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
             k = vm.heap.protos[p].k
             regs = vm.cur.stack.slice_mut(vm.cur.base, vm.cur.base + REGISTER_WINDOW)

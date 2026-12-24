@@ -4,7 +4,7 @@
 #   tools/threads.sh [BIN]          (default build/bluau-analyze)
 #
 # -j1 is the reference. -j2, -j8 and the default have to give the same bytes and exit status, each several times (REPEAT,
-# default 3). So does -j1 with BLUAU_SHUFFLE=SEED, which checks modules in another order (SEEDS, default "1 2 3"): a module
+# default 3). Small inputs normally get one thread; BLUAU_THREADS_AT_ANY_SIZE=1 gives them the threads they are here to show. So does -j1 with BLUAU_SHUFFLE=SEED, which checks modules in another order (SEEDS, default "1 2 3"): a module
 # then finds other modules in the store that it is checked in, which is what could make a difference with threads too, but
 # without the luck that takes. Upstream isn't involved, so this finds what tools/parity.sh can't: there an order that varies
 # upstream counts as unstable.
@@ -43,7 +43,8 @@ compare() { # NAME FOLDER FILES...
         { run "$tmp/ref" $flags -j1 "$@"
           for seed in ${SEEDS:-1 2 3}; do BLUAU_SHUFFLE=$seed check "-j1, shuffled by $seed" $flags -j1 "$@"; done
           for ((i = 0; i < ${REPEAT:-3}; i++)); do
-              for j in -j2 -j8 ""; do check "${j:-default}" $flags $j "$@"; done
+              for j in -j2 -j8; do BLUAU_THREADS_AT_ANY_SIZE=1 check "$j" $flags $j "$@"; done
+              check default $flags "$@"
               BLUAU_SHUFFLE=$((i + 10)) check "-j8, shuffled by $((i + 10))" $flags -j8 "$@"
           done; }
     done

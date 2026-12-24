@@ -63,12 +63,12 @@ priv fn parse_args(mut options: Options, args: [str]) -> Option<u8> needs { std.
 priv fn shown(n: u32) -> i32 { n.to_i32() }
 
 /// What was reported and not written yet.
-priv struct Report { format: Format, printer: luau.analysis.MessagePrinter, pending: Vec<u8> = [] }
+priv struct Output { format: Format, pending: Vec<u8> = [] }
 
-priv fn flush(mut r: Report) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if r.pending.is_empty() { return }
-    let text = std.mem.take(mut r.pending)
-    if r.format == .Luacheck { std.sys.Stdio.write_out(text)? } else { std.sys.Stdio.write_err_bytes(text)? }
+priv fn flush(mut o: Output) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if o.pending.is_empty() { return }
+    let text = std.mem.take(mut o.pending)
+    if o.format == .Luacheck { std.sys.Stdio.write_out(text)? } else { std.sys.Stdio.write_err_bytes(text)? }
 }
 
 /// Starts a line. Its message follows, and then `end_line`.
@@ -126,95 +126,127 @@ priv fn end_line(mut out: Vec<u8>, message: u64) {
     out.push('\n')
 }
 
-priv fn report(mut r: Report, name: str, loc: luau.ast.Location, kind: str, message: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    start_line(mut r.pending, r.format, name, loc, kind)
-    let start = r.pending.len()
-    r.pending.push_bytes(message)
-    end_line(mut r.pending, start)
-    if r.pending.len() > 65536 { flush(mut r)? }
+priv fn write_line(mut out: Vec<u8>, format: Format, name: str, loc: luau.ast.Location, kind: str, message: [u8]) {
+    start_line(mut out, format, name, loc, kind)
+    let start = out.len()
+    out.push_bytes(message)
+    end_line(mut out, start)
 }
 
-priv fn report_errors(mut r: Report, f: luau.analysis.Frontend, errors: [luau.analysis.TypeError]) needs { std.sys.Stdio }
-    fails { std.sys.IoError, luau.analysis.InternalCompilerError } {
-    let module_name = luau.analysis.EMPTY_NAME
-    let path = readable("")
-    for err in errors {
-        if err.module_name != module_name {
-            module_name = err.module_name
-            path = readable(f.types.names.text(module_name))
+/// Upstream's `reportModuleResult`, for a module whose name is `shown_as`.
+priv fn write_report(types: luau.analysis.TypeStore, module: luau.analysis.Module, lint: luau.analysis.LintResult, shown_as: luau.analysis.Name,
+    format: Format) -> luau.analysis.ModuleReport {
+    let r = luau.analysis.ModuleReport { passed: module.errors.is_empty() && lint.errors.is_empty() }
+    let path = readable(types.names.text(shown_as))
+    if !module.errors.is_empty() {
+        let printer = luau.analysis.MessagePrinter.new(types)
+        // The name that the last error was shown with. Nearly all are in the module itself.
+        let module_name = module.name
+        let place = path.clone()
+        for err in module.errors {
+            if err.module_name != module_name {
+                module_name = err.module_name
+                place = readable(types.names.text(if module_name == module.name { shown_as } else { module_name }))
+            }
+            if err.data is .SyntaxError(message) {
+                write_line(mut r.text, format, place, err.location, "SyntaxError", message)
+                continue
+            }
+            let before = r.text.len()
+            start_line(mut r.text, format, place, err.location, "TypeError")
+            let start = r.text.len()
+            let done = try printer.write_error(types, err, mut r.text) { n =>
+                std.bytes.of_str(readable(types.names.text(if n == module.name { shown_as } else { n })))
+            }
+            if done is .Err(error) {
+                // What was found before this is still reported.
+                r.text.truncate(before)
+                r.failure = .Some(error.clone())
+                return r
+            }
+            end_line(mut r.text, start)
         }
-        if err.data is .SyntaxError(message) {
-            report(mut r, path, err.location, "SyntaxError", message)?
-            continue
-        }
-        let before = r.pending.len()
-        start_line(mut r.pending, r.format, path, err.location, "TypeError")
-        let start = r.pending.len()
-        let done = try r.printer.write_error(f.types, err, mut r.pending) { n => std.bytes.of_str(readable(f.types.names.text(n))) }
-        if done is .Err(_) {
-            // What was found before this is still reported.
-            r.pending.truncate(before)
-            flush(mut r)?
-        }
-        done?
-        end_line(mut r.pending, start)
-        if r.pending.len() > 65536 { flush(mut r)? }
+    }
+    for w in lint.errors { write_warning(mut r.text, format, path, w) }
+    for w in lint.warnings { write_warning(mut r.text, format, path, w) }
+    r
+}
+
+priv fn write_warning(mut out: Vec<u8>, format: Format, path: str, w: luau.config.LintWarning) {
+    if w.raw_text is .Some(text) { write_line(mut out, format, path, w.location, w.code.name(), text) }
+    else { write_line(mut out, format, path, w.location, w.code.name(), std.bytes.of_str(w.text)) }
+}
+
+/// The threads write what they find in the modules.
+priv layer Reports(format: Format): luau.analysis.FrontendCallbacks {
+    fn report(types: luau.analysis.TypeStore, checked: luau.analysis.Module, lint: luau.analysis.LintResult, shown_as: luau.analysis.Name) -> luau.analysis.ModuleReport {
+        write_report(types, checked, lint, shown_as, format)
     }
 }
 
-priv fn report_warnings(mut r: Report, path: str, warnings: [luau.config.LintWarning]) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    for w in warnings {
-        if w.raw_text is .Some(text) { report(mut r, path, w.location, w.code.name(), text)? } else { report(mut r, path, w.location, w.code.name(), w.text)? }
-    }
-}
-
-priv fn report_module(mut r: Report, mut f: luau.analysis.Frontend, name: str, options: Options) -> bool needs { std.sys.Stdio }
+/// The report of a module, and with `--annotate` also its text with types. Answers whether it had no errors.
+priv fn print_module(mut o: Output, mut f: luau.analysis.Frontend, name: str, options: Options) -> bool needs { std.sys.Stdio }
     fails { std.sys.IoError, luau.analysis.InternalCompilerError } {
-    let .Some(checked) = f.get_checked_module(name) else {
+    let written: Option<luau.analysis.ModuleReport> = .None
+    if options.annotate {
+        if f.get_checked_module(name) is .Some(checked) { written = .Some(write_report(f.types, checked.module, checked.lint, checked.module.name, options.format)) }
+    } else { written = f.take_report(name) }
+    let .Some(report) = written else {
+        flush(mut o)?
         std.sys.Stdio.eprintln("Failed to find result for $name")
         return false
     }
-    report_errors(mut r, f, checked.module.errors)?
-    let path = readable(name)
-    report_warnings(mut r, path, checked.lint.errors)?
-    report_warnings(mut r, path, checked.lint.warnings)?
-    let passed = checked.module.errors.is_empty() && checked.lint.errors.is_empty()
-    flush(mut r)?
-    if options.annotate {
-        if f.decorate_with_types(name) is .Some(text) { std.sys.Stdio.write_out(text)? }
-        r.printer = luau.analysis.MessagePrinter.new(f.types)
+    o.pending.push_bytes(report.text)
+    if report.failure is .Some(error) {
+        flush(mut o)?
+        fail error.clone()
     }
-    passed
+    if o.pending.len() > 65536 { flush(mut o)? }
+    if options.annotate && f.decorate_with_types(name) is .Some(text) {
+        flush(mut o)?
+        std.sys.Stdio.write_out(text)?
+    }
+    report.passed
 }
 
 priv fn analyze(mut f: luau.analysis.Frontend, options: Options, files: [str], cache: Mutex<ConfigCache>, known: Mutex<luau.cli.common.KnownFiles>) -> u8
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, luau.analysis.InternalCompilerError } {
-    f.types.freeze(f.globals.arena)
     for file in files { f.queue_module_check(file) }
-    let checked = provide { luau.analysis.FrontendCallbacks.Default, luau.cli.run.ConfigOutput, luau.cli.run.VmConfig, Files(known), FilesAhead(known), Configs(cache) } {
+    let checked = provide { Reports(options.format), luau.cli.run.ConfigOutput, luau.cli.run.VmConfig(false), Files(known), FilesAhead(known), Configs(cache) } {
         let threads = if options.threads > 1 { std.num.min(options.threads.to_u64(), std.tasks.Tasks.width()) } else { std.num.max(options.threads, 0).to_u64() }
         f.check_queued_modules_on(.None, threads)?
     }
     let seen: Set<str> = Set.new()
     let failed = false
-    let r = Report { format: options.format, printer: luau.analysis.MessagePrinter.new(f.types) }
+    let o = Output { format: options.format }
     for name in checked {
         let _ = seen.insert(name.clone())
-        if !report_module(mut r, mut f, name, options)? { failed = true }
+        if !print_module(mut o, mut f, name, options)? { failed = true }
     }
+    flush(mut o)?
     for file in files {
         if !seen.contains(file) { std.sys.Stdio.eprintln("Error opening $file"); failed = true }
     }
+    let problems: Vec<u8> = []
     cache.with { c =>
-        for (path, message) in c.errors { std.sys.Stdio.eprintln("$path: $message"); failed = true }
+        for (path, message) in c.errors {
+            problems.push_str("$path: ")
+            problems.push_bytes(message)
+            problems.push('\n')
+        }
+    }
+    if !problems.is_empty() {
+        std.sys.Stdio.write_err_bytes(problems)?
+        failed = true
     }
     if !failed || options.format == .Luacheck { 0 } else { 1 }
 }
 
 priv fn new_frontend(options: Options) -> luau.analysis.Frontend needs { std.sys.Env } {
-    // For tools/threads.sh, which shows that the order of the checks doesn't matter.
+    // Both are for tools/threads.sh, which shows that neither the threads nor the order of the checks matter.
     let shuffle_checks: Option<u32> = if std.sys.Env.var("BLUAU_SHUFFLE") is .Some(seed) { .Some(luau.cli.common.atoi(seed).to_u32()) } else { .None }
-    luau.analysis.Frontend.with_builtins(options.solver, luau.analysis.FrontendOptions { run_lint_checks: true, retain_full_type_graphs: options.annotate, check_equal_modules_once: true, shuffle_checks })
+    luau.analysis.Frontend.with_builtins(options.solver, luau.analysis.FrontendOptions { run_lint_checks: true, retain_full_type_graphs: options.annotate, check_equal_modules_once: true,
+        reports_only: !options.annotate, shuffle_checks, threads_at_any_size: std.sys.Env.var("BLUAU_THREADS_AT_ANY_SIZE").is_some() })
 }
 
 priv fn check_files(mut f: luau.analysis.Frontend, options: Options, files: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
@@ -229,11 +261,9 @@ priv fn check_files(mut f: luau.analysis.Frontend, options: Options, files: [str
             let path = if module_name is .Some(n) { readable(f.types.names.text(n)) } else { "<unknown module>" }
             let err = luau.analysis.TypeError { location: loc, module_name: module_name ?? luau.analysis.EMPTY_NAME, data: .InternalError(std.bytes.of_str(message)) }
             let text = f.types.error_to_string(err) ?? std.bytes.of_str(message)
-            let r = Report { format: options.format, printer: luau.analysis.MessagePrinter.new(f.types) }
-            try {
-                report(mut r, path, loc, "InternalCompilerError", text)?
-                flush(mut r)?
-            } catch { std.sys.IoError { .. } => return 2 }
+            let o = Output { format: options.format }
+            write_line(mut o.pending, options.format, path, loc, "InternalCompilerError", text)
+            try { flush(mut o)? } catch { std.sys.IoError { .. } => return 2 }
             2
         }
     }
