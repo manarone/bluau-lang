@@ -8,6 +8,10 @@ The [Luau](https://luau.org) language, ported from C++ to [Blood](https://github
 compared with upstream on every script it ships. It is young, and nobody has reviewed its security: don't run scripts with it
 that you don't trust.
 
+[![The bluau film: a black moon with a red ring, and the name bluau in it](assets/bluau-film.jpg)](assets/bluau.mp4)
+
+34 seconds, with sound. A Blood program drew every frame; the moon is from the maps of NASA's Scientific Visualization Studio.
+
 ## Why use it
 
 - **It is the same language.** Scripts, types and error messages are those of Luau 0.751, apart from a few
