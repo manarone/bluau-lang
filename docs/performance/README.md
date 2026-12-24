@@ -70,17 +70,23 @@ In `analysis/`, for any package that depends on it. Both allocate little or noth
 If walks can share memory, a list of marks with the number of the last walk is cheaper still: see `InstanceWalk` in
 [type_function_instances.blood](../../analysis/type_function_instances.blood).
 
-## Where things stand (2026-12-23, before this phase)
+## Where things stand (2026-12-24)
 
-Ratios to upstream 0.751, a plain CMake release build; below 1 is faster.
+Ratios to upstream 0.751, a plain CMake release build; below 1 is less. Means of `perfsuite` on a core of its own, with the worst benchmark
+in brackets. Before this phase, parsing took 1.0x the cycles, compiling 1.3 to 1.5x, machine code 1.75x and type checking 0.5 to 1.9x.
 
 | Work | Instructions | Cycles | Memory |
 |---|---:|---:|---:|
-| Start | 0.3 to 0.5x | 0.4x | 1x |
-| Parse, 1.3 MB | 1.3x | 1.0x | 1x |
-| Compile, 0.4 to 1.3 MB | 1.6 to 1.8x | 1.3 to 1.5x | 1.3 to 1.9x |
-| Generate machine code | 1.8x | 1.75x | 0.9x |
-| Syntax tree as JSON | 0.4x | 0.4x | 0.8x |
-| Type check, new solver | 0.7 to 1.4x | 0.5 to 1.3x | 0.5 to 0.7x |
-| Type check, old solver | 1.6 to 1.9x | 1.0 to 1.9x | 1 to 1.4x |
-| Interpret, time over 150 benchmarks | | 1.2x | |
+| Start | 0.25x | 0.33x | 0.67x |
+| Parse | 0.41x | 0.47x (0.59x) | 0.98x |
+| Compile | 0.38x | 0.35x (0.47x) | 0.95x |
+| Generate machine code | 0.59x | 0.48x (0.59x) | 0.78x |
+| Syntax tree as JSON | 0.21x | 0.20x (0.26x) | 0.58x |
+| Type check, new solver | 0.33x | 0.25x (0.42x) | 0.51x |
+| Type check, old solver | 0.40x | 0.34x (0.40x) | 0.89x |
+| Scripts, default settings on both sides | 0.43x | 0.47x (1.03x) | 0.99x |
+| Scripts, machine code on both sides | 0.93x | 0.92x (1.68x) | 0.89x |
+| Scripts, interpreters only | 1.49x | 1.11x (1.53x) | 0.86x |
+
+Single benchmarks move by some percent with the load of the machine. In the first run, parsing the conformance scripts took 0.73x and machine
+code for chess 0.65x; in three repeats both took at most 0.59x.

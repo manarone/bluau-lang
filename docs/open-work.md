@@ -2,9 +2,9 @@
 
 Known gaps, with what is known about them. Delete an entry in the commit that closes it.
 
-- **Speed of scripts.** Everything else takes at most 0.6x upstream's CPU cycles in each benchmark of the suite. Scripts take 0.50x with
-  the default settings, where upstream interprets, but machine code takes 0.92x upstream's and the interpreters alone compare at 1.19x (means of 37
-  benchmarks). docs/performance/interpreter.md shows why the interpreter can't reach 0.6x everywhere, native.md what is left there.
+- **Speed of scripts.** Everything else takes at most 0.6x upstream's CPU cycles in each benchmark of the suite. Scripts take 0.47x with
+  the default settings, where upstream interprets, but machine code takes 0.92x upstream's and the interpreters alone compare at 1.11x
+  (means of 37 benchmarks). docs/performance/interpreter.md shows why the interpreter can't reach 0.6x everywhere, native.md what is left there.
 - **Machine code on A64.** It needs `ir_lowering_a64` with this VM's layout, like `ir_lowering_x64/bluau_*.blood`, and a machine to test it
   on. Until then `--codegen` interprets there.
 - **Collections after many objects lived at once.** A pool never gets smaller, and each cycle sweeps all of its slots. After 4 million closures
