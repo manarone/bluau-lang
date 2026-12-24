@@ -1,45 +1,30 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
 namespace luau.analysis
 
-priv fn rt_key(mut vm: luau.vm.Vm, p: RuntimePool, index: i32, method: str) -> Name needs { luau.vm.Host } fails { luau.vm.LuaError } {
+/// The name in a string singleton. `prefix` and the function's name are for errors.
+priv fn rt_key(mut vm: luau.vm.Vm, index: i32, prefix: str, op: RuntimeOp) -> Name needs { luau.vm.Host } fails { luau.vm.LuaError } {
     let key = rt_check(mut vm, index)?
-    let .Singleton(v) = p.nodes[key.raw].kind else {
-        fail vm.error("$method: expected to be given a singleton type, but got ${rt_tag(p, key)} instead")
+    let node = vm.guest.records[key.raw]
+    if node.what & RT_WHAT != RT_SINGLETON {
+        fail vm.error("$prefix${rt_name(op)}: expected to be given a singleton type, but got ${rt_tag(vm.guest, key)} instead")
     }
-    let .String(name) = v else { fail vm.error("$method: expected to be given a string singleton type, but got singleton instead") }
-    name
+    if node.a != 2 { fail vm.error("$prefix${rt_name(op)}: expected to be given a string singleton type, but got singleton instead") }
+    Name { raw: node.b }
 }
 
-priv fn rt_property_index(t: RuntimeTable, names: NameTable, k: Name) -> u64 {
-    let lo: u64 = 0
-    let hi = t.props.len()
-    while lo < hi {
-        let m = (hi + lo) / 2
-        if names.less(t.props[m].name, k) { lo = m + 1 } else { hi = m }
-    }
-    lo
-}
-
-priv fn rt_property_store(mut t: RuntimeTable, names: NameTable, prop: RuntimeProp, remove: bool) {
-    let i = rt_property_index(t, names, prop.name)
-    if i < t.props.len() && t.props[i].name == prop.name {
-        if remove { assert (try t.props.remove_copy(i)).is_ok() } else { t.props[i] = prop }
-    } else if !remove { assert (try t.props.insert_copy(i, prop)).is_ok() }
-}
-
-priv fn rt_new_table(mut vm: luau.vm.Vm, mut e: TypeExecution, state: std.sync.Mutex<Option<TypeExecution>>) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+/// `types.newtable`. Reading the arguments can run Luau code.
+priv fn rt_new_table(mut vm: luau.vm.Vm, state: std.sync.Mutex<Vec<TypeExecution>>) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
     if vm.get_top() > 3 { fail vm.error("types.newtable: expected 0-3 arguments, but got ${vm.get_top()}") }
-    let t = RuntimeTable {}
+    let props: Vec<RuntimeProp> = []
     if vm.is_table(1) {
         vm.push_nil()?
         while vm.next(1)? {
-            let key = rt_key(mut vm, e.runtime.pool, -2, "types.newtable")?
-            let prop = RuntimeProp { name: key }
+            let prop = RuntimeProp { name: rt_key(mut vm, -2, "types.", .NewTable)? }
             if vm.is_table(-1) {
-                rt_lookup(mut vm, mut e, state, -1, .Some("read"))?
+                rt_get(mut vm, -1, RT_READ)?
                 prop.read = rt_opt(mut vm, -1)?
                 vm.pop(1)
-                rt_lookup(mut vm, mut e, state, -1, .Some("write"))?
+                rt_get(mut vm, -1, RT_WRITE)?
                 prop.write = rt_opt(mut vm, -1)?
                 vm.pop(1)
             } else {
@@ -47,118 +32,190 @@ priv fn rt_new_table(mut vm: luau.vm.Vm, mut e: TypeExecution, state: std.sync.M
                 prop.read = .Some(value)
                 prop.write = .Some(value)
             }
-            rt_property_store(mut t, e.types.names, prop, false)
+            props.push(prop)
             vm.pop(1)
         }
     } else if !vm.is_none_or_nil(1) { fail vm.type_error(1, "table") }
+    let indexer: Option<(RuntimeId, RuntimeId)> = .None
     if vm.is_table(2) {
-        rt_lookup(mut vm, mut e, state, 2, .Some("index"))?
+        rt_get(mut vm, 2, RT_INDEX)?
         let key = rt_check(mut vm, -1)?
         vm.pop(1)
-        rt_lookup(mut vm, mut e, state, 2, .Some("readresult"))?
+        rt_get(mut vm, 2, RT_READ_RESULT)?
         let value = rt_check(mut vm, -1)?
         vm.pop(1)
-        t.indexer = .Some(RuntimeIndexer { key, value })
+        indexer = .Some((key, value))
     } else if !vm.is_none_or_nil(2) { fail vm.type_error(2, "table") }
-    t.metatable = rt_opt(mut vm, 3)?
-    if t.metatable is .Some(mt) && !(e.runtime.pool.nodes[mt.raw].kind is .Table(_)) {
-        fail vm.error("types.newtable: expected to be given a table type as a metatable, but got ${rt_tag(e.runtime.pool, mt)} instead")
+    let metatable = rt_opt(mut vm, 3)?
+    if metatable is .Some(mt) && rt_what(vm.guest, mt) != RT_TABLE {
+        fail vm.error("types.newtable: expected to be given a table type as a metatable, but got ${rt_tag(vm.guest, mt)} instead")
     }
-    let kind = rt_table(mut e.runtime.pool, move t)
-    rt_push(mut vm, rt_add(mut e.runtime.pool, kind))?
+
+    let t = rt_new_block(mut vm.guest, props.len())
+    let table = rt_add(mut vm.guest, RT_TABLE, t)
+    if props.len() == 1 { rt_insert_prop(mut vm.guest, table, 0, props[0]) }
+    else if !props.is_empty() {
+        state.with { mut e =>
+            for prop in props {
+                if rt_find_prop(vm.guest, t, prop.name) is .Some(i) { rt_set_prop(mut vm.guest, t, i, prop) } else {
+                    let i = rt_prop_place(vm.guest, e[0].types.names, t, prop.name)
+                    rt_insert_prop(mut vm.guest, table, i, prop)
+                }
+            }
+        }
+    }
+    let at = t.to_u64()
+    if indexer is .Some((key, value)) {
+        vm.guest.words[at + RT_TABLE_INDEXER] = 1
+        vm.guest.words[at + RT_TABLE_KEY] = key.raw
+        vm.guest.words[at + RT_TABLE_VALUE] = value.raw
+    }
+    vm.guest.words[at + RT_TABLE_METATABLE] = rt_pack_id(metatable)
+    rt_push(mut vm, table)?
     1
 }
 
-priv fn rt_property_method(mut vm: luau.vm.Vm, mut p: RuntimePool, names: NameTable, op: RuntimeOp, name: str) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
-    let get = op == .ReadProperty || op == .WriteProperty
-    if get { rt_arity(mut vm, "type.$name", 2, "2 arguments")? }
-    else if vm.get_top() < 2 || vm.get_top() > 3 { fail vm.error("type.$name: expected 2-3 arguments, but got ${vm.get_top()}") }
+priv fn rt_not_a_table(mut vm: luau.vm.Vm, x: RuntimeId, op: RuntimeOp, wanted: str) -> luau.vm.LuaError needs { luau.vm.Host } {
+    vm.error("type.${rt_name(op)}: expected self to be $wanted, but got ${rt_tag(vm.guest, x)} instead")
+}
+
+priv fn rt_read_property(mut vm: luau.vm.Vm, op: RuntimeOp) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    rt_arity(mut vm, op, 2, "2 arguments")?
     let x = rt_check(mut vm, 1)?
-    let .Table(t) = p.nodes[x.raw].kind else {
-        let expected = if get { "either a table" } else { "a table" }
-        fail vm.error("type.$name: expected self to be $expected, but got ${rt_tag(p, x)} instead")
+    if rt_what(vm.guest, x) != RT_TABLE { fail rt_not_a_table(mut vm, x, op, "either a table") }
+    let name = rt_key(mut vm, 2, "type.", op)?
+    let t = vm.guest.records[x.raw].a
+    let found: Option<RuntimeId> = .None
+    if rt_find_prop(vm.guest, t, name) is .Some(i) {
+        let prop = rt_prop(vm.guest, t, i)
+        found = if op == .ReadProperty { prop.read } else { prop.write }
     }
-    if !get { rt_check_mutable(mut vm, p, x, name)? }
-    let key = rt_key(mut vm, p, 2, "type.$name")?
-    let i = rt_property_index(p.tables[t], names, key)
-    let prop = if i < p.tables[t].props.len() && p.tables[t].props[i].name == key { p.tables[t].props[i] } else { RuntimeProp { name: key } }
-    if get {
-        rt_push_optional(mut vm, mut p, if op == .ReadProperty { prop.read } else { prop.write })?
-        return 1
-    }
+    rt_push_optional(mut vm, found)?
+    1
+}
+
+/// `setproperty`, `setreadproperty` and `setwriteproperty`
+priv fn rt_set_property(mut vm: luau.vm.Vm, state: std.sync.Mutex<Vec<TypeExecution>>, op: RuntimeOp) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    if vm.get_top() < 2 || vm.get_top() > 3 { fail vm.error("type.${rt_name(op)}: expected 2-3 arguments, but got ${vm.get_top()}") }
+    let x = rt_check(mut vm, 1)?
+    if rt_what(vm.guest, x) != RT_TABLE { fail rt_not_a_table(mut vm, x, op, "a table") }
+    rt_check_mutable(mut vm, x, op)?
+    let name = rt_key(mut vm, 2, "type.", op)?
     let value = rt_opt(mut vm, 3)?
+
+    let t = rt_own_table(mut vm.guest, x)
+    let known = rt_find_prop(vm.guest, t, name)
+    let prop = if known is .Some(i) { rt_prop(vm.guest, t, i) } else { RuntimeProp { name } }
     if op != .SetWriteProperty { prop.read = value }
     if op != .SetReadProperty { prop.write = value }
-    rt_property_store(mut p.tables[t], names, prop, prop.read.is_none() && prop.write.is_none())
+    let remove = prop.read.is_none() && prop.write.is_none()
+    if known is .Some(i) {
+        if remove { rt_remove_prop(mut vm.guest, t, i) } else { rt_set_prop(mut vm.guest, t, i, prop) }
+    } else if !remove {
+        let i = state.with { mut e => rt_prop_place(vm.guest, e[0].types.names, t, name) }
+        rt_insert_prop(mut vm.guest, x, i, prop)
+    }
     0
 }
 
-priv fn rt_set_table(mut vm: luau.vm.Vm, mut p: RuntimePool, op: RuntimeOp, name: str) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
-    if op == .SetReadIndexer || op == .SetWriteIndexer {
-        fail vm.error("type.$name: luau does not yet support separate read/write types for indexers.")
-    }
-    if op == .SetIndexer { rt_arity(mut vm, "type.setindexer", 3, "3 arguments")? }
-    else { rt_arity(mut vm, "type.setmetatable", 2, "2 arguments")? }
+priv fn rt_set_indexer(mut vm: luau.vm.Vm, op: RuntimeOp) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    if op != .SetIndexer { fail vm.error("type.${rt_name(op)}: luau does not yet support separate read/write types for indexers.") }
+    rt_arity(mut vm, op, 3, "3 arguments")?
     let x = rt_check(mut vm, 1)?
-    let .Table(t) = p.nodes[x.raw].kind else {
-        let expected = if op == .SetIndexer { "either a table" } else { "a table" }
-        fail vm.error("type.$name: expected self to be $expected, but got ${rt_tag(p, x)} instead")
-    }
-    rt_check_mutable(mut vm, p, x, name)?
+    if rt_what(vm.guest, x) != RT_TABLE { fail rt_not_a_table(mut vm, x, op, "either a table") }
+    rt_check_mutable(mut vm, x, op)?
     let key = rt_check(mut vm, 2)?
-    if op == .SetIndexer {
-        let value = rt_check(mut vm, 3)?
-        p.tables[t].indexer = if p.nodes[key.raw].kind is .Never { .None } else { .Some(RuntimeIndexer { key, value }) }
-    } else {
-        if !(p.nodes[key.raw].kind is .Table(_)) {
-            fail vm.error("type.setmetatable: expected the argument to be a table, but got ${rt_tag(p, key)} instead")
-        }
-        p.tables[t].metatable = .Some(key)
-    }
+    let value = rt_check(mut vm, 3)?
+    let at = rt_own_table(mut vm.guest, x).to_u64()
+    vm.guest.words[at + RT_TABLE_INDEXER] = if rt_what(vm.guest, key) == RT_NEVER { 0 } else { 1 }
+    vm.guest.words[at + RT_TABLE_KEY] = key.raw
+    vm.guest.words[at + RT_TABLE_VALUE] = value.raw
     0
 }
 
-priv fn rt_field(mut vm: luau.vm.Vm, mut p: RuntimePool, k: str, v: RuntimeId) needs { luau.vm.Host } fails { luau.vm.LuaError } {
-    rt_push(mut vm, rt_shallow_copy(mut p, v))?
-    vm.set_field(-2, k)?
+priv fn rt_set_metatable(mut vm: luau.vm.Vm) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    rt_arity(mut vm, .SetMetatable, 2, "2 arguments")?
+    let x = rt_check(mut vm, 1)?
+    if rt_what(vm.guest, x) != RT_TABLE { fail rt_not_a_table(mut vm, x, .SetMetatable, "a table") }
+    rt_check_mutable(mut vm, x, .SetMetatable)?
+    let metatable = rt_check(mut vm, 2)?
+    if rt_what(vm.guest, metatable) != RT_TABLE {
+        fail vm.error("type.setmetatable: expected the argument to be a table, but got ${rt_tag(vm.guest, metatable)} instead")
+    }
+    let at = rt_own_table(mut vm.guest, x).to_u64()
+    vm.guest.words[at + RT_TABLE_METATABLE] = metatable.raw + 1
+    0
 }
 
-priv fn rt_get_table(mut vm: luau.vm.Vm, mut p: RuntimePool, op: RuntimeOp, name: str) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
-    let parent = op == .ReadParent || op == .WriteParent
-    let method = if parent { "type.parent" } else { "type.$name" }
-    rt_arity(mut vm, method, 1, "1 arguments")?
+/// `readparent` and `writeparent`, which are the same
+priv fn rt_get_parent(mut vm: luau.vm.Vm) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    if vm.get_top() != 1 { fail vm.error("type.parent: expected 1 arguments, but got ${vm.get_top()}") }
     let x = rt_check(mut vm, 1)?
-    let t = match p.nodes[x.raw].kind {
-        .Extern(i, _) => i
-        .Table(i) if !parent => i
-        _ => {
-            let wanted = if parent { "expected self to be a class" }
-                else if op == .Metatable { "expected self to be a table or class" }
-                else if op == .Indexer { "self to be either a table or class" }
-                else { "expected self to be either a table or class" }
-            fail vm.error("$method: $wanted, but got ${rt_tag(p, x)} instead")
-        }
+    if rt_what(vm.guest, x) != RT_EXTERN { fail vm.error("type.parent: expected self to be a class, but got ${rt_tag(vm.guest, x)} instead") }
+    let parent = rt_unpack_id(rt_table_word(vm.guest, vm.guest.records[x.raw].a, RT_TABLE_PARENT))
+    rt_push_optional(mut vm, parent)?
+    1
+}
+
+/// The block of the table or class that a method is called with. The errors of upstream differ from method to method.
+priv fn rt_table_self(mut vm: luau.vm.Vm, op: RuntimeOp) -> u32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    rt_arity(mut vm, op, 1, "1 arguments")?
+    let x = rt_check(mut vm, 1)?
+    let what = rt_what(vm.guest, x)
+    if what != RT_TABLE && what != RT_EXTERN {
+        let wanted = if op == .Metatable { "expected self to be a table or class" }
+            else if op == .Indexer { "self to be either a table or class" }
+            else { "expected self to be either a table or class" }
+        fail vm.error("type.${rt_name(op)}: $wanted, but got ${rt_tag(vm.guest, x)} instead")
     }
-    if parent || op == .Metatable {
-        let result = if parent { p.tables[t].parent } else { p.tables[t].metatable }
-        rt_push_optional(mut vm, mut p, result)?
-    } else if op == .Properties {
-        vm.create_table(p.tables[t].props.len(), 0)?
-        for i in 0..p.tables[t].props.len() {
-            let prop = p.tables[t].props[i]
-            rt_push(mut vm, rt_add(mut p, .Singleton(.String(prop.name))))?
-            vm.create_table(0, (if prop.read.is_some() { 1u64 } else { 0u64 }) + (if prop.write.is_some() { 1u64 } else { 0u64 }))?
-            if prop.read is .Some(r) { rt_field(mut vm, mut p, "read", r)? }
-            if prop.write is .Some(w) { rt_field(mut vm, mut p, "write", w)? }
-            vm.raw_set(-3)?
+    vm.guest.records[x.raw].a
+}
+
+priv fn rt_get_metatable(mut vm: luau.vm.Vm) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    let t = rt_table_self(mut vm, .Metatable)?
+    let metatable = rt_unpack_id(rt_table_word(vm.guest, t, RT_TABLE_METATABLE))
+    rt_push_optional(mut vm, metatable)?
+    1
+}
+
+priv fn rt_properties(mut vm: luau.vm.Vm) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    let t = rt_table_self(mut vm, .Properties)?
+    let count = rt_prop_count(vm.guest, t)
+    vm.create_table(count, 0)?
+    for i in 0..count {
+        let prop = rt_prop(vm.guest, t, i)
+        rt_push_new(mut vm, RT_SINGLETON, 2, prop.name.raw)?
+        vm.create_table(0, (if prop.read.is_some() { 1u64 } else { 0u64 }) + (if prop.write.is_some() { 1u64 } else { 0u64 }))?
+        if prop.read is .Some(x) {
+            rt_push_copy(mut vm, x)?
+            rt_set(mut vm, RT_READ)?
         }
-    } else if p.tables[t].indexer is .Some(idx) {
-        vm.create_table(0, if op == .Indexer { 3 } else { 2 })?
-        rt_field(mut vm, mut p, "index", idx.key)?
-        if op == .Indexer {
-            rt_field(mut vm, mut p, "readresult", idx.value)?
-            rt_field(mut vm, mut p, "writeresult", idx.value)?
-        } else { rt_field(mut vm, mut p, "result", idx.value)? }
-    } else { vm.push_nil()? }
+        if prop.write is .Some(x) {
+            rt_push_copy(mut vm, x)?
+            rt_set(mut vm, RT_WRITE)?
+        }
+        vm.raw_set(-3)?
+    }
+    1
+}
+
+/// `indexer`, `readindexer` and `writeindexer`
+priv fn rt_get_indexer(mut vm: luau.vm.Vm, op: RuntimeOp) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    let t = rt_table_self(mut vm, op)?
+    if rt_table_word(vm.guest, t, RT_TABLE_INDEXER) == 0 {
+        vm.push_nil()?
+        return 1
+    }
+    let key = RuntimeId { raw: rt_table_word(vm.guest, t, RT_TABLE_KEY) }
+    let value = RuntimeId { raw: rt_table_word(vm.guest, t, RT_TABLE_VALUE) }
+    vm.create_table(0, if op == .Indexer { 3 } else { 2 })?
+    rt_push_copy(mut vm, key)?
+    rt_set(mut vm, RT_INDEX)?
+    rt_push_copy(mut vm, value)?
+    if op == .Indexer {
+        rt_set(mut vm, RT_READ_RESULT)?
+        rt_push_copy(mut vm, value)?
+        rt_set(mut vm, RT_WRITE_RESULT)?
+    } else { rt_set(mut vm, RT_RESULT)? }
     1
 }

@@ -34,7 +34,8 @@ priv const SUBTYPING_REASONING_LIMIT: u64 = 100
 /// buckets that their hash doesn't lead to, are not found there, and only move when the table grows. So this keeps the
 /// buckets that upstream would use, but only has memory for the entries.
 ///
-/// The order differs for paths with a reduction or a mapped generic pack, as upstream hashes the address of those.
+/// The order differs for paths with a reduction or a mapped generic pack, as upstream hashes the address of those. The number
+/// of a type can't stand in for it: that depends on which modules are in the store, and so on how threads shared the work.
 pub struct SubtypingReasonings {
     /// By bucket
     priv entries: Vec<ReasoningEntry> = []
@@ -135,35 +136,45 @@ priv fn first_bucket(e: ReasoningEntry, variance: SubtypingVariance, violation: 
 }
 
 /// `PathHash`
-priv fn hash_path(names: NameTable, path: TypePath) -> u64 {
+priv fn hash_path(names: NameTable, path: TypePath) -> u64 { hash_components(names, path.components) }
+
+priv fn hash_components(names: NameTable, path: [PathComponent]) -> u64 {
     let hash: u64 = 0
-    for c in path.components { hash ^= hash_component(names, c) }
+    for c in path { hash ^= hash_component(names, c) }
     hash
+}
+
+priv fn type_field_number(field: TypeField) -> u32 {
+    match field {
+        .Table => 0
+        .Metatable => 1
+        .LowerBound => 2
+        .UpperBound => 3
+        .IndexLookup => 4
+        .IndexResult => 5
+        .Negated => 6
+        .Variadic => 7
+    }
+}
+
+priv fn pack_field_number(field: PackField) -> u32 {
+    match field {
+        .Arguments => 0
+        .Returns => 1
+        .Tail => 2
+    }
 }
 
 priv fn hash_component(names: NameTable, c: PathComponent) -> u64 {
     match c {
         .Property { name, is_read } => luau.config.hash_std_string(names.bytes(name)) ^ (if is_read { 1 } else { 0 })
         .Index(i) => i.index
-        .Type(field) => match field {
-            .Table => 0
-            .Metatable => 1
-            .LowerBound => 2
-            .UpperBound => 3
-            .IndexLookup => 4
-            .IndexResult => 5
-            .Negated => 6
-            .Variadic => 7
-        }
-        .Pack(field) => match field {
-            .Arguments => 0
-            .Returns => 1
-            .Tail => 2
-        }
+        .Type(field) => type_field_number(field).to_u64()
+        .Pack(field) => pack_field_number(field).to_u64()
         .PackSlice(start) => start
         // Upstream has the address of the type.
-        .Reduction(ty) => ty.raw.to_u64() * 16
-        .GenericPackMapping(tp) => tp.raw.to_u64() * 16
+        .Reduction(_) => 16
+        .GenericPackMapping(_) => 32
     }
 }
 
@@ -222,155 +233,53 @@ pub fn explain_property_modifier_violation(names: NameTable, sub_path: TypePath)
     std.bytes.Bytes.into_vec(move out)
 }
 
-// Results
+// What upstream does to the reasonings of a result. See `ReasonStep`.
 
-pub struct SubtypingResult {
-    pub is_subtype: bool = false
-    pub normalization_too_complex: bool = false
-    pub is_cacheable: bool = true
-    pub is_error_suppressing: bool = false
-    /// If this subtype result required testing free types, we might be making
-    /// assumptions about what the free type eventually resolves to.  If so,
-    /// this is set.
-    pub assuming_constraints: bool = false
-    pub errors: Vec<TypeError> = []
-    /// The reason for is_subtype to be false. May not be present even if
-    /// is_subtype is false, depending on the input types.
-    pub reasoning: SubtypingReasonings = SubtypingReasonings {}
-    /// If any generic bounds were invalid, report them here
-    pub generic_bounds_mismatches: Vec<GenericBoundsMismatch> = []
-}
-
-/// `SubtypingResult{isSubtype}`
-priv fn subtyping_answer(is_subtype: bool) -> SubtypingResult { SubtypingResult { is_subtype } }
-
-/// `SubtypingResult{false, /* normalizationTooComplex */ true}`
-priv fn subtyping_too_complex() -> SubtypingResult { SubtypingResult { normalization_too_complex: true } }
-
-/// `SubtypingResult{isSubtype, /* normalizationTooComplex */ false, /* isCacheable */ false}`
-priv fn subtyping_answer_for_now(is_subtype: bool) -> SubtypingResult { SubtypingResult { is_subtype, is_cacheable: false } }
-
-/// `andAlso`: both must hold.
-pub fn SubtypingResult.and_also(mut r: SubtypingResult, move other: SubtypingResult) {
-    // If the other result is not a subtype, we want to join all of its
-    // reasonings to this one. If this result already has reasonings of its own,
-    // those need to be attributed here whenever this _also_ failed.
-    if !other.is_subtype {
-        let reasoning = std.mem.replace(mut other.reasoning, SubtypingReasonings {})
-        if r.is_subtype { r.reasoning = move reasoning } else { merge_reasonings(mut r.reasoning, move reasoning) }
-    }
-    r.is_subtype = r.is_subtype && other.is_subtype
-    r.is_error_suppressing = r.is_error_suppressing || other.is_error_suppressing
-    r.assuming_constraints = r.assuming_constraints || other.assuming_constraints
-    r.join_rest(move other)
-}
-
-/// `orElse`: one of the two must hold.
-pub fn SubtypingResult.or_else(mut r: SubtypingResult, move other: SubtypingResult) {
-    // If this result is a subtype, we do not join the reasoning lists. If this
-    // result is not a subtype, but the other is a subtype, we want to _clear_
-    // our reasoning list. If both results are not subtypes, we join the
-    // reasoning lists.
-    if !r.is_subtype {
-        if other.is_subtype {
-            r.reasoning.clear()
-            r.assuming_constraints = other.assuming_constraints
-        } else {
-            merge_reasonings(mut r.reasoning, std.mem.replace(mut other.reasoning, SubtypingReasonings {}))
-            r.is_error_suppressing = r.is_error_suppressing || other.is_error_suppressing
-        }
-    } else if other.is_subtype {
-        r.assuming_constraints = r.assuming_constraints && other.assuming_constraints
-    }
-    r.is_subtype = r.is_subtype || other.is_subtype
-    r.join_rest(move other)
-}
-
-priv fn SubtypingResult.join_rest(mut r: SubtypingResult, move other: SubtypingResult) {
-    r.normalization_too_complex = r.normalization_too_complex || other.normalization_too_complex
-    r.is_cacheable = r.is_cacheable && other.is_cacheable
-    if !other.errors.is_empty() { r.errors.append_move(std.mem.replace(mut other.errors, [])) }
-    if !other.generic_bounds_mismatches.is_empty() {
-        r.generic_bounds_mismatches.append_move(std.mem.replace(mut other.generic_bounds_mismatches, []))
-    }
-}
-
-/// `withSubComponent`
-pub fn SubtypingResult.within_sub(mut r: SubtypingResult, names: NameTable, c: PathComponent) {
-    // Nothing reads the reasoning of a successful result: and_also and or_else drop it, and negating
-    // discards it.
-    if r.is_subtype { return }
-    if r.reasoning.is_empty() {
-        r.reasoning.insert(names, SubtypingReasoning { sub_path: TypePath.of([c]), super_path: TypePath {} })
+/// `withSubPath`: puts these components in front of every path into the subtype.
+pub fn SubtypingReasonings.prefix_sub(mut s: SubtypingReasonings, names: NameTable, path: [PathComponent]) {
+    if s.entries.is_empty() {
+        s.insert(names, SubtypingReasoning { sub_path: TypePath.of(path), super_path: TypePath {} })
         return
     }
-    let hash = hash_component(names, c)
-    for e in mut r.reasoning.entries {
-        e.reasoning.sub_path.components.insert_copy(0, c) ?? ()
+    let hash = hash_components(names, path)
+    for e in mut s.entries {
+        put_in_front(mut e.reasoning.sub_path, path)
         e.sub_hash ^= hash
     }
 }
 
-/// `withSuperComponent`
-pub fn SubtypingResult.within_super(mut r: SubtypingResult, names: NameTable, c: PathComponent) {
-    if r.is_subtype { return }
-    if r.reasoning.is_empty() {
-        r.reasoning.insert(names, SubtypingReasoning { sub_path: TypePath {}, super_path: TypePath.of([c]) })
+/// `withSuperPath`
+pub fn SubtypingReasonings.prefix_super(mut s: SubtypingReasonings, names: NameTable, path: [PathComponent]) {
+    if s.entries.is_empty() {
+        s.insert(names, SubtypingReasoning { sub_path: TypePath {}, super_path: TypePath.of(path) })
         return
     }
-    let hash = hash_component(names, c)
-    for e in mut r.reasoning.entries {
-        e.reasoning.super_path.components.insert_copy(0, c) ?? ()
+    let hash = hash_components(names, path)
+    for e in mut s.entries {
+        put_in_front(mut e.reasoning.super_path, path)
         e.super_hash ^= hash
     }
 }
 
-/// `withBothComponent`
-pub fn SubtypingResult.within_both(mut r: SubtypingResult, names: NameTable, c: PathComponent) {
-    r.within_sub(names, c)
-    r.within_super(names, c)
-}
-
-/// `withSubPath`, for a path of two components.
-pub fn SubtypingResult.within_sub_path(mut r: SubtypingResult, names: NameTable, first: PathComponent, second: PathComponent) {
-    if r.is_subtype { return }
-    if r.reasoning.is_empty() {
-        r.reasoning.insert(names, SubtypingReasoning { sub_path: TypePath.of([first, second]), super_path: TypePath {} })
-        return
-    }
-    r.within_sub(names, second)
-    r.within_sub(names, first)
-}
-
-/// `withSuperPath`, for a path of two components.
-pub fn SubtypingResult.within_super_path(mut r: SubtypingResult, names: NameTable, first: PathComponent, second: PathComponent) {
-    if r.is_subtype { return }
-    if r.reasoning.is_empty() {
-        r.reasoning.insert(names, SubtypingReasoning { sub_path: TypePath {}, super_path: TypePath.of([first, second]) })
-        return
-    }
-    r.within_super(names, second)
-    r.within_super(names, first)
+priv fn put_in_front(mut path: TypePath, start: [PathComponent]) {
+    let joined: Vec<PathComponent> = Vec.with_capacity(path.components.len() + start.len())
+    for c in start { joined.push(c) }
+    joined.append_copy(path.components)
+    path.components = move joined
 }
 
 /// `withPropertyModifierViolation`
-pub fn SubtypingResult.mark_property_modifier_violation(mut r: SubtypingResult) {
-    for e in mut r.reasoning.entries { e.reasoning.is_property_modifier_violation = true }
+pub fn SubtypingReasonings.mark_property_modifier_violation(mut s: SubtypingReasonings) {
+    for e in mut s.entries { e.reasoning.is_property_modifier_violation = true }
 }
 
-/// Turns a covariant result into a contravariant one, whose types are the other way around.
-///
-/// If we don't swap the paths here, we will end up producing an invalid path
-/// whenever we involve contravariance. We'll end up appending path
-/// components that should belong to the supertype to the subtype, and vice
-/// versa.
-pub fn SubtypingResult.turn_around(mut r: SubtypingResult, names: NameTable) {
-    if r.is_subtype { return }
-    if r.reasoning.is_empty() {
-        r.reasoning.insert(names, SubtypingReasoning { sub_path: TypePath {}, super_path: TypePath {}, variance: .Contravariant })
+/// Swaps the subtype and the supertype.
+pub fn SubtypingReasonings.turn_around(mut s: SubtypingReasonings, names: NameTable) {
+    if s.entries.is_empty() {
+        s.insert(names, SubtypingReasoning { sub_path: TypePath {}, super_path: TypePath {}, variance: .Contravariant })
         return
     }
-    for e in mut r.reasoning.entries {
+    for e in mut s.entries {
         let sub_path = std.mem.replace(mut e.reasoning.sub_path, TypePath {})
         e.reasoning.sub_path = std.mem.replace(mut e.reasoning.super_path, move sub_path)
         let sub_hash = e.sub_hash
@@ -386,11 +295,28 @@ pub fn SubtypingResult.turn_around(mut r: SubtypingResult, names: NameTable) {
     }
 }
 
-pub fn SubtypingResult.make_invariant(mut r: SubtypingResult, names: NameTable) {
-    if r.is_subtype { return }
-    if r.reasoning.is_empty() {
-        r.reasoning.insert(names, SubtypingReasoning { sub_path: TypePath {}, super_path: TypePath {}, variance: .Invariant })
+pub fn SubtypingReasonings.make_invariant(mut s: SubtypingReasonings, names: NameTable) {
+    if s.entries.is_empty() {
+        s.insert(names, SubtypingReasoning { sub_path: TypePath {}, super_path: TypePath {}, variance: .Invariant })
         return
     }
-    for e in mut r.reasoning.entries { e.reasoning.variance = .Invariant }
+    for e in mut s.entries { e.reasoning.variance = .Invariant }
+}
+
+/// What a test from outside found out.
+pub struct SubtypingResult {
+    pub is_subtype: bool = false
+    pub normalization_too_complex: bool = false
+    pub is_cacheable: bool = true
+    pub is_error_suppressing: bool = false
+    /// If this subtype result required testing free types, we might be making
+    /// assumptions about what the free type eventually resolves to.  If so,
+    /// this is set.
+    pub assuming_constraints: bool = false
+    pub errors: Vec<TypeError> = []
+    /// The reason for is_subtype to be false. May not be present even if
+    /// is_subtype is false, depending on the input types.
+    pub reasoning: SubtypingReasonings = SubtypingReasonings {}
+    /// If any generic bounds were invalid, report them here
+    pub generic_bounds_mismatches: Vec<GenericBoundsMismatch> = []
 }

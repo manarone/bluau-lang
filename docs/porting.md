@@ -167,7 +167,11 @@ Generated code can't be run from safe Blood, so this is the one exception to the
 own, `native/`, the only one that may use `ffi`. Everything else stays as safe as before, and a program that doesn't depend on
 `luau.native` contains none of it.
 
-- **Off by default.** `bluau` interprets unless `--codegen` is given, as upstream does. The VM reaches machine code through four
+- **On by default in `bluau`, unlike upstream.** Without a flag it does what `--codegen-lazy` does: it interprets and compiles the
+  functions that run a lot. `--no-codegen` only interprets, and so does every machine that `luau.native` doesn't support, without a
+  message. `--counters` alone interprets too, because it writes down what machine code counted. What a script prints must not depend on
+  whether or when a function was compiled.
+- **Off in the library.** An embedder that wants machine code asks for it. The VM reaches it through four
   operations of `luau.vm.Host`, whose defaults do nothing. They are resolved at compile time, so with the default
   `has_machine_code() -> bool { false }` nothing about machine code is left in the interpreter. (A service of its own would have
   had to be named by every function that can call a script.)

@@ -9,58 +9,77 @@ priv fn string_details(p: Parser, t: Lexeme) -> CstString {
     let style: CstQuoteStyle = match t.kind {
         .RawString => .QuotedRaw
         .InterpStringSimple => .QuotedInterp
-        _ => if t.single_quoted(p.l.source) { .QuotedSingle } else { .QuotedDouble }
+        _ => if t.single_quoted(p.ast.names) { .QuotedSingle } else { .QuotedDouble }
     }
-    CstString { source_string: copy_bytes(t.data(p.l.source)), quote_style: style,
-        block_depth: if style == .QuotedRaw { t.block_depth(p.l.source) } else { 0 } }
+    CstString { source_string: copy_bytes(t.data(p.ast.names)), quote_style: style,
+        block_depth: if style == .QuotedRaw { t.block_depth(p.ast.names) } else { 0 } }
+}
+
+// The value of a string is its text in the source, unless there is something to replace.
+priv fn string_value(mut p: Parser, t: Lexeme) -> Option<Text> {
+    if t.escaped {
+        if t.kind != .RawString { return unescape(mut p.ast.names, t.start, t.length) }
+        return .Some(p.ast.add_text(fixup_multiline_string(t.data(p.ast.names))))
+    }
+    let text = Text { start: t.start, count: t.length }
+    // The line feed right after the bracket isn't part of a long string.
+    if t.kind == .RawString && t.length != 0 && p.ast.names.store[t.start] == '\n' {
+        text.start += 1
+        text.count -= 1
+    }
+    .Some(text)
 }
 
 priv fn char_array(mut p: Parser) -> Option<Text> {
-    let t = p.l.current
+    let text = string_value(mut p, p.l.current)
     next_lexeme(mut p)
-    let bytes = if t.kind == .RawString { Option.Some(fixup_multiline_string(t.data(p.l.source))) }
-        else { fixup_quoted_string(t.data(p.l.source)) }
-    .Some(p.ast.add_text(bytes?))
+    text
 }
 
 priv fn parse_string(mut p: Parser) -> ExprId fails { ParseAbort } {
-    let t = p.l.current
     let quote_style: QuoteStyle = if p.l.current.kind == .RawString { .QuotedRaw } else { .QuotedSimple }
-    let .Some(value) = char_array(mut p) else { return expr_error(mut p, t.loc, [], MALFORMED_ESCAPE.clone())? }
-    let node = p.ast.add_expr(t.loc, .ConstantString { value, quote_style })
-    if p.options.store_cst_data { p.cst.nodes.insert(.Expr(node), .ExprConstantString(string_details(p, t))) }
+    let .Some(value) = string_value(mut p, p.l.current) else {
+        let loc = p.l.current.loc
+        next_lexeme(mut p)
+        return expr_error(mut p, loc, [], MALFORMED_ESCAPE.clone())?
+    }
+    let node = p.ast.add_expr(p.l.current.loc, .ConstantString { value, quote_style })
+    if p.options.store_cst_data { p.cst.nodes.insert(.Expr(node), .ExprConstantString(string_details(p, p.l.current))) }
+    next_lexeme(mut p)
     node
 }
 
 priv fn interp_string(mut p: Parser) -> ExprId fails { ParseAbort } {
     let start = p.l.current.loc
     let end = start
-    let strings: Vec<Text> = []
+    let strings = p.text_stack.len()
+    let expressions = p.expr_stack.len()
     let source_strings: Vec<Vec<u8>> = []
     let string_positions: Vec<Position> = []
-    let expressions: Vec<ExprId> = []
     loop {
         let t = p.l.current
         end = t.loc
         if p.options.store_cst_data {
-            source_strings.push(copy_bytes(t.data(p.l.source)))
+            source_strings.push(copy_bytes(t.data(p.ast.names)))
             string_positions.push(end.begin)
         }
-        let bytes = fixup_quoted_string(t.data(p.l.source))
+        let text = string_value(mut p, t)
         next_lexeme(mut p)
-        let .Some(value) = bytes else {
+        let .Some(value) = text else {
             return expr_error(mut p, Location.join(start, end), [], "Interpolated string literal contains malformed escape sequence")?
         }
-        strings.push(p.ast.add_text(value))
+        p.text_stack.push(value)
         if t.kind is .InterpStringEnd | .InterpStringSimple { break }
         if p.l.current.kind is .InterpStringMid | .InterpStringEnd | .BrokenString {
             let message = if p.l.current.kind == .BrokenString { "Malformed interpolated string; did you forget to add a '`'?" }
                 else { "Malformed interpolated string, expected expression inside '{}'" }
             next_lexeme(mut p)
-            expressions.push(expr_error(mut p, end, [], move message)?)
+            let error = expr_error(mut p, end, [], move message)?
+            p.expr_stack.push(error)
             break
         }
-        expressions.push(expression(mut p, 0)?)
+        let expr = expression(mut p, 0)?
+        p.expr_stack.push(expr)
         match p.l.current.kind {
             .InterpStringBegin | .InterpStringMid | .InterpStringEnd => ()
             .BrokenInterpDoubleBrace => {
@@ -80,13 +99,14 @@ priv fn interp_string(mut p: Parser) -> ExprId fails { ParseAbort } {
             _ => return expr_error(mut p, end, [], "Malformed interpolated string, got ${describe(p)}")?
         }
     }
-    finish_interp_string(mut p, Location.join(start, end), move strings, move expressions, move source_strings, move string_positions)
+    finish_interp_string(mut p, Location.join(start, end), strings, expressions, move source_strings, move string_positions)
 }
 
 @inline(never)
-priv fn finish_interp_string(mut p: Parser, loc: Location, move strings: Vec<Text>, move expressions: Vec<ExprId>,
+priv fn finish_interp_string(mut p: Parser, loc: Location, strings: u64, expressions: u64,
     move source_strings: Vec<Vec<u8>>, move string_positions: Vec<Position>) -> ExprId {
-    let node = p.ast.add_expr(loc, .InterpString { strings: p.ast.add_list(strings), expressions: p.ast.add_list(expressions) })
+    let node = p.ast.add_expr(loc, .InterpString { strings: take_list(mut p.text_stack, mut p.ast.lists.texts, strings),
+        expressions: take_list(mut p.expr_stack, mut p.ast.lists.exprs, expressions) })
     if p.options.store_cst_data { p.cst.nodes.insert(.Expr(node), .ExprInterpString { source_strings, string_positions }) }
     node
 }
@@ -119,7 +139,27 @@ priv fn parse_double(data: [u8]) -> (f64, ConstantNumberParseResult) {
     (value, .Ok)
 }
 
+priv const POWERS_OF_TEN: [f64; 16] = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0,
+    10000000000.0, 100000000000.0, 1000000000000.0, 10000000000000.0, 100000000000000.0, 1000000000000000.0]
+
 pub fn number_literal(data: [u8]) -> (f64, ConstantNumberParseResult) {
+    // The digits and the power of ten of a short number are exact, so that one division rounds correctly.
+    if data.len() <= 16 {
+        let value: u64 = 0
+        let digits: u64 = 0
+        let point: u64 = 0
+        let plain = for c in data {
+            if digit(c) {
+                value = value * 10 + (c - '0').to_u64()
+                digits += 1
+            } else if c == '.' && point == 0 { point = digits + 1 }
+            else { break false }
+        } else { true }
+        if plain && digits > 0 && digits <= 15 {
+            let x = value.to_f64()
+            return (if point == 0 { x } else { x / POWERS_OF_TEN[digits + 1 - point] }, .Ok)
+        }
+    }
     for c in data {
         if c == '_' {
             let digits = Vec.with_capacity<u8>(data.len())
@@ -131,12 +171,15 @@ pub fn number_literal(data: [u8]) -> (f64, ConstantNumberParseResult) {
 }
 
 priv fn parse_number(mut p: Parser) -> ExprId fails { ParseAbort } {
-    let t = p.l.current
-    let (value, parse_result) = number_literal(t.data(p.l.source))
+    let (value, parse_result) = number_literal(p.l.current.data(p.ast.names))
+    if parse_result == .Malformed {
+        let loc = p.l.current.loc
+        next_lexeme(mut p)
+        return expr_error(mut p, loc, [], "Malformed number")?
+    }
+    let node = p.ast.add_expr(p.l.current.loc, .ConstantNumber { value, parse_result })
+    if p.options.store_cst_data { p.cst.nodes.insert(.Expr(node), .ExprConstantNumber(copy_bytes(p.l.current.data(p.ast.names)))) }
     next_lexeme(mut p)
-    if parse_result == .Malformed { return expr_error(mut p, t.loc, [], "Malformed number")? }
-    let node = p.ast.add_expr(t.loc, .ConstantNumber { value, parse_result })
-    if p.options.store_cst_data { p.cst.nodes.insert(.Expr(node), .ExprConstantNumber(copy_bytes(t.data(p.l.source)))) }
     node
 }
 

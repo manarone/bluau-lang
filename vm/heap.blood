@@ -70,14 +70,6 @@ pub struct Heap {
     pub free_classes: Vec<u32>,
     pub free_objects: Vec<u32>,
 
-    /// Hash table for strings: the first string of each bucket.
-    pub strt: Vec<u32>,
-    /// Number of strings in the table.
-    pub strt_nuse: u64,
-    pub strt_shift: u32,
-    pub saltmult: u32,
-    pub saltadd: u32,
-
     pub currentwhite: u8,
     /// State of the garbage collector.
     pub gcstate: u8,
@@ -101,8 +93,6 @@ pub struct Heap {
     pub sweeppool: u32,
     pub sweepat: u64,
     pub sweepend: u64,
-    /// Objects of the current run that are to be freed.
-    pub dead: Vec<u32>,
     /// First of the double linked list of all open upvalues.
     pub uvhead: UpvalId,
     /// Total amount of memory used by each memory category besides the first one, which has the rest of `totalbytes`: programs
@@ -120,6 +110,8 @@ pub struct Heap {
 
     pub lazychunks: Vec<LazyChunk>,
     pub spare: SpareParts,
+    /// Free slots of the pool of closures by the number of upvalues they have room for; the last list is for more than seven.
+    spare_closures: [Vec<u32>; 9],
     /// What `propagate_quickly` leaves to its caller.
     rare: Vec<GcRef>,
     /// Stacks and call frames of freed threads that never grew, for new threads.
@@ -129,6 +121,9 @@ pub struct Heap {
     pub unused_code: Vec<u32>,
     /// The memory that has machine code. `luau.native` allocates and frees it.
     pub code_blocks: Vec<MachineBlock>,
+    pub code_arena: CodeArena = CodeArena {},
+    pub strt: StringTable,
+    pub patterns: luau.vm.kernel.PatternCache,
 }
 
 /// How many stacks to keep.
@@ -237,7 +232,7 @@ fn SpareParts.copy_nodes(mut spare: SpareParts, from: Vec<Node>) -> Vec<Node> {
 }
 
 @inline
-fn SpareParts.copy_array(mut spare: SpareParts, from: Vec<Value>) -> Vec<Value> {
+fn SpareParts.copy_array(mut spare: SpareParts, from: [Value]) -> Vec<Value> {
     let size = from.len()
     if size == 0 { return [] }
     if size <= 16 {
@@ -247,7 +242,9 @@ fn SpareParts.copy_array(mut spare: SpareParts, from: Vec<Value>) -> Vec<Value> 
             return move array
         }
     }
-    from.clone()
+    let array = Vec.with_capacity<Value>(size)
+    array.items.copy_from_slice(0, from, 0, size)
+    array
 }
 
 /// Takes the parts of a table that is being freed or resized.
@@ -268,25 +265,23 @@ pub fn Heap.new() -> Heap {
         strings: [], tables: [], closures: [], protos: [], upvals: [], threads: [], udata: [], buffers: [], classes: [], objects: [],
         string_slots: Slots {}, table_slots: Slots {}, closure_slots: Slots {}, free_protos: [], free_upvals: [], free_threads: [], free_udata: [],
         free_buffers: [], free_classes: [], free_objects: [],
-        strt: [], strt_nuse: 0, strt_shift: 0,
-        saltmult: 0x9e3779b9, saltadd: 0, // default string table salt provides additional Fibonacci hash mixing
         currentwhite: WHITE0BIT | FIXEDBIT, gcstate: GCS_PAUSE, gcdisabled: 0, gray: [], grayagain: [], weak: [],
         gcthreshold: 0, totalbytes: 0, gcgoal: LUAI_GCGOAL, gcstepmul: LUAI_GCSTEPMUL, gcstepsize: LUAI_GCSTEPSIZE << 10,
-        sweeppool: 0, sweepat: 0, sweepend: 0, dead: [], uvhead: NO_UPVAL, memcatbytes: Vec.filled(LUA_MEMORY_CATEGORIES, 0u64), gcstats: GcStats {}, alloc_limit: std.u64.MAX,
-        stress: .Off, stressdebt: 0, shuffle: .Off, safe_envs: true, lazychunks: [], rare: [], spare: SpareParts { slots: [[], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], []], nodes: [[], [], [], [], [], [], []], arrays: [[], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], []] }, spare_stacks: [], spare_frames: [], unused_code: [], code_blocks: [],
+        sweeppool: 0, sweepat: 0, sweepend: 0, uvhead: NO_UPVAL, memcatbytes: Vec.filled(LUA_MEMORY_CATEGORIES, 0u64), gcstats: GcStats {}, alloc_limit: std.u64.MAX,
+        stress: .Off, stressdebt: 0, shuffle: .Off, safe_envs: true, lazychunks: [], rare: [], spare_closures: [[], [], [], [], [], [], [], [], []], spare: SpareParts { slots: [[], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], []], nodes: [[], [], [], [], [], [], []], arrays: [[], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], []] }, spare_stacks: [], spare_frames: [], unused_code: [], code_blocks: [], strt: StringTable {}, patterns: luau.vm.kernel.PatternCache.new(),
     }
 }
 
 @inline(always) @overflow(wrap)
-pub fn Heap.charge(mut h: Heap, bytes: u64, memcat: u8) {
-    h.totalbytes += bytes
-    if memcat != 0 { h.memcatbytes[memcat] += bytes }
+fn charge_bytes(mut total: u64, mut memcats: Vec<u64>, bytes: u64, memcat: u8) {
+    total += bytes
+    if memcat != 0 { memcats[memcat] += bytes }
 }
 
 @inline(always) @overflow(wrap)
-pub fn Heap.discharge(mut h: Heap, bytes: u64, memcat: u8) {
-    h.totalbytes -= bytes
-    if memcat != 0 { h.memcatbytes[memcat] -= bytes }
+fn discharge_bytes(mut total: u64, mut memcats: Vec<u64>, bytes: u64, memcat: u8) {
+    total -= bytes
+    if memcat != 0 { memcats[memcat] -= bytes }
 }
 
 /// The bytes that a memory category uses.
@@ -296,6 +291,9 @@ pub fn Heap.category_bytes(h: Heap, memcat: u64) -> u64 {
     for i in 1..h.memcatbytes.len() { others += h.memcatbytes[i] }
     h.totalbytes - others
 }
+
+@inline(always) pub fn Heap.charge(mut h: Heap, bytes: u64, memcat: u8) { charge_bytes(mut h.totalbytes, mut h.memcatbytes, bytes, memcat) }
+@inline(always) pub fn Heap.discharge(mut h: Heap, bytes: u64, memcat: u8) { discharge_bytes(mut h.totalbytes, mut h.memcatbytes, bytes, memcat) }
 
 /// The mark bits of a new object.
 @inline(always) pub fn Heap.white(h: Heap) -> u8 { h.currentwhite & WHITEBITS }
@@ -489,17 +487,40 @@ fn copy_any_table(
     t
 }
 
-pub fn Heap.add_closure(mut h: Heap, move c: Closure) -> ClosureId {
+/// Takes a slot of the pool for a closure. Its list of upvalues has this length already, with anything in it.
+@inline(always)
+fn Heap.closure_slot(mut h: Heap, nupvalues: u8) -> u32 {
     let marked = h.white()
-    if h.closure_slots.free.try_pop() is .Some(i) {
-        h.closure_slots.marks[i] = marked
-        h.closures[i] = move c
-        ClosureId { raw: i }
-    } else {
-        h.closure_slots.marks.push(marked)
-        h.closures.push(move c)
-        ClosureId { raw: (h.closures.len() - 1).to_u32() }
+    if nupvalues < 8 {
+        if h.spare_closures[nupvalues].try_pop() is .Some(i) {
+            h.closure_slots.marks[i] = marked
+            return i
+        }
     }
+    let i = h.other_closure_slot(nupvalues)
+    h.closure_slots.marks[i] = marked
+    i
+}
+
+/// Takes a slot for a closure when none has a list of upvalues with the right length.
+@inline(never)
+fn Heap.other_closure_slot(mut h: Heap, nupvalues: u8) -> u32 {
+    let i = NONE
+    for n in 0..9u64 { // the last list has those with more upvalues
+        if h.spare_closures[n].try_pop() is .Some(found) {
+            i = found
+            break
+        }
+    }
+    if i == NONE {
+        h.closure_slots.marks.push(FREEBIT)
+        h.closures.push(Closure {
+            memcat: 0, is_c: false, nupvalues: 0, stacksize: 0, preload: false, env: NO_TABLE, p: NO_PROTO, f: 0, cont: 0, debugname: NO_STR, upvals: [],
+        })
+        i = (h.closures.len() - 1).to_u32()
+    }
+    h.closures[i].upvals = Vec.filled(nupvalues.to_u64(), NIL)
+    i
 }
 
 pub fn Heap.add_upval(mut h: Heap, uv: UpVal) -> UpvalId {

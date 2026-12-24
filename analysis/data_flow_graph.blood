@@ -1,42 +1,38 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
 namespace luau.analysis
 
-pub struct RefinementKey {
-    pub parent: Option<RefinementKeyId>
-    pub def: DefId
-    pub prop_name: Option<Vec<u8>>
-}
-
-pub struct RefinementKeyArena { pub keys: Vec<RefinementKey> = [] }
-
-pub fn RefinementKeyArena.get(a: RefinementKeyArena, id: RefinementKeyId) -> view RefinementKey from a { a.keys[id.raw] }
-
-pub fn RefinementKeyArena.leaf(mut a: RefinementKeyArena, def: DefId) -> RefinementKeyId {
-    let id = RefinementKeyId { raw: a.keys.len().to_u32() }
-    a.keys.push(RefinementKey { parent: .None, def, prop_name: .None })
-    id
-}
-
-pub fn RefinementKeyArena.node(mut a: RefinementKeyArena, parent: Option<RefinementKeyId>, def: DefId, prop: [u8]) -> RefinementKeyId {
-    let id = RefinementKeyId { raw: a.keys.len().to_u32() }
-    a.keys.push(RefinementKey { parent, def, prop_name: .Some(prop.to_vec()) })
-    id
-}
-
+/// What an expression refers to. A refinement key is upstream's `RefinementKey`, which says how to get to the definition:
+/// `parent.prop_name`. It is found in the syntax tree again, so a `RefinementKeyId` is the id of the expression that made it.
 @derive(Copy)
-pub struct DataFlowResult { pub def: DefId, pub key: Option<RefinementKeyId> = .None }
+pub struct DataFlowResult { pub def: DefId, pub key: RefinementKeyId = NO_REFINEMENT_KEY }
+
+/// A global that is read, or that a statement creates. `run` of the constraint generator needs to know which of these come
+/// first in the source.
+@derive(Copy)
+pub struct GlobalUse {
+    pub expr: luau.ast.ExprId
+    pub begin: luau.ast.Position
+    pub kind: GlobalUseKind
+}
+
+@derive(Copy, Eq) pub enum GlobalUseKind { Refer, Assign, Declare }
 
 pub struct DataFlowGraph {
     pub arena: DefArena = DefArena {}
-    pub key_arena: RefinementKeyArena = RefinementKeyArena {}
-    pub exprs: Vec<Option<DataFlowResult>> = []
+    pub exprs: Vec<DataFlowResult> = []
     pub local_defs: Vec<Option<DefId>> = []
     pub declared_defs: Map<luau.ast.StatId, DefId> = Map.new()
-    pub def_to_symbol: Map<DefId, FlowSymbol> = Map.new()
+    /// The globals of the module outside of type functions. Those of one statement aren't in the order of the source.
+    pub globals: Vec<GlobalUse> = []
+    /// By definition: the last variable through which it was read, as its slot plus one. See `global_slot`.
+    priv symbols: Vec<u32> = []
 }
 
+@inline(always)
 pub fn DataFlowGraph.get_def_optional(g: DataFlowGraph, e: luau.ast.ExprId) -> Option<DefId> {
-    if e.raw < g.exprs.len() && g.exprs[e.raw] is .Some(r) { .Some(r.def) } else { .None }
+    if e.raw >= g.exprs.len() { return .None }
+    let def = g.exprs[e.raw].def
+    if def == NO_DEF { .None } else { .Some(def) }
 }
 
 pub fn DataFlowGraph.get_def(g: DataFlowGraph, e: luau.ast.ExprId) -> DefId fails { NotFound } {
@@ -44,193 +40,521 @@ pub fn DataFlowGraph.get_def(g: DataFlowGraph, e: luau.ast.ExprId) -> DefId fail
     d
 }
 
+@inline(always)
 pub fn DataFlowGraph.get_refinement_key(g: DataFlowGraph, e: luau.ast.ExprId) -> Option<RefinementKeyId> {
-    if e.raw < g.exprs.len() && g.exprs[e.raw] is .Some(r) { r.key } else { .None }
+    if e.raw >= g.exprs.len() { return .None }
+    let key = g.exprs[e.raw].key
+    if key == NO_REFINEMENT_KEY { .None } else { .Some(key) }
 }
 
-pub fn DataFlowGraph.get_symbol_from_def(g: DataFlowGraph, id: DefId) -> Option<FlowSymbol> { g.def_to_symbol.lookup(id) }
+/// The definition a key leads to.
+@inline(always)
+pub fn DataFlowGraph.key_def(g: DataFlowGraph, key: RefinementKeyId) -> DefId { g.exprs[key.raw].def }
+
+pub fn DataFlowGraph.get_symbol_from_def(g: DataFlowGraph, id: DefId) -> Option<FlowSymbol> {
+    let i = id.raw - g.arena.base
+    if i >= g.symbols.len() || g.symbols[i] == 0 { return .None }
+    let slot = g.symbols[i] - 1
+    let locals = g.local_defs.len().to_u32()
+    .Some(if slot < locals { .Local(luau.ast.LocalId { raw: slot }) } else { .Global(luau.ast.Name { raw: slot - locals }) })
+}
 
 @derive(Copy, Eq)
 priv enum DfgScopeKind { Linear, Loop, Function }
-@derive(Copy, Eq)
-priv struct DfgScopeId { raw: u32 }
-@derive(Eq, Hash)
-priv struct DfgProperty { parent: DefId, name: Vec<u8> }
 
+/// The definition that one scope has for a variable or a property.
+@derive(Copy)
+priv struct DfgEntry {
+    slot: u32
+    scope: u32
+    def: DefId
+    /// The entry of the same slot in the closest scope around this one that has any: its index plus one, or 0.
+    outer: u32
+}
+
+/// The definitions that the current scope and those around it have, for each slot. Upstream has maps in each scope, and
+/// goes from one scope to the next to find something.
+///
+/// Scopes are left in the opposite order, so the entries of one scope are together, and those of the current one are last.
+priv struct DfgTable {
+    entries: Vec<DfgEntry> = []
+    /// By slot: the index of the innermost entry plus one, or 0.
+    tops: Vec<u32> = []
+    /// By slot: the definition in one branch of a join, plus one, or 0. All are 0 except during a join.
+    marks: Vec<u32> = []
+}
+
+priv fn DfgTable.fit(mut t: DfgTable, slot: u32) {
+    while t.tops.len() <= slot {
+        t.tops.push(0)
+        t.marks.push(0)
+    }
+}
+
+/// `lookup` through all scopes, and in which scope it is
+@inline(always)
+priv fn DfgTable.top(t: DfgTable, slot: u32) -> Option<DfgEntry> {
+    let top = t.tops[slot]
+    if top == 0 { .None } else { .Some(t.entries[top - 1]) }
+}
+
+/// Whether the scope has an entry for this slot. It must be one of those that are open.
+priv fn DfgTable.scope_has(t: DfgTable, slot: u32, scope: u32) -> bool {
+    let i = t.tops[slot]
+    while i != 0 && t.entries[i - 1].scope > scope { i = t.entries[i - 1].outer }
+    i != 0 && t.entries[i - 1].scope == scope
+}
+
+/// Sets the definition in `scope`, which must be the current one.
+@inline(always)
+priv fn DfgTable.set(mut t: DfgTable, slot: u32, scope: u32, def: DefId) {
+    let outer = t.tops[slot]
+    if outer != 0 && t.entries[outer - 1].scope == scope {
+        t.entries[outer - 1].def = def
+        return
+    }
+    t.entries.push(DfgEntry { slot, scope, def, outer })
+    t.tops[slot] = t.entries.len().to_u32()
+}
+
+/// Closes the scopes whose entries start at `start`.
+priv fn DfgTable.drop_from(mut t: DfgTable, start: u32) {
+    let i = t.entries.len()
+    while i > start {
+        i -= 1
+        t.tops[t.entries[i].slot] = t.entries[i].outer
+    }
+    t.entries.truncate(start.to_u64())
+}
+
+/// The same for one scope, but moves its entries to the end of `kept`.
+priv fn DfgTable.keep_from(mut t: DfgTable, start: u32, mut kept: Vec<DfgEntry>) {
+    for i in start.to_u64()..t.entries.len() { kept.push(t.entries[i]) }
+    t.drop_from(start)
+}
+
+/// Closes the current scope, whose entries start at `start`, and moves them to the scope around it. If `known_only`, those
+/// that no other scope has are dropped.
+priv fn DfgTable.inherit_from(mut t: DfgTable, start: u32, scope: u32, known_only: bool) {
+    let end = start
+    for i in start.to_u64()..t.entries.len() {
+        let e = t.entries[i]
+        t.tops[e.slot] = e.outer
+        if e.outer == 0 { if known_only { continue } }
+        else if t.entries[e.outer - 1].scope == scope {
+            t.entries[e.outer - 1].def = e.def
+            continue
+        }
+        t.entries[end] = DfgEntry { slot: e.slot, scope, def: e.def, outer: e.outer }
+        end += 1
+        t.tops[e.slot] = end
+    }
+    t.entries.truncate(end.to_u64())
+}
+
+priv fn DfgTable.mark(mut t: DfgTable, list: Vec<DfgEntry>, range: DfgRange) {
+    for i in range.start..range.end { t.marks[list[i].slot] = list[i].def.raw + 1 }
+}
+
+priv fn DfgTable.unmark(mut t: DfgTable, list: Vec<DfgEntry>, range: DfgRange) {
+    for i in range.start..range.end { t.marks[list[i].slot] = 0 }
+}
+
+@derive(Copy) priv struct DfgRange { start: u64 = 0, end: u64 = 0 }
+
+/// What a scope had when it was left: ranges of `DfgBuilder.kept`.
+@derive(Copy) priv struct DfgBranch { vars: DfgRange = DfgRange {}, props: DfgRange = DfgRange {}, objects: DfgRange = DfgRange {} }
+
+priv struct DfgKept { vars: Vec<DfgEntry> = [], props: Vec<DfgEntry> = [], objects: Vec<DfgEntry> = [] }
+
+/// A scope that is open. Its entries start at `vars`, `props` and `objects`.
+@derive(Copy)
 priv struct DfgScope {
-    parent: Option<DfgScopeId> = .None
-    kind: DfgScopeKind = .Linear
-    bindings: Map<FlowSymbol, DefId> = Map.new()
-    props: Map<DfgProperty, DefId> = Map.new()
-    objects: Set<DefId> = Set.new()
+    id: u32 = 0
+    /// The closest function around: its index in `scopes`, which can be that of this scope, or 0 if there is none.
+    function: u32 = 0
+    /// Whether this scope, or one between it and the function, is a loop.
+    in_loop: bool = false
+    vars: u32 = 0
+    props: u32 = 0
+    objects: u32 = 0
 }
 
-priv struct FunctionCaptures {
-    defs: Map<FlowSymbol, Vec<DefId>> = Map.new()
-    versions: Map<FlowSymbol, Vec<DefId>> = Map.new()
-    offsets: Map<FlowSymbol, u64> = Map.new()
+/// The versions of a variable, for functions that capture it.
+@derive(Copy)
+priv struct DfgCapture {
+    /// The newest one in `DfgBuilder.versions`: its index plus one.
+    version: u32 = 0
+    count: u32 = 0
+    /// How many of them don't matter to captures.
+    skipped: u32 = 0
+    /// The newest phi that stands for the variable in a function: its index in `DfgBuilder.phis` plus one.
+    phi: u32 = 0
 }
+
+@derive(Copy) priv struct DfgTextName { start: u32 = std.u32.MAX, count: u32 = 0, name: u32 = 0 }
+priv const TEXT_NAMES: u64 = 256
+
+/// A link of a list, whose next one is at `next - 1`.
+@derive(Copy) priv struct DfgLink { def: DefId, next: u32 }
 
 priv struct DfgBuilder {
     graph: DataFlowGraph = DataFlowGraph {}
-    scopes: Vec<DfgScope> = []
-    current: DfgScopeId = DfgScopeId { raw: 0 }
-    captures: FunctionCaptures = FunctionCaptures {}
+    /// Variables have a slot for each local, and behind them one for each name, which is a global.
+    vars: DfgTable = DfgTable {}
+    /// Properties have the slots that `prop_slot` gives out.
+    props: DfgTable = DfgTable {}
+    /// The definitions that have an entry in upstream's map from definitions to properties. By index of the definition.
+    objects: DfgTable = DfgTable {}
+    kept: DfgKept = DfgKept {}
+    scopes: Vec<DfgScope> = [DfgScope {}]
+    next_scope: u32 = 1
+    captures: Vec<DfgCapture> = []
+    captured: Vec<u32> = []
+    versions: Vec<DfgLink> = []
+    phis: Vec<DfgLink> = []
+    /// By slot of a property: the index of its definition, and its name in the lower half.
+    prop_keys: Vec<u64> = []
+    /// Open addressing over `prop_keys`: a slot plus one, or 0. At most half full.
+    prop_table: Vec<u32> = []
+    /// Property names that aren't names of the syntax tree. They come behind those.
+    extra_names: Map<Vec<u8>, u32> = Map.new()
+    /// The names of strings that were looked up last. Tables with the same fields share the text of these.
+    text_names: Vec<DfgTextName> = Vec.filled(TEXT_NAMES, DfgTextName {})
+    /// Whether an annotation has an expression.
+    has_typeof: bool = false
+    /// Set in type functions, whose variables aren't those of the module.
+    in_type_function: bool = false
+    /// Set in what `Ast.visit` doesn't go through.
+    hidden: bool = false
 }
 
 pub fn build_data_flow_graph(tree: luau.ast.Ast, root: luau.ast.StatId, base: u32) -> DataFlowGraph {
-    let b = DfgBuilder {}
+    let slots = tree.locals.len() + tree.names.len()
+    let b = DfgBuilder {
+        vars: DfgTable { tops: Vec.filled(slots, 0), marks: Vec.filled(slots, 0) }
+        captures: Vec.filled(slots, DfgCapture {})
+        prop_table: Vec.filled(64, 0)
+    }
     b.graph.arena.base = base
-    for i in 0..tree.exprs.len() { b.graph.exprs.push(.None) }
-    for i in 0..tree.locals.len() { b.graph.local_defs.push(.None) }
-    b.scopes.push(DfgScope {})
+    b.graph.exprs = Vec.filled(tree.exprs.len(), DataFlowResult { def: NO_DEF })
+    b.graph.local_defs = Vec.filled(tree.locals.len(), .None)
+    b.has_typeof = for t in tree.types { if t.kind is .Typeof(_) { break true } } else { false }
     let _ = dfg_block(mut b, tree, root)
-    for i in 0..b.captures.defs.len() {
-        let sym = b.captures.defs.keys_view()[i]
-        let operands: Vec<DefId> = []
-        if b.captures.versions.get_view(sym) is .Some(versions) {
-            let offset = b.captures.offsets.lookup(sym) ?? 0
-            for j in offset..versions.len() { b.graph.arena.collect_operands(versions[j], mut operands) }
+    for slot in b.captured {
+        let phis: Vec<DefId> = []
+        let link = b.captures[slot].phi
+        while link != 0 {
+            phis.push(b.phis[link - 1].def)
+            link = b.phis[link - 1].next
         }
-        for id in b.captures.defs.values_view()[i] {
-            b.graph.arena.defs[id.raw - base].kind = .Phi(operands.clone())
+        let versions: Vec<DefId> = []
+        link = b.captures[slot].version
+        for i in b.captures[slot].skipped..b.captures[slot].count {
+            versions.push(b.versions[link - 1].def)
+            link = b.versions[link - 1].next
         }
+        versions.reverse()
+        b.graph.arena.fill_phis(phis, versions)
     }
     b.graph
 }
 
-priv fn dfg_child(mut b: DfgBuilder, kind: DfgScopeKind) -> DfgScopeId {
-    let id = DfgScopeId { raw: b.scopes.len().to_u32() }
-    b.scopes.push(DfgScope { parent: .Some(b.current), kind })
-    id
+// Scopes. `dfg_enter` opens one inside the current one. Whoever opens a scope remembers how many there were, and closes it
+// along with any that are still open inside of it.
+
+priv fn dfg_enter(mut b: DfgBuilder, kind: DfgScopeKind) {
+    let index = b.scopes.len().to_u32()
+    let outer = b.scopes[index - 1]
+    b.scopes.push(DfgScope {
+        id: b.next_scope
+        function: if kind is .Function { index } else { outer.function }
+        in_loop: kind is .Loop || (kind is .Linear && outer.in_loop)
+        vars: b.vars.entries.len().to_u32(), props: b.props.entries.len().to_u32(), objects: b.objects.entries.len().to_u32()
+    })
+    b.next_scope += 1
 }
 
-priv fn dfg_bound(b: DfgBuilder, scope: DfgScopeId, sym: FlowSymbol) -> Option<DefId> {
-    let cursor = Option.Some(scope)
-    while cursor is .Some(id) {
-        if b.scopes[id.raw].bindings.lookup(sym) is .Some(def) { return .Some(def) }
-        cursor = b.scopes[id.raw].parent
+@inline(always)
+priv fn dfg_scope(b: DfgBuilder) -> u32 { b.scopes[b.scopes.len() - 1].id }
+
+/// Closes scopes until `depth` are left.
+priv fn dfg_leave(mut b: DfgBuilder, depth: u64) {
+    if b.scopes.len() == depth { return }
+    let s = b.scopes[depth]
+    b.vars.drop_from(s.vars)
+    b.props.drop_from(s.props)
+    b.objects.drop_from(s.objects)
+    b.scopes.truncate(depth)
+}
+
+/// Closes the scope at `depth`, and gives what it has to the one around it.
+priv fn dfg_inherit(mut b: DfgBuilder, depth: u64) {
+    dfg_leave(mut b, depth + 1)
+    let s = b.scopes[depth]
+    b.scopes.truncate(depth)
+    let outer = dfg_scope(b)
+    b.vars.inherit_from(s.vars, outer, true)
+    b.objects.drop_from(s.objects)
+    for i in s.props.to_u64()..b.props.entries.len() {
+        dfg_add_object(mut b, (b.prop_keys[b.props.entries[i].slot] >> 32).to_u32())
     }
-    .None
+    b.props.inherit_from(s.props, outer, false)
 }
 
-priv fn dfg_prop(b: DfgBuilder, scope: DfgScopeId, prop: DfgProperty) -> Option<DefId> {
-    let cursor = Option.Some(scope)
-    while cursor is .Some(id) {
-        if b.scopes[id.raw].props.lookup(prop) is .Some(def) { return .Some(def) }
-        cursor = b.scopes[id.raw].parent
+/// Closes the scope at `depth`, and keeps what it has for a join.
+priv fn dfg_keep(mut b: DfgBuilder, depth: u64) -> DfgBranch {
+    dfg_leave(mut b, depth + 1)
+    let s = b.scopes[depth]
+    let (v, p, o) = (b.kept.vars.len(), b.kept.props.len(), b.kept.objects.len())
+    b.vars.keep_from(s.vars, mut b.kept.vars)
+    b.props.keep_from(s.props, mut b.kept.props)
+    b.objects.keep_from(s.objects, mut b.kept.objects)
+    b.scopes.truncate(depth)
+    DfgBranch {
+        vars: DfgRange { start: v, end: b.kept.vars.len() }
+        props: DfgRange { start: p, end: b.kept.props.len() }
+        objects: DfgRange { start: o, end: b.kept.objects.len() }
     }
-    .None
 }
 
-priv fn dfg_put_prop(mut b: DfgBuilder, scope: DfgScopeId, move prop: DfgProperty, def: DefId) {
-    let _ = b.scopes[scope.raw].objects.insert(prop.parent)
-    b.scopes[scope.raw].props.insert(move prop, def)
+priv fn dfg_forget(mut b: DfgBuilder, branch: DfgBranch) {
+    b.kept.vars.truncate(branch.vars.start)
+    b.kept.props.truncate(branch.props.start)
+    b.kept.objects.truncate(branch.objects.start)
 }
 
-priv fn dfg_inherit(mut b: DfgBuilder, parent: DfgScopeId, child: DfgScopeId) {
-    for i in 0..b.scopes[child.raw].bindings.len() {
-        let sym = b.scopes[child.raw].bindings.keys_view()[i]
-        if dfg_bound(b, parent, sym).is_some() {
-            let def = b.scopes[child.raw].bindings.values_view()[i]
-            b.scopes[parent.raw].bindings.insert(sym, def)
+priv fn dfg_inherit_kept(mut b: DfgBuilder, branch: DfgBranch) {
+    let scope = dfg_scope(b)
+    for i in branch.vars.start..branch.vars.end {
+        let e = b.kept.vars[i]
+        if b.vars.tops[e.slot] != 0 { b.vars.set(e.slot, scope, e.def) }
+    }
+    for i in branch.props.start..branch.props.end { dfg_put_prop(mut b, b.kept.props[i].slot, b.kept.props[i].def) }
+}
+
+/// Joins a definition with what the current scope sees. Refinements are keyed on DefId. A trivial phi would break them.
+priv fn dfg_join_var(mut b: DfgBuilder, scope: u32, slot: u32, def: DefId, other: DefId) {
+    b.vars.set(slot, scope, if def == other { def } else { b.graph.arena.join(def, other) })
+}
+
+/// Joins two branches into the current scope.
+priv fn dfg_join(mut b: DfgBuilder, first: DfgBranch, second: DfgBranch) {
+    let scope = dfg_scope(b)
+    b.vars.mark(b.kept.vars, second.vars)
+    for i in first.vars.start..first.vars.end {
+        let e = b.kept.vars[i]
+        let mark = b.vars.marks[e.slot]
+        if mark != 0 { dfg_join_var(mut b, scope, e.slot, e.def, DefId { raw: mark - 1 }) }
+        else if b.vars.top(e.slot) is .Some(outer) { dfg_join_var(mut b, scope, e.slot, e.def, outer.def) }
+    }
+    b.vars.unmark(b.kept.vars, second.vars)
+    dfg_join_rest(mut b, scope, second)
+
+    b.props.mark(b.kept.props, second.props)
+    for i in first.props.start..first.props.end {
+        let e = b.kept.props[i]
+        let mark = b.props.marks[e.slot]
+        let def = if mark != 0 { b.graph.arena.join(DefId { raw: mark - 1 }, e.def) }
+            else if b.props.top(e.slot) is .Some(outer) { b.graph.arena.join(outer.def, e.def) }
+            else { e.def }
+        dfg_put_prop(mut b, e.slot, def)
+    }
+    b.props.unmark(b.kept.props, second.props)
+    b.props.mark(b.kept.props, first.props)
+    for i in second.props.start..second.props.end {
+        let e = b.kept.props[i]
+        if b.props.marks[e.slot] == 0 { dfg_join_prop(mut b, e) }
+    }
+    b.props.unmark(b.kept.props, first.props)
+    dfg_join_objects(mut b, second)
+}
+
+/// Joins the body of a loop into the current scope, which is what the loop starts with. This makes the scope both the first
+/// input and the destination.
+priv fn dfg_join_loop(mut b: DfgBuilder, body: DfgBranch) {
+    let s = b.scopes[b.scopes.len() - 1]
+    if body.vars.start != body.vars.end {
+        b.vars.mark(b.kept.vars, body.vars)
+        for i in s.vars.to_u64()..b.vars.entries.len() {
+            let e = b.vars.entries[i]
+            let mark = b.vars.marks[e.slot]
+            if mark != 0 && mark - 1 != e.def.raw { b.vars.entries[i].def = b.graph.arena.join(e.def, DefId { raw: mark - 1 }) }
         }
+        b.vars.unmark(b.kept.vars, body.vars)
+        dfg_join_rest(mut b, s.id, body)
     }
-    for i in 0..b.scopes[child.raw].props.len() {
-        let key = b.scopes[child.raw].props.keys_view()[i].clone()
-        let def = b.scopes[child.raw].props.values_view()[i]
-        dfg_put_prop(mut b, parent, move key, def)
+    b.props.mark(b.kept.props, body.props)
+    for i in s.props.to_u64()..b.props.entries.len() {
+        let e = b.props.entries[i]
+        let mark = b.props.marks[e.slot]
+        b.props.entries[i].def = b.graph.arena.join(if mark != 0 { DefId { raw: mark - 1 } } else { e.def }, e.def)
+    }
+    b.props.unmark(b.kept.props, body.props)
+    for i in body.props.start..body.props.end {
+        // Only objects that the scope has already get properties from the body. Inserting a new object in the destination
+        // would also make it present in the first input.
+        let e = b.kept.props[i]
+        if b.props.top(e.slot) is .Some(found) && found.scope == s.id { continue }
+        if dfg_has_object(b, (b.prop_keys[e.slot] >> 32).to_u32(), s.id) { dfg_join_prop(mut b, e) }
+    }
+    dfg_join_objects(mut b, body)
+}
+
+/// The second pass over the variables: those of the second branch.
+priv fn dfg_join_rest(mut b: DfgBuilder, scope: u32, second: DfgBranch) {
+    for i in second.vars.start..second.vars.end {
+        let e = b.kept.vars[i]
+        if b.vars.top(e.slot) is .Some(outer) { dfg_join_var(mut b, scope, e.slot, e.def, outer.def) }
     }
 }
 
-priv fn dfg_join(mut b: DfgBuilder, a: DfgScopeId, other: DfgScopeId) {
-    let p = b.current
-    let branches: [DfgScopeId; 2] = [a, other]
-    for pass in 0..2 {
-        let branch = branches[pass]
-        for i in 0..b.scopes[branch.raw].bindings.len() {
-            let sym = b.scopes[branch.raw].bindings.keys_view()[i]
-            let x = b.scopes[branch.raw].bindings.values_view()[i]
-            let y = if pass == 0 && b.scopes[other.raw].bindings.lookup(sym) is .Some(d) { Option.Some(d) }
-                else { dfg_bound(b, p, sym) }
-            if y is .Some(d) {
-                // Refinements are keyed on DefId. A trivial phi would break them.
-                let joined = if x == d { x } else { b.graph.arena.join(x, d) }
-                b.scopes[p.raw].bindings.insert(sym, joined)
+priv fn dfg_join_prop(mut b: DfgBuilder, e: DfgEntry) {
+    let def = if b.props.top(e.slot) is .Some(outer) { b.graph.arena.join(outer.def, e.def) } else { e.def }
+    dfg_put_prop(mut b, e.slot, def)
+}
+
+priv fn dfg_join_objects(mut b: DfgBuilder, second: DfgBranch) {
+    for i in second.objects.start..second.objects.end { dfg_add_object(mut b, b.kept.objects[i].slot) }
+}
+
+// Properties
+
+@inline(always)
+@overflow(wrap)
+priv fn dfg_prop_hash(key: u64) -> u64 {
+    let x = key * 0x9e37_79b9_7f4a_7c15
+    x ^ (x >> 32)
+}
+
+/// The slot of a property: the same number for the same definition and name.
+priv fn prop_slot(mut b: DfgBuilder, parent: DefId, name: u32) -> u32 {
+    let key = ((parent.raw - b.graph.arena.base).to_u64() << 32) | name.to_u64()
+    let mask = b.prop_table.len() - 1
+    let i = dfg_prop_hash(key) & mask
+    while b.prop_table[i] != 0 {
+        if b.prop_keys[b.prop_table[i] - 1] == key { return b.prop_table[i] - 1 }
+        i = (i + 1) & mask
+    }
+    b.prop_keys.push(key)
+    b.props.tops.push(0)
+    b.props.marks.push(0)
+    b.prop_table[i] = b.prop_keys.len().to_u32()
+    if b.prop_keys.len() * 2 > b.prop_table.len() { grow_prop_table(mut b) }
+    b.prop_keys.len().to_u32() - 1
+}
+
+@cold
+priv fn grow_prop_table(mut b: DfgBuilder) {
+    let mask = b.prop_table.len() * 4 - 1
+    b.prop_table = Vec.filled(mask + 1, 0)
+    for slot in 0..b.prop_keys.len() {
+        let i = dfg_prop_hash(b.prop_keys[slot]) & mask
+        while b.prop_table[i] != 0 { i = (i + 1) & mask }
+        b.prop_table[i] = slot.to_u32() + 1
+    }
+}
+
+/// A number for a property name that was written as a string.
+priv fn dfg_string_name(mut b: DfgBuilder, tree: luau.ast.Ast, bytes: [u8]) -> u32 {
+    let name = tree.names.get(bytes)
+    if name != luau.ast.NO_NAME { return name.raw }
+    if (try b.extra_names.index_of_slice(bytes)).ok() is .Some(i) { return (tree.names.len() + i).to_u32() }
+    b.extra_names.insert(bytes.to_vec(), 0)
+    (tree.names.len() + b.extra_names.len() - 1).to_u32()
+}
+
+@inline(always)
+priv fn dfg_name(mut b: DfgBuilder, tree: luau.ast.Ast, name: luau.ast.Name) -> u32 {
+    if name == luau.ast.NO_NAME { dfg_string_name(mut b, tree, b"") } else { name.raw }
+}
+
+// Table constructors and assignments use the zero-terminated spelling,
+// while a string index lookup uses the literal's full byte length.
+priv fn dfg_field_name(bytes: [u8]) -> [u8] from bytes {
+    for i in 0..bytes.len() { if bytes[i] == 0 { return bytes[..i] } }
+    bytes
+}
+
+priv fn dfg_add_object(mut b: DfgBuilder, index: u32) {
+    let scope = dfg_scope(b)
+    b.objects.fit(index)
+    b.objects.set(index, scope, DefId { raw: 0 })
+}
+
+priv fn dfg_has_object(b: DfgBuilder, index: u32, scope: u32) -> bool { index < b.objects.tops.len() && b.objects.scope_has(index, scope) }
+
+priv fn dfg_put_prop(mut b: DfgBuilder, slot: u32, def: DefId) {
+    let scope = dfg_scope(b)
+    dfg_add_object(mut b, (b.prop_keys[slot] >> 32).to_u32())
+    b.props.set(slot, scope, def)
+}
+
+priv fn dfg_set_prop(mut b: DfgBuilder, parent: DefId, name: u32, def: DefId) {
+    let slot = prop_slot(mut b, parent, name)
+    dfg_put_prop(mut b, slot, def)
+}
+
+priv fn dfg_lookup_prop(mut b: DfgBuilder, parent: DefId, name: u32, loc: luau.ast.Location) -> DefId {
+    let slot = prop_slot(mut b, parent, name)
+    let found = b.props.top(slot)
+    let captured = b.graph.arena.is_phi(parent) && b.graph.arena.operands_of(parent).is_empty()
+    if captured {
+        // The first function around that doesn't know the captured object makes a definition of its own.
+        let function = b.scopes[b.scopes.len() - 1].function
+        while function != 0 {
+            let id = b.scopes[function].id
+            if found is .Some(e) && e.scope >= id { break }
+            if !dfg_has_object(b, parent.raw - b.graph.arena.base, id) {
+                let def = b.graph.arena.fresh_cell(loc, false)
+                dfg_put_prop(mut b, slot, def)
+                return def
             }
+            function = b.scopes[function - 1].function
         }
     }
-    // At a loop join the first input aliases the destination. Inserting
-    // a new object in the destination also makes it present in that input,
-    // so only objects already present there acquire properties from the body.
-    for pass in 0..2 {
-        let branch = branches[pass]
-        for i in 0..b.scopes[branch.raw].props.len() {
-            let key = b.scopes[branch.raw].props.keys_view()[i].clone()
-            if pass == 1 && (b.scopes[a.raw].props.contains(key) ||
-                (a == p && !b.scopes[a.raw].objects.contains(key.parent))) { continue }
-            let x = b.scopes[branch.raw].props.values_view()[i]
-            let y = if pass == 0 && b.scopes[other.raw].props.lookup(key) is .Some(d) { Option.Some(d) }
-                else { dfg_prop(b, p, key) }
-            let joined = if y is .Some(d) { b.graph.arena.join(d, x) } else { x }
-            dfg_put_prop(mut b, p, move key, joined)
-        }
-    }
-    for i in 0..b.scopes[other.raw].objects.len() {
-        let obj = b.scopes[other.raw].objects.items_view()[i]
-        let _ = b.scopes[p.raw].objects.insert(obj)
-    }
-}
-
-priv fn dfg_bind(mut b: DfgBuilder, scope: DfgScopeId, sym: FlowSymbol, def: DefId) {
-    b.scopes[scope.raw].bindings.insert(sym, def)
-    b.captures.versions.push_entry(sym, def)
-}
-
-priv fn dfg_lookup(mut b: DfgBuilder, sym: FlowSymbol, loc: luau.ast.Location) -> DefId {
-    let cursor = Option.Some(b.current)
-    let crossed_loop = false
-    while cursor is .Some(id) {
-        crossed_loop = crossed_loop || b.scopes[id.raw].kind == .Loop
-        if b.scopes[id.raw].bindings.lookup(sym) is .Some(def) { return def }
-        if b.scopes[id.raw].kind == .Function {
-            let empty: Vec<DefId> = []
-            let def = b.graph.arena.phi(empty)
-            b.captures.defs.push_entry(sym, def)
-            if !crossed_loop { b.scopes[b.current.raw].bindings.insert(sym, def) }
-            return def
-        }
-        cursor = b.scopes[id.raw].parent
-    }
-    let def = b.graph.arena.fresh_cell(sym, loc, false)
-    let current = b.current
-    dfg_bind(mut b, current, sym, def)
-    def
-}
-
-priv fn dfg_lookup_prop(mut b: DfgBuilder, parent: DefId, name: [u8], loc: luau.ast.Location) -> DefId {
-    let prop = DfgProperty { parent, name: name.to_vec() }
-    let scope = b.current
-    let cursor = Option.Some(scope)
-    let symbol = b.graph.arena.get(parent).name
-    while cursor is .Some(id) {
-        if b.scopes[id.raw].props.lookup(prop) is .Some(def) { return def }
-        if b.scopes[id.raw].kind == .Function && !b.scopes[id.raw].objects.contains(parent) &&
-            b.graph.arena.get(parent).kind is .Phi(ops) && ops.is_empty() {
-            let def = b.graph.arena.fresh_cell(symbol, loc, false)
-            dfg_put_prop(mut b, scope, move prop, def)
-            return def
-        }
-        cursor = b.scopes[id.raw].parent
-    }
-    let result = if b.graph.arena.get(parent).kind is .Phi(ops) {
-        let operands = ops.clone()
-        let defs: Vec<DefId> = []
-        for d in operands { defs.push(dfg_lookup_prop(mut b, d, name, loc)) }
+    if found is .Some(e) { return e.def }
+    let result = if b.graph.arena.is_phi(parent) {
+        let defs = b.graph.arena.operands_of(parent).to_vec()
+        for d in mut defs { d = dfg_lookup_prop(mut b, d, name, loc) }
         b.graph.arena.phi(defs)
-    } else { b.graph.arena.fresh_cell(symbol, loc, false) }
-    dfg_put_prop(mut b, scope, move prop, result)
+    } else { b.graph.arena.fresh_cell(loc, false) }
+    dfg_put_prop(mut b, slot, result)
     result
+}
+
+// Variables
+
+@inline(always)
+priv fn global_slot(tree: luau.ast.Ast, name: luau.ast.Name) -> u32 { tree.locals.len().to_u32() + name.raw }
+
+priv fn dfg_bind(mut b: DfgBuilder, slot: u32, def: DefId) {
+    let scope = dfg_scope(b)
+    b.vars.set(slot, scope, def)
+    if b.in_type_function { return }
+    b.versions.push(DfgLink { def, next: b.captures[slot].version })
+    b.captures[slot].version = b.versions.len().to_u32()
+    b.captures[slot].count += 1
+}
+
+priv fn dfg_lookup(mut b: DfgBuilder, slot: u32, loc: luau.ast.Location) -> DefId {
+    let current = b.scopes[b.scopes.len() - 1]
+    let found = b.vars.top(slot)
+    // The scopes in a function have higher ids than those around it.
+    if found is .Some(e) && (current.function == 0 || e.scope >= b.scopes[current.function].id) { return e.def }
+    if current.function == 0 {
+        let def = b.graph.arena.fresh_cell(loc, false)
+        dfg_bind(mut b, slot, def)
+        return def
+    }
+    let def = b.graph.arena.phi([])
+    if !b.in_type_function {
+        if b.captures[slot].phi == 0 { b.captured.push(slot) }
+        b.phis.push(DfgLink { def, next: b.captures[slot].phi })
+        b.captures[slot].phi = b.phis.len().to_u32()
+    }
+    if !current.in_loop { b.vars.set(slot, current.id, def) }
+    def
 }
 
 @derive(Copy, Eq)
@@ -257,35 +581,46 @@ priv fn dfg_block(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.StatId) ->
 }
 
 priv fn dfg_annotation(mut b: DfgBuilder, tree: luau.ast.Ast, local: luau.ast.LocalId) {
-    if tree.local(local).annotation is .Some(ty) { dfg_type(mut b, tree, .Type(ty)) }
+    if b.has_typeof && tree.local(local).annotation is .Some(ty) { dfg_type(mut b, tree, .Type(ty)) }
 }
 
 priv fn dfg_local(mut b: DfgBuilder, local: luau.ast.LocalId, def: DefId) {
-    let scope = b.current
     b.graph.local_defs[local.raw] = .Some(def)
-    dfg_bind(mut b, scope, .Local(local), def)
+    dfg_bind(mut b, local.raw, def)
 }
 
 priv fn dfg_new_local(mut b: DfgBuilder, tree: luau.ast.Ast, local: luau.ast.LocalId) {
-    let def = b.graph.arena.fresh_cell(.Local(local), tree.local(local).loc, false)
+    let def = b.graph.arena.fresh_cell(tree.local(local).loc, false)
     dfg_local(mut b, local, def)
 }
 
 priv fn dfg_if(mut b: DfgBuilder, tree: luau.ast.Ast, local: Option<luau.ast.LocalId>, yes: luau.ast.StatId, no: Option<luau.ast.StatId>) -> DfgFlow {
     if local is .Some(l) { dfg_annotation(mut b, tree, l) }
-    let parent = b.current
-    let a = dfg_child(mut b, .Linear)
-    let other = dfg_child(mut b, .Linear)
-    b.current = a
+    let depth = b.scopes.len()
+    dfg_enter(mut b, .Linear)
     if local is .Some(l) { dfg_new_local(mut b, tree, l) }
     let first = dfg_stat(mut b, tree, yes)
-    b.current = other
-    let second = if no is .Some(s) { dfg_stat(mut b, tree, s) } else { DfgFlow.Normal }
-    b.current = parent
+    let a = DfgBranch {}
+    if first == .Normal { a = dfg_keep(mut b, depth) } else { dfg_leave(mut b, depth) }
+    let second = DfgFlow.Normal
+    if no is .Some(s) {
+        dfg_enter(mut b, .Linear)
+        second = dfg_stat(mut b, tree, s)
+    }
     // If one branch doesn't fall through, inherit just the other branch.
-    if first != .Normal && second == .Normal { dfg_inherit(mut b, parent, other) }
-    else if first == .Normal && second != .Normal { dfg_inherit(mut b, parent, a) }
-    else if first == .Normal && second == .Normal { dfg_join(mut b, a, other) }
+    if first == .Normal {
+        if second == .Normal {
+            let other = DfgBranch {}
+            if no.is_some() { other = dfg_keep(mut b, depth) }
+            dfg_join(mut b, a, other)
+        } else {
+            dfg_leave(mut b, depth)
+            dfg_inherit_kept(mut b, a)
+        }
+        dfg_forget(mut b, a)
+    } else if second == .Normal {
+        if no.is_some() { dfg_inherit(mut b, depth) }
+    } else { dfg_leave(mut b, depth) }
     if first == second { first }
     else if first is .Returns | .Throws && second is .Returns | .Throws { .Returns }
     else { .Normal }
@@ -294,14 +629,13 @@ priv fn dfg_if(mut b: DfgBuilder, tree: luau.ast.Ast, local: Option<luau.ast.Loc
 priv fn dfg_loop(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.StatId, body: luau.ast.StatId) {
     // As in Luau, this models the first iteration only. A returning or
     // throwing body cannot contribute state to code after the loop.
-    let parent = b.current
-    let child = dfg_child(mut b, .Loop)
-    b.current = child
+    let depth = b.scopes.len()
+    dfg_enter(mut b, .Loop)
     match tree.stat_kind(id) {
         .While { condition, condition_local, .. } => {
             let _ = dfg_expr(mut b, tree, condition)
             if condition_local is .Some(l) {
-                let def = b.graph.arena.fresh_cell(.Local(l), tree.local(l).loc, false)
+                let def = b.graph.arena.fresh_cell(tree.local(l).loc, false)
                 dfg_annotation(mut b, tree, l)
                 dfg_local(mut b, l, def)
             }
@@ -320,19 +654,26 @@ priv fn dfg_loop(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.StatId, bod
         _ => ()
     }
     let flow = dfg_stat(mut b, tree, body)
-    b.current = parent
-    if !(flow is .Returns | .Throws) { dfg_join(mut b, parent, child) }
+    if flow is .Returns | .Throws { dfg_leave(mut b, depth) }
+    else {
+        let kept = dfg_keep(mut b, depth)
+        dfg_join_loop(mut b, kept)
+        dfg_forget(mut b, kept)
+    }
+}
+
+/// Notes a global for the constraint generator. Type functions have globals of their own.
+priv fn dfg_global(mut b: DfgBuilder, expr: luau.ast.ExprId, begin: luau.ast.Position, kind: GlobalUseKind) {
+    if !b.in_type_function && !b.hidden { b.graph.globals.push(GlobalUse { expr, begin, kind }) }
 }
 
 priv fn dfg_stat(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.StatId) -> DfgFlow {
-    let parent = b.current
+    let depth = b.scopes.len()
     match tree.stat_kind(id) {
         .Block { .. } => {
-            let child = dfg_child(mut b, .Linear)
-            b.current = child
+            dfg_enter(mut b, .Linear)
             let flow = dfg_block(mut b, tree, id)
-            b.current = parent
-            dfg_inherit(mut b, parent, child)
+            dfg_inherit(mut b, depth)
             return flow
         }
         .If { condition, condition_local, thenbody, elsebody, .. } => {
@@ -347,12 +688,10 @@ priv fn dfg_stat(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.StatId) -> 
             dfg_loop(mut b, tree, id, body)
         }
         .Repeat { body, condition, .. } => {
-            let child = dfg_child(mut b, .Loop)
-            b.current = child
+            dfg_enter(mut b, .Loop)
             let flow = dfg_block(mut b, tree, body)
             let _ = dfg_expr(mut b, tree, condition)
-            b.current = parent
-            dfg_inherit(mut b, parent, child)
+            dfg_inherit(mut b, depth)
             if !(flow is .Breaks | .Continues) { return flow }
         }
         .Break => return .Breaks
@@ -368,24 +707,24 @@ priv fn dfg_stat(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.StatId) -> 
         .Local { vars, values, .. } => {
             let values = tree.list(values)
             let vars = tree.list(vars)
-            let defs: Vec<DefId> = []
-            for e in values { defs.push(dfg_expr(mut b, tree, e).def) }
+            for e in values { let _ = dfg_expr(mut b, tree, e) }
             for i in 0..vars.len() {
                 let local = vars[i]
                 dfg_annotation(mut b, tree, local)
                 // Clip aliases, while retaining subscriptedness for refinements.
-                let sub = i < defs.len() && b.graph.arena.contains_subscripted_definition(defs[i])
-                let def = b.graph.arena.fresh_cell(.Local(local), tree.local(local).loc, sub)
-                if i < values.len() && tree.expr_kind(values[i]) is .Table(_) { def = defs[i] }
+                let sub = i < values.len() && b.graph.arena.contains_subscripted_definition(b.graph.exprs[values[i].raw].def)
+                let def = b.graph.arena.fresh_cell(tree.local(local).loc, sub)
+                if i < values.len() && tree.expr_kind(values[i]) is .Table(_) { def = b.graph.exprs[values[i].raw].def }
                 dfg_local(mut b, local, def)
             }
         }
         .Assign { vars, values } => {
+            let values = tree.list(values)
             let vars = tree.list(vars)
-            let defs: Vec<DefId> = []
-            for e in tree.list(values) { defs.push(dfg_expr(mut b, tree, e).def) }
+            for var in vars { if tree.expr_kind(var) is .Global(_) { dfg_global(mut b, var, tree.stats[id.raw].loc.begin, .Assign) } }
+            for e in values { let _ = dfg_expr(mut b, tree, e) }
             for i in 0..vars.len() {
-                let def = if i < defs.len() { defs[i] } else { b.graph.arena.fresh_cell(.None, tree.expr(vars[i]).loc, false) }
+                let def = if i < values.len() { b.graph.exprs[values[i].raw].def } else { b.graph.arena.fresh_cell(tree.expr(vars[i]).loc, false) }
                 dfg_lvalue(mut b, tree, vars[i], def)
             }
         }
@@ -393,26 +732,31 @@ priv fn dfg_stat(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.StatId) -> 
             let _ = dfg_expr(mut b, tree, value)
             let _ = dfg_expr(mut b, tree, var)
         }
-        .Function { name, func } => dfg_function_statement(mut b, tree, name, func)
+        .Function { name, func } => {
+            if tree.expr_kind(name) is .Global(_) { dfg_global(mut b, name, tree.stats[id.raw].loc.begin, .Declare) }
+            dfg_function_statement(mut b, tree, name, func)
+        }
         .LocalFunction { name, func, .. } => {
-            let def = b.graph.arena.fresh_cell(.Local(name), tree.stat(id).loc, false)
+            let def = b.graph.arena.fresh_cell(tree.stat(id).loc, false)
             dfg_local(mut b, name, def)
             let _ = dfg_expr_inner(mut b, tree, func)
         }
         .TypeAlias { .. } | .DeclareExternType { .. } => {
-            b.current = dfg_child(mut b, .Linear)
+            dfg_enter(mut b, .Linear)
             dfg_type(mut b, tree, .Stat(id))
-            b.current = parent
+            dfg_leave(mut b, depth)
         }
         .TypeFunction { body, .. } => {
             // Type functions run with disjoint globals, even for identically
             // named aliases in the enclosing module.
-            let saved = std.mem.replace(mut b.captures, FunctionCaptures {})
-            b.current = DfgScopeId { raw: 0 }
-            b.current = dfg_child(mut b, .Linear)
+            let nested = b.in_type_function
+            let outer = dfg_suspend(mut b)
+            b.in_type_function = true
+            dfg_enter(mut b, .Linear)
             let _ = dfg_expr_inner(mut b, tree, body)
-            b.current = parent
-            b.captures = move saved
+            dfg_leave(mut b, 1)
+            b.in_type_function = nested
+            dfg_resume(mut b, outer)
         }
         .DeclareGlobal { .. } | .DeclareFunction(_) => {
             let (name, name_location) = match tree.stat_kind(id) {
@@ -420,29 +764,32 @@ priv fn dfg_stat(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.StatId) -> 
                 .DeclareFunction(f) => (tree.declared_function(f).name, tree.declared_function(f).name_location)
                 _ => return .Normal
             }
-            let def = b.graph.arena.fresh_cell(.Global(name), name_location, false)
+            let def = b.graph.arena.fresh_cell(name_location, false)
             b.graph.declared_defs.insert(id, def)
-            dfg_bind(mut b, parent, .Global(name), def)
+            dfg_bind(mut b, global_slot(tree, name), def)
             if tree.stat_kind(id) is .DeclareFunction(f) {
-                b.current = dfg_child(mut b, .Linear)
+                dfg_enter(mut b, .Linear)
                 dfg_generics(mut b, tree, tree.list(tree.declared_function(f).generics), tree.list(tree.declared_function(f).generic_packs))
             }
             dfg_type(mut b, tree, .Stat(id))
-            if tree.stat_kind(id) is .DeclareFunction(_) { b.current = parent }
+            if tree.stat_kind(id) is .DeclareFunction(_) { dfg_leave(mut b, depth) }
         }
         .Error { statements, expressions, .. } => {
-            b.current = dfg_child(mut b, .Linear)
+            dfg_enter(mut b, .Linear)
             for s in tree.list(statements) { let _ = dfg_stat(mut b, tree, s) }
             for e in tree.list(expressions) { let _ = dfg_expr(mut b, tree, e) }
-            b.current = parent
+            dfg_leave(mut b, depth)
         }
-        .Class { expr_name, local_name, super, members, .. } => {
+        .Class { expr_name, local_name, super, members, decl_modifier, .. } => {
+            if expr_name is .Some(e) && decl_modifier is .None && tree.expr_kind(e) is .Global(_) {
+                dfg_global(mut b, e, tree.stats[id.raw].loc.begin, .Declare)
+            }
             // In `class A extends A`, the second `A` should refer to existing names, so we visit it first
             if super is .Some(e) { let _ = dfg_expr(mut b, tree, e) }
             if local_name is .Some(local) {
                 dfg_new_local(mut b, tree, local)
             } else if expr_name is .Some(e) {
-                let def = b.graph.arena.fresh_cell(.None, tree.expr(e).loc, false)
+                let def = b.graph.arena.fresh_cell(tree.expr(e).loc, false)
                 dfg_lvalue(mut b, tree, e, def)
             }
             for member in tree.list(members) {
@@ -457,12 +804,38 @@ priv fn dfg_stat(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.StatId) -> 
     .Normal
 }
 
+/// The scopes in the root scope, while they are closed for a type function.
+priv struct DfgSuspended { scopes: Vec<DfgScope>, vars: Vec<DfgEntry>, props: Vec<DfgEntry>, objects: Vec<DfgEntry> }
+
+priv fn dfg_suspend(mut b: DfgBuilder) -> DfgSuspended {
+    let r = DfgSuspended { scopes: [], vars: [], props: [], objects: [] }
+    if b.scopes.len() == 1 { return r }
+    for i in 1..b.scopes.len() { r.scopes.push(b.scopes[i]) }
+    let first = b.scopes[1]
+    b.vars.keep_from(first.vars, mut r.vars)
+    b.props.keep_from(first.props, mut r.props)
+    b.objects.keep_from(first.objects, mut r.objects)
+    b.scopes.truncate(1)
+    r
+}
+
+priv fn dfg_resume(mut b: DfgBuilder, r: DfgSuspended) {
+    b.scopes.append_copy(r.scopes)
+    for e in r.vars { b.vars.set(e.slot, e.scope, e.def) }
+    for e in r.props { b.props.set(e.slot, e.scope, e.def) }
+    for e in r.objects { b.objects.set(e.slot, e.scope, e.def) }
+}
+
 priv fn dfg_generics(mut b: DfgBuilder, tree: luau.ast.Ast, generics: [luau.ast.GenericTypeId], packs: [luau.ast.GenericTypePackId]) {
+    let hidden = b.hidden
+    b.hidden = true
     for g in generics { dfg_type(mut b, tree, .GenericType(g)) }
     for g in packs { dfg_type(mut b, tree, .GenericTypePack(g)) }
+    b.hidden = hidden
 }
 
 priv fn dfg_type(mut b: DfgBuilder, tree: luau.ast.Ast, node: luau.ast.NodeId) {
+    if !b.has_typeof { return }
     if node is .Expr(e) {
         let _ = dfg_expr(mut b, tree, e)
         return
@@ -476,6 +849,7 @@ priv fn dfg_type(mut b: DfgBuilder, tree: luau.ast.Ast, node: luau.ast.NodeId) {
 }
 
 priv fn dfg_type_args(mut b: DfgBuilder, tree: luau.ast.Ast, args: [luau.ast.TypeOrPack]) {
+    if !b.has_typeof { return }
     for arg in args {
         match arg {
             .Type(t) => dfg_type(mut b, tree, .Type(t))
@@ -485,73 +859,66 @@ priv fn dfg_type_args(mut b: DfgBuilder, tree: luau.ast.Ast, args: [luau.ast.Typ
 }
 
 priv fn dfg_function_statement(mut b: DfgBuilder, tree: luau.ast.Ast, name: luau.ast.ExprId, func: luau.ast.ExprId) {
-    let incoming = b.graph.arena.fresh_cell(.None, tree.expr(name).loc, false)
+    let incoming = b.graph.arena.fresh_cell(tree.expr(name).loc, false)
     dfg_lvalue(mut b, tree, name, incoming)
-    let parent = b.current
-    let signature = dfg_child(mut b, .Function)
-    b.current = signature
+    let depth = b.scopes.len()
+    dfg_enter(mut b, .Function)
     // Recursive global functions and one-level methods on local tables use
     // the ungeneralized definition rather than the captured receiver's type.
     if b.graph.get_def_optional(name) is .Some(def) {
         match tree.expr_kind(name) {
-            .Global(n) => b.scopes[signature.raw].bindings.insert(.Global(n), def)
+            .Global(n) => {
+                let scope = dfg_scope(b)
+                b.vars.set(global_slot(tree, n), scope, def)
+            }
             .IndexName { expr, index, .. } => {
                 if tree.expr_kind(expr) is .Local { local, .. } {
-                    let receiver = dfg_lookup(mut b, .Local(local), tree.expr(func).loc)
-                    dfg_put_prop(mut b, signature, DfgProperty { parent: receiver, name: tree.names.bytes(index).to_vec() }, def)
+                    let receiver = dfg_lookup(mut b, local.raw, tree.expr(func).loc)
+                    let key = dfg_name(mut b, tree, index)
+                    dfg_set_prop(mut b, receiver, key, def)
                 }
             }
             _ => ()
         }
     }
     if tree.expr_kind(func) is .Function(f) { let _ = dfg_function(mut b, tree, func, f) }
-    if tree.expr_kind(name) is .Local { local, .. } {
-        let sym = FlowSymbol.Local(local)
-        if b.captures.versions.get_view(sym) is .Some(versions) {
-            b.captures.offsets.insert(sym, versions.len() - 1)
-        }
+    if tree.expr_kind(name) is .Local { local, .. } && !b.in_type_function && b.captures[local.raw].count != 0 {
+        b.captures[local.raw].skipped = b.captures[local.raw].count - 1
     }
-    b.current = parent
+    dfg_leave(mut b, depth)
 }
 
 priv fn dfg_function(mut b: DfgBuilder, tree: luau.ast.Ast, expr: luau.ast.ExprId, id: luau.ast.FunctionId) -> DataFlowResult {
-    let f = tree.function(id)
+    let f: view luau.ast.Function = tree.function(id)
     let loc = tree.expr(expr).loc
-    let name = if f.debugname == luau.ast.NO_NAME { FlowSymbol.None } else { FlowSymbol.Global(f.debugname) }
-    let signature = b.current
     if f.r#self is .Some(l) {
-        let def = b.graph.arena.fresh_cell(name, loc, false)
+        let def = b.graph.arena.fresh_cell(loc, false)
         dfg_local(mut b, l, def)
     }
     for l in tree.list(f.args) {
         dfg_annotation(mut b, tree, l)
-        let def = b.graph.arena.fresh_cell(.Local(l), tree.local(l).loc, false)
-        b.graph.local_defs[l.raw] = .Some(def)
-        dfg_bind(mut b, signature, .Local(l), def)
+        dfg_new_local(mut b, tree, l)
     }
     if f.vararg_annotation is .Some(t) { dfg_type(mut b, tree, .TypePack(t)) }
     if f.return_annotation is .Some(t) { dfg_type(mut b, tree, .TypePack(t)) }
     let _ = dfg_stat(mut b, tree, f.body)
-    DataFlowResult { def: b.graph.arena.fresh_cell(name, loc, false) }
+    DataFlowResult { def: b.graph.arena.fresh_cell(loc, false) }
 }
 
 priv fn dfg_expr(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.ExprId) -> DataFlowResult {
     // A single definition per expression is essential for constraint generation.
-    if b.graph.exprs[id.raw] is .Some(r) { return r }
+    if b.graph.exprs[id.raw].def != NO_DEF { return b.graph.exprs[id.raw] }
     let result = dfg_expr_inner(mut b, tree, id)
-    if b.graph.exprs[id.raw].is_none() { b.graph.exprs[id.raw] = .Some(result) }
+    if b.graph.exprs[id.raw].def == NO_DEF { b.graph.exprs[id.raw] = result }
     result
 }
 
-priv fn dfg_read(mut b: DfgBuilder, sym: FlowSymbol, loc: luau.ast.Location) -> DataFlowResult {
-    let def = dfg_lookup(mut b, sym, loc)
-    b.graph.def_to_symbol.insert(def, sym)
-    DataFlowResult { def, key: .Some(b.graph.key_arena.leaf(def)) }
-}
-
-priv fn dfg_index(mut b: DfgBuilder, base: DataFlowResult, name: [u8], loc: luau.ast.Location) -> DataFlowResult {
-    let def = dfg_lookup_prop(mut b, base.def, name, loc)
-    DataFlowResult { def, key: .Some(b.graph.key_arena.node(base.key, def, name)) }
+priv fn dfg_read(mut b: DfgBuilder, id: luau.ast.ExprId, slot: u32, loc: luau.ast.Location) -> DataFlowResult {
+    let def = dfg_lookup(mut b, slot, loc)
+    let index = def.raw - b.graph.arena.base
+    while b.graph.symbols.len() <= index { b.graph.symbols.push(0) }
+    b.graph.symbols[index] = slot + 1
+    DataFlowResult { def, key: RefinementKeyId { raw: id.raw } }
 }
 
 priv fn dfg_is_freeze(tree: luau.ast.Ast, func: luau.ast.ExprId) -> bool {
@@ -559,28 +926,30 @@ priv fn dfg_is_freeze(tree: luau.ast.Ast, func: luau.ast.ExprId) -> bool {
         tree.expr_kind(expr) is .Global(n) && tree.names.bytes(n).eq("table")
 }
 
-// Table constructors and assignments use the zero-terminated spelling,
-// while a string index lookup uses the literal's full byte length.
-priv fn dfg_field_name(bytes: [u8]) -> Vec<u8> {
-    for i in 0..bytes.len() { if bytes[i] == 0 { return bytes[..i].to_vec() } }
-    bytes.to_vec()
-}
-
 priv fn dfg_expr_inner(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.ExprId) -> DataFlowResult {
     let loc = tree.expr(id).loc
     let sub = false
     match tree.expr_kind(id) {
         .Group(e) => return dfg_expr(mut b, tree, e)
-        .Local { local, .. } => return dfg_read(mut b, .Local(local), tree.local(local).loc)
-        .Global(n) => return dfg_read(mut b, .Global(n), loc)
+        .Local { local, .. } => return dfg_read(mut b, id, local.raw, tree.local(local).loc)
+        .Global(n) => {
+            dfg_global(mut b, id, loc.begin, .Refer)
+            return dfg_read(mut b, id, global_slot(tree, n), loc)
+        }
         .Call { func, args, type_arguments, .. } => {
             let args = tree.list(args)
             let _ = dfg_expr(mut b, tree, func)
-            dfg_type_args(mut b, tree, tree.call_types(type_arguments))
+            let type_args = tree.call_types(type_arguments)
+            if !type_args.is_empty() {
+                let hidden = b.hidden
+                b.hidden = true
+                dfg_type_args(mut b, tree, type_args)
+                b.hidden = hidden
+            }
             for arg in args { let _ = dfg_expr(mut b, tree, arg) }
             if args.len() > 1 && dfg_is_freeze(tree, func) && tree.expr_kind(args[0]).is_lvalue() {
                 let first = dfg_expr_inner(mut b, tree, args[0])
-                b.current = dfg_child(mut b, .Linear)
+                dfg_enter(mut b, .Linear)
                 dfg_lvalue(mut b, tree, args[0], first.def)
             }
             // A call can return a subscripted value even if its arguments aren't.
@@ -588,31 +957,41 @@ priv fn dfg_expr_inner(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.ExprI
         }
         .IndexName { expr, index, .. } => {
             let parent = dfg_expr(mut b, tree, expr)
-            return dfg_index(mut b, parent, tree.names.bytes(index), loc)
+            let name = dfg_name(mut b, tree, index)
+            return DataFlowResult { def: dfg_lookup_prop(mut b, parent.def, name, loc), key: RefinementKeyId { raw: id.raw } }
         }
         .IndexExpr { expr, index } => {
             let parent = dfg_expr(mut b, tree, expr)
             let _ = dfg_expr(mut b, tree, index)
-            if tree.expr_kind(index) is .ConstantString { value, .. } { return dfg_index(mut b, parent, tree.bytes(value), loc) }
+            if tree.expr_kind(index) is .ConstantString { value, .. } {
+                let name = dfg_string_name(mut b, tree, tree.bytes(value))
+                return DataFlowResult { def: dfg_lookup_prop(mut b, parent.def, name, loc), key: RefinementKeyId { raw: id.raw } }
+            }
             sub = true
         }
         .Function(f) => {
-            let saved = b.current
-            b.current = dfg_child(mut b, .Function)
+            let depth = b.scopes.len()
+            dfg_enter(mut b, .Function)
             let result = dfg_function(mut b, tree, id, f)
-            b.current = saved
+            dfg_leave(mut b, depth)
             return result
         }
         .Table(items) => {
-            let def = b.graph.arena.fresh_cell(.None, loc, false)
-            let _ = b.scopes[b.current.raw].objects.insert(def)
+            let def = b.graph.arena.fresh_cell(loc, false)
+            dfg_add_object(mut b, def.raw - b.graph.arena.base)
             for item in tree.list(items) {
                 let result = dfg_expr(mut b, tree, item.value)
                 if item.key is .Some(key) {
                     let _ = dfg_expr(mut b, tree, key)
                     if tree.expr_kind(key) is .ConstantString { value, .. } {
-                        let scope = b.current
-                        dfg_put_prop(mut b, scope, DfgProperty { parent: def, name: dfg_field_name(tree.bytes(value)) }, result.def)
+                        let slot = value.start.to_u64() % TEXT_NAMES
+                        let known = b.text_names[slot]
+                        let name = known.name
+                        if known.start != value.start || known.count != value.count {
+                            name = dfg_string_name(mut b, tree, dfg_field_name(tree.bytes(value)))
+                            b.text_names[slot] = DfgTextName { start: value.start, count: value.count, name }
+                        }
+                        dfg_set_prop(mut b, def, name, result.def)
                     }
                 }
             }
@@ -634,11 +1013,11 @@ priv fn dfg_expr_inner(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.ExprI
             let _ = dfg_expr(mut b, tree, condition)
             if condition_local is .Some(l) {
                 dfg_annotation(mut b, tree, l)
-                let saved = b.current
-                b.current = dfg_child(mut b, .Linear)
+                let depth = b.scopes.len()
+                dfg_enter(mut b, .Linear)
                 dfg_new_local(mut b, tree, l)
                 let _ = dfg_expr(mut b, tree, true_expr)
-                b.current = saved
+                dfg_leave(mut b, depth)
             } else { let _ = dfg_expr(mut b, tree, true_expr) }
             let _ = dfg_expr(mut b, tree, false_expr)
         }
@@ -648,18 +1027,18 @@ priv fn dfg_expr_inner(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.ExprI
             return dfg_expr(mut b, tree, expr)
         }
         .Error { expressions, .. } => {
-            let saved = b.current
-            b.current = dfg_child(mut b, .Linear)
+            let depth = b.scopes.len()
+            dfg_enter(mut b, .Linear)
             for e in tree.list(expressions) { let _ = dfg_expr(mut b, tree, e) }
-            b.current = saved
+            dfg_leave(mut b, depth)
         }
         .ConstantNil | .ConstantBool(_) | .ConstantNumber { .. } | .ConstantString { .. } | .Varargs => ()
     }
-    DataFlowResult { def: b.graph.arena.fresh_cell(.None, loc, sub) }
+    DataFlowResult { def: b.graph.arena.fresh_cell(loc, sub) }
 }
 
 priv fn dfg_lvalue(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.ExprId, incoming: DefId) {
-    if b.graph.exprs[id.raw].is_some() { return }
+    if b.graph.exprs[id.raw].def != NO_DEF { return }
     let loc = tree.expr(id).loc
     let sub = b.graph.arena.contains_subscripted_definition(incoming)
     let def = match tree.expr_kind(id) {
@@ -668,35 +1047,34 @@ priv fn dfg_lvalue(mut b: DfgBuilder, tree: luau.ast.Ast, id: luau.ast.ExprId, i
             return
         }
         .Local { local, .. } => {
-            let d = b.graph.arena.fresh_cell(.Local(local), loc, sub)
-            let scope = b.current
-            dfg_bind(mut b, scope, .Local(local), d)
+            let d = b.graph.arena.fresh_cell(loc, sub)
+            dfg_bind(mut b, local.raw, d)
             d
         }
         .Global(n) => {
-            let d = b.graph.arena.fresh_cell(.Global(n), loc, sub)
-            let scope = b.current
-            dfg_bind(mut b, scope, .Global(n), d)
+            dfg_global(mut b, id, loc.begin, .Refer)
+            let d = b.graph.arena.fresh_cell(loc, sub)
+            dfg_bind(mut b, global_slot(tree, n), d)
             d
         }
         .IndexName { expr, index, .. } => {
             let parent = dfg_expr(mut b, tree, expr).def
-            let d = b.graph.arena.fresh_cell(.Global(index), loc, sub)
-            let scope = b.current
-            dfg_put_prop(mut b, scope, DfgProperty { parent, name: tree.names.bytes(index).to_vec() }, d)
+            let d = b.graph.arena.fresh_cell(loc, sub)
+            let name = dfg_name(mut b, tree, index)
+            dfg_set_prop(mut b, parent, name, d)
             d
         }
         .IndexExpr { expr, index } => {
             let parent = dfg_expr(mut b, tree, expr).def
             let _ = dfg_expr(mut b, tree, index)
             if tree.expr_kind(index) is .ConstantString { value, .. } {
-                let d = b.graph.arena.fresh_cell(.None, loc, sub)
-                let scope = b.current
-                dfg_put_prop(mut b, scope, DfgProperty { parent, name: dfg_field_name(tree.bytes(value)) }, d)
+                let d = b.graph.arena.fresh_cell(loc, sub)
+                let name = dfg_string_name(mut b, tree, dfg_field_name(tree.bytes(value)))
+                dfg_set_prop(mut b, parent, name, d)
                 d
-            } else { b.graph.arena.fresh_cell(.None, loc, true) }
+            } else { b.graph.arena.fresh_cell(loc, true) }
         }
         _ => return
     }
-    b.graph.exprs[id.raw] = .Some(DataFlowResult { def })
+    b.graph.exprs[id.raw] = DataFlowResult { def }
 }

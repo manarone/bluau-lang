@@ -295,7 +295,7 @@ fn Vm.op_new_closure(mut vm: Vm, insn: u32, from: u64, cl: u32) -> u64 needs { H
     let pc = from
     let pv = vm.heap.protos[p].p[insn_d(insn).to_u32()]
     let nups = vm.heap.protos[pv.raw].nups
-    let ncl = vm.new_lclosure(nups, vm.heap.closures[cl].env, pv)
+    let ncl = vm.new_lclosure_unset(nups, vm.heap.closures[cl].env, pv)
     // note: we save closure to stack early in case the code below wants to capture it by value
     vm.set_reg(insn_a(insn), Value.closure(ncl))
     for ui in 0..nups.to_u64() {
@@ -429,36 +429,73 @@ fn move_values(mut stack: Vec<Value>, to: u64, from: u64, n: u64, wanted: u64) {
     for i in 0..wanted { all[to + i] = if i < n { all[from + i] } else { NIL } }
 }
 
-/// CALL of anything but a Luau function that fits the stack. Returns false if the thread yielded.
-@inline(never)
-fn Vm.op_call(mut vm: Vm, ra: u64, argtop: u64, nresults: i32, pc: u64) -> bool needs { Host } fails { LuaError } {
-    vm.cur.top = argtop
+// How a call from the loop of the interpreter ended:
+/// A native function is done and its results are in place.
+const CALL_DONE: u32 = 0
+/// The loop has to go on in another call frame, maybe of another thread.
+const CALL_ENTERED: u32 = 1
+/// The thread yielded.
+const CALL_STOPPED: u32 = 2
+
+/// CALL of anything but a Luau function that fits the stack.
+@inline(never) @overflow(wrap)
+fn Vm.op_call(mut vm: Vm, ra: u64, argtop: u64, nresults: i32, pc: u64) -> u32 needs { Host } fails { LuaError } {
     let ci = vm.cur.ci
     if vm.cur.stack[ra].tag == LUA_TFUNCTION && ci + 1 < vm.cur.base_ci.len() {
         let cl = vm.cur.stack[ra].bits
         let top = argtop + vm.heap.closures[cl].stacksize.to_u64()
         if vm.heap.closures[cl].is_c && top + EXTRA_STACK < vm.cur.stacksize {
             let f = vm.heap.closures[cl].f
+            let sorting = f == FN_TAB_SORT
+            if f - FN_TAB_FOREACH <= FN_TAB_CLONE - FN_TAB_FOREACH {
+                if !sorting { if vm.quick_table(f, ra, argtop - ra - 1, nresults) { return CALL_DONE } }
+                vm.cur.top = argtop
+            } else {
+                vm.cur.top = argtop
+                // resuming and yielding only changes the thread that the loop runs
+                if is_switch(f) && vm.op_switch(cl, f, ra, argtop, nresults, pc)? { return CALL_ENTERED }
+                if is_quick_library(f) && vm.heap.totalbytes < vm.heap.gcthreshold {
+                    let n = vm.quick_library(f, ra, argtop - ra - 1, nresults)
+                    if n >= 0 {
+                        vm.cur.top = if nresults == LUA_MULTRET { ra + n.to_u64() } else { vm.cur.base_ci[ci].top.to_u64() }
+                        return CALL_DONE
+                    }
+                }
+            }
             let frames: [CallInfo] = vm.cur.base_ci.slice_mut(ci, ci + 2)
             frames[0].savedpc = pc.to_u32()
             frames[1] = CallInfo { base: (ra + 1).to_u32(), func: ra.to_u32(), top: top.to_u32(), p: NO_PROTO, savedpc: 0, nresults, flags: 0 }
             vm.cur.ci = ci + 1
             vm.cur.base = ra + 1
-            let n = vm.run_native(f)?
-            if n < 0 { return false }
+            let n = if sorting { vm.sort_table(true)? } else { vm.run_native(f)? }
+            if n < 0 { return if n == SORT_ENTERED { CALL_ENTERED } else { CALL_STOPPED } }
             vm.finish_native(ci, ra, n.to_u64(), nresults)
-            return true
+            return CALL_DONE
         }
     }
+    vm.cur.top = argtop
     vm.save_pc(pc)
     let r = vm.precall(ra, nresults)?
-    if r == PCRYIELD { return false }
-    if r == PCRC && nresults != LUA_MULTRET { vm.cur.top = vm.cur.base_ci[vm.cur.ci].top.to_u64() }
-    true
+    if r == PCRYIELD { return CALL_STOPPED }
+    if r == PCRLUA { return CALL_ENTERED }
+    if nresults != LUA_MULTRET { vm.cur.top = vm.cur.base_ci[vm.cur.ci].top.to_u64() }
+    CALL_DONE
+}
+
+/// Whether a function can be one that `op_switch` runs.
+@inline(always) @overflow(wrap) fn is_switch(f: u32) -> bool { f - FN_CO_YIELD <= FN_CO_WRAPPED - FN_CO_YIELD }
+
+/// Calls of `coroutine.yield`, `coroutine.resume` and functions that `coroutine.wrap` made. Gives false if nothing happened.
+@inline(always)
+fn Vm.op_switch(mut vm: Vm, cl: u64, f: u32, ra: u64, argtop: u64, nresults: i32, pc: u64) -> bool needs { Host } fails { LuaError } {
+    if f == FN_CO_YIELD { return vm.op_yield(ra, argtop, nresults, pc) }
+    if f == FN_CO_WRAPPED { return vm.op_resume(vm.heap.closures[cl].upvals[0].as_thread(), ra + 1, ra, argtop, nresults, pc)? }
+    if f != FN_CO_RESUME || argtop <= ra + 1 || vm.cur.stack[ra + 1].tag != LUA_TTHREAD { return false }
+    vm.op_resume(vm.cur.stack[ra + 1].as_thread(), ra + 2, ra, argtop, nresults, pc)?
 }
 
 /// Moves the `n` results of a native function from the top of the stack to `res`, and goes back to the frame `ci`.
-@inline(always)
+@inline(always) @overflow(wrap)
 fn Vm.finish_native(mut vm: Vm, ci: u64, res: u64, n: u64, nresults: i32) {
     let stack: [Value] = vm.cur.stack.slice_mut(0, vm.cur.stack.len())
     let first = vm.cur.top - n
@@ -553,8 +590,13 @@ fn Vm.op_concat(mut vm: Vm, insn: u32, pc: u64) needs { Host } fails { LuaError 
     vm.save_pc(pc)
     let b = insn_b(insn)
     let c = insn_c(insn)
-    vm.concat_values(c - b + 1, c)?
-    vm.set_reg(insn_a(insn), vm.cur.stack[vm.cur.base + b])
+    let id = vm.concat_few(vm.cur.base + b, vm.cur.base + c)
+    if id.is_none() {
+        vm.concat_values(c - b + 1, c)?
+        vm.set_reg(insn_a(insn), vm.cur.stack[vm.cur.base + b])
+    } else {
+        vm.set_reg(insn_a(insn), Value.str(id))
+    }
     vm.check_gc()
 }
 
@@ -634,11 +676,53 @@ fn Vm.op_iterate_error(mut vm: Vm, insn: u32, pc: u64) -> LuaError {
     vm.op_type_error(vm.reg(insn_a(insn)), "iterate over")
 }
 
+/// Moves an iteration over a table on, with its registers from `ra` on: FORGLOOP in all cases. Gives false at the end of the table.
+@inline(never) @overflow(wrap)
+fn Table.next_element(t: Table, mut stack: Vec<Value>, ra: u64, vars: i32) -> bool {
+    let array: [Value] = t.array
+    let nodes: [Node] = t.node
+    let index = stack[ra + 2].bits
+    // clear extra variables since we might have more than two
+    // note: while aux encodes ipairs bit, when set we always use 2 variables, so it's safe to check this via a signed comparison
+    for i in 2..vars { stack[ra + 3 + i.to_u64()] = NIL }
+    let to: [Value] = stack.slice_mut(ra + 2, ra + 5)
+    // first we advance index through the array portion
+    while index < array.len() {
+        let v = array[index]
+        index += 1
+        if v.tag != LUA_TNIL {
+            to[0].bits = index
+            to[1] = Value.num(index.to_f64())
+            to[2] = v
+            return true
+        }
+        // terminate ipairs-style traversal early when encountering nil
+        if vars < 0 { return false }
+    }
+    if vars < 0 { return false }
+    // then we advance index through the hash portion
+    let at = index - array.len()
+    while at < nodes.len() {
+        if nodes[at].val.tag != LUA_TNIL {
+            to[0].bits = at + 1 + array.len()
+            to[1] = nodes[at].key()
+            to[2] = nodes[at].val
+            return true
+        }
+        at += 1
+    }
+    false
+}
+
 /// FORGLOOP that calls an iterator function. Returns whether the thread yielded.
 @inline(never)
 fn Vm.op_forg_call(mut vm: Vm, insn: u32, pc: u64, aux: u32) -> bool needs { Host } fails { LuaError } {
     vm.save_pc(pc)
     let ra = vm.cur.base + insn_a(insn)
+    if vm.quick_iterator(ra, (aux & 0xff).to_u64()) {
+        vm.cur.stack[ra + 2] = vm.cur.stack[ra + 3]
+        return false
+    }
     // note: it's safe to push arguments past top because of EXTRA_STACK
     vm.cur.stack[ra + 5] = vm.cur.stack[ra + 2]
     vm.cur.stack[ra + 4] = vm.cur.stack[ra + 1]
@@ -928,32 +1012,6 @@ fn Vm.op_set_private_field(mut vm: Vm, insn: u32, pc: u64, aux: u32, cl: u32) ne
     let v = vm.cur.stack[vm.cur.base + insn_a(insn)]
     vm.heap.objects[obj.bits].members[(aux & 0xff) + vm.heap.classes[class.raw].ownprivatefieldsstart] = v
     vm.barrier(LUA_TOBJECT, obj.bits.to_u32(), v)
-}
-
-/// FASTCALL2K and FASTCALL3 for builtins that need all of the VM. Returns where execution goes on: after the call if the builtin
-/// worked, and otherwise at the instructions of the regular call.
-@inline(never)
-fn Vm.op_builtin(mut vm: Vm, insn: u32, pc: u64) -> u64 needs { Host } fails { LuaError } {
-    vm.save_pc(pc)
-    let aux = vm.code_at(pc - 1)
-    let skip = insn_c(insn) - 1 // it counts the AUX word
-    let call = vm.code_at(pc + skip)
-    let ra = vm.cur.base + insn_a(call)
-    let nresults = insn_c(call).to_i32() - 1
-    // the other arguments have to be next to each other; it's safe to push them past top because of EXTRA_STACK
-    let rest = vm.cur.top
-    let nparams: i32 = 2
-    if insn & 0xff == luau.bytecode.LOP_FASTCALL2K {
-        vm.cur.stack[rest] = vm.constant(aux)
-    } else {
-        vm.cur.stack[rest] = vm.reg((aux & 0xff).to_u64())
-        vm.cur.stack[rest + 1] = vm.reg(((aux >> 8) & 0xff).to_u64())
-        nparams = 3
-    }
-    let n = vm.slow_builtin(insn_a(insn).to_u32(), ra, vm.cur.base + insn_b(insn), rest, nresults, nparams)?
-    if n < 0 { return pc }
-    if nresults == LUA_MULTRET { vm.cur.top = ra + n.to_u64() }
-    pc + skip + 1
 }
 
 // Calls

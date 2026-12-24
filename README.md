@@ -4,9 +4,15 @@
 
 The [Luau](https://luau.org) language, ported from C++ to [Blood](https://github.com/anomalyco/blood). It follows Luau 0.751.
 
-**Work in progress.** Scripts run, also as machine code on x64 Linux; the type checker is not finished. See
-[docs/porting.md](docs/porting.md) for the design and how it is compared with upstream, and
-[docs/differences.md](docs/differences.md) for what differs on purpose. The [audit](docs/audit.md) lists coverage by upstream test file.
+**Experimental.** The interpreter, the compiler, both type solvers, the linter, autocomplete and native code are ported, and are
+compared with upstream on every script it ships. It is young, and nobody has reviewed its security: don't run scripts with it
+that you don't trust.
+
+- [docs/differences.md](docs/differences.md): what differs from upstream on purpose
+- [docs/open-work.md](docs/open-work.md): known gaps
+- [docs/audit.md](docs/audit.md): which of upstream's tests are covered
+- [docs/performance](docs/performance/README.md): speed compared with upstream, which is still being worked on
+- [docs/porting.md](docs/porting.md): the design
 
 ```sh
 . tools/env.sh          # needs Blood 0.0.20
@@ -14,12 +20,15 @@ tools/build.sh          # builds the commands into build/
 build/bluau script.luau # runs a script; without a file, starts an interactive session
 ```
 
+On x64 Linux, `bluau` compiles functions that run a lot to machine code. `--no-codegen` turns that off. Everywhere else it interprets.
+
 See [Embedding bluau](docs/embedding.md) to run or type check a string from Blood.
 
 | Command | Does what upstream's does |
 |---|---|
 | `bluau` | Runs scripts and starts the interactive interpreter |
-| `bluau-compile` | `luau-compile`: prints bytecode |
+| `bluau-analyze` | `luau-analyze`: type checks and lints |
+| `bluau-compile` | `luau-compile`: prints bytecode or assembly |
 | `bluau-ast` | `luau-ast`: prints the syntax tree as JSON |
 | `bluau-bytecode` | Writes per-function instruction counts to `bytecode-summary.json` |
 | `bluau-reduce` | Reduces a source file in place while a command still prints the given text |

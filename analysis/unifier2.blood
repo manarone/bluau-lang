@@ -38,7 +38,8 @@ pub struct Unifier2 {
     /// if not in a constraint solving context.
     pub uninhabited_type_functions: Set<TypeOrPack> = Set.new()
     priv seen_type_pairings: TypePairs = TypePairs {}
-    priv seen_type_pack_pairings: Set<(TypePackId, TypePackId)> = Set.new()
+    /// Of the raw ids of packs
+    priv seen_type_pack_pairings: TypePairs = TypePairs {}
     priv iteration_count: u32 = 0
     priv recursion_count: u32 = 0
 }
@@ -71,11 +72,13 @@ priv fn has_compatible_props(types: TypeStore, left: TableId, right: TableId) ->
     // the right table is free (and therefore potentially has an indexer or
     // a compatible property)
     if types.tables[right.raw].state == .Free || types.tables[right.raw].indexer.is_some() { return true }
-    for p in types.tables[left.raw].props.entries {
-        if types.tables[right.raw].props.contains(types.names, p.name) { continue }
+    let next: u64 = 0
+    for i in 0..types.tables[left.raw].props.len() {
+        if find_prop_from(types, right, types.tables[left.raw].props.entries[i].name, mut next) is .Some(_) { continue }
         // FIXME: Could this create an issue for write only / divergent properties?
-        if !p.prop.is_read_only() && !p.prop.is_shared() { return false }
-        if p.prop.read_ty is .Some(read) && !is_optional_or_free(types, read) { return false }
+        let p = prop_types_at(types.tables[left.raw].props, i)
+        if !p.is_read_only() && !p.is_shared() { return false }
+        if p.read != NO_TYPE && !is_optional_or_free(types, p.read) { return false }
     }
     true
 }
@@ -113,10 +116,12 @@ priv fn unify_types(mut u: Unifier2, mut types: TypeStore, sub: TypeId, super: T
 priv fn unify_followed(mut u: Unifier2, mut types: TypeStore, sub: TypeId, super: TypeId) -> UnifyResult fails { InternalCompilerError } {
     if u.generics.replacements.get_cloned(sub) is .Some(ty) { return unify_types(mut u, mut types, ty, super)? }
     if u.generics.replacements.get_cloned(super) is .Some(ty) { return unify_types(mut u, mut types, sub, ty)? }
-    if !u.seen_type_pairings.insert(sub, super) || sub == super { return .Ok }
-
+    if sub == super { return .Ok }
     let a = types.get(sub)
     let b = types.get(super)
+    if has_nothing_to_unify(a) && has_nothing_to_unify(b) { return .Ok }
+    if !u.seen_type_pairings.insert(sub, super) { return .Ok }
+
     if (is_irresolvable(types, sub) || is_irresolvable(types, super)) && !(a is .Never) && !(b is .Unknown) {
         let known = u.uninhabited_type_functions.contains(.Type(sub)) || u.uninhabited_type_functions.contains(.Type(super))
         if !known { u.incomplete_subtypes.push(.Subtype(SubtypeConstraint { sub_type: sub, super_type: super })) }
@@ -205,12 +210,16 @@ priv fn unify_followed(mut u: Unifier2, mut types: TypeStore, sub: TypeId, super
     }
 }
 
+/// Kinds that have no types in them. Unifying two of those does nothing.
+priv fn has_nothing_to_unify(ty: Type) -> bool { ty is .Primitive(_) | .Singleton(_) | .Any | .Unknown | .Never | .Extern(_) | .Error(_) | .NoRefine }
+
 /// `free->lowerBound = mkUnion(free->lowerBound, instantiateWithBoundTypes(ty))`
 priv fn add_lower_bound(mut u: Unifier2, mut types: TypeStore, free: FreeId, ty: TypeId) fails { InternalCompilerError } {
     let instantiated = instantiate_with_bound_types(mut u, mut types, ty)
     let lower = types.follow(types.frees[free.raw].lower_bound)
     let right = types.follow(instantiated)
     types.frees[free.raw].lower_bound = types.simplify_union(u.arena, lower, right)?.result
+    types.changes += 1
 }
 
 priv fn instantiate_with_bound_types(mut u: Unifier2, mut types: TypeStore, ty: TypeId) -> TypeId {
@@ -218,12 +227,16 @@ priv fn instantiate_with_bound_types(mut u: Unifier2, mut types: TypeStore, ty: 
     // then we don't need to do any instantiation for `ty`, we can return it
     // immediately.
     if u.generics.replacements.is_empty() && u.generics.replacement_packs.is_empty() { return ty }
+    let budget = REPLACED_GENERICS_BUDGET
+    if is_untouched(u.generics, types, ty, mut budget) { return types.follow(ty) }
     let s = Substitution.new(NO_LOG, u.arena)
     s.substitute(mut types, mut u.generics, ty) ?? ty
 }
 
 priv fn instantiate_pack_with_bound_types(mut u: Unifier2, mut types: TypeStore, tp: TypePackId) -> TypePackId {
     if u.generics.replacements.is_empty() && u.generics.replacement_packs.is_empty() { return tp }
+    let budget = REPLACED_GENERICS_BUDGET
+    if is_pack_untouched(u.generics, types, tp, mut budget) { return types.follow_pack(tp) }
     let s = Substitution.new(NO_LOG, u.arena)
     s.substitute_pack(mut types, mut u.generics, tp) ?? tp
 }
@@ -271,6 +284,7 @@ priv fn unify_free_with_type(mut u: Unifier2, mut types: TypeStore, sub: TypeId,
     let upper = types.follow(types.frees[free.raw].upper_bound)
     let right = types.follow(new_super)
     types.frees[free.raw].upper_bound = types.simplify_intersection(u.arena, upper, right)?.result
+    types.changes += 1
     if u.expanded_free_types.contains(sub) {
         u.expanded_free_types.push_entry(sub, new_super)
     } else {
@@ -342,11 +356,13 @@ priv fn unify_tables(mut u: Unifier2, mut types: TypeStore, sub: TableId, super:
 
     // It suffices to only check one direction of properties since we'll only ever have work to do during unification
     // if the property is present in both table types.
+    let next: u64 = 0
     for i in 0..types.tables[t].props.len() {
-        let sub_prop = types.tables[t].props.entries[i].prop
-        let .Some(super_prop) = types.tables[w].props.get(types.names, types.tables[t].props.entries[i].name) else { continue }
-        if sub_prop.read_ty is .Some(a) && super_prop.read_ty is .Some(b) { result = result.and(unify_types(mut u, mut types, a, b)?) }
-        if sub_prop.write_ty is .Some(a) && super_prop.write_ty is .Some(b) { result = result.and(unify_types(mut u, mut types, b, a)?) }
+        let .Some(k) = find_prop_from(types, super, types.tables[t].props.entries[i].name, mut next) else { continue }
+        let a = prop_types_at(types.tables[t].props, i)
+        let b = prop_types_at(types.tables[w].props, k)
+        if a.read != NO_TYPE && b.read != NO_TYPE { result = result.and(unify_types(mut u, mut types, a.read, b.read)?) }
+        if a.write != NO_TYPE && b.write != NO_TYPE { result = result.and(unify_types(mut u, mut types, b.write, a.write)?) }
     }
 
     for i in 0..std.num.min(types.tables[t].instantiated_type_params.len(), types.tables[w].instantiated_type_params.len()) {
@@ -381,6 +397,7 @@ priv fn unify_tables(mut u: Unifier2, mut types: TypeStore, sub: TableId, super:
         let index_type = instantiate_with_bound_types(mut u, mut types, super_indexer.index_type)
         let index_result_type = instantiate_with_bound_types(mut u, mut types, super_indexer.index_result_type)
         types.tables[t].indexer = .Some(TableIndexer { index_type, index_result_type, is_read_only: super_indexer.is_read_only })
+        types.changes += 1
     }
     result
 }
@@ -419,7 +436,7 @@ priv fn unify_type_packs(mut u: Unifier2, mut types: TypeStore, sub: TypePackId,
 }
 
 priv fn unify_followed_packs(mut u: Unifier2, mut types: TypeStore, sub: TypePackId, super: TypePackId) -> UnifyResult fails { InternalCompilerError } {
-    if !u.seen_type_pack_pairings.insert((sub, super)) || sub == super { return .Ok }
+    if sub == super || !u.seen_type_pack_pairings.insert(TypeId { raw: sub.raw }, TypeId { raw: super.raw }) { return .Ok }
 
     // FIXME: CLI-188000: If we are _directly_ given a free type, we must
     // eagerly emplace it. Otherwise, later, we may generalize the underlying

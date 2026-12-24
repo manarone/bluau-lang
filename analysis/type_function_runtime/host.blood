@@ -1,15 +1,31 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
 namespace luau.analysis
 
-// The VM stores a pool id in each userdata. The execution owns the checker store for
+// What a script has of the checker. The execution owns the checker store for
 // the duration of a protected call, including calls back into the reducer for aliases.
+// The host keeps it in a vector of one, so that taking it out moves next to nothing.
 priv struct TypeExecution {
     types: TypeStore
     runtime: TypeFunctionRuntime
     ctx: TypeFunctionContext
     messages: Vec<Vec<u8>> = []
     timed_out: bool = false
+    /// The first type in this call that couldn't be converted. From then on every conversion to the checker's types fails, and so does
+    /// the call, even if the script caught the error.
+    first_error: Option<TypeFunctionError> = .None
 }
+
+priv fn rt_note_error(mut e: TypeExecution, move error: TypeFunctionError) { if e.first_error.is_none() { e.first_error = .Some(move error) } }
+
+/// Converts an argument to a type of the checker, or fails with the message.
+priv fn rt_argument(mut vm: luau.vm.Vm, mut e: TypeExecution, x: RuntimeId, message: str) -> TypeId needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    let ty = rt_deserialize(mut e.types, e.ctx, mut vm.guest, x) catch { error => { rt_note_error(mut e, move error); ERROR_TYPE } }
+    if e.first_error.is_some() { fail vm.error(message) }
+    ty
+}
+
+/// What is in place of the types while they are elsewhere. Unlike a new store it doesn't even have the common names.
+priv fn rt_vacant_types() -> TypeStore { TypeStore { names: NameTable { entries: Map.new() } } }
 
 @derive(Copy)
 priv struct RuntimeBudget {
@@ -24,7 +40,6 @@ priv struct RuntimeBudget {
 priv fn rt_print(mut vm: luau.vm.Vm) -> Vec<u8> needs { luau.vm.Host } fails { luau.vm.LuaError } {
     let message = std.bytes.Bytes.new()
     for i in 0..vm.get_top().to_u64() {
-        // May itself call __tostring, so this runs outside the state borrow.
         let text = vm.to_display_string(i.to_i32() + 1)?
         if i != 0 { message.push_str("\t") }
         message.push_bytes(vm.str_bytes(text))
@@ -34,15 +49,16 @@ priv fn rt_print(mut vm: luau.vm.Vm) -> Vec<u8> needs { luau.vm.Host } fails { l
 }
 
 priv fn rt_checker_method(mut vm: luau.vm.Vm, mut e: TypeExecution, op: RuntimeOp) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
-    if op == .IsSubtypeOf { rt_arity(mut vm, "type.issubtypeof", 2, "2 arguments")? }
+    if op == .Alias { return rt_alias(mut vm, mut e)? }
+    if op == .IsSubtypeOf { rt_arity(mut vm, op, 2, "2 arguments")? }
     let x = rt_check(mut vm, 1)?
     let y = if op == .IsSubtypeOf { rt_check(mut vm, 2)? } else { x }
-    let ty = rt_deserialize(mut e.types, e.ctx, e.runtime.pool, x) catch { _ => fail vm.error("failed to deserialize the self type") }
+    let ty = rt_argument(mut vm, mut e, x, "failed to deserialize the self type")?
     if op == .ToString {
         let text = e.types.to_string(ty) catch { InternalCompilerError { message, .. } => fail vm.error(message) }
         vm.push_string_from(move text)?
     } else {
-        let other = rt_deserialize(mut e.types, e.ctx, e.runtime.pool, y) catch { _ => fail vm.error("failed to deserialize the argument type") }
+        let other = rt_argument(mut vm, mut e, y, "failed to deserialize the argument type")?
         let n = Normalizer.new(e.ctx.arena, .New, false)
         let s = Subtyping.new(e.ctx.arena)
         s.limits = e.ctx.limits
@@ -54,55 +70,52 @@ priv fn rt_checker_method(mut vm: luau.vm.Vm, mut e: TypeExecution, op: RuntimeO
     1
 }
 
-// Reading a constructor argument can invoke __index. Release the execution back to
-// the host while Luau runs, including when a nested call raises an error.
-priv fn rt_lookup(mut vm: luau.vm.Vm, mut e: TypeExecution, state: std.sync.Mutex<Option<TypeExecution>>, idx: i32, field: Option<str>)
-    needs { luau.vm.Host } fails { luau.vm.LuaError } {
-    if vm.heap.tables[vm.table_at(idx).raw].metatable == luau.vm.NO_TABLE {
-        if field is .Some(k) { let _ = vm.get_field(idx, k)? } else { let _ = vm.get_table(idx)? }
-        return
-    }
-    let ctx = e.ctx
-    let pending = Option.Some(std.mem.replace(mut e, TypeExecution { types: TypeStore { names: NameTable.new() }, runtime: TypeFunctionRuntime {}, ctx }))
-    state.with { mut slot => std.mem.swap(mut slot, mut pending) }
-    let result = if field is .Some(k) { try vm.get_field(idx, k) } else { try vm.get_table(idx) }
-    state.with { mut slot => std.mem.swap(mut slot, mut pending) }
-    let .Some(restored) = pending else { fail vm.error("missing type function state") }
-    e = move restored
-    let _ = result?
-}
-
-priv fn rt_call(mut vm: luau.vm.Vm, mut e: TypeExecution, state: std.sync.Mutex<Option<TypeExecution>>, op: RuntimeOp, name: str) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
+/// Runs a function of the library. Those that need the checker take the lock.
+priv fn rt_call(mut vm: luau.vm.Vm, state: std.sync.Mutex<Vec<TypeExecution>>, op: RuntimeOp) -> i32 needs { luau.vm.Host } fails { luau.vm.LuaError } {
     match op {
-        .Alias => rt_alias(mut vm, mut e)?
-        .IsSubtypeOf | .ToString => rt_checker_method(mut vm, mut e, op)?
-        .NewFunction | .Parameters | .Returns | .Generics | .SetParameters | .SetReturns | .SetGenerics =>
-            rt_function_method(mut vm, mut e, state, op, name)?
-        .NewTable => rt_new_table(mut vm, mut e, state)?
-        .SetProperty | .SetReadProperty | .SetWriteProperty | .ReadProperty | .WriteProperty =>
-            rt_property_method(mut vm, mut e.runtime.pool, e.types.names, op, name)?
-        .SetIndexer | .SetReadIndexer | .SetWriteIndexer | .SetMetatable => rt_set_table(mut vm, mut e.runtime.pool, op, name)?
-        .ReadParent | .WriteParent | .Properties | .Indexer | .ReadIndexer | .WriteIndexer | .Metatable =>
-            rt_get_table(mut vm, mut e.runtime.pool, op, name)?
-        _ => rt_basic(mut vm, mut e.runtime.pool, mut e.types.names, op, name)?
-    }
-}
-
-priv layer TypeHost(state: std.sync.Mutex<Option<TypeExecution>>, budget: std.sync.Mutex<RuntimeBudget>): luau.vm.Host {
-    fn call(mut vm: luau.vm.Vm, id: u32) -> i32 fails { luau.vm.LuaError } {
-        provide { TypeHost(state, budget) } {
-            let (op, name) = RT_FUNCTIONS[id - luau.vm.HOST_FUNCTION]
-            if op == .Unsupported { fail vm.error("this function is not supported in type functions") }
-            let message = if op == .Print { rt_print(mut vm)? } else { [] }
-            let .Some(e) = state.with { mut value => std.mem.replace(mut value, .None) } else { fail vm.error("recursive type library call") }
-            let result: Result<i32, luau.vm.LuaError> = if op == .Print {
-                e.messages.push(move message)
-                .Ok(0i32)
-            } else { try rt_call(mut vm, mut e, state, op, name) }
-            let restored: Option<TypeExecution> = .Some(move e)
-            state.with { mut slot => std.mem.swap(mut slot, mut restored) }
+        .Is => rt_is(mut vm)?
+        .Eq => rt_eq(mut vm)?
+        .Index => rt_index(mut vm)?
+        .Singleton => rt_singleton(mut vm, state)?
+        .Generic => rt_generic(mut vm, state)?
+        .Name | .IsPack => rt_generic_method(mut vm, state, op)?
+        .UnionOf | .IntersectionOf | .Optional => rt_compound(mut vm, op)?
+        .Copy => rt_copy(mut vm)?
+        .NegationOf => rt_negation_of(mut vm)?
+        .Value => rt_value(mut vm, state)?
+        .Components => rt_components(mut vm)?
+        .Inner => rt_inner(mut vm)?
+        .NewTable => rt_new_table(mut vm, state)?
+        .ReadProperty | .WriteProperty => rt_read_property(mut vm, op)?
+        .SetProperty | .SetReadProperty | .SetWriteProperty => rt_set_property(mut vm, state, op)?
+        .Properties => rt_properties(mut vm)?
+        .Indexer | .ReadIndexer | .WriteIndexer => rt_get_indexer(mut vm, op)?
+        .SetIndexer | .SetReadIndexer | .SetWriteIndexer => rt_set_indexer(mut vm, op)?
+        .Metatable => rt_get_metatable(mut vm)?
+        .SetMetatable => rt_set_metatable(mut vm)?
+        .ReadParent | .WriteParent => rt_get_parent(mut vm)?
+        .NewFunction => rt_new_function_type(mut vm)?
+        .Parameters | .Returns => rt_get_pack(mut vm, op)?
+        .SetParameters | .SetReturns => rt_set_pack(mut vm, op)?
+        .Generics => rt_get_generics(mut vm)?
+        .SetGenerics => rt_set_generics(mut vm)?
+        .Alias | .IsSubtypeOf | .ToString => {
+            let result = state.with { mut e => try rt_checker_method(mut vm, mut e[0], op) }
             result?
         }
+        .Print => {
+            // May itself call __tostring, so this runs without the lock.
+            let message = rt_print(mut vm)?
+            state.with { mut e => e[0].messages.push(move message) }
+            0
+        }
+        .Unsupported => fail vm.error("this function is not supported in type functions")
+    }
+}
+
+priv layer TypeHost(state: std.sync.Mutex<Vec<TypeExecution>>, budget: std.sync.Mutex<RuntimeBudget>): luau.vm.Host {
+    fn call(mut vm: luau.vm.Vm, id: u32) -> i32 fails { luau.vm.LuaError } {
+        provide { TypeHost(state, budget) } { rt_call(mut vm, state, RT_OPS[id - luau.vm.HOST_FUNCTION])? }
     }
 
     fn debugstep(mut vm: luau.vm.Vm, line: i32) fails { luau.vm.LuaError } {
@@ -140,9 +153,9 @@ priv fn rt_pcall(mut vm: luau.vm.Vm, mut e: TypeExecution, nargs: i32) -> u8 fai
     }
     let budget = std.sync.Mutex.new(RuntimeBudget { instructions, memory, finish_time: e.ctx.limits.finish_time })
     let ctx = e.ctx
-    let state = std.sync.Mutex.new(Option.Some(std.mem.replace(mut e, TypeExecution {
-        types: TypeStore { names: NameTable.new() }, runtime: TypeFunctionRuntime {}, ctx
-    })))
+    let state: std.sync.Mutex<Vec<TypeExecution>> = std.sync.Mutex.new([std.mem.replace(mut e, TypeExecution {
+        types: rt_vacant_types(), runtime: TypeFunctionRuntime {}, ctx
+    })])
     vm.hooks.interrupt = memory != 0 || ctx.limits.finish_time.is_some()
     vm.hooks.debugstep = instructions != 0
     vm.cur.singlestep = vm.hooks.debugstep
@@ -152,7 +165,7 @@ priv fn rt_pcall(mut vm: luau.vm.Vm, mut e: TypeExecution, nargs: i32) -> u8 fai
     vm.hooks.debugstep = false
     let restored = std.sync.Mutex.into_inner(move state)
     let limits = std.sync.Mutex.into_inner(move budget)
-    if restored is .Some(x) { e = move x }
+    if restored.try_pop() is .Some(x) { e = move x }
     if limits.timed_out { e.timed_out = true; return luau.vm.LUA_ERRRUN }
     if limits.exceeded {
         if limits.instructions != 0 && limits.steps > limits.instructions { fail vm.run_error("type function instruction limit exceeded") }
@@ -161,6 +174,6 @@ priv fn rt_pcall(mut vm: luau.vm.Vm, mut e: TypeExecution, nargs: i32) -> u8 fai
     result?
 }
 
-priv fn rt_protected(mut vm: luau.vm.Vm, state: std.sync.Mutex<Option<TypeExecution>>, budget: std.sync.Mutex<RuntimeBudget>, nargs: i32) -> u8 fails { luau.vm.LuaError } {
+priv fn rt_protected(mut vm: luau.vm.Vm, state: std.sync.Mutex<Vec<TypeExecution>>, budget: std.sync.Mutex<RuntimeBudget>, nargs: i32) -> u8 fails { luau.vm.LuaError } {
     provide { TypeHost(state, budget) } { vm.pcall(nargs, 1, 0)? }
 }

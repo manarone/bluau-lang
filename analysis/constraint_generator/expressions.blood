@@ -8,10 +8,10 @@ priv fn cg_expr(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast
 priv fn cg_check(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.ExprId, expected: Option<TypeId>, force_singleton: bool, generalize: bool) -> Inference fails { InternalCompilerError } {
     c.recursion_count += 1
     defer { c.recursion_count -= 1 }
-    let loc = tree.expr(id).loc
-    if cg_limit(mut c, loc) { return Inference { ty: ERROR_TYPE } }
+    if cg_limit(mut c, tree, .Expr(id)) { return Inference { ty: ERROR_TYPE } }
     // Compound assignment can visit the same expression twice.
-    if c.inferred_expr_cache.lookup(id) is .Some(cached) { return cached }
+    if id.raw < c.inferred_exprs.len() && c.inferred_exprs[id.raw].ty != NO_TYPE { return c.inferred_exprs[id.raw] }
+    let loc = tree.expr(id).loc
     let old = c.in_conditional
     defer { c.in_conditional = old }
     let result = match tree.expr_kind(id) {
@@ -37,15 +37,14 @@ priv fn cg_check(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.as
                 fail InternalCompilerError { message: "CG: AstExprLocal came before its declaration?", module_name: .Some(c.module_name) }
             }
             let ty = types.follow(raw)
-            let sym = types.symbol_of_local(tree, local)
-            cg_record(mut c, types, sym, ty)
-            Inference { ty, refinement: c.refinement_arena.proposition(key, TRUTHY_TYPE) }
+            cg_record(mut c, types, local, ty)
+            Inference { ty, refinement: truthy_refinement(key) }
         }
         .Global(_) => {
             let key = c.dfg.get_refinement_key(id)
             let def = cg_def(c, tree, id)?
             if cg_lookup(mut c, mut types, s, def, false)? is .Some(ty) {
-                Inference { ty, refinement: c.refinement_arena.proposition(key, TRUTHY_TYPE) }
+                Inference { ty, refinement: truthy_refinement(key) }
             } else { Inference { ty: ERROR_TYPE } }
         }
         .Varargs => {
@@ -61,7 +60,7 @@ priv fn cg_check(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.as
             cg_lambda(mut c, mut types, tree, s, id, expected, generalize)?
         }
         .IndexName { expr, index, private_access, .. } => {
-            let name = types.name_of(tree, index)
+            let name = c.module.names.name(mut types, tree, index)
             cg_index_name(mut c, mut types, tree, s, id, expr, name, private_access)?
         }
         .IndexExpr { expr, index } => cg_index(mut c, mut types, tree, s, id, expr, index)?
@@ -106,7 +105,7 @@ priv fn cg_check(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.as
             Inference { ty: ERROR_TYPE }
         }
     }
-    c.inferred_expr_cache.insert(id, result)
+    if id.raw < c.inferred_exprs.len() { c.inferred_exprs[id.raw] = result }
     c.module.ast_types.insert(id, result.ty)
     if expected is .Some(t) { c.module.ast_expected_types.insert(id, t) }
     result
@@ -153,13 +152,14 @@ priv fn cg_if_expr(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.
 priv fn cg_index_name(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.ExprId, expr: luau.ast.ExprId, prop: Name, private_field: bool) -> Inference fails { InternalCompilerError } {
     let obj = cg_expr(mut c, mut types, tree, s, expr)?.ty
     let key = c.dfg.get_refinement_key(id)
-    let result = c.prop_index_pairs_seen.lookup((obj, prop, private_field))
+    let seen = (obj.raw.to_u64() << 32) | (prop.raw.to_u64() << 1) | (if private_field { 1 } else { 0 })
+    let result = c.prop_index_pairs_seen.lookup(seen)
     if !private_field && result.is_none() {
         // Look through a single assignment to an unsealed table before
         // generating HasProp so subsequent assignments see the actual table.
         let table = types.get_table_type(obj)
-        if table.is_none() && c.local_types.get_view(obj) is .Some(domain) && domain.len() == 1 {
-            table = types.get_table_type(domain.front())
+        if table.is_none() && cg_domain(c, obj) is .Some(d) && c.local_domains[d].types.len() == 1 {
+            table = types.get_table_type(c.local_domains[d].types.first)
         }
         if table is .Some(t) && types.tables[t.raw].props.get(types.names, prop) is .Some(p) { result = p.read_ty }
     }
@@ -170,15 +170,15 @@ priv fn cg_index_name(mut c: ConstraintGenerator, mut types: TypeStore, tree: lu
             result_type: t, subject_type: obj, prop, in_conditional, private_field
         }))
         cg_owner(mut types, t, owner)
-        c.prop_index_pairs_seen.insert((obj, prop, private_field), t)
+        c.prop_index_pairs_seen.insert(seen, t)
         t
     }
     if key is .Some(k) {
-        let def = c.dfg.key_arena.get(k).def
+        let def = c.dfg.key_def(k)
         if cg_lookup(mut c, mut types, s, def, false)? is .Some(known) { ty = known }
-        else { cg_update(c, mut types, tree, s, def, ty) }
+        else { cg_update(mut c, mut types, tree, s, def, ty) }
     }
-    Inference { ty, refinement: c.refinement_arena.proposition(key, TRUTHY_TYPE) }
+    Inference { ty, refinement: truthy_refinement(key) }
 }
 
 priv fn cg_index(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, id: luau.ast.ExprId, expr: luau.ast.ExprId, index: luau.ast.ExprId) -> Inference fails { InternalCompilerError } {
@@ -196,11 +196,11 @@ priv fn cg_index(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.as
     let index_type = cg_expr(mut c, mut types, tree, s, index)?.ty
     let ty = cg_blocked(mut types, c.arena)
     let key = c.dfg.get_refinement_key(id)
-    let refinement = c.refinement_arena.proposition(key, TRUTHY_TYPE)
+    let refinement = truthy_refinement(key)
     if key is .Some(k) {
-        let def = c.dfg.key_arena.get(k).def
+        let def = c.dfg.key_def(k)
         if cg_lookup(mut c, mut types, s, def, true)? is .Some(known) { return Inference { ty: known, refinement } }
-        cg_update(c, mut types, tree, s, def, ty)
+        cg_update(mut c, mut types, tree, s, def, ty)
     }
     let owner = cg_add(mut c, s, tree.expr(expr).loc, .HasIndexer(HasIndexerConstraint { result_type: ty, subject_type, index_type }))
     cg_owner(mut types, ty, owner)
@@ -227,7 +227,9 @@ priv fn cg_table(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.as
         if item.key is .Some(k) {
             key_ty = cg_expr(mut c, mut types, tree, s, k)?.ty
             if tree.expr_kind(k) is .ConstantString { value, .. } {
-                let name = types.names.intern(tree.bytes(value))
+                // The key's type has the name already, except in a large table.
+                let name = if types.get(key_ty) is .Free(f) && types.get(types.frees[f.raw].lower_bound) is .Singleton(.String(n)) { n }
+                    else { types.names.intern(tree.bytes(value)) }
                 let prop = Property.rw(value_ty)
                 prop.location = .Some(tree.expr(k).loc)
                 types.tables[t.raw].props.insert(types.names, name, prop)

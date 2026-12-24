@@ -156,17 +156,15 @@ fn lower_impl<L: ValueLocationHost + LoweringTarget>(
     options: AssemblyOptions,
     annotations: [std.bytes.Bytes]
 ) -> bool {
-    // For each IR instruction that begins a bytecode instruction, which bytecode instruction is it?
-    let bc_locations: Vec<u32> = Vec.filled(l.function_of().instructions.len() + 1, std.u32.MAX)
+    // For each IR instruction that begins a bytecode instruction, one more than the position of that one
+    let notes: Vec<u32> = Vec.filled(l.function_of().instructions.len(), 0)
     for i in 0..l.function_of().bc_mapping.len() {
         let location = l.function_of().bc_mapping[i].ir_location
-        if location != std.u32.MAX { bc_locations[location] = i.to_u32() }
+        if location < notes.len() { notes[location] = i.to_u32() + 1 }
     }
-    l.with_tracking { mut f, mut _ => f.value_restore_ops = Vec.filled(f.instructions.len(), ValueRestoreLocation {}) }
+    l.with_tracking { mut f, mut _ => refill(mut f.value_restore_ops, f.instructions.len(), ValueRestoreLocation {}) }
     let output_enabled = options.include_assembly || options.include_ir
     let dump_options = IrDumpOptions { use_info: options.include_use_info, cfg_info: options.include_cfg_info, reg_flow_info: options.include_reg_flow_info }
-
-    let has_hints = !l.function_of().store_location_hints.is_empty()
 
     // We use this to skip outlined fallback blocks from IR/asm text output
     let text_size: u64 = 0
@@ -218,11 +216,12 @@ fn lower_impl<L: ValueLocationHost + LoweringTarget>(
                 }
             }
             assert block.startpc != BLOCK_NO_START_PC
-            l.check_safe_env(IrOp { kind: .VmExit, index: block.startpc }, INVALID_INST_IDX, next)
+            l.check_safe_env(IrOp.new(.VmExit, block.startpc), INVALID_INST_IDX, next)
         }
         for index in block.start..=block.finish {
-            let pc = bc_locations[index]
-            if pc != std.u32.MAX {
+            if notes[index] != 0 {
+                let pc = notes[index] - 1
+
                 // If IR instruction is the first one for the original bytecode, we can annotate it with source code text
                 if output_enabled && options.annotate {
                     l.with_log { mut log, f =>
@@ -242,7 +241,7 @@ fn lower_impl<L: ValueLocationHost + LoweringTarget>(
             let use_count = inst.use_count
             if is_pseudo(inst.cmd) {
                 // Process potential store location hint that existed at this location
-                if has_hints && l.function_of().store_location_hints.lookup(index) is .Some(hint) {
+                if l.function_of().has_hint(index) && l.function_of().find_hint(index) is .Some(hint) {
                     l.set_current_inst(index)
                     process_store_location_hint(mut l, hint)
                     l.set_current_inst(INVALID_INST_IDX)
@@ -297,7 +296,7 @@ priv fn pad_block<L: ValueLocationHost + LoweringTarget>(mut l: L, block_idx: u3
     let term_inst = l.function_of().instructions[l.function_of().blocks[block_idx].finish]
     let falls_through = false
     for op in term_inst.args() {
-        if op.kind == .Block && l.function_of().blocks[op.index].start == next.start { falls_through = true }
+        if op.kind() == .Block && l.function_of().blocks[op.index()].start == next.start { falls_through = true }
     }
 
     // Single-predecessor fallthrough should skip padding altogether
@@ -308,8 +307,18 @@ priv fn pad_block<L: ValueLocationHost + LoweringTarget>(mut l: L, block_idx: u3
     if nop_bytes > 0 { l.nop(nop_bytes) }
 }
 
+/// The tables of the optimizations, which one function after the other uses.
+struct Optimizer {
+    values: ConstPropState = ConstPropState {}
+    stores: RemoveDeadStoreState = RemoveDeadStoreState {}
+}
+
+/// Tables for more instructions than this aren't kept for the next function. The time to make them doesn't matter for a function
+/// of that size, but their memory would add to what lowering needs.
+const MAX_KEPT_TABLE: u64 = 16384
+
 /// Runs the optimizations. Answers the order of blocks in the code, or nothing if the function is too large to compile.
-fn prepare_function(mut ir: IrBuilder, options: AssemblyOptions, mut stats: LoweringStats) -> Option<Vec<u32>> {
+fn prepare_function(mut ir: IrBuilder, mut optimizer: Optimizer, options: AssemblyOptions, mut stats: LoweringStats) -> Option<Vec<u32>> {
     ir.function.record_counters = options.compilation_options.record_counters
     if options.compilation_options.nop_padding_seed != 0 {
         ir.function.jit_rng_state = jit_rng_seed(options.compilation_options.nop_padding_seed ^ ir.function.proto.bytecodeid.to_u64())
@@ -317,9 +326,9 @@ fn prepare_function(mut ir: IrBuilder, options: AssemblyOptions, mut stats: Lowe
     kill_unused_blocks(mut ir.function)
     let pre_opt_block_count: u32 = 0
     let max_block_instructions: u32 = 0
-    for block in ir.function.blocks {
-        if block.kind != .Dead { pre_opt_block_count += 1 }
-        max_block_instructions = std.num.max(max_block_instructions, block.finish - block.start)
+    for i in 0..ir.function.blocks.len() {
+        if ir.function.blocks[i].kind != .Dead { pre_opt_block_count += 1 }
+        max_block_instructions = std.num.max(max_block_instructions, ir.function.blocks[i].finish - ir.function.blocks[i].start)
     }
 
     // we update stats before checking the heuristic so that even if we bail out
@@ -328,27 +337,24 @@ fn prepare_function(mut ir: IrBuilder, options: AssemblyOptions, mut stats: Lowe
     stats.max_block_instructions = max_block_instructions
     if pre_opt_block_count >= HEURISTICS_BLOCK_LIMIT || max_block_instructions >= HEURISTICS_BLOCK_INSTRUCTION_LIMIT { return .None }
     compute_cfg_flow(mut ir.function)
-    let state = ConstPropState.new(ir.function)
-    const_prop_in_block_chains_with(mut ir, mut state)
-    let substituted_before = count_substitutions(ir.function)
+    optimizer.values.start_function(ir.function)
+    const_prop_in_block_chains_with(mut ir, mut optimizer.values)
+    let substituted_before = ir.function.substitution_count
     let start = std.perf.now_ns()
-    create_linear_blocks_with(mut ir, mut state)
+    create_linear_blocks_with(mut ir, mut optimizer.values)
     stats.linearization_time_seconds += (std.perf.now_ns() - start).to_f64() / 1e9
-    stats.linearization_const_prop_instruction_count += count_substitutions(ir.function) - substituted_before
-    mark_dead_stores_in_block_chains(mut ir)
+    stats.linearization_const_prop_instruction_count =
+        stats.linearization_const_prop_instruction_count.wrapping_add(ir.function.substitution_count.wrapping_sub(substituted_before))
+    optimizer.values.drop_large_tables()
+    mark_dead_stores_in_block_chains_with(mut ir, mut optimizer.stores)
+    optimizer.stores.drop_large_tables()
 
-    // Recompute the CFG predecessors/successors to match block uses after optimizations
-    compute_cfg_block_edges(mut ir.function)
+    // Recompute the CFG predecessors/successors to match block uses after optimizations, if they are going to be printed
+    if options.include_ir { compute_cfg_block_edges(mut ir.function) }
     let sorted_blocks = get_sorted_block_order(ir.function)
 
     // In order to allocate registers during lowering, we need to know where instruction results are last used
     update_last_use_locations(mut ir.function, sorted_blocks)
-    for block in ir.function.blocks { if block.kind != .Dead { stats.blocks_post_opt += 1 } }
+    stats.blocks_post_opt += sorted_blocks.len().to_u32()
     .Some(sorted_blocks)
-}
-
-priv fn count_substitutions(f: IrFunction) -> u32 {
-    let count: u32 = 0
-    for inst in f.instructions { if inst.cmd == .SUBSTITUTE { count += 1 } }
-    count
 }

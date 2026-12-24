@@ -32,36 +32,62 @@ namespace luau.analysis
 /// Here, we have two matches.  One asks for string ~ 'a and boolean ~ 'b.  The
 /// other just asks for boolean ~ 'b. We can dispatch this and only commit
 /// boolean ~ 'b.  This constraint does not teach us anything about 'a.
-priv fn is_covariant_with_union<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, union: UnionId) -> SubtypingResult fails { InternalCompilerError } {
+priv fn is_covariant_with_union<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, union: UnionId) -> Answer fails { InternalCompilerError } {
     // As per TAPL: T <: A | B iff T <: A || T <: B
 
     // First pass: If the union already includes the subtype, stop.  Do not
     // attempt to bind any generics.
-    let options = types.union_options(union)
-    if options.contains(sub) { return subtyping_answer(true) }
+    let start = push_options(mut s.list, types, union)
+    let end = s.list.len()
+    if list_has(s.list, start, end, sub) { return answer(true) }
+    is_covariant_with_any(mut s, mut types, mut n, mut r, sub, start, end)?
+}
 
-    let result = subtyping_answer(false)
-    for option in options {
-        let next = is_provisionally_covariant(mut s, mut types, mut n, mut r, sub, option)?
-        if next.normalization_too_complex { return subtyping_too_complex() }
-        if next.is_subtype { return next }
+/// Puts the options on the list, and answers where they start.
+priv fn push_options(mut list: Vec<TypeId>, types: TypeStore, u: UnionId) -> u64 {
+    let start = list.len()
+    if types.is_flat_union(u) { for option in types.unions[u.raw].options { list.push(types.follow(option)) } }
+    else { list.append_copy(types.union_options(u)) }
+    start
+}
+
+priv fn push_parts(mut list: Vec<TypeId>, types: TypeStore, i: IntersectionId) -> u64 {
+    let start = list.len()
+    if types.is_flat_intersection(i) { for part in types.intersections[i.raw].parts { list.push(types.follow(part)) } }
+    else { list.append_copy(types.intersection_parts(i)) }
+    start
+}
+
+priv fn list_has(list: Vec<TypeId>, start: u64, end: u64, ty: TypeId) -> bool {
+    for x in list.view_of()[start..end] { if x == ty { return true } }
+    false
+}
+
+/// Whether one of the options that are there on the list is a supertype. None is `sub` itself.
+priv fn is_covariant_with_any<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, start: u64, end: u64) -> Answer fails { InternalCompilerError } {
+    let result = answer(false)
+    for i in start..end {
+        let next = is_provisionally_covariant(mut s, mut types, mut n, mut r, sub, s.list[i])?
+        if has_flag(next, ANSWER_TOO_COMPLEX) { return answer_too_complex() }
+        if has_flag(next, ANSWER_YES) { return next }
         // The failed reasoning emitted when subtyping `T <: A | B | C` is always cleared before returning, so we can simply skip its inclusion.
-        next.reasoning.clear()
-        result.and_also(move next)
+        and_also(mut s.log, mut result, Answer { reasons: 0, ..next })
     }
     result
 }
 
 /// Tests in a frame of its own, so that the test only leaves bounds behind if it succeeds.
-priv fn is_provisionally_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, super: TypeId) -> SubtypingResult fails { InternalCompilerError } {
+priv fn is_provisionally_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, super: TypeId) -> Answer fails { InternalCompilerError } {
+    let next = begin_covariant(mut s, types, n, sub, super, .Provisional)
+    if !has_flag(next, ANSWER_OPEN) { return next }
     let e = current_env(s)
     s.envs[e].frames.push(MappingFrame {})
     // Union tests are provisional, so we don't want them to poison the seen_set_cache.
     // Unconditionally roll it back after each arm.
     let saved = std.mem.replace(mut s.envs[e].seen_set_cache, TypePairs {})
-    let next = is_covariant(mut s, mut types, mut n, mut r, sub, super)?
+    next = test_pair(mut s, mut types, mut n, mut r, next.reasons.to_u64())?
     s.envs[e].seen_set_cache = move saved
-    pop_frame(mut s.envs[e], types, next.is_subtype && !next.normalization_too_complex)
+    pop_frame(mut s.envs[e], types, is_clean_yes(next))
     next
 }
 
@@ -77,61 +103,62 @@ priv fn is_provisionally_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut 
 ///
 /// NOTE: The correct way to do this would be to unconditionally
 /// semantically subtype unions.
-priv fn is_union_covariant_with_union<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: UnionId, super: UnionId) -> SubtypingResult fails { InternalCompilerError } {
-    let result = subtyping_answer(true)
-    let super_options = TypeIds.of(types, types.union_options(super))
-    let index: u64 = 0
-    for option in types.union_options(sub) {
-        if !super_options.contains_raw(option) {
-            let next = is_covariant_with_union(mut s, mut types, mut n, mut r, option, super)?
-            next.within_sub(types.names, PathComponent.union_index(index))
-            result.and_also(move next)
-            if result.normalization_too_complex { return subtyping_too_complex() }
-        }
-        index += 1
+priv fn is_union_covariant_with_union<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: UnionId, super: UnionId) -> Answer fails { InternalCompilerError } {
+    let result = answer(true)
+    let start = push_options(mut s.list, types, sub)
+    let end = push_options(mut s.list, types, super)
+    let super_end = s.list.len()
+    // Searching a few is quicker than making a set of them.
+    let set = TypeIds {}
+    if super_end - end > 16 && end - start > 4 { for i in end..super_end { let _ = set.insert_raw(s.list[i]) } }
+    for i in start..end {
+        let option = s.list[i]
+        let is_there = if set.is_empty() { list_has(s.list, end, super_end, option) } else { set.contains_raw(option) }
+        if is_there { continue }
+        let next = is_covariant_with_any(mut s, mut types, mut n, mut r, option, end, super_end)?
+        next = within_sub(mut s.log, next, PathComponent.union_index(i - start))
+        and_also(mut s.log, mut result, next)
+        if has_flag(result, ANSWER_TOO_COMPLEX) { return answer_too_complex() }
     }
     result
 }
 
-priv fn is_union_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: UnionId, super: TypeId) -> SubtypingResult fails { InternalCompilerError } {
+priv fn is_union_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: UnionId, super: TypeId) -> Answer fails { InternalCompilerError } {
     // As per TAPL: A | B <: T iff A <: T && B <: T
-    let result = subtyping_answer(true)
-    let index: u64 = 0
-    for option in types.union_options(sub) {
-        let next = is_covariant(mut s, mut types, mut n, mut r, option, super)?
-        next.within_sub(types.names, PathComponent.union_index(index))
-        result.and_also(move next)
-        if result.normalization_too_complex { return subtyping_too_complex() }
-        index += 1
+    let result = answer(true)
+    let start = push_options(mut s.list, types, sub)
+    for i in start..s.list.len() {
+        let next = is_covariant(mut s, mut types, mut n, mut r, s.list[i], super)?
+        next = within_sub(mut s.log, next, PathComponent.union_index(i - start))
+        and_also(mut s.log, mut result, next)
+        if has_flag(result, ANSWER_TOO_COMPLEX) { return answer_too_complex() }
     }
     result
 }
 
-priv fn is_covariant_with_intersection<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, super: IntersectionId) -> SubtypingResult fails { InternalCompilerError } {
+priv fn is_covariant_with_intersection<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, super: IntersectionId) -> Answer fails { InternalCompilerError } {
     // As per TAPL: T <: A & B iff T <: A && T <: B
-    let result = subtyping_answer(true)
-    let index: u64 = 0
-    for part in types.intersection_parts(super) {
-        let next = is_covariant(mut s, mut types, mut n, mut r, sub, part)?
-        next.within_super(types.names, PathComponent.intersection_index(index))
-        result.and_also(move next)
-        if result.normalization_too_complex { return subtyping_too_complex() }
-        index += 1
+    let result = answer(true)
+    let start = push_parts(mut s.list, types, super)
+    for i in start..s.list.len() {
+        let next = is_covariant(mut s, mut types, mut n, mut r, sub, s.list[i])?
+        next = within_super(mut s.log, next, PathComponent.intersection_index(i - start))
+        and_also(mut s.log, mut result, next)
+        if has_flag(result, ANSWER_TOO_COMPLEX) { return answer_too_complex() }
     }
     result
 }
 
-priv fn is_intersection_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: IntersectionId, super: TypeId) -> SubtypingResult fails { InternalCompilerError } {
+priv fn is_intersection_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: IntersectionId, super: TypeId) -> Answer fails { InternalCompilerError } {
     // As per TAPL: A & B <: T iff A <: T || B <: T
-    let result = subtyping_answer(false)
-    let index: u64 = 0
-    for part in types.intersection_parts(sub) {
-        let next = is_provisionally_covariant(mut s, mut types, mut n, mut r, part, super)?
-        if next.normalization_too_complex { return subtyping_too_complex() }
-        if next.is_subtype { return next }
-        next.within_sub(types.names, PathComponent.intersection_index(index))
-        result.or_else(move next)
-        index += 1
+    let result = answer(false)
+    let start = push_parts(mut s.list, types, sub)
+    for i in start..s.list.len() {
+        let next = is_provisionally_covariant(mut s, mut types, mut n, mut r, s.list[i], super)?
+        if has_flag(next, ANSWER_TOO_COMPLEX) { return answer_too_complex() }
+        if has_flag(next, ANSWER_YES) { return next }
+        next = within_sub(mut s.log, next, PathComponent.intersection_index(i - start))
+        or_else(mut s.log, mut result, next)
     }
     result
 }
@@ -139,15 +166,15 @@ priv fn is_intersection_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut t
 priv fn cannot_negate() -> InternalCompilerError { InternalCompilerError { message: "attempting to negate a non-testable type" } }
 
 /// `~inner <: super`
-priv fn is_negation_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, inner: TypeId, super: TypeId) -> SubtypingResult fails { InternalCompilerError } {
-    if s.negation_depth >= SUBTYPING_NEGATION_LIMIT { return subtyping_too_complex() }
+priv fn is_negation_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, inner: TypeId, super: TypeId) -> Answer fails { InternalCompilerError } {
+    if s.negation_depth >= SUBTYPING_NEGATION_LIMIT { return answer_too_complex() }
     s.negation_depth += 1
     let result = is_negation_covariant_within_limit(mut s, mut types, mut n, mut r, inner, super)?
     s.negation_depth -= 1
     result
 }
 
-priv fn is_negation_covariant_within_limit<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, inner: TypeId, super: TypeId) -> SubtypingResult fails { InternalCompilerError } {
+priv fn is_negation_covariant_within_limit<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, inner: TypeId, super: TypeId) -> Answer fails { InternalCompilerError } {
     let negated = types.follow(inner)
     match types.get(negated) {
         // In order to follow a consistent codepath, rather than folding the
@@ -168,26 +195,28 @@ priv fn is_negation_covariant_within_limit<R: TypeFunctionSolver>(mut s: Subtypi
         .Union(u) => {
             // ¬(A ∪ B) ~ ¬A ∩ ¬B
             // follow intersection rules: A & B <: T iff A <: T && B <: T
-            let result = subtyping_answer(true)
+            let result = answer(true)
             for option in types.union_options(u) {
-                result.and_also(if types.get(option) is .Negation(part) {
+                let next = if types.get(option) is .Negation(part) {
                     is_negated_part_covariant(mut s, mut types, mut n, mut r, part, super)?
                 } else {
                     is_negation_covariant(mut s, mut types, mut n, mut r, option, super)?
-                })
+                }
+                and_also(mut s.log, mut result, next)
             }
             result
         }
         .Intersection(i) => {
             // ¬(A ∩ B) ~ ¬A ∪ ¬B
             // follow union rules: A | B <: T iff A <: T || B <: T
-            let result = subtyping_answer(false)
+            let result = answer(false)
             for part in types.intersection_parts(i) {
-                result.or_else(if types.get(part) is .Negation(p) {
+                let next = if types.get(part) is .Negation(p) {
                     is_negated_part_covariant(mut s, mut types, mut n, mut r, p, super)?
                 } else {
                     is_negation_covariant(mut s, mut types, mut n, mut r, part, super)?
-                })
+                }
+                or_else(mut s.log, mut result, next)
             }
             result
         }
@@ -195,30 +224,28 @@ priv fn is_negation_covariant_within_limit<R: TypeFunctionSolver>(mut s: Subtypi
         // negating a different subtype will get you a very wide type that's not a
         // subtype of other stuff.
         _ => {
-            let result = subtyping_answer(false)
-            result.within_sub(types.names, .Type(.Negated))
-            result
+            let result = answer(false)
+            within_sub(mut s.log, result, .Type(.Negated))
         }
     }
 }
 
 /// `sub <: super`, where `sub` stands for the negation of what the path goes into.
-priv fn is_negated_part_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, super: TypeId) -> SubtypingResult fails { InternalCompilerError } {
+priv fn is_negated_part_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, super: TypeId) -> Answer fails { InternalCompilerError } {
     let result = is_covariant(mut s, mut types, mut n, mut r, sub, super)?
-    result.within_sub(types.names, .Type(.Negated))
-    result
+    within_sub(mut s.log, result, .Type(.Negated))
 }
 
 /// `sub <: ~inner`
-priv fn is_covariant_with_negation<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, inner: TypeId) -> SubtypingResult fails { InternalCompilerError } {
-    if s.negation_depth >= SUBTYPING_NEGATION_LIMIT { return subtyping_too_complex() }
+priv fn is_covariant_with_negation<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, inner: TypeId) -> Answer fails { InternalCompilerError } {
+    if s.negation_depth >= SUBTYPING_NEGATION_LIMIT { return answer_too_complex() }
     s.negation_depth += 1
     let result = is_covariant_with_negation_within_limit(mut s, mut types, mut n, mut r, sub, inner)?
     s.negation_depth -= 1
     result
 }
 
-priv fn is_covariant_with_negation_within_limit<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, inner: TypeId) -> SubtypingResult fails { InternalCompilerError } {
+priv fn is_covariant_with_negation_within_limit<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, inner: TypeId) -> Answer fails { InternalCompilerError } {
     let negated = types.follow(inner)
     let b = types.get(negated)
     if b is .Never | .Unknown | .Any {
@@ -231,26 +258,28 @@ priv fn is_covariant_with_negation_within_limit<R: TypeFunctionSolver>(mut s: Su
     if b is .Union(u) {
         // ¬(A ∪ B) ~ ¬A ∩ ¬B
         // follow intersection rules: A & B <: T iff A <: T && B <: T
-        let result = subtyping_answer(true)
+        let result = answer(true)
         for option in types.union_options(u) {
-            result.and_also(if types.get(option) is .Negation(part) {
+            let next = if types.get(option) is .Negation(part) {
                 is_covariant_with_negated_part(mut s, mut types, mut n, mut r, sub, part)?
             } else {
                 is_covariant_with_negation(mut s, mut types, mut n, mut r, sub, option)?
-            })
+            }
+            and_also(mut s.log, mut result, next)
         }
         return result
     }
     if b is .Intersection(i) {
         // ¬(A ∩ B) ~ ¬A ∪ ¬B
         // follow union rules: A | B <: T iff A <: T || B <: T
-        let result = subtyping_answer(false)
+        let result = answer(false)
         for part in types.intersection_parts(i) {
-            result.or_else(if types.get(part) is .Negation(p) {
+            let next = if types.get(part) is .Negation(p) {
                 is_covariant_with_negated_part(mut s, mut types, mut n, mut r, sub, p)?
             } else {
                 is_covariant_with_negation(mut s, mut types, mut n, mut r, sub, part)?
-            })
+            }
+            or_else(mut s.log, mut result, next)
         }
         return result
     }
@@ -278,15 +307,13 @@ priv fn is_covariant_with_negation_within_limit<R: TypeFunctionSolver>(mut s: Su
         (_, .Metatable(_)) => fail cannot_negate()
         _ => false
     }
-    let result = subtyping_answer(holds)
-    result.within_super(types.names, .Type(.Negated))
-    result
+    let result = answer(holds)
+    within_super(mut s.log, result, .Type(.Negated))
 }
 
-priv fn is_covariant_with_negated_part<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, super: TypeId) -> SubtypingResult fails { InternalCompilerError } {
+priv fn is_covariant_with_negated_part<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, super: TypeId) -> Answer fails { InternalCompilerError } {
     let result = is_covariant(mut s, mut types, mut n, mut r, sub, super)?
-    result.within_super(types.names, .Type(.Negated))
-    result
+    within_super(mut s.log, result, .Type(.Negated))
 }
 
 priv fn is_singleton_of(x: SingletonType, kind: Primitive) -> bool {
@@ -318,23 +345,25 @@ priv fn is_singleton_of(x: SingletonType, kind: Primitive) -> bool {
 /// have an error suppressing result as part of this type check, it would
 /// be a pretty unexpected (and bad) UX that the `any` creates spooky
 /// action at a distance.
-priv struct MemberResults { result: SubtypingResult, has_error_suppression: bool = false, should_suppress_errors: bool = true }
+@derive(Copy) priv struct MemberAnswers { result: Answer = Answer { flags: ANSWER_YES }, has_error_suppression: bool = false, should_suppress_errors: bool = true }
 
-priv fn MemberResults.record(mut m: MemberResults, move part: SubtypingResult) {
-    m.has_error_suppression = m.has_error_suppression || part.is_error_suppressing
-    m.should_suppress_errors = m.should_suppress_errors && (part.is_subtype || part.is_error_suppressing)
-    m.result.and_also(move part)
+@inline
+priv fn record_member(mut log: AnswerLog, mut m: MemberAnswers, part: Answer) {
+    // Nothing changes for a plain yes.
+    if part.flags == ANSWER_YES && part.issues == 0 { return }
+    m.has_error_suppression = m.has_error_suppression || has_flag(part, ANSWER_SUPPRESSING)
+    m.should_suppress_errors = m.should_suppress_errors && has_flag(part, ANSWER_YES | ANSWER_SUPPRESSING)
+    and_also(mut log, mut m.result, part)
 }
 
-priv fn MemberResults.finish(move m: MemberResults) -> SubtypingResult {
-    let result = m.result
-    result.is_error_suppressing = m.has_error_suppression && m.should_suppress_errors
-    result
+priv fn MemberAnswers.finish(m: MemberAnswers) -> Answer {
+    let suppresses = m.has_error_suppression && m.should_suppress_errors
+    Answer { flags: (m.result.flags & ~ANSWER_SUPPRESSING) | (if suppresses { ANSWER_SUPPRESSING } else { 0 }), ..m.result }
 }
 
 /// `sub <: super` for tables. If there is an `index`, the properties of that table which can be read count as read-only
 /// properties of `sub`, unless it has its own.
-priv fn is_table_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TableId, index: Option<TableId>, super: TableId) -> SubtypingResult fails { InternalCompilerError } {
+priv fn is_table_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TableId, index: Option<TableId>, super: TableId) -> Answer fails { InternalCompilerError } {
     let sub_indexer = types.tables[sub.raw].indexer
     let is_sealed = types.tables[sub.raw].state == .Sealed
     if sub_indexer.is_none() && is_sealed && types.tables[super.raw].indexer.is_some() && has_no_props(types, sub, index) {
@@ -344,18 +373,21 @@ priv fn is_table_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: T
         //
         // Unsealed tables are always sealed by the time inference completes, so this should never affect the
         // type checking phase.
-        return subtyping_answer(false)
+        return answer(false)
     }
 
-    let m = MemberResults { result: subtyping_answer(true) }
+    let m = MemberAnswers {}
+    // Both lists are sorted, and nearly always the next property is where we left off.
+    let next_sub: u64 = 0
     for i in 0..types.tables[super.raw].props.len() {
         let name = types.tables[super.raw].props.entries[i].name
-        let super_prop = types.tables[super.raw].props.entries[i].prop
+        let super_prop = prop_types_at(types.tables[super.raw].props, i)
         // If the sub table has the property with the specific name: then
         // check whether the two are invariant subtypes (this
         // will do an invariant check).
-        if find_prop(types, sub, index, name) is .Some(sub_prop) {
-            m.record(is_prop_covariant(mut s, mut types, mut n, mut r, sub_prop, super_prop, name)?)
+        if find_prop(types, sub, index, name, mut next_sub) is .Some(sub_prop) {
+            let part = is_prop_covariant(mut s, mut types, mut n, mut r, sub_prop, super_prop, name)?
+            record_member(mut s.log, mut m, part)
             continue
         }
         // Otherwise, if the sub table has an indexer where the key type is a
@@ -364,7 +396,7 @@ priv fn is_table_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: T
         //
         //  { [string]: number } <: { foo: number }
         //
-        if sub_indexer is .Some(indexer) && is_covariant(mut s, mut types, mut n, mut r, STRING_TYPE, indexer.index_type)?.is_subtype {
+        if sub_indexer is .Some(indexer) && has_flag(is_covariant(mut s, mut types, mut n, mut r, STRING_TYPE, indexer.index_type)?, ANSWER_YES) {
             record_indexer_as_prop(mut s, mut types, mut n, mut r, mut m, indexer, super_prop, name)?
             continue
         }
@@ -372,26 +404,27 @@ priv fn is_table_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: T
         // *exactly* `unknown` (or `any`). In any other case
         // subtyping will fail.
         let missing = if super_prop.is_read_only() {
-            is_prop_covariant(mut s, mut types, mut n, mut r, Property.readonly(UNKNOWN_TYPE), super_prop, name)?
+            is_prop_covariant(mut s, mut types, mut n, mut r, PropTypes { read: UNKNOWN_TYPE }, super_prop, name)?
         } else {
-            subtyping_answer(false)
+            answer(false)
         }
         // We must ignore the actual reasoning from here because the subtype doesn't have a property to traverse into later.
         // If there is a type error, we want to point at this spot as being responsible for it!
-        missing.reasoning.clear()
-        m.record(move missing)
+        missing = without_reasons(mut s.log, missing)
+        record_member(mut s.log, mut m, missing)
     }
 
     if types.tables[super.raw].indexer is .Some(super_indexer) {
         // As above, we assume that {| |} <: {T} because the unsealed table
         // on the left will eventually gain the necessary indexer.
-        let .Some(indexer) = sub_indexer else { return subtyping_answer(!is_sealed) }
+        let .Some(indexer) = sub_indexer else { return answer(!is_sealed) }
         // We say covariant here, but this
         // properly handles variance of the index
         // result type.
-        m.record(is_indexer_covariant(mut s, mut types, mut n, mut r, indexer, super_indexer)?)
+        let part = is_indexer_covariant(mut s, mut types, mut n, mut r, indexer, super_indexer)?
+        record_member(mut s.log, mut m, part)
     }
-    MemberResults.finish(move m)
+    m.finish()
 }
 
 priv fn has_no_props(types: TypeStore, table: TableId, index: Option<TableId>) -> bool {
@@ -399,50 +432,48 @@ priv fn has_no_props(types: TypeStore, table: TableId, index: Option<TableId>) -
     if index is .Some(i) { !types.tables[i.raw].props.entries.any({ p => p.prop.read_ty.is_some() }) } else { true }
 }
 
-priv fn find_prop(types: TypeStore, table: TableId, index: Option<TableId>, name: Name) -> Option<Property> {
-    if types.tables[table.raw].props.get(types.names, name) is .Some(prop) { return .Some(prop) }
-    let inherited = types.tables[(index?).raw].props.get(types.names, name)?
-    .Some(Property.readonly(inherited.read_ty?))
+/// `next` is where to look first. It moves behind what was found.
+priv fn find_prop(types: TypeStore, table: TableId, index: Option<TableId>, name: Name, mut next: u64) -> Option<PropTypes> {
+    if find_prop_from(types, table, name, mut next) is .Some(i) { return .Some(prop_types_at(types.tables[table.raw].props, i)) }
+    let .Some(inherited) = index else { return .None }
+    let .Some(i) = types.tables[inherited.raw].props.find(types.names, name) else { return .None }
+    let read = types.tables[inherited.raw].props.entries[i].prop.read_ty?
+    .Some(PropTypes { read })
 }
 
 /// Tests the indexer of the subtype against a property that only the supertype has.
-priv fn record_indexer_as_prop<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, mut m: MemberResults, indexer: TableIndexer, super_prop: Property, name: Name) fails { InternalCompilerError } {
+priv fn record_indexer_as_prop<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, mut m: MemberAnswers, indexer: TableIndexer, super_prop: PropTypes, name: Name) fails { InternalCompilerError } {
     let from_indexer = indexer.index_result_type
-    if super_prop.read_ty is .Some(read) {
+    if super_prop.read != NO_TYPE {
         let next = if !super_prop.is_shared() {
-            is_covariant(mut s, mut types, mut n, mut r, from_indexer, read)?
+            is_covariant(mut s, mut types, mut n, mut r, from_indexer, super_prop.read)?
         } else if indexer.is_read_only {
             // A read-only indexer cannot satisfy a read-write property requirement.
-            subtyping_answer(false)
+            answer(false)
         } else {
-            is_invariant(mut s, mut types, mut n, mut r, from_indexer, read)?
+            is_invariant(mut s, mut types, mut n, mut r, from_indexer, super_prop.read)?
         }
-        next.within_sub(types.names, .Type(.IndexResult))
-        next.within_super(types.names, PathComponent.read(name))
-        m.record(move next)
+        next = within_sub(mut s.log, next, .Type(.IndexResult))
+        next = within_super(mut s.log, next, PathComponent.read(name))
+        record_member(mut s.log, mut m, next)
         if super_prop.is_shared() { return }
     }
-    if super_prop.write_ty is .Some(write) {
-        let next = if indexer.is_read_only { subtyping_answer(false) } else { is_contravariant(mut s, mut types, mut n, mut r, from_indexer, write)? }
-        next.within_sub(types.names, .Type(.IndexResult))
-        next.within_super(types.names, PathComponent.write(name))
-        m.record(move next)
+    if super_prop.write != NO_TYPE {
+        let next = if indexer.is_read_only { answer(false) } else { is_contravariant(mut s, mut types, mut n, mut r, from_indexer, super_prop.write)? }
+        next = within_sub(mut s.log, next, .Type(.IndexResult))
+        next = within_super(mut s.log, next, PathComponent.write(name))
+        record_member(mut s.log, mut m, next)
     }
 }
 
 /// `isCovariantWith(env, TableIndexer, TableIndexer, scope)`
-priv fn is_indexer_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TableIndexer, super: TableIndexer) -> SubtypingResult fails { InternalCompilerError } {
-    if sub.is_read_only && !super.is_read_only {
-        let result = subtyping_answer(false)
-        result.within_both(types.names, .Type(.IndexResult))
-        result.mark_property_modifier_violation()
-        return result
-    }
+priv fn is_indexer_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TableIndexer, super: TableIndexer) -> Answer fails { InternalCompilerError } {
+    if sub.is_read_only && !super.is_read_only { return modifier_violation(mut s.log, .Type(.IndexResult)) }
 
-    let m = MemberResults { result: subtyping_answer(true) }
+    let m = MemberAnswers {}
     let key = is_invariant(mut s, mut types, mut n, mut r, sub.index_type, super.index_type)?
-    key.within_both(types.names, .Type(.IndexLookup))
-    m.record(move key)
+    key = within_both(mut s.log, key, .Type(.IndexLookup))
+    record_member(mut s.log, mut m, key)
 
     // Value-type variance: read-only super → covariant; read-write super → invariant.
     let value = if super.is_read_only {
@@ -450,53 +481,53 @@ priv fn is_indexer_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types:
     } else {
         is_invariant(mut s, mut types, mut n, mut r, sub.index_result_type, super.index_result_type)?
     }
-    value.within_both(types.names, .Type(.IndexResult))
-    m.record(move value)
-    MemberResults.finish(move m)
+    value = within_both(mut s.log, value, .Type(.IndexResult))
+    record_member(mut s.log, mut m, value)
+    m.finish()
+}
+
+/// A failure because this can't be both read and written
+priv fn modifier_violation(mut log: AnswerLog, c: PathComponent) -> Answer {
+    let failed = within_both(mut log, answer(false), c)
+    note_step(mut log, failed, .Violation)
 }
 
 /// `isCovariantWith(env, Property, Property, name, scope)`
-priv fn is_prop_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: Property, super: Property, name: Name) -> SubtypingResult fails { InternalCompilerError } {
-    let result = subtyping_answer(true)
+priv fn is_prop_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: PropTypes, super: PropTypes, name: Name) -> Answer fails { InternalCompilerError } {
     if super.is_shared() && sub.is_shared() {
-        if sub.read_ty is .Some(a) && super.read_ty is .Some(b) {
-            let next = is_invariant(mut s, mut types, mut n, mut r, a, b)?
-            next.within_both(types.names, PathComponent.read(name))
-            result.and_also(move next)
-        }
-        return result
+        let next = is_invariant(mut s, mut types, mut n, mut r, sub.read, super.read)?
+        return within_both(mut s.log, next, PathComponent.read(name))
     }
-    if super.read_ty is .Some(b) && sub.read_ty is .Some(a) {
-        let next = is_covariant(mut s, mut types, mut n, mut r, a, b)?
-        next.within_both(types.names, PathComponent.read(name))
-        result.and_also(move next)
+    let result = answer(true)
+    if super.read != NO_TYPE && sub.read != NO_TYPE {
+        let next = is_covariant(mut s, mut types, mut n, mut r, sub.read, super.read)?
+        next = within_both(mut s.log, next, PathComponent.read(name))
+        and_also(mut s.log, mut result, next)
     }
-    if super.write_ty is .Some(b) && sub.write_ty is .Some(a) {
-        let next = is_contravariant(mut s, mut types, mut n, mut r, a, b)?
-        next.within_both(types.names, PathComponent.write(name))
-        result.and_also(move next)
+    if super.write != NO_TYPE && sub.write != NO_TYPE {
+        let next = is_contravariant(mut s, mut types, mut n, mut r, sub.write, super.write)?
+        next = within_both(mut s.log, next, PathComponent.write(name))
+        and_also(mut s.log, mut result, next)
     }
-    if super.is_read_write() && !sub.is_read_write() && (sub.is_read_only() || sub.is_write_only()) {
-        let next = subtyping_answer(false)
-        next.within_both(types.names, if sub.is_read_only() { PathComponent.read(name) } else { PathComponent.write(name) })
-        next.mark_property_modifier_violation()
-        result.and_also(move next)
+    if super.is_read_write() && (sub.is_read_only() || sub.is_write_only()) {
+        let next = modifier_violation(mut s.log, if sub.is_read_only() { PathComponent.read(name) } else { PathComponent.write(name) })
+        and_also(mut s.log, mut result, next)
     }
     result
 }
 
-priv fn is_metatable_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: MetatableType, super: MetatableType) -> SubtypingResult fails { InternalCompilerError } {
+priv fn is_metatable_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: MetatableType, super: MetatableType) -> Answer fails { InternalCompilerError } {
     let result = is_covariant(mut s, mut types, mut n, mut r, sub.table, super.table)?
-    result.within_both(types.names, .Type(.Table))
+    result = within_both(mut s.log, result, .Type(.Table))
     let next = is_covariant(mut s, mut types, mut n, mut r, sub.metatable, super.metatable)?
-    next.within_both(types.names, .Type(.Metatable))
-    result.and_also(move next)
+    next = within_both(mut s.log, next, .Type(.Metatable))
+    and_also(mut s.log, mut result, next)
     result
 }
 
-priv fn is_metatable_covariant_with_table<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: MetatableType, super: TableId) -> SubtypingResult fails { InternalCompilerError } {
+priv fn is_metatable_covariant_with_table<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: MetatableType, super: TableId) -> Answer fails { InternalCompilerError } {
     // TODO: This may be a case we actually hit?
-    let .Table(table) = types.followed(sub.table) else { return subtyping_answer(false) }
+    let .Table(table) = types.followed(sub.table) else { return answer(false) }
     // TODO CLI-169235: This logic is very mechanical and is,
     // effectively a repeat of the logic for the `index<_, _>`
     // type function. These should use similar logic. Otherwise
@@ -568,25 +599,28 @@ priv fn has_table_inside(types: TypeStore, start: MetatableType) -> bool {
     false
 }
 
-priv fn is_extern_covariant_with_table<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, cls: ExternId, super: TypeId, table: TableId) -> SubtypingResult fails { InternalCompilerError } {
+priv fn is_extern_covariant_with_table<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, cls: ExternId, super: TypeId, table: TableId) -> Answer fails { InternalCompilerError } {
     let e = current_env(s)
-    s.envs[e].substitutions.insert(super, sub)
-    let result = subtyping_answer(true)
+    set_substitution(mut s.envs[e], super, sub)
+    let result = answer(true)
     for i in 0..types.tables[table.raw].props.len() {
         let name = types.tables[table.raw].props.entries[i].name
-        let prop = types.tables[table.raw].props.entries[i].prop
-        let .Some(class_prop) = types.lookup_extern_type_prop(cls, name) else {
-            result = subtyping_answer(false)
+        let prop = prop_types_at(types.tables[table.raw].props, i)
+        let .Some(found) = types.lookup_extern_type_prop(cls, name) else {
+            result = answer(false)
             break
         }
-        result.and_also(is_prop_covariant(mut s, mut types, mut n, mut r, class_prop, prop, name)?)
+        let class_prop = PropTypes { read: found.read_ty ?? NO_TYPE, write: found.write_ty ?? NO_TYPE }
+        let next = is_prop_covariant(mut s, mut types, mut n, mut r, class_prop, prop, name)?
+        and_also(mut s.log, mut result, next)
     }
 
     if types.tables[table.raw].indexer is .Some(super_indexer) {
         if types.externs[cls.raw].indexer is .Some(sub_indexer) {
             // NOTE: despite the name, this will internally check that the two
             // indexers are invariant with one another.
-            result.and_also(is_indexer_covariant(mut s, mut types, mut n, mut r, sub_indexer, super_indexer)?)
+            let next = is_indexer_covariant(mut s, mut types, mut n, mut r, sub_indexer, super_indexer)?
+            and_also(mut s.log, mut result, next)
         } else {
             // If the super table has an indexer and the sub extern type does
             // not, claim this isn't a subtype. For example:
@@ -605,7 +639,7 @@ priv fn is_extern_covariant_with_table<R: TypeFunctionSolver>(mut s: Subtyping, 
             //      local v_prime = cast(v)
             //      v_prime["well that's not good"] = 42
             //  end
-            result = subtyping_answer(false)
+            result = answer(false)
         }
     }
     // The remaining cases are:
@@ -614,17 +648,17 @@ priv fn is_extern_covariant_with_table<R: TypeFunctionSolver>(mut s: Subtyping, 
     //  - Neither the extern type nor the table has an indexer, which is
     //    also fine.
 
-    s.envs[e].substitutions.insert(super, NO_TYPE)
+    set_substitution(mut s.envs[e], super, NO_TYPE)
     result
 }
 
 /// `string`, or a string singleton, against a table: tests the table that `__index` of the metatable of strings is.
-priv fn is_string_covariant_with_table<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, super: TableId) -> SubtypingResult fails { InternalCompilerError } {
-    let .Some(table) = string_library(types) else { return subtyping_answer(false) }
+priv fn is_string_covariant_with_table<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, super: TableId) -> Answer fails { InternalCompilerError } {
+    let .Some(table) = string_library(types) else { return answer(false) }
     let next = is_table_covariant(mut s, mut types, mut n, mut r, table, .None, super)?
-    next.within_sub_path(types.names, .Type(.Metatable), PathComponent.read(META_INDEX))
-    let result = subtyping_answer(false)
-    result.or_else(move next)
+    next = note_within(mut s.log, next, .WithinSubMetatable, PathComponent.read(META_INDEX))
+    let result = answer(false)
+    or_else(mut s.log, mut result, next)
     result
 }
 
@@ -637,7 +671,7 @@ priv fn string_library(types: TypeStore) -> Option<TableId> {
 
 // Functions
 
-priv fn is_function_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: FunctionId, super: FunctionId) -> SubtypingResult fails { InternalCompilerError } {
+priv fn is_function_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: FunctionId, super: FunctionId) -> Answer fails { InternalCompilerError } {
     let e = current_env(s)
     let sub_args = types.functions[sub.raw].arg_types
     let sub_returns = types.functions[sub.raw].ret_types
@@ -655,7 +689,7 @@ priv fn is_function_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types
         let substitution = Substitution.new(NO_LOG, s.arena)
         let args = substitution.substitute_pack(mut types, mut freshen, sub_args)
         let returns = substitution.substitute_pack(mut types, mut freshen, sub_returns)
-        if args.is_none() || returns.is_none() { return SubtypingResult { normalization_too_complex: true, is_cacheable: false } }
+        if args.is_none() || returns.is_none() { return Answer { flags: ANSWER_TOO_COMPLEX | ANSWER_FOR_NOW } }
         sub_args = args ?? sub_args
         sub_returns = returns ?? sub_returns
         generics = TypeIds.of(types, freshen.instances.values_view())
@@ -664,30 +698,35 @@ priv fn is_function_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types
     }
     if has_frame { push_frame(mut s.envs[e], generics, packs, freshen_types) }
 
-    let result = subtyping_answer(false)
+    let result = answer(false)
     let super_args = types.functions[super.raw].arg_types
     let first = is_pack_contravariant(mut s, mut types, mut n, mut r, sub_args, super_args)?
-    first.within_both(types.names, .Pack(.Arguments))
-    result.or_else(move first)
+    first = within_both(mut s.log, first, .Pack(.Arguments))
+    or_else(mut s.log, mut result, first)
 
     // If subtyping failed in the argument packs, we should check if there's a hidden variadic tail and try ignoring it.
     // This might cause subtyping correctly because the sub type here may not have a hidden variadic tail or equivalent.
-    if !result.is_subtype {
+    if !has_flag(result, ANSWER_YES) {
         let (arguments, tail) = types.flatten(super_args)
         if has_hidden_variadic(types, tail) {
             let without_tail = types.add_type_pack(s.arena, move arguments, .None)
             let second = is_pack_contravariant(mut s, mut types, mut n, mut r, sub_args, without_tail)?
-            second.within_both(types.names, .Pack(.Arguments))
-            result.or_else(move second)
+            second = within_both(mut s.log, second, .Pack(.Arguments))
+            or_else(mut s.log, mut result, second)
         }
     }
 
     let returned = is_pack_covariant(mut s, mut types, mut n, mut r, sub_returns, types.functions[super.raw].ret_types)?
-    returned.within_both(types.names, .Pack(.Returns))
-    result.and_also(move returned)
+    returned = within_both(mut s.log, returned, .Pack(.Returns))
+    and_also(mut s.log, mut result, returned)
 
-    let same_args = types.are_packs_equal(types.functions[sub.raw].arg_types, types.functions[super.raw].arg_types)
-    if same_args && types.are_packs_equal(types.functions[sub.raw].ret_types, types.functions[super.raw].ret_types) {
+    let sub_count = types.functions[sub.raw].generics.len()
+    let super_count = types.functions[super.raw].generics.len()
+    let sub_packs = types.functions[sub.raw].generic_packs.len()
+    let super_packs = types.functions[super.raw].generic_packs.len()
+    let has_other_types = super_count != sub_count && super_count != 0
+    let has_other_packs = super_packs != sub_packs && super_packs != 0
+    if (has_other_types || has_other_packs) && has_same_shape(types, sub, super) {
         // It's fine to upcast a function with generics to a function without, for example:
         //
         //  local f: ({number}) -> number = (nil :: <T>({T}) -> T)
@@ -700,25 +739,30 @@ priv fn is_function_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types
         //
         // Upstream gives both errors the counts the wrong way around.
         let location = types.scopes[s.envs[e].scope.raw].location
-        let sub_count = types.functions[sub.raw].generics.len()
-        let super_count = types.functions[super.raw].generics.len()
-        if super_count != sub_count && super_count != 0 {
-            result.and_also(subtyping_answer(false))
-            result.errors.push(TypeError { location, data: .GenericTypeCountMismatch { sub_ty_generic_count: super_count, super_ty_generic_count: sub_count } })
+        and_also(mut s.log, mut result, answer(false))
+        if has_other_types {
+            report_issue(mut s.log, mut result, .Error(TypeError { location, data: .GenericTypeCountMismatch { sub_ty_generic_count: super_count, super_ty_generic_count: sub_count } }))
         }
-        let sub_packs = types.functions[sub.raw].generic_packs.len()
-        let super_packs = types.functions[super.raw].generic_packs.len()
-        if super_packs != sub_packs && super_packs != 0 {
-            result.and_also(subtyping_answer(false))
-            result.errors.push(TypeError { location, data: .GenericTypePackCountMismatch { sub_ty_generic_pack_count: super_packs, super_ty_generic_pack_count: sub_packs } })
+        if has_other_packs {
+            if has_other_types { and_also(mut s.log, mut result, answer(false)) }
+            report_issue(mut s.log, mut result, .Error(TypeError { location, data: .GenericTypePackCountMismatch { sub_ty_generic_pack_count: super_packs, super_ty_generic_pack_count: sub_packs } }))
         }
     }
 
     if has_frame {
-        if result.is_subtype && !result.normalization_too_complex { result.and_also(finalize_frame(mut s, mut types, mut n, mut r)?) }
-        pop_frame(mut s.envs[e], types, result.is_subtype && !result.normalization_too_complex)
+        if is_clean_yes(result) {
+            let finalized = finalize_frame(mut s, mut types, mut n, mut r)?
+            and_also(mut s.log, mut result, finalized)
+        }
+        pop_frame(mut s.envs[e], types, is_clean_yes(result))
     }
     result
+}
+
+/// Whether two functions have equal arguments and returns.
+priv fn has_same_shape(types: TypeStore, a: FunctionId, b: FunctionId) -> bool {
+    types.are_packs_equal(types.functions[a.raw].arg_types, types.functions[b.raw].arg_types)
+        && types.are_packs_equal(types.functions[a.raw].ret_types, types.functions[b.raw].ret_types)
 }
 
 priv fn has_hidden_variadic(types: TypeStore, tail: Option<TypePackId>) -> bool {
@@ -728,43 +772,50 @@ priv fn has_hidden_variadic(types: TypeStore, tail: Option<TypePackId>) -> bool 
 // Normalized types
 
 /// `trySemanticSubtyping`: if the test of the structure failed, compares the normalized types.
-priv fn or_semantically<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, super: TypeId, move structural: SubtypingResult) -> SubtypingResult fails { InternalCompilerError } {
-    if structural.is_subtype || structural.normalization_too_complex { return structural }
+priv fn or_semantically<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: TypeId, super: TypeId, structural: Answer) -> Answer fails { InternalCompilerError } {
+    if has_flag(structural, ANSWER_YES | ANSWER_TOO_COMPLEX) { return structural }
     // In the order in which upstream's compiler evaluates the arguments.
     let super_norm = n.normalize(mut types, super)?
     let sub_norm = n.normalize(mut types, sub)?
-    let semantic = subtyping_too_complex()
+    let semantic = answer_too_complex()
     if sub_norm is .Some(a) && super_norm is .Some(b) { semantic = is_normal_covariant(mut s, mut types, mut n, mut r, a, b)? }
     if sub_norm is .Some(a) { n.release(a) }
     if super_norm is .Some(b) { n.release(b) }
 
-    if semantic.normalization_too_complex { return semantic }
-    if semantic.is_subtype {
-        semantic.reasoning.clear()
-        return semantic
-    }
-    structural
+    // The reasons, if there are some, are about the parts of the normalized types.
+    if has_flag(semantic, ANSWER_YES | ANSWER_TOO_COMPLEX) { semantic } else { structural }
 }
 
 /// `isCovariantWith(env, NormalizedType, NormalizedType, scope)`
-priv fn is_normal_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: NormalId, super: NormalId) -> SubtypingResult fails { InternalCompilerError } {
+priv fn is_normal_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: NormalId, super: NormalId) -> Answer fails { InternalCompilerError } {
     let a = single_parts(n.normal(sub))
     let b = single_parts(n.normal(super))
     let result = are_covariant_in_pairs(mut s, mut types, mut n, mut r, a[0..2], b[0..2])?
-    let extern_result = are_externs_covariant(mut s, mut types, mut n, mut r, sub, super)?
-    extern_result.or_else(are_externs_covariant_with_tables(mut s, mut types, mut n, mut r, sub, super)?)
-    result.and_also(move extern_result)
-    result.and_also(are_covariant_in_pairs(mut s, mut types, mut n, mut r, a[2..5], b[2..5])?)
-    result.and_also(subtyping_answer(n.normal(sub).strings.is_subtype(n.normal(super).strings, types.names)))
-    result.and_also(are_strings_covariant_with_tables(mut s, mut types, mut n, mut r, sub, super)?)
-    result.and_also(are_covariant_in_pairs(mut s, mut types, mut n, mut r, a[5..7], b[5..7])?)
-    let sub_tables = n.normal(sub).tables.items().to_vec()
-    let super_tables = n.normal(super).tables.items().to_vec()
-    result.and_also(are_all_covariant(mut s, mut types, mut n, mut r, sub_tables, super_tables)?)
+    let externs = are_externs_covariant(mut s, mut types, mut n, mut r, sub, super)?
+    let as_tables = are_externs_covariant_with_tables(mut s, mut types, mut n, mut r, sub, super)?
+    or_else(mut s.log, mut externs, as_tables)
+    and_also(mut s.log, mut result, externs)
+    let nils = are_covariant_in_pairs(mut s, mut types, mut n, mut r, a[2..5], b[2..5])?
+    and_also(mut s.log, mut result, nils)
+    and_also(mut s.log, mut result, answer(n.normal(sub).strings.is_subtype(n.normal(super).strings, types.names)))
+    let strings = are_strings_covariant_with_tables(mut s, mut types, mut n, mut r, sub, super)?
+    and_also(mut s.log, mut result, strings)
+    let threads = are_covariant_in_pairs(mut s, mut types, mut n, mut r, a[5..7], b[5..7])?
+    and_also(mut s.log, mut result, threads)
+
+    let start = s.list.len()
+    for ty in n.normal(sub).tables.items() { s.list.push(ty) }
+    let end = s.list.len()
+    for ty in n.normal(super).tables.items() { s.list.push(ty) }
+    let tables = are_all_covariant(mut s, mut types, mut n, mut r, start, end)?
+    and_also(mut s.log, mut result, tables)
     if !n.normal(sub).functions.is_never() && !n.normal(super).functions.is_top {
-        let sub_functions = n.normal(sub).functions.parts.items().to_vec()
-        let super_functions = n.normal(super).functions.parts.items().to_vec()
-        result.and_also(are_all_covariant(mut s, mut types, mut n, mut r, sub_functions, super_functions)?)
+        start = s.list.len()
+        for ty in n.normal(sub).functions.parts.items() { s.list.push(ty) }
+        end = s.list.len()
+        for ty in n.normal(super).functions.parts.items() { s.list.push(ty) }
+        let functions = are_all_covariant(mut s, mut types, mut n, mut r, start, end)?
+        and_also(mut s.log, mut result, functions)
     }
     // Upstream doesn't look at the type variables.
     result
@@ -773,48 +824,56 @@ priv fn is_normal_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: 
 /// The parts of a normalized type that are one type each, in the order in which upstream compares them.
 priv fn single_parts(n: NormalizedType) -> [TypeId; 7] { [n.tops, n.booleans, n.errors, n.nils, n.numbers, n.threads, n.buffers] }
 
-priv fn are_covariant_in_pairs<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, subs: [TypeId], supers: [TypeId]) -> SubtypingResult fails { InternalCompilerError } {
-    let result = subtyping_answer(true)
-    for i in 0..subs.len() { result.and_also(is_covariant(mut s, mut types, mut n, mut r, subs[i], supers[i])?) }
+priv fn are_covariant_in_pairs<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, subs: [TypeId], supers: [TypeId]) -> Answer fails { InternalCompilerError } {
+    let result = answer(true)
+    for i in 0..subs.len() {
+        let next = is_covariant(mut s, mut types, mut n, mut r, subs[i], supers[i])?
+        and_also(mut s.log, mut result, next)
+    }
     result
 }
 
-priv fn are_externs_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: NormalId, super: NormalId) -> SubtypingResult fails { InternalCompilerError } {
+priv fn are_externs_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: NormalId, super: NormalId) -> Answer fails { InternalCompilerError } {
     for i in 0..n.normal(sub).extern_types.parts.len() {
         let ty = n.normal(sub).extern_types.parts[i].ty
-        let result = subtyping_answer(false)
+        let result = answer(false)
         for k in 0..n.normal(super).extern_types.parts.len() {
             let super_ty = n.normal(super).extern_types.parts[k].ty
-            result.or_else(is_covariant(mut s, mut types, mut n, mut r, ty, super_ty)?)
-            if !result.is_subtype { continue }
+            let next = is_covariant(mut s, mut types, mut n, mut r, ty, super_ty)?
+            or_else(mut s.log, mut result, next)
+            if !has_flag(result, ANSWER_YES) { continue }
             for j in 0..n.normal(super).extern_types.parts[k].negations.len() {
                 let excluded = is_covariant(mut s, mut types, mut n, mut r, ty, n.normal(super).extern_types.parts[k].negations.at(j))?
-                result.and_also(SubtypingResult { is_subtype: !excluded.is_subtype, normalization_too_complex: excluded.normalization_too_complex })
-                if result.is_subtype { break }
+                and_also(mut s.log, mut result, Answer { flags: (excluded.flags & ANSWER_TOO_COMPLEX) | (~excluded.flags & ANSWER_YES) })
+                if has_flag(result, ANSWER_YES) { break }
             }
         }
-        if !result.is_subtype { return result }
+        if !has_flag(result, ANSWER_YES) { return result }
     }
-    subtyping_answer(true)
+    answer(true)
 }
 
-priv fn are_externs_covariant_with_tables<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: NormalId, super: NormalId) -> SubtypingResult fails { InternalCompilerError } {
+priv fn are_externs_covariant_with_tables<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: NormalId, super: NormalId) -> Answer fails { InternalCompilerError } {
     for i in 0..n.normal(sub).extern_types.parts.len() {
         let ty = n.normal(sub).extern_types.parts[i].ty
-        let result = subtyping_answer(false)
-        for k in 0..n.normal(super).tables.len() { result.or_else(is_covariant(mut s, mut types, mut n, mut r, ty, n.normal(super).tables.at(k))?) }
-        if !result.is_subtype { return result }
+        let result = answer(false)
+        for k in 0..n.normal(super).tables.len() {
+            let next = is_covariant(mut s, mut types, mut n, mut r, ty, n.normal(super).tables.at(k))?
+            or_else(mut s.log, mut result, next)
+        }
+        if !has_flag(result, ANSWER_YES) { return result }
     }
-    subtyping_answer(true)
+    answer(true)
 }
 
-priv fn are_strings_covariant_with_tables<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: NormalId, super: NormalId) -> SubtypingResult fails { InternalCompilerError } {
-    if n.normal(sub).strings.is_never() { return subtyping_answer(true) }
+priv fn are_strings_covariant_with_tables<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, sub: NormalId, super: NormalId) -> Answer fails { InternalCompilerError } {
+    if n.normal(sub).strings.is_never() { return answer(true) }
     if n.normal(sub).strings.is_cofinite {
-        let result = subtyping_answer(false)
+        let result = answer(false)
         for k in 0..n.normal(super).tables.len() {
-            result.or_else(is_covariant(mut s, mut types, mut n, mut r, STRING_TYPE, n.normal(super).tables.at(k))?)
-            if result.is_subtype { return result }
+            let next = is_covariant(mut s, mut types, mut n, mut r, STRING_TYPE, n.normal(super).tables.at(k))?
+            or_else(mut s.log, mut result, next)
+            if has_flag(result, ANSWER_YES) { return result }
         }
         return result
     }
@@ -824,26 +883,30 @@ priv fn are_strings_covariant_with_tables<R: TypeFunctionSolver>(mut s: Subtypin
     // iff for all sj, sj <: ti
     for k in 0..n.normal(super).tables.len() {
         let table = n.normal(super).tables.at(k)
-        let result = subtyping_answer(true)
+        let result = answer(true)
         for j in 0..n.normal(sub).strings.singletons.len() {
-            result.and_also(is_covariant(mut s, mut types, mut n, mut r, n.normal(sub).strings.singletons[j].ty, table)?)
-            if !result.is_subtype { break }
+            let next = is_covariant(mut s, mut types, mut n, mut r, n.normal(sub).strings.singletons[j].ty, table)?
+            and_also(mut s.log, mut result, next)
+            if !has_flag(result, ANSWER_YES) { break }
         }
-        if result.is_subtype { return result }
+        if has_flag(result, ANSWER_YES) { return result }
     }
-    subtyping_answer(false)
+    answer(false)
 }
 
-/// `isCovariantWith(env, TypeIds, TypeIds, scope)`: each subtype must be a subtype of one of the supertypes.
-priv fn are_all_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, subs: Vec<TypeId>, supers: Vec<TypeId>) -> SubtypingResult fails { InternalCompilerError } {
-    let result = subtyping_answer(true)
-    for sub in subs {
-        let inner = subtyping_answer(false)
-        for super in supers {
-            inner.or_else(is_covariant(mut s, mut types, mut n, mut r, sub, super)?)
-            if inner.normalization_too_complex { return subtyping_too_complex() }
+/// `isCovariantWith(env, TypeIds, TypeIds, scope)`: each subtype must be a subtype of one of the supertypes. The subtypes
+/// are on the list from `start` to `end`, and the supertypes from there on.
+priv fn are_all_covariant<R: TypeFunctionSolver>(mut s: Subtyping, mut types: TypeStore, mut n: Normalizer, mut r: R, start: u64, end: u64) -> Answer fails { InternalCompilerError } {
+    let result = answer(true)
+    let super_end = s.list.len()
+    for i in start..end {
+        let inner = answer(false)
+        for k in end..super_end {
+            let next = is_covariant(mut s, mut types, mut n, mut r, s.list[i], s.list[k])?
+            or_else(mut s.log, mut inner, next)
+            if has_flag(inner, ANSWER_TOO_COMPLEX) { return answer_too_complex() }
         }
-        result.and_also(move inner)
+        and_also(mut s.log, mut result, inner)
     }
     result
 }

@@ -9,12 +9,40 @@ pub struct LoopInfo {
     pub startpc: i32
 }
 
-/// Similar to BytecodeBuilder, duplicate constants are removed used the same method
-@derive(Copy, Eq, Hash)
-priv struct ConstantKey {
-    kind: u8
+/// Similar to BytecodeBuilder, duplicate constants are removed used the same method: a hash table of the constants of the
+/// current function, whose number is in `stamp`. Slots of earlier functions are free.
+priv struct ConstantTable {
+    slots: Vec<ConstantSlot> = []
+    count: u32 = 0
+    stamp: u32 = 1
+}
+
+@derive(Copy)
+priv struct ConstantSlot {
     /// The bits of the value, so that zeros of different sign and NaNs are told apart
-    value: u64
+    value: u64 = 0
+    stamp: u32 = 0
+    /// The number of the constant, and its kind in the lowest 3 bits
+    entry: u32 = 0
+}
+
+/// The slot of a constant, or the free one where it belongs. The number of slots is a power of two.
+@inline(always) @overflow(wrap) priv fn ConstantTable.find(t: ConstantTable, kind: u32, value: u64) -> u32 {
+    let mask = t.slots.len().to_u32() - 1
+    let i = (((value ^ kind.to_u64()) * 0x9e37_79b9_7f4a_7c15) >> 32).to_u32() & mask
+    while t.slots[i].stamp == t.stamp && (t.slots[i].value != value || t.slots[i].entry & 7 != kind) { i = (i + 1) & mask }
+    i
+}
+
+/// Makes room for more constants.
+priv fn ConstantTable.grow(mut t: ConstantTable) {
+    let old = std.mem.take(mut t.slots)
+    t.slots = Vec.filled(std.num.max(old.len() * 2, 256), ConstantSlot {})
+    for i in 0..old.len() {
+        if old[i].stamp != t.stamp { continue }
+        let at = t.find(old[i].entry & 7, old[i].value)
+        t.slots[at] = old[i]
+    }
 }
 
 pub struct IrBuilder {
@@ -29,12 +57,26 @@ pub struct IrBuilder {
     /// Block index at the bytecode instruction
     pub inst_index_to_block: Vec<u32> = []
     pub numeric_loop_stack: Vec<LoopInfo> = []
-    priv constant_map: Map<ConstantKey, u32> = Map.new()
+    priv constant_table: ConstantTable = ConstantTable {}
     /// The clone of each instruction that `clone_blocks` made last
     priv clones: Vec<u32> = []
 }
 
 pub fn IrBuilder.new(env_info: VmEnvironmentInfo) -> IrBuilder { IrBuilder { function: IrFunction { env_info } } }
+
+/// Prepares for another function, which gets the memory of the last one.
+pub fn IrBuilder.reset(mut b: IrBuilder, env_info: VmEnvironmentInfo) {
+    let old = std.mem.replace(mut b, IrBuilder {})
+    b.inst_index_to_block = emptied(mut old.inst_index_to_block)
+    b.numeric_loop_stack = emptied(mut old.numeric_loop_stack)
+    b.clones = std.mem.take(mut old.clones)
+    b.constant_table = std.mem.replace(mut old.constant_table, ConstantTable {})
+    b.constant_table.count = 0
+    b.constant_table.stamp += 1
+    b.function = std.mem.replace(mut old.function, IrFunction {})
+    b.function.reset()
+    b.function.env_info = env_info
+}
 
 /// The bytecode word at `pos`, and its fields.
 @inline pub fn IrBuilder.insn(b: IrBuilder, pos: i32) -> u32 { b.function.insn(pos) }
@@ -51,7 +93,7 @@ priv fn has_typed_parameters(type_info: BytecodeTypeInfo) -> bool {
 
 priv fn build_argument_type_checks(mut build: IrBuilder, entry: IrOp) {
     let types = build.function.bc_original_type_info.argument_types.clone()
-    build.function.blocks[entry.index].flags |= BLOCK_FLAG_ENTRY_ARG_CHECK
+    build.function.blocks[entry.index()].flags |= BLOCK_FLAG_ENTRY_ARG_CHECK
     for i in 0..types.len() {
         let ty = types[i] & ~LBC_TYPE_OPTIONAL_BIT
         let optional = types[i] & LBC_TYPE_OPTIONAL_BIT != 0
@@ -63,7 +105,7 @@ priv fn build_argument_type_checks(mut build: IrBuilder, entry: IrOp) {
             let fallback_check = build.block(.Internal)
             build.emit(.JUMP_EQ_TAG, load, build.const_tag(LUA_TNIL), next_check, fallback_check)
             build.begin_block(fallback_check)
-            build.function.blocks[fallback_check.index].flags |= BLOCK_FLAG_ENTRY_ARG_CHECK
+            build.function.blocks[fallback_check.index()].flags |= BLOCK_FLAG_ENTRY_ARG_CHECK
         }
         if try_get_luau_tag_for_bc_type(ty, false) is .Some(tag) {
             build.emit(.CHECK_TAG, load, build.const_tag(tag), build.vm_exit(VM_EXIT_ENTRY_GUARD_PC))
@@ -73,7 +115,7 @@ priv fn build_argument_type_checks(mut build: IrBuilder, entry: IrOp) {
         if optional {
             build.emit(.JUMP, next_check)
             build.begin_block(next_check)
-            build.function.blocks[next_check.index].flags |= BLOCK_FLAG_ENTRY_ARG_CHECK
+            build.function.blocks[next_check.index()].flags |= BLOCK_FLAG_ENTRY_ARG_CHECK
         }
     }
 
@@ -86,9 +128,14 @@ priv fn build_argument_type_checks(mut build: IrBuilder, entry: IrOp) {
 }
 
 pub fn IrBuilder.build_function_ir(mut b: IrBuilder, move proto: Proto) needs { HostIrHooks } {
-    let sizecode = proto.sizecode()
-    b.function.variadic = proto.is_vararg
     b.function.proto = move proto
+    b.build_loaded_function_ir()
+}
+
+/// `build_function_ir` for the proto that is in the function already.
+fn IrBuilder.build_loaded_function_ir(mut b: IrBuilder) needs { HostIrHooks } {
+    let sizecode = b.function.proto.sizecode()
+    b.function.variadic = b.function.proto.is_vararg
     b.function.has_proto = true
     load_bytecode_type_info(mut b.function)
     // Reserve entry block
@@ -98,7 +145,7 @@ pub fn IrBuilder.build_function_ir(mut b: IrBuilder, move proto: Proto) needs { 
     b.rebuild_bytecode_basic_blocks()
     // Infer register tags in bytecode
     analyze_bytecode_types(mut b.function)
-    b.function.bc_mapping = Vec.filled(sizecode.to_u64(), BytecodeMapping { ir_location: std.u32.MAX, asm_location: std.u32.MAX })
+    refill(mut b.function.bc_mapping, sizecode.to_u64(), BytecodeMapping { ir_location: std.u32.MAX, asm_location: std.u32.MAX })
     if generate_type_checks {
         b.begin_block(entry)
         build_argument_type_checks(mut b, entry)
@@ -106,7 +153,7 @@ pub fn IrBuilder.build_function_ir(mut b: IrBuilder, move proto: Proto) needs { 
     } else {
         entry = b.block_at_inst(0)
     }
-    b.function.entry_block = entry.index
+    b.function.entry_block = entry.index()
     // Translate all instructions to IR inside blocks
     let i: i32 = 0
     while i < sizecode {
@@ -118,7 +165,7 @@ pub fn IrBuilder.build_function_ir(mut b: IrBuilder, move proto: Proto) needs { 
         if b.inst_index_to_block[i.to_u32()] != NO_ASSOCIATED_BLOCK_INDEX {
             let block = b.block_at_inst(i.to_u32())
             b.begin_block(block)
-            b.function.blocks[block.index].startpc = i.to_u32()
+            b.function.blocks[block.index()].startpc = i.to_u32()
         }
         // Numeric for loops require additional processing to maintain loop stack
         // Notably, this must be performed even when the block is dead so that we maintain the pairing FORNPREP-FORNLOOP
@@ -150,7 +197,7 @@ pub fn IrBuilder.build_function_ir(mut b: IrBuilder, move proto: Proto) needs { 
 
 pub fn IrBuilder.rebuild_bytecode_basic_blocks(mut b: IrBuilder) {
     let sizecode = b.function.proto.sizecode()
-    b.inst_index_to_block = Vec.filled(sizecode.to_u64(), NO_ASSOCIATED_BLOCK_INDEX)
+    refill(mut b.inst_index_to_block, sizecode.to_u64(), NO_ASSOCIATED_BLOCK_INDEX)
     // Mark jump targets
     let jump_targets = Vec.filled(sizecode.to_u64(), false)
     let i: i32 = 0
@@ -166,7 +213,7 @@ pub fn IrBuilder.rebuild_bytecode_basic_blocks(mut b: IrBuilder) {
     for i in 0..sizecode {
         if jump_targets[i.to_u32()] {
             let block = b.block(.Bytecode)
-            b.inst_index_to_block[i.to_u32()] = block.index
+            b.inst_index_to_block[i.to_u32()] = block.index()
         }
     }
     build_bytecode_blocks(mut b.function, jump_targets)
@@ -418,7 +465,7 @@ pub fn IrBuilder.translate_inst(mut b: IrBuilder, op: u32, i: i32) needs { HostI
 
 pub fn IrBuilder.handle_fastcall_fallback(mut b: IrBuilder, fallback_or_undef: IrOp, i: i32) {
     let skip = b.insn_c(i).to_i32()
-    if fallback_or_undef.kind != .Undef {
+    if fallback_or_undef.kind() != .Undef {
         let next = b.block_at_inst((i + skip + 2).to_u32())
         b.emit(.JUMP, next)
         b.begin_block(fallback_or_undef)
@@ -429,16 +476,16 @@ pub fn IrBuilder.handle_fastcall_fallback(mut b: IrBuilder, fallback_or_undef: I
     }
 }
 
-pub fn IrBuilder.is_internal_block(b: IrBuilder, block: IrOp) -> bool { b.function.blocks[block.index].kind == .Internal }
+pub fn IrBuilder.is_internal_block(b: IrBuilder, block: IrOp) -> bool { b.function.blocks[block.index()].kind == .Internal }
 
 pub fn IrBuilder.begin_block(mut b: IrBuilder, block: IrOp) {
     let start = b.function.instructions.len().to_u32()
-    b.active_block_idx = block.index
-    assert b.function.blocks[block.index].start == std.u32.MAX || b.function.blocks[block.index].start == start
-    b.function.blocks[block.index].start = start
-    b.function.blocks[block.index].sortkey = start
+    b.active_block_idx = block.index()
+    assert b.function.blocks[block.index()].start == std.u32.MAX || b.function.blocks[block.index()].start == start
+    b.function.blocks[block.index()].start = start
+    b.function.blocks[block.index()].sortkey = start
     b.in_terminated_block = false
-    let counter_set = b.function.blocks[block.index].counter_set
+    let counter_set = b.function.blocks[block.index()].counter_set
     if counter_set != std.u32.MAX && !b.function.counter_sets[counter_set].counters.is_empty() {
         b.emit(.UPDATE_COUNTERS, b.const_uint(counter_set))
     }
@@ -446,12 +493,12 @@ pub fn IrBuilder.begin_block(mut b: IrBuilder, block: IrOp) {
 
 /// The index of the counters of `block`, created if there are none yet.
 pub fn IrBuilder.get_block_counter_set(mut b: IrBuilder, block: IrOp) -> u32 {
-    assert b.function.blocks[block.index].start == std.u32.MAX // block counters should only be reserved before building the block
-    if b.function.blocks[block.index].counter_set == std.u32.MAX {
-        b.function.blocks[block.index].counter_set = b.function.counter_sets.len().to_u32()
+    assert b.function.blocks[block.index()].start == std.u32.MAX // block counters should only be reserved before building the block
+    if b.function.blocks[block.index()].counter_set == std.u32.MAX {
+        b.function.blocks[block.index()].counter_set = b.function.counter_sets.len().to_u32()
         b.function.counter_sets.push(IrCounterSet {})
     }
-    b.function.blocks[block.index].counter_set
+    b.function.blocks[block.index()].counter_set
 }
 
 pub fn IrBuilder.load_and_check_tag(mut b: IrBuilder, loc: IrOp, tag: u8, fallback: IrOp) {
@@ -506,82 +553,105 @@ pub fn IrBuilder.clone_blocks(mut b: IrBuilder, source_idxs: [u32], remove_curre
             }
             for i in 0..inst.op_count {
                 let op = inst.ops[i]
-                if op.kind != .Inst { continue }
-                let new_index = b.clones[op.index]
+                if op.kind() != .Inst { continue }
+                let new_index = b.clones[op.index()]
                 assert new_index >= first_clone // Values can only be used if they are defined in the same block
-                inst.ops[i].index = new_index
+                inst.ops[i] = IrOp.new(.Inst, new_index)
             }
             // Instructions that referenced the original will have to be adjusted to use the clone
             b.clones[index] = b.function.instructions.len().to_u32()
 
             // Reconstruct the fresh clone
-            let _ = b.push_inst(IrInst { last_use: 0, use_count: 0, ..inst })
+            b.clone_inst(inst.cmd, inst.ops)
         }
     }
 }
 
-pub fn IrBuilder.undef(_: IrBuilder) -> IrOp { IrOp { kind: .Undef } }
+pub fn IrBuilder.undef(_: IrBuilder) -> IrOp { IrOp.new(.Undef, 0) }
 
-priv fn IrBuilder.const_any(mut b: IrBuilder, constant: IrConst, key: ConstantKey) -> IrOp {
-    if b.constant_map.lookup(key) is .Some(index) { return IrOp { kind: .Constant, index } }
+priv fn IrBuilder.const_any(mut b: IrBuilder, constant: IrConst, kind: u32, value: u64) -> IrOp {
+    if b.constant_table.count * 2 >= b.constant_table.slots.len() { b.constant_table.grow() }
+    let at = b.constant_table.find(kind, value)
+    if b.constant_table.slots[at].stamp == b.constant_table.stamp { return IrOp.new(.Constant, b.constant_table.slots[at].entry >> 3) }
     let index = b.function.constants.len().to_u32()
     b.function.constants.push(constant)
-    b.constant_map.insert(key, index)
-    IrOp { kind: .Constant, index }
+    b.constant_table.slots[at] = ConstantSlot { value, stamp: b.constant_table.stamp, entry: index << 3 | kind }
+    b.constant_table.count += 1
+    IrOp.new(.Constant, index)
 }
 
-pub fn IrBuilder.const_int(mut b: IrBuilder, value: i32) -> IrOp { b.const_any(.Int(value), ConstantKey { kind: 0, value: value.to_u64() }) }
-pub fn IrBuilder.const_int64(mut b: IrBuilder, value: i64) -> IrOp { b.const_any(.Int64(value), ConstantKey { kind: 1, value: value.to_u64() }) }
-pub fn IrBuilder.const_uint(mut b: IrBuilder, value: u32) -> IrOp { b.const_any(.Uint(value), ConstantKey { kind: 2, value: value.to_u64() }) }
-pub fn IrBuilder.const_double(mut b: IrBuilder, value: f64) -> IrOp { b.const_any(.Double(value), ConstantKey { kind: 3, value: value.to_bits() }) }
-pub fn IrBuilder.const_tag(mut b: IrBuilder, value: u8) -> IrOp { b.const_any(.Tag(value), ConstantKey { kind: 4, value: value.to_u64() }) }
-pub fn IrBuilder.const_import(mut b: IrBuilder, value: u32) -> IrOp { b.const_any(.Import(value), ConstantKey { kind: 5, value: value.to_u64() }) }
+pub fn IrBuilder.const_int(mut b: IrBuilder, value: i32) -> IrOp { b.const_any(.Int(value), 0, value.to_u64()) }
+pub fn IrBuilder.const_int64(mut b: IrBuilder, value: i64) -> IrOp { b.const_any(.Int64(value), 1, value.to_u64()) }
+pub fn IrBuilder.const_uint(mut b: IrBuilder, value: u32) -> IrOp { b.const_any(.Uint(value), 2, value.to_u64()) }
+pub fn IrBuilder.const_double(mut b: IrBuilder, value: f64) -> IrOp { b.const_any(.Double(value), 3, value.to_bits()) }
+pub fn IrBuilder.const_tag(mut b: IrBuilder, value: u8) -> IrOp { b.const_any(.Tag(value), 4, value.to_u64()) }
+pub fn IrBuilder.const_import(mut b: IrBuilder, value: u32) -> IrOp { b.const_any(.Import(value), 5, value.to_u64()) }
 
-pub fn IrBuilder.cond(_: IrBuilder, cond: IrCondition) -> IrOp { IrOp { kind: .Condition, index: cond.index().to_u32() } }
+pub fn IrBuilder.cond(_: IrBuilder, cond: IrCondition) -> IrOp { IrOp.new(.Condition, cond.index().to_u32()) }
 
 @inline(always)
 pub fn IrInst.new(cmd: IrCmd, ops: [IrOp]) -> IrInst {
     let inst = IrInst { cmd }
-    for i in 0..ops.len() { if ops[i].kind != .None { inst.set_op(i, ops[i]) } }
+    for i in 0..ops.len() { if ops[i].kind() != .None { inst.set_op(i, ops[i]) } }
     inst
 }
 
-/// Adds an instruction to the current block and counts its uses of others.
-fn IrBuilder.push_inst(mut b: IrBuilder, inst: IrInst) -> IrOp {
-    let index = b.function.instructions.len().to_u32()
-    for i in 0..inst.op_count { add_use(mut b.function, inst.ops[i]) }
-    b.function.instructions.push(inst)
-    assert !b.in_terminated_block
-    if is_block_terminator(inst.cmd) {
-        b.function.blocks[b.active_block_idx].finish = index
-        b.in_terminated_block = true
+/// Adds an instruction to the current block and counts its uses of others, and answers its result as an operand.
+///
+/// The operands come one by one, in registers, and are written once. An instruction or an array that was just put together
+/// would have to be read back from memory in other sizes than it was written in, which stalls.
+pub fn IrBuilder.inst(mut build: IrBuilder, cmd: IrCmd, a: IrOp = IrOp {}, b: IrOp = IrOp {}, c: IrOp = IrOp {}, d: IrOp = IrOp {}, e: IrOp = IrOp {}, f: IrOp = IrOp {}, g: IrOp = IrOp {}) -> IrOp {
+    let index = build.function.instructions.len().to_u32()
+    let op_count: u8 = 0
+    if a != (IrOp {}) {
+        add_use(mut build.function, a)
+        op_count = 1
+    }
+    if b != (IrOp {}) {
+        add_use(mut build.function, b)
+        op_count = 2
+    }
+    if c != (IrOp {}) {
+        add_use(mut build.function, c)
+        op_count = 3
+    }
+    if d != (IrOp {}) {
+        add_use(mut build.function, d)
+        op_count = 4
+    }
+    if e != (IrOp {}) {
+        add_use(mut build.function, e)
+        op_count = 5
+    }
+    if f != (IrOp {}) {
+        add_use(mut build.function, f)
+        op_count = 6
+    }
+    if g != (IrOp {}) {
+        add_use(mut build.function, g)
+        op_count = 7
+    }
+    build.function.instructions.push(IrInst { cmd, op_count, ops: [a, b, c, d, e, f, g], last_use: 0, use_count: 0 })
+    assert !build.in_terminated_block
+    if is_block_terminator(cmd) {
+        build.function.blocks[build.active_block_idx].finish = index
+        build.in_terminated_block = true
     }
 
     // Mark that block has instruction with this flag
-    if can_invalidate_safe_env(inst.cmd) { b.function.blocks[b.active_block_idx].flags |= BLOCK_FLAG_SAFE_ENV_CLEAR }
-    IrOp { kind: .Inst, index }
-}
-
-/// Adds an instruction and answers its result as an operand.
-pub fn IrBuilder.inst(mut build: IrBuilder, cmd: IrCmd, a: IrOp = IrOp {}, b: IrOp = IrOp {}, c: IrOp = IrOp {}, d: IrOp = IrOp {}, e: IrOp = IrOp {}, f: IrOp = IrOp {}, g: IrOp = IrOp {}) -> IrOp {
-    build.push_inst(IrInst { cmd, op_count: count_ops(a, b, c, d, e, f, g), ops: [a, b, c, d, e, f, g] })
-}
-
-/// The number of operands up to the last one that is there.
-@inline priv fn count_ops(a: IrOp, b: IrOp, c: IrOp, d: IrOp, e: IrOp, f: IrOp, g: IrOp) -> u8 {
-    if g.kind != .None { 7 }
-    else if f.kind != .None { 6 }
-    else if e.kind != .None { 5 }
-    else if d.kind != .None { 4 }
-    else if c.kind != .None { 3 }
-    else if b.kind != .None { 2 }
-    else if a.kind != .None { 1 }
-    else { 0 }
+    if can_invalidate_safe_env(cmd) { build.function.blocks[build.active_block_idx].flags |= BLOCK_FLAG_SAFE_ENV_CLEAR }
+    IrOp.new(.Inst, index)
 }
 
 /// `inst` for an instruction without a result.
+@inline(always)
 pub fn IrBuilder.emit(mut build: IrBuilder, cmd: IrCmd, a: IrOp = IrOp {}, b: IrOp = IrOp {}, c: IrOp = IrOp {}, d: IrOp = IrOp {}, e: IrOp = IrOp {}, f: IrOp = IrOp {}, g: IrOp = IrOp {}) {
-    let _ = build.push_inst(IrInst { cmd, op_count: count_ops(a, b, c, d, e, f, g), ops: [a, b, c, d, e, f, g] })
+    let _ = build.inst(cmd, a, b, c, d, e, f, g)
+}
+
+/// Adds an instruction whose operands are in an array.
+fn IrBuilder.clone_inst(mut b: IrBuilder, cmd: IrCmd, ops: [IrOp; 7]) {
+    b.emit(cmd, ops[0], ops[1], ops[2], ops[3], ops[4], ops[5], ops[6])
 }
 
 /// Requested kind can be ignored if we are in an outlined sequence
@@ -589,14 +659,14 @@ pub fn IrBuilder.block(mut b: IrBuilder, kind: IrBlockKind) -> IrOp {
     assert kind != .Fallback // fallbackBlock must be used for fallback block creation
     let index = b.function.blocks.len().to_u32()
     b.function.blocks.push(IrBlock { kind: if kind == .Internal && b.active_fastcall_fallback { .Fallback } else { kind } })
-    IrOp { kind: .Block, index }
+    IrOp.new(.Block, index)
 }
 
 pub fn IrBuilder.block_at_inst(mut b: IrBuilder, index: u32) -> IrOp {
     let block_index = b.inst_index_to_block[index]
-    if block_index != NO_ASSOCIATED_BLOCK_INDEX { return IrOp { kind: .Block, index: block_index } }
+    if block_index != NO_ASSOCIATED_BLOCK_INDEX { return IrOp.new(.Block, block_index) }
     let result = b.block(.Internal)
-    b.function.blocks[result.index].startpc = index
+    b.function.blocks[result.index()].startpc = index
     result
 }
 
@@ -604,12 +674,12 @@ pub fn IrBuilder.fallback_block(mut b: IrBuilder, pcpos: u32) -> IrOp {
     let index = b.function.blocks.len().to_u32()
     b.function.blocks.push(IrBlock { kind: .Fallback, startpc: pcpos })
     assert index != 0 // IR cannot start with a fallback block
-    IrOp { kind: .Block, index }
+    IrOp.new(.Block, index)
 }
 
 /// Registers are bytes and wrap: a fast call that uses the last ones can name an unused argument past them.
-pub fn IrBuilder.vm_reg(_: IrBuilder, index: i32) -> IrOp { IrOp { kind: .VmReg, index: index.to_u8().to_u32() } }
+pub fn IrBuilder.vm_reg(_: IrBuilder, index: i32) -> IrOp { IrOp.new(.VmReg, index.to_u8().to_u32()) }
 
-pub fn IrBuilder.vm_const(_: IrBuilder, index: u32) -> IrOp { IrOp { kind: .VmConst, index } }
-pub fn IrBuilder.vm_upvalue(_: IrBuilder, index: i32) -> IrOp { IrOp { kind: .VmUpvalue, index: index.to_u32() } }
-pub fn IrBuilder.vm_exit(_: IrBuilder, pcpos: u32) -> IrOp { IrOp { kind: .VmExit, index: pcpos } }
+pub fn IrBuilder.vm_const(_: IrBuilder, index: u32) -> IrOp { IrOp.new(.VmConst, index) }
+pub fn IrBuilder.vm_upvalue(_: IrBuilder, index: i32) -> IrOp { IrOp.new(.VmUpvalue, index.to_u32()) }
+pub fn IrBuilder.vm_exit(_: IrBuilder, pcpos: u32) -> IrOp { IrOp.new(.VmExit, pcpos) }

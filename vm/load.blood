@@ -8,37 +8,88 @@ const USERDATA_TYPE_LIMIT: u64 = 32
 /// The bytes upstream allocates for a lazily loaded chunk besides its offsets.
 const SIZEOF_LAZYCHUNK: u64 = 128
 
+@inline(always) @overflow(wrap)
 fn read_u32(data: [u8], mut at: u64) -> u32 {
     let v = std.bytes.load_u32_le(data, at)
     at += 4
     v
 }
 
+@inline(always) @overflow(wrap)
 fn read_u64(data: [u8], mut at: u64) -> u64 {
     let v = std.bytes.load_u64_le(data, at)
     at += 8
     v
 }
 
+@inline(always) @overflow(wrap)
 fn read_byte(data: [u8], mut at: u64) -> u8 {
     let v = data[at]
     at += 1
     v
 }
 
-@overflow(wrap)
-fn read_varint64(data: [u8], mut at: u64) -> u64 {
+/// Reads a number that takes more than a byte. Returns it and the position after it.
+@inline(never) @overflow(wrap)
+fn read_long_varint(data: [u8], from: u64) -> (u64, u64) {
     let result: u64 = 0
     let shift: u64 = 0
+    let at = from
     loop {
-        let b = read_byte(data, mut at)
+        let b = data[at]
+        at += 1
         result |= (b & 127).to_u64() << shift
         shift += 7
-        if b & 128 == 0 { return result }
+        if b < 128 { return (result, at) }
     }
 }
 
-fn read_varint(data: [u8], mut at: u64) -> u32 { read_varint64(data, mut at).to_u32() }
+/// Most numbers are small. The position doesn't go to a function that isn't inlined, so callers can keep it in a register.
+@inline(always) @overflow(wrap)
+fn read_varint64(data: [u8], mut at: u64) -> u64 {
+    let b = data[at]
+    if b < 128 {
+        at += 1
+        return b.to_u64()
+    }
+    let (v, end) = read_long_varint(data, at)
+    at = end
+    v
+}
+
+@inline(always) fn read_varint(data: [u8], mut at: u64) -> u32 { read_varint64(data, mut at).to_u32() }
+
+/// Reads `n` instructions.
+@inline(never) @overflow(wrap)
+fn read_code(data: [u8], from: u64, n: u64) -> Vec<u32> {
+    let code: Vec<u32> = Vec.filled(n, 0)
+    let bytes: [u8] = data[from..from + n * 4]
+    let to: [u32] = code.slice_mut(0, n)
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.u32x8.store_slice(std.simd.u32x8.load(bytes, i * 4), mut to, i)
+        i += 8
+    }
+    while i < n {
+        to[i] = std.bytes.load_u32_le(bytes, i * 4)
+        i += 1
+    }
+    code
+}
+
+/// Reads the line offsets of `n` instructions, of which each is stored as the difference to the one before.
+@inline(never) @overflow(wrap)
+fn read_line_offsets(data: [u8], from: u64, n: u64) -> Vec<u8> {
+    let offsets: Vec<u8> = Vec.zeroed_u8(n)
+    let deltas: [u8] = data[from..from + n]
+    let to: [u8] = offsets.slice_mut(0, n)
+    let last: u8 = 0
+    for i in 0..n {
+        last += deltas[i]
+        to[i] = last
+    }
+    offsets
+}
 
 /// Resolves an import path of up to three constants: `luaV_getimport`.
 pub fn Vm.get_import(mut vm: Vm, env: TableId, path: [Value; 3], count: u32, propagatenil: bool) -> Value needs { Host } fails { LuaError } {
@@ -61,6 +112,19 @@ fn import_path(k: [Value], id: u32) -> ([Value; 3], u32) {
 /// Resolves an import while loading; an error or a missing value gives nil.
 fn Vm.resolve_import_safe(mut vm: Vm, env: TableId, path: [Value; 3], count: u32) -> Value needs { Host } {
     if !vm.heap.tables[env.raw].safeenv { return NIL }
+    // nearly all imports are names in plain tables
+    let t = env.raw.to_u64()
+    let i: u32 = 0
+    loop {
+        let (owner, slot) = index_chain_str(vm.heap.tables, vm.heap.strings, vm.tmname[TM_INDEX], t, path[i].bits, 0)
+        if slot == NO_SLOT { return NIL }
+        if slot == ASK_SLOT { break }
+        let v = vm.heap.tables[owner].node[slot - NODE_SLOT].val
+        i += 1
+        if i == count { return v }
+        if !v.is_table() { break }
+        t = v.bits
+    }
     // if any calls during import resolution fail, the thread state is restored back
     let saved = vm.save_point()
     let oldtop = vm.cur.top
@@ -127,10 +191,14 @@ struct Loader {
 }
 
 /// The string with an id, `NO_STR` for 0: `readString`.
+@inline(always)
 fn Vm.load_string(mut vm: Vm, ld: Loader, data: [u8], mut at: u64) -> StrId {
     let id = read_varint(data, mut at)
-    if id == 0 { return NO_STR }
-    if ld.chunk == NONE { return ld.strings[id - 1] }
+    if id == 0 { NO_STR } else if ld.chunk == NONE { ld.strings[id - 1] } else { vm.load_lazy_string(ld, id) }
+}
+
+@inline(never)
+fn Vm.load_lazy_string(mut vm: Vm, ld: Loader, id: u32) -> StrId {
     let offset = vm.heap.lazychunks[ld.chunk].string_offsets[id - 1].to_u64()
     let len = read_varint(vm.heap.lazychunks[ld.chunk].data, mut offset).to_u64()
     let s: Vec<u8> = Vec.with_capacity_u8(len)
@@ -202,6 +270,46 @@ fn has_aux(op: u32) -> bool {
     }
 }
 
+/// What the loader has to know about an opcode: 1 if an AUX word follows, plus 2 for a fast call and 4 for an instruction that names
+/// a field.
+const CODE_KINDS: [u8; 256] = code_kinds()
+
+fn code_kinds() -> [u8; 256] {
+    let kinds: [u8; 256] = [0; 256]
+    for op in 0..256u32 {
+        if has_aux(op) { kinds[op] |= 1 }
+        if fast_call_form(op) != 5 { kinds[op] |= 2 }
+        if op == luau.bytecode.LOP_GETTABLEKS || op == luau.bytecode.LOP_SETTABLEKS || op == luau.bytecode.LOP_NAMECALL { kinds[op] |= 4 }
+    }
+    kinds
+}
+
+/// Gives instructions other opcodes where the constants of the function allow something faster.
+@inline(never) @overflow(wrap)
+fn Vm.specialize(mut vm: Vm, mut p: Proto) needs { Host } {
+    let i: u64 = 0
+    while i < p.code.len() {
+        let insn = p.code[i]
+        let kind = CODE_KINDS[insn & 0xff]
+        if kind & 2 != 0 {
+            specialize_at(mut p.code, p.k, i)
+        } else if kind & 4 != 0 {
+            // Strings with an atom get instructions that can access userdata directly. We take over the upper 16 bits of AUX - so no
+            // constants with big indices.
+            let key = p.code[i + 1]
+            if key < 0x10000 && vm.atom_of(p.k[key].as_str()) >= 0 {
+                let op = match insn & 0xff {
+                    luau.bytecode.LOP_GETTABLEKS => luau.bytecode.LOP_GETUDATAKS,
+                    luau.bytecode.LOP_SETTABLEKS => luau.bytecode.LOP_SETUDATAKS,
+                    _ => luau.bytecode.LOP_NAMECALLUDATA,
+                }
+                p.code[i] = (insn & 0xffffff00) | op
+            }
+        }
+        i += 1 + (kind & 1).to_u64()
+    }
+}
+
 /// Reads one function's type information, turning version 1 into version 2.
 fn load_types(data: [u8], mut at: u64, ld: Loader) -> Vec<u8> {
     let size = read_varint(data, mut at).to_u64()
@@ -261,8 +369,8 @@ fn Vm.load_proto(mut vm: Vm, mut ld: Loader, id: ProtoId, data: [u8], mut at: u6
 
     let sizecode = read_varint(data, mut at).to_u64()
     vm.check_alloc(sizecode * 4)?
-    p.code = Vec.with_capacity<u32>(sizecode)
-    for _ in 0..sizecode { p.code.push(read_u32(data, mut at)) }
+    p.code = read_code(data, at, sizecode)
+    at += sizecode * 4
 
     let sizek = read_varint(data, mut at).to_u64()
     vm.check_alloc(sizek * 16)?
@@ -324,23 +432,10 @@ fn Vm.load_proto(mut vm: Vm, mut ld: Loader, id: ProtoId, data: [u8], mut at: u6
         }
     }
 
-    // strings with an atom get instructions that can access userdata directly
-    let i: u64 = 0
-    while i < sizecode {
-        let op = p.code[i] & 0xff
-        let target: u32 = match op {
-            luau.bytecode.LOP_GETTABLEKS => luau.bytecode.LOP_GETUDATAKS,
-            luau.bytecode.LOP_SETTABLEKS => luau.bytecode.LOP_SETUDATAKS,
-            luau.bytecode.LOP_NAMECALL => luau.bytecode.LOP_NAMECALLUDATA,
-            _ => 0,
-        }
-        // We take over the upper 16 bits of AUX - so no constants with big indices.
-        if target != 0 && p.code[i + 1] < 0x10000 && vm.atom_of(p.k[p.code[i + 1]].as_str()) >= 0 { p.code[i] = (p.code[i] & 0xffffff00) | target }
-        specialize_at(mut p.code, p.k, i)
-        i += if has_aux(op) { 2 } else { 1 }
-    }
+    vm.specialize(mut p)
 
     let sizep = read_varint(data, mut at)
+    p.p.reserve(sizep.to_u64())
     for _ in 0..sizep { p.p.push(vm.load_child_proto(ld, read_varint(data, mut at))) }
 
     p.linedefined = read_varint(data, mut at).to_i32()
@@ -350,13 +445,10 @@ fn Vm.load_proto(mut vm: Vm, mut ld: Loader, id: ProtoId, data: [u8], mut at: u6
         p.linegaplog2 = read_byte(data, mut at).to_u32()
         let intervals = ((sizecode - 1) >> p.linegaplog2) + 1
         p.sizelineinfo = ((sizecode + 3) & ~3u64) + intervals * 4
-        let lastoffset: u8 = 0
-        p.lineinfo = Vec.with_capacity_u8(sizecode)
-        for _ in 0..sizecode {
-            lastoffset = lastoffset.wrapping_add(read_byte(data, mut at))
-            p.lineinfo.push(lastoffset)
-        }
+        p.lineinfo = read_line_offsets(data, at, sizecode)
+        at += sizecode
         let lastline: i32 = 0
+        p.abslineinfo.reserve(intervals)
         for _ in 0..intervals {
             lastline = lastline.wrapping_add(read_u32(data, mut at).to_i32())
             p.abslineinfo.push(lastline)
@@ -377,6 +469,7 @@ fn Vm.load_proto(mut vm: Vm, mut ld: Loader, id: ProtoId, data: [u8], mut at: u6
 
     if ld.version >= 11 {
         let size = read_varint(data, mut at)
+        p.feedbackvec.reserve(size.to_u64())
         for _ in 0..size {
             // LFT_CALLTARGET is 0, LFT_CONSTRUCT is 1
             if read_byte(data, mut at) == 0 {
@@ -431,9 +524,9 @@ fn Vm.load_remapping(mut vm: Vm, mut ld: Loader, data: [u8], mut at: u64) needs 
 
 fn Vm.new_loader(vm: Vm, version: u8, typesversion: u8, env: i32, source: StrId, chunk: u32) -> Loader {
     // env is 0 for current environment and a stack index otherwise
-    let envt = if env == 0 { vm.cur.gt } else { vm.table_at(env) }
+    let envt = if env == 0 { vm.globals() } else { vm.table_at(env) }
     Loader {
-        version, typesversion, remapping: [], strings: [], protos: [], envt, importenv: vm.cur.gt, chunk, source, userdata: 0, closures: Map.new(),
+        version, typesversion, remapping: [], strings: [], protos: [], envt, importenv: vm.globals(), chunk, source, userdata: 0, closures: Map.new(),
     }
 }
 
@@ -467,6 +560,7 @@ fn Vm.load_unprotected(mut vm: Vm, chunkname: [u8], data: [u8], env: i32) -> boo
     let ld = vm.new_loader(versions.0, versions.1, env, source, NONE)
     // string table
     let stringcount = read_varint(data, mut at)
+    ld.strings.reserve(stringcount.to_u64())
     for _ in 0..stringcount {
         let len = read_varint(data, mut at).to_u64()
         ld.strings.push(vm.intern(data[at..at + len]))
@@ -476,6 +570,7 @@ fn Vm.load_unprotected(mut vm: Vm, chunkname: [u8], data: [u8], env: i32) -> boo
     vm.load_remapping(mut ld, data, mut at)
     // proto table
     let protocount = read_varint(data, mut at)
+    ld.protos.reserve(protocount.to_u64())
     for i in 0..protocount {
         let size: u64 = if ld.version >= 12 { read_varint(data, mut at).to_u64() } else { 0 }
         let start = at

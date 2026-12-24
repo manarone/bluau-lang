@@ -331,7 +331,7 @@ fn Vm.traverse_proto(mut vm: Vm, p: u32) needs { Host } {
     for i in 0..vm.heap.protos[p].locvars.len() { stringmark(mut vm.heap, vm.heap.protos[p].locvars[i].varname) } // mark local-variable names
     vm.mark_proto(vm.heap.protos[p].optimized)
     vm.mark_proto(vm.heap.protos[p].deoptimized)
-    if Host.has_machine_code() && vm.heap.protos[p].execflags & PEF_EXECLOCKED == 0 && vm.heap.protos[p].lazychunk == NONE {
+    if Host.has_machine_code() && vm.heap.protos[p].exectarget != 0 && vm.heap.protos[p].execflags & PEF_EXECLOCKED == 0 {
         Host.examine_function(mut vm, ProtoId { raw: p })
     }
     let lazy = vm.heap.protos[p].lazychunk
@@ -361,11 +361,11 @@ fn Vm.traverse_object(mut vm: Vm, o: u32) needs { Host } {
 
 /// Marks what a thread refers to. The state is out of the VM meanwhile.
 fn Vm.traverse_stack(mut vm: Vm, id: ThreadId) needs { Host } {
-    let gt = vm.thread(id).gt
+    let gt = vm.heap.threads[id.raw].gt
     vm.mark_table(gt)
     let namecall = vm.thread(id).namecall
     stringmark(mut vm.heap, namecall)
-    let finalizers = vm.thread(id).finalizers
+    let finalizers = vm.heap.threads[id.raw].finalizers
     vm.mark_table(finalizers)
     let top = vm.thread(id).top
     for i in 0..top {
@@ -560,7 +560,7 @@ fn Vm.mark_root(mut vm: Vm) needs { Host } {
     vm.heap.weak.clear()
     if is_white(vm.heap.threads[vm.mainthread.raw].marked) { vm.really_mark(LUA_TTHREAD, vm.mainthread.raw) }
     // make global table be traversed before main stack
-    let gt = vm.thread(vm.mainthread).gt
+    let gt = vm.heap.threads[vm.mainthread.raw].gt
     vm.mark_table(gt)
     vm.mark_table(vm.registry)
     vm.mark_table(vm.weakregistry)
@@ -649,6 +649,7 @@ fn Vm.atomic(mut vm: Vm) -> u64 needs { Host } {
 }
 
 fn Heap.start_sweep(mut h: Heap) {
+    h.patterns.clear()
     h.spare.limit = std.num.max(h.tables.len() / 4, MIN_SPARE_PARTS)
     h.sweeppool = 0
     h.sweepat = 0
@@ -743,12 +744,30 @@ fn sweep_run(mut marks: Vec<u8>, start: u64, n: u64, deadmask: u8, white: u8) ->
     (busy, dead)
 }
 
-fn Heap.free_closure(mut h: Heap, i: u64) {
-    let memcat = h.closures[i].memcat
-    h.discharge(h.closures[i].mem_bytes(), memcat)
-    if h.closures[i].upvals.len() > 16 { h.closures[i].upvals = [] }
-    h.closure_slots.marks[i] = FREEBIT
-    h.closure_slots.free.push(i.to_u32())
+/// The same as `sweep_tables` for closures.
+@inline(never) @overflow(wrap)
+fn Heap.sweep_closures(mut h: Heap, start: u64, end: u64, deadmask: u8, white: u8) -> u64 {
+    let busy: u64 = 0
+    let at = end
+    while at > start {
+        let n = std.num.min(at - start, 32)
+        at -= n
+        let (used, dead) = sweep_run(mut h.closure_slots.marks, at, n, deadmask, white)
+        busy += used
+        while dead != 0 {
+            let bit = 31 - dead.leading_zeros()
+            dead ^= 1u32 << bit
+            let i = at + bit.to_u64()
+            let nupvalues = h.closures[i].nupvalues.to_u64()
+            h.discharge((if h.closures[i].is_c { 48u64 } else { 32u64 }) + nupvalues * 16, h.closures[i].memcat)
+            if nupvalues >= 8 {
+                h.closures[i].upvals = []
+                nupvalues = 8
+            }
+            h.spare_closures[nupvalues].push(i.to_u32())
+        }
+    }
+    busy
 }
 
 fn Heap.free_upval(mut h: Heap, i: u64) {
@@ -836,17 +855,21 @@ fn Heap.free_object(mut h: Heap, i: u64) {
 @inline(always)
 fn sweep_survives(marked: u8, deadmask: u8) -> bool { (marked ^ WHITEBITS) & deadmask != 0 }
 
-/// Turns the objects of a run of slots white and puts those that aren't marked on a list. Returns how many objects there are.
-@inline(never)
-fn sweep_marks(mut marks: Vec<u8>, mut dead: Vec<u32>, start: u64, end: u64, deadmask: u8, white: u8) -> u64 {
-    let run: [u8] = marks.slice_mut(start, end)
-    let keep: u8 = 255 - (WHITEBITS | BLACKBIT)
+/// Frees the strings of a run of slots that aren't marked, and turns the others white. Returns how many strings there are.
+@inline(never) @overflow(wrap)
+fn Heap.sweep_strings(mut h: Heap, start: u64, end: u64, deadmask: u8, white: u8) -> u64 {
     let busy: u64 = 0
-    for i in 0..run.len() {
-        let m = run[i]
-        if m & FREEBIT != 0 { continue }
-        busy += 1
-        if sweep_survives(m, deadmask) { run[i] = (m & keep) | white } else { dead.push((start + i).to_u32()) }
+    let at = end
+    while at > start {
+        let n = std.num.min(at - start, 32)
+        at -= n
+        let (used, dead) = sweep_run(mut h.string_slots.marks, at, n, deadmask, white)
+        busy += used
+        while dead != 0 {
+            let bit = 31 - dead.leading_zeros()
+            dead ^= 1u32 << bit
+            h.free_string((at + bit.to_u64()).to_u32())
+        }
     }
     busy
 }
@@ -862,8 +885,7 @@ fn Vm.sweep_page(mut vm: Vm) -> u64 needs { Host } {
     let busy: u64 = 0
     match vm.heap.sweeppool {
         0 => {
-            busy = sweep_marks(mut vm.heap.string_slots.marks, mut vm.heap.dead, start, end, deadmask, white)
-            while vm.heap.dead.try_pop() is .Some(i) { vm.heap.free_string(i) }
+            busy = vm.heap.sweep_strings(start, end, deadmask, white)
         },
         1 => {
             let (used, freed) = sweep_tables(mut vm.heap.tables, mut vm.heap.table_slots, mut vm.heap.spare, mut vm.heap.memcatbytes, start, end, deadmask, white)
@@ -871,8 +893,7 @@ fn Vm.sweep_page(mut vm: Vm) -> u64 needs { Host } {
             vm.heap.totalbytes -= freed
         },
         2 => {
-            busy = sweep_marks(mut vm.heap.closure_slots.marks, mut vm.heap.dead, start, end, deadmask, white)
-            while vm.heap.dead.try_pop() is .Some(i) { vm.heap.free_closure(i.to_u64()) }
+            busy = vm.heap.sweep_closures(start, end, deadmask, white)
         },
         3 => {
             for i in start..end {
@@ -937,12 +958,12 @@ fn Vm.sweep_page(mut vm: Vm) -> u64 needs { Host } {
 
 fn Vm.shrink_buffers(mut vm: Vm, full: bool) {
     // check size of string hash
-    let size = vm.heap.strt.len()
-    while vm.heap.strt_nuse < size / 4 && size > LUA_MINSTRTABSIZE * 2 {
+    let size = vm.heap.strt.buckets.len()
+    while vm.heap.strt.nuse < size / 4 && size > LUA_MINSTRTABSIZE * 2 {
         size /= 2
         if !full { break }
     }
-    if size != vm.heap.strt.len() { vm.heap.resize_strings(size) } // table is too big
+    if size != vm.heap.strt.buckets.len() { vm.heap.resize_strings(size) } // table is too big
 }
 
 fn Vm.gc_step(mut vm: Vm, limit: u64) -> u64 needs { Host } {

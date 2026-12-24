@@ -1,10 +1,20 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
 namespace luau.analysis
 
+/// What each type and pack of the checker became when it was copied to a script. An entry has the number of the copy in its
+/// upper half, so it is out of date with the next copy, and nothing has to be cleared.
+priv struct RuntimeCopies {
+    number: u64 = 0
+    /// How many entries this copy made
+    count: u64 = 0
+    types: Vec<u64> = []
+    packs: Vec<u64> = []
+}
+
 // Allocate the destination before visiting children. This preserves sharing, including
 // cycles which pass through both a type and a type pack.
 priv struct RuntimeSerializer {
-    seen: Map<TypeOrPack, RuntimeId> = Map.new()
+    copies: RuntimeCopies
     queue: Vec<(TypeOrPack, RuntimeId)> = []
 }
 
@@ -12,142 +22,188 @@ priv fn rt_error(message: [u8]) -> TypeFunctionError {
     TypeFunctionError { data: .RuntimeError { message: message.to_vec() } }
 }
 
-priv fn serialize_ref(mut s: RuntimeSerializer, mut pool: RuntimePool, types: TypeStore, input: TypeOrPack) -> RuntimeId fails { TypeFunctionError } {
-    let source: TypeOrPack = match input { .Type(t) => .Type(types.follow(t)), .Pack(p) => .Pack(types.follow_pack(p)) }
-    if s.seen.lookup(source) is .Some(known) { return known }
-    let kind: RuntimeKind = match source {
-        .Type(t) => match types.get(t) {
-            .Primitive(p) if p.kind != .Function && p.kind != .Table => .Primitive(p.kind)
-            .Unknown => .Unknown
-            .Never => .Never
-            .Any => .Any
-            .Singleton(value) => .Singleton(value)
-            .Union(_) => .Union
-            .Intersection(_) => .Intersection
-            .Generic(g) => {
-                let generic = types.generics[g.raw]
-                .Generic(rt_generic(generic.explicit_name, generic.name, generic.index), false)
+priv fn grow_copies(mut list: Vec<u64>, count: u64) {
+    let n = list.len()
+    if n < count { list.append_move(Vec.filled(count - n + count / 4 + 64, 0)) }
+}
+
+priv fn serialize_type(mut s: RuntimeSerializer, mut g: luau.vm.GuestMemory, types: TypeStore, input: TypeId) -> RuntimeId fails { TypeFunctionError } {
+    let t = types.follow(input)
+    let known = s.copies.types[t.raw]
+    if known >> 32 == s.copies.number { return RuntimeId { raw: (known & 0xffff_ffff).to_u32() } }
+    // Those with contents get what they refer to when it is their turn.
+    let has_contents = true
+    let id = match types.get(t) {
+        .Union(_) => rt_add(mut g, RT_UNION)
+        .Intersection(_) => rt_add(mut g, RT_INTERSECTION)
+        .Negation(_) => rt_add(mut g, RT_NEGATION)
+        .Table(_) | .Metatable(_) => rt_add(mut g, RT_TABLE)
+        .Extern(_) => rt_add(mut g, RT_EXTERN, 0, t.raw)
+        .Function(_) => rt_add(mut g, RT_FUNCTION)
+        ty => {
+            has_contents = false
+            match ty {
+                .Primitive(p) if p.kind != .Function && p.kind != .Table => rt_add(mut g, rt_primitive_number(p.kind))
+                .Unknown => rt_add(mut g, RT_UNKNOWN)
+                .Never => rt_add(mut g, RT_NEVER)
+                .Any => rt_add(mut g, RT_ANY)
+                .Singleton(.Bool(value)) => rt_add(mut g, RT_SINGLETON, if value { 1 } else { 0 })
+                .Singleton(.String(name)) => rt_add(mut g, RT_SINGLETON, 2, name.raw)
+                .Generic(x) => {
+                    let generic = types.generics[x.raw]
+                    if generic.explicit_name { rt_add(mut g, RT_GENERIC | RT_NAMED, generic.name.raw) } else { rt_add(mut g, RT_GENERIC, generic.index) }
+                }
+                _ => fail TypeFunctionError { data: .UnsupportedType { ty: t } }
             }
-            .Negation(_) | .Table(_) | .Metatable(_) | .Extern(_) | .Function(_) => .Unknown
-            _ => fail TypeFunctionError { data: .UnsupportedType { ty: t } }
-        }
-        .Pack(tp) => match types.get_pack(tp) {
-            .Pack(_) | .Variadic(_) => .Pack(.None)
-            .Generic(g) => {
-                let generic = types.generic_packs[g.raw]
-                .GenericPack(rt_generic(generic.explicit_name, generic.name, generic.index))
-            }
-            _ => fail TypeFunctionError { data: .UnsupportedTypePack { pack: tp } }
         }
     }
-    let id = rt_add(mut pool, kind)
-    s.seen.insert(source, id)
-    s.queue.push((source, id))
+    s.copies.types[t.raw] = (s.copies.number << 32) | id.raw.to_u64()
+    s.copies.count += 1
+    if has_contents { s.queue.push((.Type(t), id)) }
     id
 }
 
-priv fn serialize_optional(mut s: RuntimeSerializer, mut p: RuntimePool, types: TypeStore, ty: Option<TypeId>) -> Option<RuntimeId> fails { TypeFunctionError } {
-    if ty is .Some(t) { return .Some(serialize_ref(mut s, mut p, types, .Type(t))?) }
+priv fn serialize_pack(mut s: RuntimeSerializer, mut g: luau.vm.GuestMemory, types: TypeStore, input: TypePackId) -> RuntimeId fails { TypeFunctionError } {
+    let tp = types.follow_pack(input)
+    let known = s.copies.packs[tp.raw]
+    if known >> 32 == s.copies.number { return RuntimeId { raw: (known & 0xffff_ffff).to_u32() } }
+    let id = match types.get_pack(tp) {
+        .Pack(_) => rt_add(mut g, RT_PACK)
+        .Variadic(_) => rt_add(mut g, RT_VARIADIC)
+        .Generic(x) => {
+            let generic = types.generic_packs[x.raw]
+            if generic.explicit_name { rt_add(mut g, RT_GENERIC_PACK | RT_NAMED, generic.name.raw) } else { rt_add(mut g, RT_GENERIC_PACK, generic.index) }
+        }
+        _ => fail TypeFunctionError { data: .UnsupportedTypePack { pack: tp } }
+    }
+    s.copies.packs[tp.raw] = (s.copies.number << 32) | id.raw.to_u64()
+    s.copies.count += 1
+    s.queue.push((.Pack(tp), id))
+    id
+}
+
+priv fn rt_primitive_number(kind: Primitive) -> u32 {
+    match kind {
+        .Nil => RT_NIL
+        .Boolean => RT_BOOLEAN
+        .Number => RT_NUMBER
+        .String => RT_STRING
+        .Thread => RT_THREAD
+        .Buffer => RT_BUFFER
+        .Table => RT_TABLE
+        .Function => RT_FUNCTION
+    }
+}
+
+priv fn serialize_optional(mut s: RuntimeSerializer, mut g: luau.vm.GuestMemory, types: TypeStore, ty: Option<TypeId>) -> Option<RuntimeId> fails { TypeFunctionError } {
+    if ty is .Some(t) { return .Some(serialize_type(mut s, mut g, types, t)?) }
     .None
 }
 
+/// Makes the block of a table or class. Its types only get their records here, so nothing else is added to the block meanwhile.
 priv fn serialize_table(
-    mut s: RuntimeSerializer, mut p: RuntimePool, types: TypeStore, props: Props, indexer: Option<TableIndexer>, external: bool
-) -> RuntimeTable fails { TypeFunctionError } {
-    let out = RuntimeTable {}
-    for prop in props.entries {
-        let read = serialize_optional(mut s, mut p, types, prop.prop.read_ty)?
-        let write = serialize_optional(mut s, mut p, types, prop.prop.write_ty)?
-        out.props.push(RuntimeProp { name: prop.name, read, write })
+    mut s: RuntimeSerializer, mut g: luau.vm.GuestMemory, types: TypeStore, props: Props, indexer: Option<TableIndexer>, external: bool
+) -> u32 fails { TypeFunctionError } {
+    let count = props.entries.len()
+    let t = rt_new_block(mut g, count)
+    for i in 0..count {
+        let read = serialize_optional(mut s, mut g, types, props.entries[i].prop.read_ty)?
+        let write = serialize_optional(mut s, mut g, types, props.entries[i].prop.write_ty)?
+        rt_set_prop(mut g, t, i, RuntimeProp { name: props.entries[i].name, read, write })
     }
+    let at = t.to_u64()
+    g.words[at + RT_TABLE_PROPS] = count.to_u32()
     if indexer is .Some(idx) {
         // The value comes first: that is the order in which upstream's compiler evaluates these arguments.
-        let value = serialize_ref(mut s, mut p, types, .Type(idx.index_result_type))?
-        let key = serialize_ref(mut s, mut p, types, .Type(idx.index_type))?
-        out.indexer = .Some(RuntimeIndexer { key, value, read_only: !external && idx.is_read_only })
+        let value = serialize_type(mut s, mut g, types, idx.index_result_type)?
+        let key = serialize_type(mut s, mut g, types, idx.index_type)?
+        g.words[at + RT_TABLE_INDEXER] = if !external && idx.is_read_only { 2 } else { 1 }
+        g.words[at + RT_TABLE_KEY] = key.raw
+        g.words[at + RT_TABLE_VALUE] = value.raw
     }
-    out
+    t
 }
 
-priv fn serialize_types(mut s: RuntimeSerializer, mut p: RuntimePool, types: TypeStore, list: [TypeId]) -> Vec<RuntimeId> fails { TypeFunctionError } {
+priv fn serialize_types(mut s: RuntimeSerializer, mut g: luau.vm.GuestMemory, types: TypeStore, list: [TypeId]) -> Vec<RuntimeId> fails { TypeFunctionError } {
     let result: Vec<RuntimeId> = []
-    for t in list { result.push(serialize_ref(mut s, mut p, types, .Type(t))?) }
+    for t in list { result.push(serialize_type(mut s, mut g, types, t)?) }
     result
 }
 
-priv fn rt_serialize(mut p: RuntimePool, types: TypeStore, input: TypeId) -> RuntimeId fails { TypeFunctionError } {
-    let s = RuntimeSerializer {}
-    let root = serialize_ref(mut s, mut p, types, .Type(input))?
-    while (try s.queue.pop()).ok() is .Some((source, id)) {
-        if s.seen.len() + 1 >= TYPE_FUNCTION_SERDE_LIMIT { fail rt_error("Complexity limit reached when passing a type to a type function") }
+/// Copies a type of the checker, with all it refers to, to the memory of a script.
+priv fn rt_serialize(mut copies: RuntimeCopies, mut g: luau.vm.GuestMemory, types: TypeStore, input: TypeId) -> RuntimeId fails { TypeFunctionError } {
+    let s = RuntimeSerializer { copies: std.mem.replace(mut copies, RuntimeCopies {}) }
+    defer { std.mem.swap(mut copies, mut s.copies) }
+    s.copies.number += 1
+    s.copies.count = 0
+    grow_copies(mut s.copies.types, types.nodes.len())
+    grow_copies(mut s.copies.packs, types.pack_nodes.len())
+    let root = serialize_type(mut s, mut g, types, input)?
+    loop {
+        if s.copies.count + 1 >= TYPE_FUNCTION_SERDE_LIMIT { fail rt_error("Complexity limit reached when passing a type to a type function") }
+        let .Some((source, id)) = s.queue.try_pop() else { return root }
         match source {
             .Type(ty) => match types.get(ty) {
                 .Union(i) => {
-                    let list = serialize_types(mut s, mut p, types, types.unions[i.raw].options)?
-                    p.nodes[id.raw].parts = move list
+                    let list = serialize_types(mut s, mut g, types, types.unions[i.raw].options)?
+                    rt_set_parts(mut g, id, list)
                 }
                 .Intersection(i) => {
-                    let list = serialize_types(mut s, mut p, types, types.intersections[i.raw].parts)?
-                    p.nodes[id.raw].parts = move list
+                    let list = serialize_types(mut s, mut g, types, types.intersections[i.raw].parts)?
+                    rt_set_parts(mut g, id, list)
                 }
                 .Negation(t) => {
-                    let child = serialize_ref(mut s, mut p, types, .Type(t))?
-                    p.nodes[id.raw].kind = .Negation(child)
+                    let child = serialize_type(mut s, mut g, types, t)?
+                    g.records[id.raw].a = child.raw
                 }
                 .Table(i) => {
-                    let t = types.tables[i.raw]
-                    let out = serialize_table(mut s, mut p, types, t.props, t.indexer, false)?
-                    let kind = rt_table(mut p, move out)
-                    p.nodes[id.raw].kind = kind
+                    let block = serialize_table(mut s, mut g, types, types.tables[i.raw].props, types.tables[i.raw].indexer, false)?
+                    g.records[id.raw].a = block
                 }
                 .Metatable(mt) => {
-                    let out = RuntimeTable {}
-                    if types.followed(mt.table) is .Table(i) {
-                        let t = types.tables[i.raw]
-                        out = serialize_table(mut s, mut p, types, t.props, t.indexer, false)?
-                    }
-                    out.metatable = .Some(serialize_ref(mut s, mut p, types, .Type(mt.metatable))?)
-                    let kind = rt_table(mut p, move out)
-                    p.nodes[id.raw].kind = kind
+                    let block = if types.followed(mt.table) is .Table(i) {
+                        serialize_table(mut s, mut g, types, types.tables[i.raw].props, types.tables[i.raw].indexer, false)?
+                    } else { rt_new_block(mut g, 0) }
+                    let metatable = serialize_type(mut s, mut g, types, mt.metatable)?
+                    g.words[block.to_u64() + RT_TABLE_METATABLE] = metatable.raw + 1
+                    g.records[id.raw].a = block
                 }
                 .Extern(i) => {
-                    let t = types.externs[i.raw]
-                    let out = serialize_table(mut s, mut p, types, t.props, t.indexer, true)?
-                    out.metatable = serialize_optional(mut s, mut p, types, t.metatable)?
-                    out.parent = serialize_optional(mut s, mut p, types, t.parent)?
-                    let kind = rt_table(mut p, move out, .Some(ty))
-                    p.nodes[id.raw].kind = kind
+                    let block = serialize_table(mut s, mut g, types, types.externs[i.raw].props, types.externs[i.raw].indexer, true)?
+                    let metatable = serialize_optional(mut s, mut g, types, types.externs[i.raw].metatable)?
+                    let parent = serialize_optional(mut s, mut g, types, types.externs[i.raw].parent)?
+                    g.words[block.to_u64() + RT_TABLE_METATABLE] = rt_pack_id(metatable)
+                    g.words[block.to_u64() + RT_TABLE_PARENT] = rt_pack_id(parent)
+                    g.records[id.raw].a = block
                 }
                 .Function(i) => {
-                    let f = types.functions[i.raw]
-                    let generics = serialize_types(mut s, mut p, types, f.generics)?
+                    let generics = serialize_types(mut s, mut g, types, types.functions[i.raw].generics)?
                     let packs: Vec<RuntimeId> = []
-                    for tp in f.generic_packs { packs.push(serialize_ref(mut s, mut p, types, .Pack(tp))?) }
-                    let params = serialize_ref(mut s, mut p, types, .Pack(f.arg_types))?
-                    let returns = serialize_ref(mut s, mut p, types, .Pack(f.ret_types))?
-                    let names: Vec<Option<Name>> = []
-                    for arg in f.arg_names { names.push(if arg is .Some(a) { .Some(a.name) } else { .None }) }
-                    let kind = rt_function(mut p, RuntimeFunction { generics: move generics, generic_packs: move packs, params, returns, names: move names })
-                    p.nodes[id.raw].kind = kind
+                    for tp in types.functions[i.raw].generic_packs { packs.push(serialize_pack(mut s, mut g, types, tp)?) }
+                    let params = serialize_pack(mut s, mut g, types, types.functions[i.raw].arg_types)?
+                    let returns = serialize_pack(mut s, mut g, types, types.functions[i.raw].ret_types)?
+                    let names: Vec<u32> = []
+                    for arg in types.functions[i.raw].arg_names { names.push(if arg is .Some(a) { a.name.raw + 1 } else { 0 }) }
+                    let block = rt_new_function(mut g, params, returns, generics, packs, names)
+                    g.records[id.raw].a = block
                 }
                 _ => ()
             }
             .Pack(tp) => match types.get_pack(tp) {
                 .Pack(i) => {
-                    let parts = serialize_types(mut s, mut p, types, types.packs[i.raw].head)?
-                    p.nodes[id.raw].parts = move parts
+                    let parts = serialize_types(mut s, mut g, types, types.packs[i.raw].head)?
+                    rt_set_parts(mut g, id, parts)
                     if types.packs[i.raw].tail is .Some(t) {
-                        let tail = serialize_ref(mut s, mut p, types, .Pack(t))?
-                        p.nodes[id.raw].kind = .Pack(.Some(tail))
+                        let tail = serialize_pack(mut s, mut g, types, t)?
+                        g.records[id.raw].a = tail.raw + 1
                     }
                 }
                 .Variadic(v) => {
-                    let child = serialize_ref(mut s, mut p, types, .Type(v.ty))?
-                    p.nodes[id.raw].kind = .Variadic(child)
+                    let child = serialize_type(mut s, mut g, types, v.ty)?
+                    g.records[id.raw].a = child.raw
                 }
                 _ => ()
             }
         }
     }
-    root
 }

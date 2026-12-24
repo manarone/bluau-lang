@@ -176,3 +176,15 @@ each opcode; there is no attribute or option for any of it.
   the whole loop faster.
 - **Moving a struct** of 96 bytes uses 32-byte loads, which wait for fields that were stored one by one just before. Assigning
   field by field with `black_box` avoids that.
+
+## No way to align a loop (0.0.20)
+
+A function with a loop is aligned to 64 bytes, but the blocks inside it only to 16 or less, and nothing in the language or in
+`blood build` changes that. For the interpreter loop it decides about 10% of the cycles: all opcodes go through one block of 40 to 60
+bytes, and the processor (Ryzen 9 7900X) takes that much longer when the block crosses a 64-byte line. Which one it is changes with
+every edit anywhere in the function, and is the same in every build of the same source.
+
+Measured with copies of one binary in which only this block was moved, least cycles of 8 alternating runs, mean of 4 programs:
+within one line 0.97 to 1.04, across two lines 1.02 to 1.13, worst when only the first bytes are in the first line. LLVM has
+what is needed (`!llvm.loop.align`, which clang writes for `[[clang::code_align(64)]]`): an attribute for a loop, next to `@align` for types,
+would do. `tools/check-dispatch.py` tells which of the two a build got.

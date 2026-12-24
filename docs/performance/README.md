@@ -16,6 +16,8 @@ One file per area in this folder records what was measured, what helped and what
    `--static`), not from a guess. Say what share of the time a change can win before you write it.
 2. **Count work, not time.** Judge by instructions and cycles, which hardly depend on what else the machine does. A change that
    saves instructions but costs cycles (cache misses, mispredicted branches, stores that a load has to wait for) is no win.
+   Two builds of the interpreter can differ by 10% in cycles only because of where its dispatch block lies: run
+   `tools/check-dispatch.py` on both before comparing, see interpreter.md.
 3. **Look at the whole.** Keep a change only if the benchmarks of its area get at least 0.5% better in the mean and none of
    the others gets worse. Complexity has to earn its place: 3% for ten lines is good, 0.5% for three hundred is not.
 4. **Change nothing visible.** Output, errors, the order of `pairs`, memory accounting that scripts can see and limits stay as

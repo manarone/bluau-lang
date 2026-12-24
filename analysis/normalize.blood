@@ -69,6 +69,7 @@ pub struct Normalizer {
     priv sets: SetCache = SetCache {}
     priv cached_is_inhabited: Map<TypeId, bool> = Map.new()
     priv cached_is_inhabited_intersection: Map<(TypeId, TypeId), bool> = Map.new()
+    priv recall: Recall = Recall {}
 }
 
 pub fn Normalizer.new(arena: ArenaId, solver_mode: SolverMode, cache_inhabitance: bool) -> Normalizer {
@@ -87,6 +88,7 @@ pub fn Normalizer.normalize(mut n: Normalizer, mut types: TypeStore, ty: TypeId)
     let norm = NormalizedType.new()
     let seen = TypeIds {}
     let entry = enter_normalizer(mut n)
+    let used = n.recall.used.len()
     let result = try union_normal_with_ty(mut n, mut types, mut norm, ty, mut seen, -1)
     leave_normalizer(mut n, entry)
     if result is .Err(stop) {
@@ -103,6 +105,10 @@ pub fn Normalizer.normalize(mut n: Normalizer, mut types: TypeStore, ty: TypeId)
     if is_cacheable {
         n.normals[id.raw].users += 1
         n.cached_normals.insert(ty, id)
+        if n.recall.is_active {
+            retire_recalled(mut n.recall, ty)
+            retire_used(mut n.recall, used)
+        }
     }
     .Some(id)
 }
@@ -158,6 +164,18 @@ priv fn leave_normalizer(mut n: Normalizer, entry: NormalizerEntry) {
     n.counters.recursion_count = entry.recursion_count
 }
 
+/// `enter_normalizer` for a check of inhabitance.
+priv fn enter_check(mut n: Normalizer, types: TypeStore) -> NormalizerEntry {
+    let entry = enter_normalizer(mut n)
+    if entry.owns_fuel && n.cache_inhabitance { begin_recall(mut n.recall, types) }
+    entry
+}
+
+priv fn leave_check(mut n: Normalizer, entry: NormalizerEntry) {
+    if entry.owns_fuel { n.recall.is_active = false }
+    leave_normalizer(mut n, entry)
+}
+
 /// `RecursionCounter` and `withinResourceLimits`. Whoever succeeds takes one from the recursion count at the end.
 priv fn enter_recursion(mut n: Normalizer) fails { NormalizeStop } {
     n.counters.recursion_count += 1
@@ -182,10 +200,10 @@ pub fn Normalizer.use_new_solver(n: Normalizer) -> bool { n.solver_mode == .New 
 /// `isInhabited(const NormalizedType*)`
 pub fn Normalizer.is_normal_inhabited(mut n: Normalizer, mut types: TypeStore, id: NormalId) -> NormalizationResult fails { InternalCompilerError } {
     let seen = TypeIds {}
-    let entry = enter_normalizer(mut n)
+    let entry = enter_check(mut n, types)
     let steps = inhabitance_steps(n.normals[id.raw].norm)
     let result = try run_inhabitance(mut n, mut types, steps, mut seen)
-    leave_normalizer(mut n, entry)
+    leave_check(mut n, entry)
     normalization_result(result)?
 }
 
@@ -202,18 +220,18 @@ priv fn normalization_result(result: Result<bool, NormalizeStop>) -> Normalizati
 pub fn Normalizer.is_inhabited(mut n: Normalizer, mut types: TypeStore, ty: TypeId) -> NormalizationResult fails { InternalCompilerError } {
     if n.cache_inhabitance && n.cached_is_inhabited.get_cloned(ty) is .Some(yes) { return if yes { .True } else { .False } }
     let seen = TypeIds {}
-    let entry = enter_normalizer(mut n)
+    let entry = enter_check(mut n, types)
     let result = try is_type_inhabited(mut n, mut types, ty, mut seen)
-    leave_normalizer(mut n, entry)
+    leave_check(mut n, entry)
     let answer = normalization_result(result)?
     if n.cache_inhabitance && answer != .HitLimits { n.cached_is_inhabited.insert(ty, answer == .True) }
     answer
 }
 
 pub fn Normalizer.is_intersection_inhabited(mut n: Normalizer, mut types: TypeStore, left: TypeId, right: TypeId) -> NormalizationResult fails { InternalCompilerError } {
-    let entry = enter_normalizer(mut n)
+    let entry = enter_check(mut n, types)
     let result = try is_intersection_type_inhabited(mut n, mut types, left, right)
-    leave_normalizer(mut n, entry)
+    leave_check(mut n, entry)
     normalization_result(result)?
 }
 
@@ -333,15 +351,22 @@ priv fn is_intersection_type_inhabited(mut n: Normalizer, mut types: TypeStore, 
     let norm = NormalizedType.new()
     normalize_intersection_of(mut n, mut types, left, right, mut norm, mut seen) catch {
         NormalizeStop.False => {
-            if n.cache_inhabitance { n.cached_is_inhabited_intersection.insert((left, right), false) }
+            remember_intersection(mut n, left, right, false)
             return false
         }
         _ => ?
     }
     let steps = inhabitance_steps(norm)
     let answer = run_inhabitance(mut n, mut types, steps, mut seen)?
-    if n.cache_inhabitance { n.cached_is_inhabited_intersection.insert((left, right), answer) }
+    remember_intersection(mut n, left, right, answer)
     answer
+}
+
+priv fn remember_intersection(mut n: Normalizer, left: TypeId, right: TypeId, answer: bool) {
+    if !n.cache_inhabitance { return }
+    n.cached_is_inhabited_intersection.insert((left, right), answer)
+    retire_recalled(mut n.recall, left)
+    retire_recalled(mut n.recall, right)
 }
 
 /// `normalizeIntersections`
@@ -443,6 +468,11 @@ priv fn SetCache.get(c: SetCache, set: TypeIds, unite: bool) -> Option<TypeId> {
     if ty == NO_TYPE { .None } else { .Some(ty) }
 }
 
+priv fn remember_set(mut n: Normalizer, mut set: TypeIds, ty: TypeId, unite: bool) {
+    if n.recall.is_active { for x in set.items() { retire_recalled(mut n.recall, x) } }
+    n.sets.put(mut set, ty, unite)
+}
+
 priv fn union_type(mut n: Normalizer, mut types: TypeStore, start_here: TypeId, start_there: TypeId) -> TypeId fails { NormalizeStop } {
     consume_fuel(mut n.fuel)?
     let here = types.follow(start_here)
@@ -459,7 +489,7 @@ priv fn union_type(mut n: Normalizer, mut types: TypeStore, start_here: TypeId, 
                 let _ = options.insert_raw(option)
                 let _ = tmps.insert_raw(option)
             }
-            n.sets.put(mut options, ty, true)
+            remember_set(mut n, mut options, ty, true)
         } else {
             let _ = tmps.insert_raw(ty)
         }
@@ -467,7 +497,7 @@ priv fn union_type(mut n: Normalizer, mut types: TypeStore, start_here: TypeId, 
     if n.sets.get(tmps, true) is .Some(ty) { return ty }
 
     let result = types.union_of(n.arena, tmps.items())
-    n.sets.put(mut tmps, result, true)
+    remember_set(mut n, mut tmps, result, true)
     result
 }
 
@@ -487,7 +517,7 @@ priv fn intersection_type(mut n: Normalizer, mut types: TypeStore, start_here: T
                 let _ = parts.insert_raw(part)
                 let _ = tmps.insert_raw(part)
             }
-            n.sets.put(mut parts, ty, false)
+            remember_set(mut n, mut parts, ty, false)
         } else {
             let _ = tmps.insert_raw(ty)
         }
@@ -496,7 +526,7 @@ priv fn intersection_type(mut n: Normalizer, mut types: TypeStore, start_here: T
     if n.sets.get(tmps, false) is .Some(ty) { return ty }
 
     let result = types.add_intersection(n.arena, tmps.items().to_vec())
-    n.sets.put(mut tmps, result, false)
+    remember_set(mut n, mut tmps, result, false)
     result
 }
 

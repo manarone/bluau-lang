@@ -116,6 +116,19 @@ pub struct MachineState {
     pub no_node: Node = Node { val: Value { bits: 0, extra: 0, tag: 0 }, kbits: 0, kextra: 0, kn: 0 },
     /// Counts for `Shuffle.On`.
     pub requests: u64 = 0,
+    /// How many more calls and iterations of loops the interpreter does before it looks at the function that does the next one.
+    pub ticks: u32 = 64,
+    pub period: u32 = 64,
+    /// How often a function has to run before `Host.promote_function` gets it, `NONE` for never.
+    pub threshold: u32 = NONE,
+}
+
+/// Counts a call or an iteration, and returns whether it's one to look at. The interpreter does this all the time, so it is all that
+/// counting costs: which function runs how much follows from the ones that are looked at.
+@inline(always) @overflow(wrap)
+fn MachineState.tick(mut m: MachineState) -> bool {
+    m.ticks -= 1
+    m.ticks == 0
 }
 
 /// What one execution of machine code keeps while it waits for a request. Entering it again finds out the addresses again if the
@@ -145,28 +158,73 @@ pub struct MachineFrame {
 /// Whether a call of a function goes on in machine code: `luaG_isnative`. Level 0 is the running function.
 pub fn Vm.is_native(vm: Vm, level: u64) -> bool { level <= vm.cur.ci && vm.cur.base_ci[vm.cur.ci - level].flags & LUA_CALLINFO_NATIVE != 0 }
 
-/// Counts calls and iterations of loops, so that `Host.examine_function` can find the functions that run a lot: `luau_addexeccount`.
-@inline(always)
-fn Proto.count_execution(mut p: Proto, n: u64) {
-    // leaving room for regular counter hits to not overflow too fast
-    let space = std.u32.MAX / 4 - std.num.min(p.execcount, std.u32.MAX / 4)
-    p.execcount += if n < space.to_u64() { n.to_u32() } else { space }
+/// How many instructions a call is taken for, as nobody counts them: all of a small function, and a part of a larger one.
+const CALL_WORK: u64 = 32
+/// What it takes to compile a function, besides its size, in instructions
+const COMPILATION_WORK: u64 = 16
+
+/// Whether a function gets machine code as soon as it has done some more work.
+fn Proto.can_be_promoted(p: Proto) -> bool {
+    p.exectarget == 0 && p.execflags & (PEF_EXECLOCKED | PEF_DEBUGLOCKED) == 0 && p.optimized.is_none() && p.lazychunk == NONE
 }
 
-/// How often a numeric loop runs, for `count_execution`.
-@inline(always)
-fn loop_iterations(idx: f64, limit: f64, step: f64) -> u64 {
-    let n = (limit - idx) / step + 1.0
-    if n > 0.0 && n < 1e9 { n.to_u64() } else { 1000000000 }
+/// Whether so much work makes up for compiling the function, which takes longer the larger it is.
+fn Vm.is_worth_compiling(vm: Vm, p: u32, work: u64) -> bool {
+    if vm.machine.threshold <= 1 { return true }
+    vm.machine.threshold != NONE && work >= vm.machine.threshold.to_u64() * (vm.heap.protos[p].code.len() + COMPILATION_WORK)
+}
+
+/// Adds to what an interpreted function has done, and compiles it if that was enough.
+fn Vm.count_work(mut vm: Vm, p: u32, work: u64) needs { Host } {
+    if !vm.heap.protos[p].can_be_promoted() { return }
+    let sum = std.num.min(vm.heap.protos[p].execcount.to_u64() + work, NONE.to_u64())
+    vm.heap.protos[p].execcount = sum.to_u32()
+    if vm.is_worth_compiling(p, sum) { Host.promote_function(mut vm, ProtoId { raw: p }) }
+}
+
+/// The interpreter has called the function `p` so often since the last time that it is looked at.
+@inline(never)
+fn Vm.hot_call(mut vm: Vm, p: u32) needs { Host } {
+    vm.machine.ticks = vm.machine.period
+    vm.count_work(p, vm.machine.period.to_u64() * std.num.min(vm.heap.protos[p].code.len(), CALL_WORK))
+}
+
+/// The same for a loop with `length` instructions that starts at `target` and runs once more. Returns whether machine code goes on
+/// there. If guards of the machine code always fail in this loop, it gets back here only once in a period.
+@inline(never)
+fn Vm.hot_loop(mut vm: Vm, target: u64, length: u64) -> bool needs { Host } {
+    vm.machine.ticks = vm.machine.period
+    vm.count_work(vm.running(), vm.machine.period.to_u64() * length)
+    vm.enter_loop(target)
+}
+
+/// A loop with `length` instructions that starts at `target` will run `n` times, unless something in it ends it.
+@inline(never)
+fn Vm.long_loop(mut vm: Vm, target: u64, length: u64, n: f64) -> bool needs { Host } {
+    let p = vm.running()
+    let work = vm.heap.protos[p].execcount.to_u64() + if n < 1e9 { n.to_u64() * length } else { NONE.to_u64() * 1024 }
+    if vm.heap.protos[p].can_be_promoted() && vm.is_worth_compiling(p, work) { Host.promote_function(mut vm, ProtoId { raw: p }) }
+    vm.enter_loop(target)
+}
+
+/// Makes the frame go on in machine code at the start of a loop, if it can.
+fn Vm.enter_loop(mut vm: Vm, target: u64) -> bool {
+    let p = vm.running()
+    if vm.heap.protos[p].exectarget == 0 || vm.cur.singlestep || vm.debug_code.len() != 0 { return false }
+    if vm.heap.protos[p].execdata[target] == NONE { return false }
+    for guard in vm.heap.protos[p].execguards { if vm.reg((guard >> 8).to_u64()).tag != guard & 0xff { return false } }
+    vm.save_pc(target)
+    vm.cur.base_ci[vm.cur.ci].flags |= LUA_CALLINFO_NATIVE
+    true
 }
 
 /// Where the machine code of the current frame starts or goes on, or 0 if it has to be interpreted.
-fn Vm.machine_code_start(mut vm: Vm) -> u64 {
+fn Vm.machine_code_start(mut vm: Vm) -> u64 needs { Host } {
     let ci = vm.cur.ci
     let frame = vm.cur.base_ci[ci]
     let p = frame.p.raw
     let started = frame.savedpc != 0
-    if !started { vm.heap.protos[p].count_execution(1) }
+    if !started && vm.heap.protos[p].exectarget == 0 { vm.count_work(p, std.num.min(vm.heap.protos[p].code.len(), CALL_WORK)) }
     if vm.heap.protos[p].exectarget == 0 || vm.cur.singlestep || (started && frame.flags & LUA_CALLINFO_NATIVE == 0) ||
         vm.heap.protos[p].execdata[frame.savedpc] == NONE {
         vm.cur.base_ci[ci].flags &= ~LUA_CALLINFO_NATIVE
@@ -226,10 +284,12 @@ fn Vm.run_machine_code(mut vm: Vm, start: u64) -> MachineExit needs { Host } fai
                         continue
                     }
                 }
-                if !vm.op_call(ra, argtop, mc, pc)? { return .Over }
+                let how = vm.op_call(ra, argtop, mc, pc)?
+                if how == CALL_STOPPED { return .Over }
                 resume = vm.machine_code_start()
-                if resume == 0 { return .Switched }
-                if vm.cur.ci != ci { vm.machine.stale = 1 } // a Luau function was entered
+                // another thread can have too few slots behind its stack for the interpreter
+                if resume == 0 || vm.cur.stack.len() < vm.cur.stacksize + STACK_SLACK { return .Switched }
+                if how == CALL_ENTERED { vm.machine.stale = 1 }
             },
             MC_INTERRUPT => { if vm.op_interrupt(ma.to_u64())? { return .Over } },
             MC_GC => { vm.check_gc() },
@@ -321,12 +381,11 @@ fn Vm.run_machine_code(mut vm: Vm, start: u64) -> MachineExit needs { Host } fai
                 vm.machine.stale = 1
             },
             MC_NAMECALL_UDATA => {
-                let ci = vm.cur.ci
-                let n = vm.machine_namecall(ma.to_u64())?
-                if n == 2 { return .Over }
+                let how = vm.machine_namecall(ma.to_u64())?
+                if how == CALL_STOPPED { return .Over }
                 resume = vm.machine_code_start()
-                if resume == 0 { return .Switched }
-                if vm.cur.ci != ci { vm.machine.stale = 1 }
+                if resume == 0 || vm.cur.stack.len() < vm.cur.stacksize + STACK_SLACK { return .Switched }
+                if how == CALL_ENTERED { vm.machine.stale = 1 }
             },
             MC_FORG_LOOP => {
                 let ra = base + ma.to_u64()
@@ -438,15 +497,10 @@ fn Vm.machine_fastcall(mut vm: Vm, id: u32, result: i32, first: i32, second: i32
             }
         }
     }
-    if id == luau.bytecode.LBF_TABLE_UNPACK && wanted == LUA_MULTRET && a.tag == LUA_TTABLE && (n == 1 || n == 3 && b.is_num() && b.as_num() == 1.0 && c.is_num()) {
-        let end = if n == 1 { -1 } else { num_to_int(c.as_num()) }
-        let room = vm.cur.stacksize - EXTRA_STACK - ra
-        let copied = if n == 1 || end >= 0 { vm.heap.tables[a.bits].unpack_to(mut vm.cur.stack, ra, room, end) } else { std.u64.MAX }
-        if copied <= room {
-            let ci = vm.cur.ci
-            if vm.cur.base_ci[ci].top.to_u64() < ra + copied { vm.cur.base_ci[ci].top = (ra + copied).to_u32() }
-            return copied.to_i32()
-        }
+    if id == luau.bytecode.LBF_TABLE_UNPACK && wanted == LUA_MULTRET && a.tag == LUA_TTABLE && n <= 3 && (n < 2 || b.is_num()) && (n < 3 || c.is_num()) {
+        let first = if n < 2 { 1 } else { num_to_int(b.as_num()) }
+        let last = if n < 3 { UNPACK_ALL } else { num_to_int(c.as_num()).to_i64() }
+        if vm.heap.tables[a.bits].unpack_to(mut vm.cur, ra, first, last, 0) { return (vm.cur.top - ra).to_i32() }
     }
     // the arguments after the first have to be next to each other; it's safe to push them past top because of EXTRA_STACK
     let args = vm.cur.base + second.to_u32().to_u64()
@@ -483,13 +537,13 @@ fn Vm.machine_fast_pcall(mut vm: Vm, target: i32, kind: i32, count: i32, wanted:
     1
 }
 
-/// NAMECALLUDATA and the call after it: `callNamecall`. Returns 2 if the thread yielded.
+/// NAMECALLUDATA and the call after it: `callNamecall`. Returns how the call ended.
 fn Vm.machine_namecall(mut vm: Vm, pc: u64) -> u32 needs { Host } fails { LuaError } {
     let insn = vm.code_at(pc)
     let aux = vm.code_at(pc + 1)
     if insn & 0xff == luau.bytecode.LOP_NAMECALLUDATA {
         let done = vm.op_namecall_udata(insn, pc + 2, aux)?
-        if done != 0 { return done }
+        if done != 0 { return if done == 2 { CALL_STOPPED } else { CALL_DONE } }
         // Slow path - backpatch and dispatch to regular namecall
         vm.deoptimize(pc + 2, luau.bytecode.LOP_NAMECALL)
         insn = vm.code_at(pc)
@@ -500,7 +554,7 @@ fn Vm.machine_namecall(mut vm: Vm, pc: u64) -> u32 needs { Host } fails { LuaErr
     vm.save_pc(next)
     let ra = vm.cur.base + insn_a(call)
     let b = insn_b(call)
-    if vm.op_call(ra, if b == 0 { vm.cur.top } else { ra + b }, insn_c(call).to_i32() - 1, next)? { 1 } else { 2 }
+    vm.op_call(ra, if b == 0 { vm.cur.top } else { ra + b }, insn_c(call).to_i32() - 1, next)?
 }
 
 fn Vm.machine_set_list(mut vm: Vm, table: i32, from: i32, wanted: i32, start: i32) fails { LuaError } {
@@ -605,13 +659,10 @@ fn Vm.machine_set_field(mut vm: Vm, insn: u32, pc: u64) needs { Host } fails { L
 }
 
 /// Runs a metamethod whose call frame was set up for the loop of the interpreter. Machine code can't go on in the middle of an
-/// instruction later, so it waits for this.
+/// instruction later, so it waits for this. That is a loop of its own, also if the metamethod is machine code: it can resume a coroutine
+/// in the same loop, and only `execute` comes back from that one.
 fn Vm.finish_metamethod(mut vm: Vm) needs { Host } fails { LuaError } {
     vm.cur.base_ci[vm.cur.ci].flags |= LUA_CALLINFO_RETURN
-    if vm.debug_code.len() == 0 {
-        let start = vm.machine_code_start()
-        if start != 0 { if vm.run_machine_code(start)? == .Over { return } }
-    }
     vm.execute()?
 }
 
@@ -653,10 +704,25 @@ fn machine_math(id: u32, x: f64, y: u64) -> f64 {
     }
 }
 
+/// The memory that all machine code of a VM is in, one range of addresses that is only backed by memory where it is used. The code
+/// that all functions share is at the start.
+pub struct CodeArena {
+    pub address: u64 = 0,
+    pub bytes: u64 = 0,
+    /// Nothing behind these bytes was used so far.
+    pub used: u64 = 0,
+    /// What was given back in front of that: distance from the start and length, in order, never next to each other
+    pub free: Vec<(u64, u64)> = [],
+    /// The length of the shared code, and where its routines start
+    pub shared_bytes: u64 = 0,
+    pub shared: Vec<u32> = [],
+}
+
 /// Memory with the machine code of functions that were compiled together.
 @derive(Copy)
 pub struct MachineBlock {
-    pub address: u64,
+    /// Where in the arena
+    pub at: u64,
     pub bytes: u64,
     /// How many functions have their code there.
     pub users: u32,
@@ -679,6 +745,7 @@ pub fn Heap.disable_machine_code(mut h: Heap, p: u32) {
     h.unused_code.push(h.protos[p].execblock)
     h.protos[p].exectarget = 0
     h.protos[p].execdata = []
+    h.protos[p].execguards = []
 }
 
 /// Gives every pool and the stack another address.
@@ -706,4 +773,59 @@ fn move_vec<T: std.Storable>(mut v: Vec<T>) {
     let to: Vec<T> = Vec.with_capacity(v.len() + 1)
     to.append_move(std.mem.take(mut v))
     v = move to
+}
+
+/// Objects with another value in each field that machine code uses. `luau.native` puts them in the pools for a moment, to check that it
+/// finds every field.
+pub struct LayoutSamples {
+    pub strings: Vec<Str>,
+    pub tables: Vec<Table>,
+    pub marks: Vec<u8>,
+    pub closures: Vec<Closure>,
+    pub protos: Vec<Proto>,
+    pub upvals: Vec<UpVal>,
+    pub udata: Vec<Udata>,
+    pub buffers: Vec<Buffer>,
+    pub frames: Vec<CallInfo>,
+}
+
+pub fn LayoutSamples.new() -> LayoutSamples {
+    let s = LayoutSamples { strings: [], tables: [], marks: [1, 6], closures: [], protos: [], upvals: [], udata: [], buffers: [], frames: [] }
+    // the second one shows the size as well
+    for _ in 0..2 {
+        s.strings.push(Str { memcat: 1, atom: 2, hash: 3, next: 4, len: 5, few: [6; 24], many: Vec.filled(7, 0u8) })
+        s.tables.push(Table {
+            memcat: 1, tmcache: 2, readonly: 3, safeenv: true, lsizenode: 4, nodemask8: 5, lastfree: -6, metatable: TableId { raw: 7 },
+            array: Vec.filled(8, NIL), node: Vec.filled(9, Node.empty()),
+        })
+        s.closures.push(Closure {
+            memcat: 2, is_c: true, nupvalues: 3, stacksize: 4, preload: false, env: TableId { raw: 5 }, p: ProtoId { raw: 6 }, f: 7, cont: 8, debugname: StrId { raw: 9 },
+            upvals: Vec.filled(10, NIL),
+        })
+        let p = Proto.vacant()
+        p.memcat = 2
+        p.nups = 3
+        p.numparams = 4
+        p.is_vararg = true
+        p.maxstacksize = 5
+        p.flags = 6
+        p.execflags = 7
+        p.k = Vec.filled(8, NIL)
+        p.code = Vec.filled(9, 0u32)
+        p.exectarget = 10
+        p.execdata = Vec.filled(11, 0u32)
+        p.execblock = 12
+        p.funid = 13
+        p.optimized = ProtoId { raw: 14 }
+        p.deoptimized = ProtoId { raw: 15 }
+        s.protos.push(move p)
+        s.upvals.push(UpVal {
+            marked: 1, memcat: 2, markedopen: false, open: true, thread: ThreadId { raw: 3 }, index: 4, prev: UpvalId { raw: 5 }, next: UpvalId { raw: 6 },
+            threadnext: UpvalId { raw: 7 }, value: Value { bits: 8, extra: 9, tag: 10 },
+        })
+        s.udata.push(Udata { marked: 1, memcat: 2, tag: 3, metatable: TableId { raw: 4 }, data: Vec.filled(5, 0u8) })
+        s.buffers.push(Buffer { marked: 1, memcat: 2, data: Vec.filled(3, 0u8) })
+        s.frames.push(CallInfo { base: 1, func: 2, top: 3, p: ProtoId { raw: 4 }, savedpc: 5, nresults: -6, flags: 7, dest: 8 })
+    }
+    s
 }

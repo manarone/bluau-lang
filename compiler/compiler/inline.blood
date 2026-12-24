@@ -11,6 +11,7 @@ priv struct OptimizationLimits {
 
 priv const INLINE_THRESHOLD: i32 = 25
 priv const MAX_BOOST: i32 = 300
+priv const MAX_THRESHOLD: i32 = INLINE_THRESHOLD * MAX_BOOST / 100
 
 priv fn profit(baseline: i32, cost: i32) -> i32 {
     if cost == 0 { MAX_BOOST } else { std.num.min(MAX_BOOST, 100 * baseline / cost) }
@@ -21,20 +22,66 @@ priv fn show_profit(n: i32) -> str {
     if fraction < 10 { "${n / 100}.0${fraction}x" } else { "${n / 100}.${fraction}x" }
 }
 
-priv fn inline_cost(mut c: Compiler, a: luau.ast.Ast, args: [luau.ast.ExprId], f: luau.ast.Function) -> u64 {
-    for i in 0..f.args.len() {
-        if i + 1 == args.len() && f.args.len() > args.len() && is_mult_ret(c, a, args[i]) { break }
-        let v = a.list(f.args)[i]
+// The cost of the body with the arguments that are constant. Many functions are too large whatever the arguments are, so
+// with `bounded` this ends as soon as the cost is above any threshold: another statement never makes it smaller, because
+// an operation has at most one argument to save it. Otherwise c.folded has what folding found, for fold_again.
+priv fn inline_cost(mut c: Compiler, a: luau.ast.Ast, args: [luau.ast.ExprId], f: luau.ast.Function, constant: [bool], bounded: bool) -> u64 {
+    let params = a.list(f.args)
+    for i in 0..params.len() {
+        if i + 1 == args.len() && params.len() > args.len() && is_mult_ret(c, a, args[i]) { break }
+        let v = params[i]
         if c.p.variables[v.raw].written { continue }
         if i >= args.len() { c.p.locals[v.raw] = .Nil }
         else if known(c.p.constants[args[i].raw]) { c.p.locals[v.raw] = c.p.constants[args[i].raw] }
     }
     let offset = c.p.changes.len()
-    fold_constants(mut c.p, a, f.body, true)
-    let cost = model_cost(mut c.costs, c.p, a, f.body, a.list(f.args))
-    for v in a.list(f.args) { c.p.locals[v.raw] = .Unknown }
+    let cost: u64 = 0
+    if a.stat_kind(f.body) is .Block { body, .. } {
+        let fold = Fold { save: true }
+        let outer = open_model(mut c.costs, params)
+        for s in a.list(body) {
+            fold_stat(mut c.p, mut fold, a, s)
+            cost = add_cost(cost, model_stat(mut c.costs, c.p, a, s))
+            if c.costs.ends || (bounded && compute_cost(cost, constant) > MAX_THRESHOLD) { break }
+        }
+        c.costs.model = outer
+    }
+    for v in params { c.p.locals[v.raw] = .Unknown }
+    c.folded.clear()
+    for i in offset..c.p.changes.len() {
+        c.folded.push(match c.p.changes[i] {
+            .Expr(x, _) => .Expr(x, c.p.constants[x.raw])
+            .Local(v, _) => .Local(v, c.p.locals[v.raw])
+        })
+    }
     undo_changes(mut c.p, offset)
     cost
+}
+
+// Start a model of a body with these parameters, as model_cost does. The caller restores the one that was open.
+priv fn open_model(mut v: CostVisitor, params: [luau.ast.LocalId]) -> u32 {
+    let outer = v.model
+    v.models += 1
+    v.model = v.models
+    for i in 0..std.num.min(params.len(), 7) { set_mask(mut v, params[i], 255 << (i * 8 + 8)) }
+    outer
+}
+
+// Repeat what folding a body with the same arguments has found.
+priv fn fold_again(mut p: Analysis, found: [Change]) {
+    for change in found {
+        match change {
+            .Expr(x, k) => {
+                p.changes.push(.Expr(x, p.constants[x.raw]))
+                p.constants[x.raw] = k
+            }
+            .Local(v, k) => {
+                p.changes.push(.Local(v, p.locals[v.raw]))
+                p.locals[v.raw] = k
+                p.variables[v.raw].constant = known(k)
+            }
+        }
+    }
 }
 
 priv fn classes_match(c: Compiler, id: luau.ast.FunctionId) -> bool {
@@ -83,17 +130,19 @@ priv fn try_inline(mut c: Compiler, a: luau.ast.Ast, x: luau.ast.ExprId, id: lua
         }
     }
     let model = c.functions[id.raw].cost
-    let specialized = if has_constant { inline_cost(mut c, a, args, f) } else { model }
+    let immediate = a.expr_kind(unwrap_expr(a, func)) is .Function(_)
+    let bounded = !immediate && !c.b.needs_debug_remarks()
+    let specialized = if has_constant { inline_cost(mut c, a, args, f, constant, bounded) } else { model }
     let cost = compute_cost(specialized, constant)
     let boost = profit(compute_cost(model, []) + 3, cost)
-    if cost > INLINE_THRESHOLD * boost / 100 && !(a.expr_kind(unwrap_expr(a, func)) is .Function(_)) {
+    if cost > INLINE_THRESHOLD * boost / 100 && !immediate {
         if c.b.needs_debug_remarks() { c.b.add_debug_remark("inlining failed: too expensive (cost $cost, profit ${show_profit(boost)})") }
         return false
     }
     if c.b.needs_debug_remarks() {
         c.b.add_debug_remark("inlining succeeded (cost $cost, profit ${show_profit(boost)}, depth ${c.frames.len()})")
     }
-    compile_inline(mut c, a, a.expr(x).loc, args, id, target, count)?
+    compile_inline(mut c, a, a.expr(x).loc, args, id, target, count, has_constant)?
     true
 }
 
@@ -186,8 +235,10 @@ priv fn passes_builtin(p: Analysis, a: luau.ast.Ast, params: [luau.ast.LocalId])
     false
 }
 
-priv fn compile_inline(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, args: [luau.ast.ExprId], id: luau.ast.FunctionId, original: u32, count: u32) fails { CompileAbort } {
+priv fn compile_inline(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location, args: [luau.ast.ExprId], id: luau.ast.FunctionId, original: u32, count: u32, folded: bool) fails { CompileAbort } {
     let scope = c.top
+    // The arguments can inline functions too.
+    let found = std.mem.take(mut c.folded)
     let f = a.function(id)
     let target = original
     for i in 0..count.to_u64() {
@@ -205,7 +256,8 @@ priv fn compile_inline(mut c: Compiler, a: luau.ast.Ast, loc: luau.ast.Location,
     let changes: Vec<(luau.ast.ExprId, u32)> = []
     if passes_builtin(c.p, a, a.list(f.args)) { analyze_builtins(mut c.p, a, f.body, mut changes, true) }
     let saved = c.p.changes.len()
-    fold_constants(mut c.p, a, f.body, true)
+    if folded && changes.is_empty() { fold_again(mut c.p, found) } else { fold_constants(mut c.p, a, f.body, true) }
+    c.folded = move found
     let caller = c.current_classes
     if c.classes.enclosing.contains(id) { c.current_classes = id }
     let terminated = compile_body(mut c, a, f.body)?

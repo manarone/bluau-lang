@@ -24,29 +24,33 @@ priv fn ends_block(kind: Stat) -> bool {
 }
 
 priv fn parse_block(mut p: Parser, scoped: bool) -> StatId fails { ParseAbort } {
-    let base = p.locals.len()
+    let locals = p.locals.len()
     let begin = p.l.previous.end
-    let body: Vec<StatId> = []
+    let base = p.stat_stack.len()
     while !block_follow(p.l.current.kind) {
+        if !p.unchanged.stats.is_empty() && take_unchanged(mut p) is .Some((id, last)) {
+            p.stat_stack.push(id)
+            if last { break }
+            continue
+        }
         let old = p.depth
-        recurse(mut p, "block")?
+        recurse(mut p, .Block)?
         let id = parse_stat(mut p)?
         p.depth = old
-        if consume(mut p, .Char(';')) {
-            mark_semicolon(mut p.ast.stats[id.raw], p.l.previous.end)
-        }
-        body.push(id)
+        if consume(mut p, .Semicolon) { mark_semicolon(mut p.ast.stats[id.raw], p.l.previous.end) }
+        p.stat_stack.push(id)
         if ends_block(p.ast.stats[id.raw].kind) { break }
     }
-    if scoped { restore_locals(mut p, base) }
-    finish_block(mut p, begin, move body)
+    if scoped && p.locals.len() > locals { restore_locals(mut p, locals) }
+    finish_block(mut p, begin, base)
 }
 
 // Build large syntax variants after returning from recursive calls. Keeping
 // these helpers out of line avoids reserving the same storage at every depth.
 @inline(never)
-priv fn finish_block(mut p: Parser, begin: Position, move body: Vec<StatId>) -> StatId {
-    p.ast.add_stat(Location { begin, end: p.l.current.loc.begin }, .Block { body: p.ast.add_list(body), has_end: true })
+priv fn finish_block(mut p: Parser, begin: Position, base: u64) -> StatId {
+    let body = take_list(mut p.stat_stack, mut p.ast.lists.stats, base)
+    p.ast.add_stat(Location { begin, end: p.l.current.loc.begin }, .Block { body, has_end: true })
 }
 
 @inline(never)
@@ -81,17 +85,17 @@ priv fn expr_stat(mut p: Parser) -> StatId fails { ParseAbort } {
     let expr = primary_expr(mut p, true)?
     let loc = p.ast.expr(expr).loc
     if p.ast.expr_kind(expr) is .Call { .. } { return call_stat(mut p, loc, expr) }
-    if p.l.current.kind is .Char(',') | .Char('=') { return assignment(mut p, expr)? }
+    if p.l.current.kind is .Comma | .Assign { return assignment(mut p, expr)? }
     if compound_op(p.l.current.kind) is .Some(op) {
         return compound_assignment(mut p, expr, loc, op)?
     }
     // Contextual keywords can also be ordinary call and assignment targets.
     let name = p.ast.get_identifier(expr)
-    if p.ast.names.bytes(name).eq("type") { return type_alias(mut p, loc, false, loc.begin)? }
+    if name == NAME_TYPE { return type_alias(mut p, loc, false, loc.begin)? }
     if p.options.user_defined_classes {
-        if p.ast.names.bytes(name).eq("class") { return class_stat(mut p, loc, .None, false)? }
-        if p.ast.names.bytes(name).eq("open") {
-            if !at_name(p, "class") {
+        if name == NAME_CLASS { return class_stat(mut p, loc, .None, false)? }
+        if name == NAME_OPEN {
+            if !at_name(p, NAME_CLASS) {
                 return stat_error(mut p, loc, [expr], [], "Incomplete statement: expected a class definition after 'open'")?
             }
             next_lexeme(mut p)
@@ -119,23 +123,23 @@ priv fn compound_assignment(mut p: Parser, expr: ExprId, loc: Location, op: Bina
 
 @inline(never)
 priv fn contextual_stat(mut p: Parser, name: Name, expr: ExprId, loc: Location, start: Location) -> StatId fails { ParseAbort } {
-    if p.ast.names.bytes(name).eq("export") {
-        if p.options.user_defined_classes && (at_name(p, "class") || at_name(p, "open")) {
+    if name == NAME_EXPORT {
+        if p.options.user_defined_classes && (at_name(p, NAME_CLASS) || at_name(p, NAME_OPEN)) {
             return export_value(mut p, loc, loc.begin, Attributes {})?
         }
-        if p.l.current.kind is .ReservedLocal | .ReservedFunction || at_name(p, "const") {
+        if p.l.current.kind is .ReservedLocal | .ReservedFunction || at_name(p, NAME_CONST) {
             return export_value(mut p, loc, loc.begin, Attributes {})?
         }
-        if at_name(p, "type") {
+        if at_name(p, NAME_TYPE) {
             let pos = p.l.current.loc.begin
             next_lexeme(mut p)
             return type_alias(mut p, loc, true, pos)?
         }
     }
-    if p.ast.names.bytes(name).eq("continue") { return loop_exit(mut p, loc, true)? }
-    if p.ast.names.bytes(name).eq("const") { return local_stat(mut p, loc, loc.begin, Attributes {}, true, .None)? }
-    if p.options.allow_declaration_syntax && p.ast.names.bytes(name).eq("declare") {
-        return declaration(mut p, loc, [])?
+    if name == NAME_CONTINUE { return loop_exit(mut p, loc, true)? }
+    if name == NAME_CONST { return local_stat(mut p, loc, loc.begin, Attributes {}, true, .None)? }
+    if p.options.allow_declaration_syntax && name == NAME_DECLARE {
+        return declaration(mut p, loc, List {})?
     }
     if start == p.l.current.loc { next_lexeme(mut p) }
     stat_error(mut p, loc, [expr], [], "Incomplete statement: expected assignment or a function call")?
@@ -151,23 +155,40 @@ priv fn lvalue(mut p: Parser, x: ExprId) -> ExprId fails { ParseAbort } {
 }
 
 priv fn assignment(mut p: Parser, first: ExprId) -> StatId fails { ParseAbort } {
-    let vars: Vec<ExprId> = [lvalue(mut p, first)?]
-    let commas: Vec<Position> = []
-    while p.l.current.kind == .Char(',') {
-        if p.options.store_cst_data { commas.push(p.l.current.loc.begin) }
+    let base = p.expr_stack.len()
+    let commas = p.commas.len()
+    let target = lvalue(mut p, first)?
+    p.expr_stack.push(target)
+    while p.l.current.kind == .Comma {
+        if p.options.store_cst_data { p.commas.push(p.l.current.loc.begin) }
         next_lexeme(mut p)
         let x = primary_expr(mut p, true)?
-        vars.push(lvalue(mut p, x)?)
+        let next = lvalue(mut p, x)?
+        p.expr_stack.push(next)
     }
-    let found = expect(mut p, .Char('='), "assignment")?
+    let vars_commas = take_commas(mut p, commas)
+    let found = expect(mut p, .Assign, "assignment")?
     let equals_position = stored_pos(found, p.l.previous.begin)
-    let list = expr_list(mut p)?
-    let end = p.ast.expr(list.values[list.values.len() - 1]).loc
-    let id = p.ast.add_stat(Location.join(p.ast.expr(first).loc, end), .Assign { vars: p.ast.add_list(vars), values: p.ast.add_list(list.values) })
+    let vars = take_list(mut p.expr_stack, mut p.ast.lists.exprs, base)
+    let values = expr_list(mut p)?
+    finish_assignment(mut p, first, vars, values, vars_commas, equals_position, commas)
+}
+
+@inline(never)
+priv fn finish_assignment(mut p: Parser, first: ExprId, vars: List<ExprId>, values: List<ExprId>, vars_commas: List<Position>,
+    equals_position: Position, commas: u64) -> StatId {
+    let id = p.ast.add_stat(Location { begin: p.ast.expr(first).loc.begin, end: last_end(p, values) }, .Assign { vars, values })
     if p.options.store_cst_data {
-        p.cst.nodes.insert(.Stat(id), .StatAssign { vars_comma_positions: commas, equals_position, values_comma_positions: list.commas })
+        let values_commas = take_commas(mut p, commas)
+        p.cst.nodes.insert(.Stat(id), .StatAssign { vars_comma_positions: positions(p, vars_commas), equals_position,
+            values_comma_positions: positions(p, values_commas) })
     }
     id
+}
+
+// Where the last expression of a list ends.
+priv fn last_end(p: Parser, list: List<ExprId>) -> Position {
+    p.ast.expr(p.ast.lists.exprs[list.start + list.count - 1]).loc.end
 }
 
 @derive(Copy)
@@ -177,16 +198,16 @@ priv struct Condition {
 }
 
 priv fn condition_binding(mut p: Parser, keyword: str, mut c: Condition) -> ExprId fails { ParseAbort } {
-    let is_const = at_name(p, "const") && look_token(mut p).kind == .Name
+    let is_const = at_name(p, NAME_CONST) && next_is(mut p, .Name)
     if !is_const && p.l.current.kind != .ReservedLocal { return expression(mut p, 0)? }
     let loc = p.l.current.loc
     next_lexeme(mut p)
     let b = parse_binding(mut p, is_const)?
-    if p.l.current.kind == .Char(',') {
+    if p.l.current.kind == .Comma {
         report(mut p, p.l.current.loc, "Expected '=' after variable name in '$keyword local', got ','; only a single binding is allowed")?
     }
-    let equals: Option<Location> = if p.l.current.kind == .Char('=') { Option.Some(p.l.current.loc) } else { .None }
-    let _ = expect(mut p, .Char('='), "$keyword local declaration")?
+    let equals: Option<Location> = if p.l.current.kind == .Assign { Option.Some(p.l.current.loc) } else { .None }
+    let _ = expect(mut p, .Assign, "$keyword local declaration")?
     let expr = expression(mut p, 0)?
     // The local isn't visible in its own initializer or in an else branch.
     let local = push_local(mut p, b)
@@ -196,42 +217,49 @@ priv fn condition_binding(mut p: Parser, keyword: str, mut c: Condition) -> Expr
 }
 
 priv fn parse_if(mut p: Parser) -> StatId fails { ParseAbort } {
-    let start = p.l.current.loc
+    let begin = p.l.current.loc.begin
     next_lexeme(mut p)
     let base = p.locals.len()
     let c = Condition {}
     let condition = condition_binding(mut p, "if", mut c)?
-    let open = p.l.current
+    let open = opening(p)
     let found = expect(mut p, .ReservedThen, "if statement")?
-    let then_position = stored_pos(found, open.loc.begin)
+    let then_position = stored_pos(found, open.begin)
     let thenbody = parse_block(mut p, true)?
-    restore_locals(mut p, base)
+    if c.local.is_some() { restore_locals(mut p, base) }
     let else_position = MISSING
     let elsebody: Option<StatId> = .None
-    let end = p.l.current.loc
-    if p.l.current.kind == .ReservedElseif {
+    let end: Position = if p.l.current.kind == .ReservedElseif {
         let old = p.depth
-        recurse(mut p, "elseif")?
+        recurse(mut p, .Elseif)?
         else_position = p.l.current.loc.begin
         let other = parse_if(mut p)?
-        end = p.ast.stat(other).loc
         elsebody = .Some(other)
         p.depth = old
+        p.ast.stat(other).loc.end
     } else {
         let last = thenbody
         if p.l.current.kind == .ReservedElse {
-            open = p.l.current
-            else_position = open.loc.begin
+            open = opening(p)
+            else_position = open.begin
+            let body_begin = p.l.current.loc.end
             next_lexeme(mut p)
             last = parse_block(mut p, true)?
-            p.ast.stats[last.raw].loc.begin = open.loc.end
+            p.ast.stats[last.raw].loc.begin = body_begin
             elsebody = .Some(last)
         }
-        end = p.l.current.loc
-        let found = expect_end(mut p, .ReservedEnd, open)?
-        mark_end(mut p, last, found)
+        close_block(mut p, last, .ReservedEnd, open)?
     }
-    finish_if(mut p, Location.join(start, end), condition, c, thenbody, elsebody, then_position, else_position)
+    finish_if(mut p, Location { begin, end }, condition, c, thenbody, elsebody, then_position, else_position)
+}
+
+// Expects the token that ends a block, notes whether it was there, and returns where the token that was there ends.
+@inline(never)
+priv fn close_block(mut p: Parser, body: StatId, kind: Token, open: Opening) -> Position fails { ParseAbort } {
+    let end = p.l.current.loc.end
+    let found = expect_end(mut p, kind, open)?
+    mark_end(mut p, body, found)
+    end
 }
 
 @inline(never)
@@ -243,22 +271,20 @@ priv fn finish_if(mut p: Parser, loc: Location, condition: ExprId, c: Condition,
 }
 
 priv fn parse_while(mut p: Parser) -> StatId fails { ParseAbort } {
-    let start = p.l.current.loc
+    let begin = p.l.current.loc.begin
     next_lexeme(mut p)
     let base = p.locals.len()
     let c = Condition {}
     let condition = condition_binding(mut p, "while", mut c)?
-    let open = p.l.current
+    let open = opening(p)
     let has_do = expect(mut p, .ReservedDo, "while loop")?
     let depth = p.scopes.len() - 1
     p.scopes[depth].loop_depth += 1
     let body = parse_block(mut p, true)?
     p.scopes[depth].loop_depth -= 1
     restore_locals(mut p, base)
-    let end = p.l.current.loc
-    let found = expect_end(mut p, .ReservedEnd, open)?
-    mark_end(mut p, body, found)
-    finish_while(mut p, Location.join(start, end), condition, c, body, has_do, open.loc.begin)
+    let end = close_block(mut p, body, .ReservedEnd, open)?
+    finish_while(mut p, Location { begin, end }, condition, c, body, has_do, open.begin)
 }
 
 @inline(never)
@@ -269,7 +295,7 @@ priv fn finish_while(mut p: Parser, loc: Location, condition: ExprId, c: Conditi
 }
 
 priv fn parse_repeat(mut p: Parser) -> StatId fails { ParseAbort } {
-    let open = p.l.current
+    let open = opening(p)
     next_lexeme(mut p)
     let base = p.locals.len()
     let depth = p.scopes.len() - 1
@@ -281,22 +307,22 @@ priv fn parse_repeat(mut p: Parser) -> StatId fails { ParseAbort } {
     let pos = stored_pos(has_until, p.l.previous.begin)
     let condition = expression(mut p, 0)?
     restore_locals(mut p, base)
-    finish_repeat(mut p, open.loc, condition, body, has_until, pos)
+    finish_repeat(mut p, open.begin, condition, body, has_until, pos)
 }
 
 @inline(never)
-priv fn finish_repeat(mut p: Parser, start: Location, condition: ExprId, body: StatId, has_until: bool, pos: Position) -> StatId {
-    let id = p.ast.add_stat(Location.join(start, p.ast.expr(condition).loc), .Repeat { condition, body, has_until })
+priv fn finish_repeat(mut p: Parser, begin: Position, condition: ExprId, body: StatId, has_until: bool, pos: Position) -> StatId {
+    let id = p.ast.add_stat(Location { begin, end: p.ast.expr(condition).loc.end }, .Repeat { condition, body, has_until })
     if p.options.store_cst_data { p.cst.nodes.insert(.Stat(id), .StatRepeat(pos)) }
     id
 }
 
 priv fn parse_do(mut p: Parser) -> StatId fails { ParseAbort } {
-    let open = p.l.current
+    let open = opening(p)
     next_lexeme(mut p)
     let stats_start_position = p.l.current.loc.begin
     let body = parse_block(mut p, true)?
-    p.ast.stats[body.raw].loc.begin = open.loc.begin
+    p.ast.stats[body.raw].loc.begin = open.begin
     let end = p.l.current.loc
     let found = expect_end(mut p, .ReservedEnd, open)?
     mark_end(mut p, body, found)
@@ -322,57 +348,57 @@ priv fn loop_exit(mut p: Parser, loc: Location, cont: bool) -> StatId fails { Pa
 }
 
 priv fn parse_for(mut p: Parser) -> StatId fails { ParseAbort } {
-    let start = p.l.current.loc
+    let begin = p.l.current.loc.begin
     next_lexeme(mut p)
     let first = parse_binding(mut p, false)?
     let base = p.locals.len()
     let depth = p.scopes.len() - 1
-    if p.l.current.kind == .Char('=') {
+    if p.l.current.kind == .Assign {
         let equals_position = p.l.current.loc.begin
         next_lexeme(mut p)
         let low = expression(mut p, 0)?
-        let found = expect(mut p, .Char(','), "index range")?
+        let found = expect(mut p, .Comma, "index range")?
         let end_comma_position = stored_pos(found, p.l.previous.begin)
         let to = expression(mut p, 0)?
         let step: Option<ExprId> = .None
         let step_comma_position = MISSING
-        if p.l.current.kind == .Char(',') {
+        if p.l.current.kind == .Comma {
             step_comma_position = p.l.current.loc.begin
             next_lexeme(mut p)
             step = .Some(expression(mut p, 0)?)
         }
-        let open = p.l.current
+        let open = opening(p)
         let has_do = expect(mut p, .ReservedDo, "for loop")?
         p.scopes[depth].loop_depth += 1
         let var = push_local(mut p, first)
         let body = parse_block(mut p, true)?
         p.scopes[depth].loop_depth -= 1
         restore_locals(mut p, base)
-        let end = p.l.current.loc
-        let closed = expect_end(mut p, .ReservedEnd, open)?
-        mark_end(mut p, body, closed)
-        return finish_for(mut p, Location.join(start, end), var, low, to, step, body, has_do, open.loc.begin,
+        let end = close_block(mut p, body, .ReservedEnd, open)?
+        return finish_for(mut p, Location { begin, end }, var, low, to, step, body, has_do, open.begin,
             first.colon, equals_position, end_comma_position, step_comma_position)
     }
-    let names = Bindings { list: [first] }
-    if consume(mut p, .Char(',')) {
-        if p.options.store_cst_data { names.commas.push(p.l.previous.begin) }
+    let names = new_bindings(p)
+    p.binding_stack.push(first)
+    if consume(mut p, .Comma) {
+        if p.options.store_cst_data { p.commas.push(p.l.previous.begin) }
         binding_list(mut p, mut names, false, false)?
     }
     let in_position = p.l.current.loc.begin
     let has_in = expect(mut p, .ReservedIn, "for loop")?
-    let list = expr_list(mut p)?
-    let open = p.l.current
+    let commas = p.commas.len()
+    let values = expr_list(mut p)?
+    let values_commas = take_commas(mut p, commas)
+    let open = opening(p)
     let has_do = expect(mut p, .ReservedDo, "for loop")?
     p.scopes[depth].loop_depth += 1
+    let syntax = binding_syntax(mut p, names)
     let vars = push_bindings(mut p, names)
     let body = parse_block(mut p, true)?
     p.scopes[depth].loop_depth -= 1
     restore_locals(mut p, base)
-    let end = p.l.current.loc
-    let closed = expect_end(mut p, .ReservedEnd, open)?
-    mark_end(mut p, body, closed)
-    finish_for_in(mut p, Location.join(start, end), move vars, move list, body, has_in, in_position, has_do, open.loc.begin, move names)
+    let end = close_block(mut p, body, .ReservedEnd, open)?
+    finish_for_in(mut p, Location { begin, end }, vars, values, body, has_in, in_position, has_do, open.begin, syntax, values_commas)
 }
 
 @inline(never)
@@ -387,12 +413,12 @@ priv fn finish_for(mut p: Parser, loc: Location, var: LocalId, low: ExprId, to: 
 }
 
 @inline(never)
-priv fn finish_for_in(mut p: Parser, loc: Location, move vars: Vec<LocalId>, move list: ExprList, body: StatId,
-    has_in: bool, in_position: Position, has_do: bool, do_position: Position, move names: Bindings) -> StatId {
-    let id = p.ast.add_stat(loc, .ForIn { vars: p.ast.add_list(vars), values: p.ast.add_list(list.values), body, has_in, in_position, has_do, do_position })
+priv fn finish_for_in(mut p: Parser, loc: Location, vars: List<LocalId>, values: List<ExprId>, body: StatId, has_in: bool,
+    in_position: Position, has_do: bool, do_position: Position, syntax: BindingSyntax, values_commas: List<Position>) -> StatId {
+    let id = p.ast.add_stat(loc, .ForIn { vars, values, body, has_in, in_position, has_do, do_position })
     if p.options.store_cst_data {
-        p.cst.nodes.insert(.Stat(id), .StatForIn { vars_annotation_colon_positions: colons(names),
-            vars_comma_positions: names.commas, values_comma_positions: list.commas })
+        p.cst.nodes.insert(.Stat(id), .StatForIn { vars_annotation_colon_positions: positions(p, syntax.colons),
+            vars_comma_positions: positions(p, syntax.commas), values_comma_positions: positions(p, values_commas) })
     }
     id
 }
@@ -402,16 +428,19 @@ priv const EXPORT_CONFLICT: str = "Exporting values is not compatible with top-l
 priv fn parse_return(mut p: Parser) -> StatId fails { ParseAbort } {
     let start = p.l.current.loc
     next_lexeme(mut p)
-    let list = if block_follow(p.l.current.kind) || p.l.current.kind == .Char(';') { ExprList {} } else { expr_list(mut p)? }
-    finish_return(mut p, start, move list)?
+    let commas = p.commas.len()
+    let list: List<ExprId> = if block_follow(p.l.current.kind) || p.l.current.kind == .Semicolon { List {} } else { expr_list(mut p)? }
+    finish_return(mut p, start, list, commas)?
 }
 
 @inline(never)
-priv fn finish_return(mut p: Parser, start: Location, move list: ExprList) -> StatId fails { ParseAbort } {
-    let end = if list.values.is_empty() { start } else { p.ast.expr(list.values[list.values.len() - 1]).loc }
-    let loc = Location.join(start, end)
-    let id = p.ast.add_stat(loc, .Return(p.ast.add_list(list.values)))
-    if p.options.store_cst_data { p.cst.nodes.insert(.Stat(id), .StatReturn(list.commas)) }
+priv fn finish_return(mut p: Parser, start: Location, list: List<ExprId>, commas: u64) -> StatId fails { ParseAbort } {
+    let loc = Location { begin: start.begin, end: if list.is_empty() { start.end } else { last_end(p, list) } }
+    let id = p.ast.add_stat(loc, .Return(list))
+    if p.options.store_cst_data {
+        let commas = take_commas(mut p, commas)
+        p.cst.nodes.insert(.Stat(id), .StatReturn(positions(p, commas)))
+    }
     if p.scopes.len() == 1 {
         if !p.exports.is_empty() { report(mut p, loc, EXPORT_CONFLICT.clone())? }
         p.has_module_return = true

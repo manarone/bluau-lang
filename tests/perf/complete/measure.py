@@ -11,6 +11,7 @@ pointer (hover). Shows the median, the slowest hundredth and the worst request o
   --save NAME        keep the numbers in scratch/perf/complete-NAME.json
   --against NAME     show the change of our instructions and cycles since then
   --worst N          list the N requests that cost the most cycles, with their positions for main.blood's --at
+  --goal R           at the end, list the medians and worst requests above R times upstream's cycles (default 0.6)
 """
 import argparse
 import json
@@ -71,11 +72,12 @@ def main():
     a.add_argument("--save")
     a.add_argument("--against")
     a.add_argument("--worst", type=int, default=0)
+    a.add_argument("--goal", type=float, default=0.6)
     o = a.parse_args()
     subprocess.run([sys.executable, HERE + "/generate.py", GENERATED], check=True)
     flags = ["--positions=" + o.positions] + [f"--{k}={v}" for k, v in (("solver", o.solver), ("mode", o.mode)) if v]
     old = json.load(open(f"scratch/perf/complete-{o.against}.json")) if o.against else {}
-    saved, ratios = {}, {}
+    saved, ratios, above = {}, {}, []
     print(f"{'':19}{'median: M instr':>18}{'ms':>14}{'ratio':>7}{'cycles':>7} | {'worst: M instr':>16}{'ms':>15}{'ratio':>7}{'cycles':>7} | {'99%':>5}{'answers':>9} | {'MB, checked':>13}{'at the end':>12}")
     for request in o.requests.split(","):
         for name, path in FILES.items():
@@ -90,6 +92,8 @@ def main():
             for what in ("median", "worst"):
                 i, j = u["instr"][what], t["instr"][what]
                 line += f"{j / 1e6:8.2f} ->{i / 1e6:7.2f}{t['ns'][what] / 1e6:7.2f}->{u['ns'][what] / 1e6:5.2f}{i / max(j, 1):7.2f}{u['cycles'][what] / max(t['cycles'][what], 1):7.2f} | "
+                if u["cycles"][what] > o.goal * t["cycles"][what]:
+                    above.append((u["cycles"][what] / t["cycles"][what], i / max(j, 1), f"{key}, {what}"))
                 for unit in ("instr", "cycles"):
                     ratios.setdefault((request, what, unit), []).append(u[unit][what] / max(t[unit][what], 1))
             line += f"{u['cycles']['p99'] / max(t['cycles']['p99'], 1):5.2f}{same:5}/{len(ours['requests'])} | {theirs['check'][3] // 1024:5}->{ours['check'][3] // 1024:4}{theirs['memory'][0] // 1024:6}->{ours['memory'][0] // 1024:4}"
@@ -102,6 +106,8 @@ def main():
                 print(f"      --at={r[0]:12} {r[1] / 1e6:8.2f} M instr {r[3] / 1e6:7.2f} ms, upstream {other[1] / 1e6:8.2f} M {other[3] / 1e6:7.2f} ms")
     for (request, what, unit), values in ratios.items():
         print(f"{request:9}{what:7} {unit:6} {math.exp(sum(math.log(v) for v in values) / len(values)):.3f}x of upstream")
+    for cycles, instr, what in sorted(above, reverse=True):
+        print(f"above {o.goal}: {cycles:5.2f}x cycles, {instr:5.2f}x instructions  {what}")
     if o.save:
         os.makedirs("scratch/perf", exist_ok=True)
         json.dump(saved, open(f"scratch/perf/complete-{o.save}.json", "w"))

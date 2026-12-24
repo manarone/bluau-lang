@@ -1,7 +1,7 @@
 # Whole programs
 
 What the large benchmark programs (`vibemark67/`, `zefbench/`) spend their time on, and what follows for each area. Owner of this
-file: the `programs` area. State: 2026-12-23, before the work of this phase, commit 14d11c2.
+file: the `programs` area. The first three sections are the state of 2026-12-23, before the work of this phase, commit 14d11c2.
 
 ## The programs, worst first
 
@@ -105,3 +105,108 @@ LOADN JUMPIFNOTLT 1.5%, FORNLOOP GETTABLEKS 1.3%, GETUPVAL MOVE 1.2%, JUMPXEQKS 
 
 - `f(a, id).field` as described in the README copies nothing in vm/: the only functions of the built command that contain a copy of a
   buffer are the ones that copy tables, `buffer.tostring`, `typeof` when it isn't a fast call, and rare paths.
+
+## Hot functions as machine code: the new default
+
+State: commit e5046e1. Cycles are ours / upstream's, 8 runs of each program, both in turns on a quiet core; single programs vary by 10 to 15%,
+the means by about 2%. *Default* has no flags on both sides, so it compares our machine code with upstream's interpreter. *Native* is
+`--codegen` on both sides, *Interpreter* is our `--no-codegen`, and *Both -O2* is that with -O2 on both sides.
+
+*Interpreted* is the share of all opcodes that still run in the interpreter, in percent. *Machine code*, *Tables* (table.blood), *New, collector*
+and *Library* are shares of our cycles in the default mode. A request is machine code returning to the VM to have something done.
+
+| Program | Default | Native | Interpreter | Both -O2 | Machine code | Interpreted | Tables | New, collector | Library | Requests per 1,000 opcodes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| compiler-physics | 1.55 | 1.70 | 1.87 | 1.62 | 32 | 18.5 | 7 | 24 | 10 | 74.4 |
+| sarcasm-med-x64 | 1.48 | 1.70 | 1.37 | 1.44 | 21 | 9.1 | 41 | 14 | 3 | 184.4 |
+| http | 1.46 | 1.64 | 1.75 | 1.44 | 18 | 10.2 | 9 | 16 | 33 | 124.1 |
+| typeset | 1.41 | 1.25 | 1.59 | 1.49 | 45 | 2.5 | 7 | 21 | 10 | 44.1 |
+| cdx | 1.32 | 2.13 | 1.75 | 1.61 | 53 | 0.8 | 2 | 24 | 5 | 67.2 |
+| luau_interp | 1.23 | 1.40 | 1.64 | 1.38 | 41 | 11.2 | 8 | 12 | 10 | 51.4 |
+| sat | 1.19 | 1.73 | 1.58 | 1.42 | 34 | 2.7 | 20 | 16 | 12 | 97.6 |
+| sql | 1.19 | 1.23 | 1.52 | 1.27 | 45 | 1.1 | 12 | 29 | 3 | 45.6 |
+| regex | 1.18 | 1.47 | 1.20 | 1.25 | 35 | 2.1 | 11 | 29 | 2 | 116.4 |
+| air | 1.16 | 1.47 | 1.68 | 1.65 | 56 | 6.1 | 8 | 14 | 1 | 27.9 |
+| raytrace | 1.15 | 1.53 | 1.76 | 1.49 | 47 | 1.6 | 1 | 41 | 1 | 15.1 |
+| zef | 1.14 | 1.04 | 1.40 | 1.64 | 51 | 7.9 | 4 | 13 | 2 | 16.4 |
+| markdown | 1.05 | 1.23 | 1.14 | 1.26 | 20 | 4.3 | 2 | 15 | 45 | 95.6 |
+| basic | 1.02 | 1.27 | 1.38 | 1.43 | 53 | 0.9 | 11 | 9 | 10 | 60.4 |
+| richards | 1.01 | 0.94 | 1.25 | 1.42 | 68 | 12.5 | 6 | 0 | 1 | 15.5 |
+| git | 0.95 | 1.00 | 1.09 | 1.00 | 48 | 0.5 | 2 | 2 | 19 | 96.0 |
+| physics | 0.88 | 1.45 | 1.36 | 1.00 | 47 | 1.5 | 2 | 38 | 1 | 44.3 |
+| stinky-n-body | 0.75 | 0.95 | 1.33 | 1.15 | 71 | 2.0 | 2 | 13 | 0 | 24.0 |
+| vibechess | 0.69 | 1.26 | 1.41 | 1.26 | 57 | 0.7 | 5 | 16 | 7 | 11.8 |
+| stinky-richards | 0.69 | 1.04 | 1.02 | 1.08 | 68 | 2.4 | 2 | 14 | 0 | 26.7 |
+| xz | 0.64 | 1.06 | 1.35 | 1.21 | 50 | 13.3 | 1 | 5 | 1 | 5.1 |
+| ppm | 0.63 | 1.09 | 1.10 | 1.31 | 68 | 4.4 | 7 | 5 | 2 | 6.2 |
+| deflate | 0.57 | 1.03 | 1.13 | 1.09 | 79 | 3.1 | 1 | 4 | 1 | 3.1 |
+| erosion | 0.52 | 1.01 | 1.26 | 1.10 | 50 | 12.5 | 0 | 6 | 3 | 4.5 |
+| charonvg-scene | 0.50 | 1.11 | 1.13 | 1.14 | 21 | 15.7 | 5 | 16 | 1 | 6.0 |
+| noise | 0.41 | 1.00 | 1.11 | 1.11 | 77 | 0.7 | 0 | 8 | 4 | 4.4 |
+| neural | 0.39 | 1.04 | 1.12 | 1.16 | 88 | 0.5 | 0 | 2 | 1 | 0.4 |
+| qoi | 0.29 | 0.88 | 0.99 | 0.98 | 87 | 1.6 | 0 | 0 | 1 | 0.0 |
+| charonvg-rgba | 0.25 | 0.91 | 1.02 | 1.09 | 48 | 4.1 | 0 | 7 | 1 | 0.0 |
+| **mean** | 0.83 | 1.23 | 1.33 | 1.28 | | | | | | |
+
+**Late compilation is not the main reason.** In 20 of the 29 programs at most 6.1% of the opcodes are interpreted, and with the 24 runs of
+`perfsuite` it is about a third of that. Nearly all of them run before their function is compiled. Only in air do most belong to functions
+that never are, and in erosion and sarcasm 37% and 23% belong to loops that go on in the interpreter after it. `--codegen`, which
+compiles everything at the start, runs 0 to 14% fewer instructions than the default in all programs but xz (-26%) and erosion (-34%).
+
+**What keeps programs slow is the work that machine code hands over.** Entering it again costs 12 to 27 cycles per request in most programs, up to 40.
+With the functions that take requests apart it is 22% of the cycles in git, 18% in http and sat, 15% in markdown, 12% in regex, luau_interp
+and sarcasm, and 10% or less elsewhere. The rest is the work itself: tables, new objects and the collector, strings. Numbers in
+brackets are requests per 1,000 opcodes:
+
+| Program | Why it gains little |
+|---|---|
+| compiler-physics | 18.5% interpreted: 47 functions get hot one after the other, in 18 batches. Field assignments that miss their slot (21), native functions called (12: `tostring`, `type`), comparisons (7) |
+| sarcasm-med-x64 | `t[k]` with keys that aren't in the array: reads (82) and writes (79). 41% of the time is in table.blood |
+| http | `string.sub` (34), `table.insert` (22), `string.char` (13), other library functions (18); a third of the time is the library |
+| typeset | Writes to number keys outside of the array (14), `string.sub` (6). Memory grows from 16 to 62 MB, and it runs only 1.8 instructions per cycle |
+| cdx | Comparisons of strings (39), DUPTABLE (10), the collector |
+| luau_interp | `string.sub` (17), new tables and their elements (17), 11% interpreted |
+| sat | `string.sub` (20), number keys outside of the array (19), `t[k]` (19), comparisons (12) |
+| sql | DUPTABLE (21), writes to `t[k]` (14), the collector |
+| regex | New tables (42) and their elements (25), `t[k]` (36) |
+| air | New closures (12). Its largest functions have 18,000 to 37,000 instructions without a loop and are called 800 times: they never count to 20,000, and make up most of what is interpreted |
+| raytrace | 41% of the time is new tables and the collector |
+| zef | 8% interpreted, and calls between compiled and interpreted functions (6) |
+| markdown | 45% of the time is patterns, `string.sub` (30) and concatenation (21) |
+| basic | `t[k]` outside of the array (37), `string.lower` and `tostring` (14) |
+| richards | 12.5% interpreted, because it starts no collection by itself, and nothing is compiled before one. Assignments to fields that are nil (16): each one is a request, also `pkt.link = nil` when it is nil already |
+| git | 95 calls of `bit32` functions that are kept in local variables, so they aren't fast calls |
+| physics | DUPTABLE (35); 38% of the time is new tables and the collector |
+
+
+## Tried without a win
+
+- **Runtime inliner** (`--jit-inliner`): 0.7% fewer instructions in the mean of 13 programs. basic -8.7%, vibechess -8.3%, noise -5.1%, the
+  others within 3%, while short runs pay for the work itself: luau_interp +14%, zef +12%. It stays off.
+- **Tables aligned to cache lines** (`@align(64)`, their 64 bytes otherwise straddle two): 4 to 5% fewer misses of both cache levels, cycles
+  between -1.5% and +4% over 18 programs in two series. Nodes aligned to 32 bytes on top: +0.4% instructions, no fewer misses.
+- **MOVE copying the value in two halves**: up to half of the loads that wait for a store are gone, no change in cycles.
+
+## Loading
+
+One load of a chunk by a new state, in thousands of instructions: before, now, and upstream's. Repeated loads take 16 to 35% fewer cycles.
+
+| Chunk | Before | Now | Upstream | | Chunk | Before | Now | Upstream |
+|---|---:|---:|---:|---|---|---:|---:|---:|
+| air | 11,200 | 3,700 | 4,900 | | physics | 4,500 | 2,600 | 1,700 |
+| typeset | 5,700 | 3,800 | 3,100 | | sql | 2,600 | 1,700 | 1,100 |
+| git | 1,300 | 900 | 700 | | | | | |
+
+What is left is flat: a function has up to seven small arrays, each allocated and freed on its own. Sharing them between the functions of a chunk
+would save perhaps a third. Loading is about 2.5% of what it takes to start a large script, the rest is parsing and compiling.
+
+## Left on purpose
+
+- **Running -O2 code by default.** `bluau FILE -O2` runs 5.8% fewer instructions than -O1 in the mean: physics -25%, qoi -22%, xz -19%, vibechess
+  -15%, cdx -13%, typeset -12%, raytrace -11%, erosion -7%, deflate -6%, markdown and richards -5%, compiler-physics, stinky-n-body and basic
+  -4%, sarcasm -3%, http and noise -2%, the other twelve under 2%. It isn't done for two reasons. Upstream gets most of it with -O2 too, so
+  it says nothing about the interpreters. And inlined functions would have to be put back into tracebacks, `debug.info`, the levels of
+  `error` and `getfenv`, and the depth at which the stack overflows.
+- **Huge pages.** `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` on a system with `madvise` as its setting, which the cloud machines and this PC have:
+  -2.9% cycles in the mean of 11 programs, sarcasm -10%, sql -7%, the others within the noise. Safe code can't ask for them. Blood would have to
+  offer it, for instance as an option of its runtime that calls `madvise(MADV_HUGEPAGE)` for buffers of several MB.

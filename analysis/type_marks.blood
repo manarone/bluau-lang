@@ -1,0 +1,202 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+// Marks on types and packs, for walks over the type graph that look at each of them more than once: a hash table of small
+// entries that is emptied by counting up. A walk over ten types costs ten entries, however big the store is.
+
+/// We are inside of this type or pack.
+priv const MARK_ACTIVE: u32 = 1
+priv const MARK_VISITED: u32 = 2
+/// It contains itself.
+priv const MARK_CYCLE: u32 = 4
+/// It is printed as a name.
+priv const MARK_NAMED: u32 = 8
+/// What `TypeMarks.base` goes up by: one more than all marks together.
+priv const MARK_LIMIT: u32 = 16
+
+/// `stamp` is the marks plus the `base` of the walk that made the entry. An entry of an older walk is empty.
+@derive(Copy) priv struct TypeMark { key: u32 = 0, stamp: u32 = 0 }
+
+priv struct TypeMarks {
+    slots: Vec<TypeMark> = []
+    /// The part of `slots` that is in use, less 1, so that a small walk stays in few cache lines after a big one
+    mask: u64 = 0
+    count: u64 = 0
+    base: u32 = 0
+}
+
+@inline priv fn type_key(ty: TypeId) -> u32 { ty.raw * 2 }
+@inline priv fn pack_key(tp: TypePackId) -> u32 { tp.raw * 2 + 1 }
+
+/// Forgets all marks.
+priv fn clear_marks(mut m: TypeMarks) {
+    if m.slots.is_empty() || m.base > std.u32.MAX - MARK_LIMIT * 64 {
+        m.slots = Vec.filled(64, TypeMark {})
+        m.base = 0
+    }
+    m.base += MARK_LIMIT
+    m.mask = 63
+    m.count = 0
+}
+
+@inline @overflow(wrap)
+priv fn mark_start(m: TypeMarks, key: u32) -> u64 { ((key.to_u64() * 0x9e3779b97f4a7c15) >> 32) & m.mask }
+
+/// Where the entry of `key` is. It has no marks if it is new. The answer is good until the next call.
+priv fn mark_slot(mut m: TypeMarks, key: u32) -> u64 {
+    let i = mark_start(m, key)
+    while m.slots[i].stamp >= m.base {
+        if m.slots[i].key == key { return i }
+        i = (i + 1) & m.mask
+    }
+    if m.count * 2 > m.mask {
+        grow_type_marks(mut m)
+        i = mark_start(m, key)
+        while m.slots[i].stamp >= m.base { i = (i + 1) & m.mask }
+    }
+    m.count += 1
+    m.slots[i] = TypeMark { key, stamp: m.base }
+    i
+}
+
+priv fn grow_type_marks(mut m: TypeMarks) {
+    let old: Vec<TypeMark> = Vec.with_capacity(m.count)
+    for i in 0..m.mask + 1 { if m.slots[i].stamp >= m.base { old.push(TypeMark { key: m.slots[i].key, stamp: m.slots[i].stamp - m.base }) } }
+    m.mask = m.mask * 2 + 1
+    if m.mask >= m.slots.len() { m.slots = Vec.filled(m.mask + 1, TypeMark {}) }
+    m.base += MARK_LIMIT
+    for entry in old {
+        let i = mark_start(m, entry.key)
+        while m.slots[i].stamp >= m.base { i = (i + 1) & m.mask }
+        m.slots[i] = TypeMark { key: entry.key, stamp: m.base + entry.stamp }
+    }
+}
+
+@inline priv fn marks_at(m: TypeMarks, slot: u64) -> u32 { m.slots[slot].stamp - m.base }
+
+/// The marks of `key`, without making an entry for it.
+priv fn marks_of(m: TypeMarks, key: u32) -> u32 {
+    let i = mark_start(m, key)
+    while m.slots[i].stamp >= m.base {
+        if m.slots[i].key == key { return m.slots[i].stamp - m.base }
+        i = (i + 1) & m.mask
+    }
+    0
+}
+
+priv fn add_marks(mut m: TypeMarks, key: u32, marks: u32) {
+    let i = mark_slot(mut m, key)
+    m.slots[i].stamp = m.base + (marks_at(m, i) | marks)
+}
+
+priv fn remove_mark(mut m: TypeMarks, key: u32, mark: u32) {
+    let i = mark_slot(mut m, key)
+    if marks_at(m, i) & mark != 0 { m.slots[i].stamp -= mark }
+}
+
+/// Finds the types and packs to name, because they contain themselves: upstream's `FindCyclicTypes`.
+///
+/// Which ones are found depends on the order of the walk, as it doesn't look into anything twice. It is that of
+/// `TypeStore.children`.
+priv struct CycleSearch {
+    exhaustive: bool = false
+    depth: u32 = 0
+    types: Vec<TypeId> = []
+    packs: Vec<TypePackId> = []
+}
+
+priv fn find_cycles(types: TypeStore, mut m: TypeMarks, mut s: CycleSearch, start: TypeId) fails { InternalCompilerError } {
+    let ty = if types.get(start) is .Bound(_) { types.follow(start) } else { start }
+    if types.visit_recursion_limit > 0 && s.depth >= types.visit_recursion_limit { fail InternalCompilerError.recursion_limit("FindCyclicTypes") }
+    // Nothing to look into. Most types are one of these.
+    if types.get(ty) is .Primitive(_) | .Singleton(_) | .Any | .Unknown | .Never | .NoRefine | .Generic(_) | .Blocked(_) | .Extern(_) | .PendingExpansion(_) { return }
+
+    let key = type_key(ty)
+    let slot = mark_slot(mut m, key)
+    let marks = marks_at(m, slot)
+    if marks & MARK_VISITED != 0 {
+        if marks & (MARK_ACTIVE | MARK_CYCLE) == MARK_ACTIVE {
+            m.slots[slot].stamp += MARK_CYCLE
+            s.types.push(ty)
+        }
+        return
+    }
+    m.slots[slot].stamp += MARK_ACTIVE | MARK_VISITED
+    s.depth += 1
+    find_cycles_below(types, mut m, mut s, ty)?
+    s.depth -= 1
+    remove_mark(mut m, key, MARK_ACTIVE)
+}
+
+priv fn find_cycles_below(types: TypeStore, mut m: TypeMarks, mut s: CycleSearch, ty: TypeId) fails { InternalCompilerError } {
+    match types.get(ty) {
+        .Table(t) => {
+            // Some visitors want to see bound tables, that's why we traverse the original type
+            if types.nodes[ty.raw].bound_to != NO_TYPE { return find_cycles(types, mut m, mut s, types.nodes[ty.raw].bound_to)? }
+            let table: view TableType = types.tables[t.raw]
+            if table.name.is_some() || table.synthetic_name.is_some() {
+                for x in table.instantiated_type_params { find_cycles(types, mut m, mut s, x)? }
+                for x in table.instantiated_type_pack_params { find_pack_cycles(types, mut m, mut s, x)? }
+                if !s.exhaustive { return }
+            }
+            for p in table.props.entries {
+                if p.prop.read_ty is .Some(x) { find_cycles(types, mut m, mut s, x)? }
+                if p.prop.write_ty is .Some(x) && !p.prop.is_shared() { find_cycles(types, mut m, mut s, x)? }
+            }
+            if table.indexer is .Some(i) {
+                find_cycles(types, mut m, mut s, i.index_type)?
+                find_cycles(types, mut m, mut s, i.index_result_type)?
+            }
+        }
+        .Function(f) => {
+            find_pack_cycles(types, mut m, mut s, types.functions[f.raw].arg_types)?
+            find_pack_cycles(types, mut m, mut s, types.functions[f.raw].ret_types)?
+        }
+        .Union(u) => for x in types.unions[u.raw].options { find_cycles(types, mut m, mut s, x)? }
+        .Intersection(i) => for x in types.intersections[i.raw].parts { find_cycles(types, mut m, mut s, x)? }
+        .Metatable(t) => {
+            find_cycles(types, mut m, mut s, t.table)?
+            find_cycles(types, mut m, mut s, t.metatable)?
+        }
+        .Negation(x) => find_cycles(types, mut m, mut s, x)?
+        .Free(f) => {
+            find_cycles(types, mut m, mut s, types.frees[f.raw].lower_bound)?
+            find_cycles(types, mut m, mut s, types.frees[f.raw].upper_bound)?
+        }
+        .Error(e) => { if e.synthetic is .Some(x) { find_cycles(types, mut m, mut s, x)? } }
+        .TypeFunctionInstance(t) => {
+            for x in types.instances[t.raw].type_arguments { find_cycles(types, mut m, mut s, x)? }
+            for x in types.instances[t.raw].pack_arguments { find_pack_cycles(types, mut m, mut s, x)? }
+        }
+        _ => ()
+    }
+}
+
+priv fn find_pack_cycles(types: TypeStore, mut m: TypeMarks, mut s: CycleSearch, tp: TypePackId) fails { InternalCompilerError } {
+    if types.get_pack(tp) is .Error(_) | .Free(_) | .Generic(_) | .Blocked(_) { return }
+    let key = pack_key(tp)
+    let slot = mark_slot(mut m, key)
+    let marks = marks_at(m, slot)
+    if marks & MARK_VISITED != 0 {
+        if marks & (MARK_ACTIVE | MARK_CYCLE) == MARK_ACTIVE {
+            m.slots[slot].stamp += MARK_CYCLE
+            s.packs.push(tp)
+        }
+        return
+    }
+    m.slots[slot].stamp += MARK_ACTIVE | MARK_VISITED
+    match types.get_pack(tp) {
+        .Bound(target) => find_pack_cycles(types, mut m, mut s, target)?
+        .Pack(p) => {
+            for x in types.packs[p.raw].head { find_cycles(types, mut m, mut s, x)? }
+            if types.packs[p.raw].tail is .Some(tail) { find_pack_cycles(types, mut m, mut s, tail)? }
+        }
+        .Variadic(v) => find_cycles(types, mut m, mut s, v.ty)?
+        .TypeFunctionInstance(t) => {
+            for x in types.instance_packs[t.raw].type_arguments { find_cycles(types, mut m, mut s, x)? }
+            for x in types.instance_packs[t.raw].pack_arguments { find_pack_cycles(types, mut m, mut s, x)? }
+        }
+        _ => ()
+    }
+    remove_mark(mut m, key, MARK_ACTIVE)
+}

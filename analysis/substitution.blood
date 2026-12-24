@@ -55,18 +55,21 @@ pub trait Substitutor {
     fn ignore_pack_children_visit(v: Self, s: Substitution, types: TypeStore, tp: TypePackId) -> bool { v.ignore_pack_children(s, types, tp) }
 }
 
-@derive(Copy)
-priv struct TarjanNode {
-    item: TypeOrPack
-    on_stack: bool = false
-    dirty: bool = false
-    /// Tarjan calculates the lowlink for each vertex,
-    /// which is the lowest ancestor index reachable from the vertex.
-    lowlink: u64
-}
+/// Tarjan calculates the lowlink for each vertex,
+/// which is the lowest ancestor index reachable from the vertex.
+///
+/// The lowlink and two flags in one number, as they are read together right after one of them was written.
+@derive(Copy) priv struct TarjanNode { bits: u32 }
 
-/// `edges` says where the edges of the vertex are, and which one comes next, once it was visited.
-@derive(Copy) priv struct TarjanVertex { index: u64, edges: Option<(u64, u64)> = .None }
+priv const NODE_ON_STACK: u32 = 0x8000_0000
+priv const NODE_DIRTY: u32 = 0x4000_0000
+priv const NODE_LOWLINK: u32 = 0x3fff_ffff
+
+@inline(always) priv fn TarjanNode.lowlink(n: TarjanNode) -> u32 { n.bits & NODE_LOWLINK }
+@inline(always) priv fn TarjanNode.has(n: TarjanNode, flag: u32) -> bool { n.bits & flag != 0 }
+
+/// A vertex that is being visited, and which of `edges` come next.
+@derive(Copy) priv struct TarjanVertex { index: u32, next_edge: u32, last_edge: u32 }
 
 /// The state of a substitution. What it replaced stays replaced if you substitute again.
 pub struct Substitution {
@@ -74,18 +77,17 @@ pub struct Substitution {
     pub log: LogId
     pub child_limit: u32 = TARJAN_CHILD_LIMIT
     /// Every dirty type found, and what stands in for it now.
-    pub new_types: Map<TypeId, TypeId> = Map.new()
-    pub new_packs: Map<TypePackId, TypePackId> = Map.new()
-    priv replaced: Set<TypeOrPack> = Set.new()
-    priv no_traverse: Set<TypeOrPack> = Set.new()
+    pub new_types: SmallMap<TypeId, TypeId> = SmallMap.new()
+    pub new_packs: SmallMap<TypePackId, TypePackId> = SmallMap.new()
+    priv replaced: NodeSet = NodeSet {}
+    priv no_traverse: NodeSet = NodeSet {}
 
-    // Vertices (types and type packs) are indexed, using pre-order traversal.
-    priv indexes: Map<TypeOrPack, u64> = Map.new()
-    priv nodes: Vec<TarjanNode> = []
+    /// Vertices (types and type packs) are indexed, using pre-order traversal.
+    priv nodes: SmallMap<NodeKey, TarjanNode> = SmallMap.new()
     /// Tarjan keeps a stack of vertices where we're still in the process
     /// of finding their SCC.
-    priv stack: Vec<u64> = []
-    priv edges: Vec<TypeOrPack> = []
+    priv stack: Vec<u32> = []
+    priv edges: Vec<NodeKey> = []
     priv worklist: Vec<TarjanVertex> = []
 }
 
@@ -111,6 +113,11 @@ pub fn Substitution.reset(mut s: Substitution, log: LogId, arena: ArenaId) {
 ///
 /// See the test weird_cyclic_instantiation for an example.
 pub fn Substitution.dont_traverse_into(mut s: Substitution, item: TypeOrPack) { let _ = s.no_traverse.insert(item) }
+
+@inline
+priv fn Substitution.follow(s: Substitution, types: TypeStore, ty: TypeId) -> TypeId {
+    if s.log == NO_LOG { types.follow(ty) } else { s.log.follow(types, ty) }
+}
 
 /// Answers nothing if the type is too complex.
 pub fn Substitution.substitute<V: Substitutor>(mut s: Substitution, mut types: TypeStore, mut v: V, start: TypeId) -> Option<TypeId> {
@@ -151,7 +158,7 @@ impl TypeMapper for Substitution {
 
 /// What stands in for the type, which is the type itself if it wasn't dirty.
 pub fn Substitution.replace(s: Substitution, types: TypeStore, ty: TypeId) -> TypeId {
-    let followed = s.log.follow(types, ty)
+    let followed = s.follow(types, ty)
     s.new_types.get_cloned(followed) ?? followed
 }
 
@@ -201,105 +208,140 @@ pub fn Substitution.clone_pack(s: Substitution, mut types: TypeStore, start: Typ
 
 /// Find all the dirty vertices reachable from `root`. Answers false if there are too many children.
 priv fn find_dirty<V: Substitutor>(mut s: Substitution, mut types: TypeStore, mut v: V, root: TypeOrPack) -> bool {
-    s.indexes.clear()
     s.nodes.clear()
     s.stack.clear()
     s.edges.clear()
     s.worklist.clear()
-    let child_count: u32 = 0
-    let first = s.indexify(root).0
-    s.worklist.push(TarjanVertex { index: first })
+    let limit = if s.child_limit > 0 { s.child_limit } else { std.u32.MAX }
+    let child_count: u32 = 1
+    if limit <= child_count { return false }
+    visit_children(mut s, types, v, root)
+    if s.edges.is_empty() {
+        let _ = visit_leaf(mut s, mut types, mut v, root)
+        return true
+    }
+    let _ = s.nodes.place(root.node(), TarjanNode { bits: 0 })
+    s.enter(0, 0)
 
     while !s.worklist.is_empty() {
-        let vertex = s.worklist[s.worklist.len() - 1]
-        let index = vertex.index
-        let (edge, last_edge) = if vertex.edges is .Some(edges) { edges } else {
-            // First visit
-            child_count += 1
-            if s.child_limit > 0 && s.child_limit <= child_count { return false }
-            s.stack.push(index)
-            s.nodes[index].on_stack = true
-            // Fill in edge list of this vertex
-            let start = s.edges.len()
-            visit_children(mut s, types, v, s.nodes[index].item)
-            (start, s.edges.len())
-        }
+        let top = s.worklist.len() - 1
+        let index = s.worklist[top].index.to_u64()
+        let edge = s.worklist[top].next_edge.to_u64()
+        let last_edge = s.worklist[top].last_edge.to_u64()
 
         // Visit children
         let found_fresh = false
         while edge < last_edge {
-            let (child, fresh) = s.indexify(s.edges[edge])
+            let item = s.edges[edge]
             edge += 1
+            let (child, fresh) = s.nodes.place(item, TarjanNode { bits: s.nodes.len().to_u32() })
             if fresh {
-                // Original recursion point, update the parent continuation point and start the new element
-                let top = s.worklist.len() - 1
-                s.worklist[top].edges = .Some((edge, last_edge))
-                s.worklist.push(TarjanVertex { index: child })
-                found_fresh = true
-                break
+                child_count += 1
+                if limit <= child_count { return false }
+                // Fill in edge list of this vertex
+                let start = s.edges.len()
+                visit_children(mut s, types, v, item.item())
+                if s.edges.len() > start {
+                    // Original recursion point, update the parent continuation point and start the new element
+                    s.worklist[top].next_edge = edge.to_u32()
+                    s.enter(child, start)
+                    found_fresh = true
+                    break
+                }
+                // Most vertices are leaves, and each of those is an SCC of its own.
+                if visit_leaf(mut s, mut types, mut v, item.item()) {
+                    s.mark(child, NODE_DIRTY)
+                    s.mark(index, NODE_DIRTY)
+                }
+                continue
             }
-            if s.nodes[child].on_stack { s.nodes[index].lowlink = std.num.min(s.nodes[index].lowlink, child) }
-            if s.nodes[child].dirty { s.nodes[index].dirty = true }
+            let node = s.nodes.values[child]
+            if node.has(NODE_ON_STACK) { s.lower(index, child.to_u32()) }
+            if node.has(NODE_DIRTY) { s.mark(index, NODE_DIRTY) }
         }
         if found_fresh { continue }
 
-        if s.nodes[index].lowlink == index {
+        if s.nodes.values[index].lowlink().to_u64() == index {
             visit_scc(mut s, mut types, mut v, index)
-            while !s.stack.is_empty() {
-                let popped = s.stack[s.stack.len() - 1]
-                s.stack.truncate(s.stack.len() - 1)
-                s.nodes[popped].on_stack = false
-                if popped == index { break }
+            while (try s.stack.pop()).ok() is .Some(popped) {
+                s.nodes.values[popped] = TarjanNode { bits: s.nodes.values[popped].bits & ~NODE_ON_STACK }
+                if popped.to_u64() == index { break }
             }
         }
 
-        s.worklist.truncate(s.worklist.len() - 1)
+        s.worklist.truncate(top)
 
         // Original return from recursion into a child
-        if !s.worklist.is_empty() {
-            let parent = s.worklist[s.worklist.len() - 1]
+        if top > 0 {
+            let parent = s.worklist[top - 1].index.to_u64()
             // No need to keep child edges around
-            if parent.edges is .Some((_, end)) { s.edges.truncate(end) }
-            s.nodes[parent.index].lowlink = std.num.min(s.nodes[parent.index].lowlink, s.nodes[index].lowlink)
-            if s.nodes[index].dirty { s.nodes[parent.index].dirty = true }
+            s.edges.truncate(s.worklist[top - 1].last_edge.to_u64())
+            let node = s.nodes.values[index]
+            s.lower(parent, node.lowlink())
+            if node.has(NODE_DIRTY) { s.mark(parent, NODE_DIRTY) }
         }
     }
     true
 }
 
-/// Find or create the index for a vertex, which was followed.
-/// Return a boolean which is `true` if it's a freshly created index.
-priv fn Substitution.indexify(mut s: Substitution, item: TypeOrPack) -> (u64, bool) {
-    if s.indexes.get_cloned(item) is .Some(index) { return (index, false) }
-    let index = s.nodes.len()
-    s.indexes.insert(item, index)
-    s.nodes.push(TarjanNode { item, lowlink: index })
-    (index, true)
+@inline(always)
+priv fn Substitution.mark(mut s: Substitution, index: u64, flag: u32) {
+    s.nodes.values[index] = TarjanNode { bits: s.nodes.values[index].bits | flag }
+}
+
+/// Makes the lowlink of a vertex at most this.
+@inline(always)
+priv fn Substitution.lower(mut s: Substitution, index: u64, lowlink: u32) {
+    let node = s.nodes.values[index]
+    if lowlink < node.lowlink() { s.nodes.values[index] = TarjanNode { bits: node.bits & ~NODE_LOWLINK | lowlink } }
+}
+
+/// Starts with a vertex whose edges are the ones from `start` on.
+priv fn Substitution.enter(mut s: Substitution, index: u64, start: u64) {
+    s.stack.push(index.to_u32())
+    s.mark(index, NODE_ON_STACK)
+    s.worklist.push(TarjanVertex { index: index.to_u32(), next_edge: start.to_u32(), last_edge: s.edges.len().to_u32() })
+}
+
+@inline
+priv fn is_dirty_item<V: Substitutor>(s: Substitution, types: TypeStore, mut v: V, item: TypeOrPack) -> bool {
+    match item {
+        .Type(ty) => v.is_dirty(s, types, ty)
+        .Pack(tp) => v.is_pack_dirty(s, types, tp)
+    }
+}
+
+/// Replaces a vertex without edges if it is dirty, and answers whether it is.
+priv fn visit_leaf<V: Substitutor>(mut s: Substitution, mut types: TypeStore, mut v: V, item: TypeOrPack) -> bool {
+    if !is_dirty_item(s, types, mut v, item) { return false }
+    match item {
+        .Type(ty) => found_dirty(mut s, mut types, mut v, ty)
+        .Pack(tp) => found_dirty_pack(mut s, mut types, mut v, tp)
+    }
+    true
 }
 
 priv fn visit_scc<V: Substitutor>(mut s: Substitution, mut types: TypeStore, mut v: V, index: u64) {
     let first = s.stack.len()
     while first > 0 {
         first -= 1
-        if s.stack[first] == index { break }
+        if s.stack[first].to_u64() == index { break }
     }
 
-    let dirty = s.nodes[index].dirty
+    let dirty = s.nodes.values[index].has(NODE_DIRTY)
     let i = s.stack.len()
     while !dirty && i > first {
         i -= 1
-        dirty = match s.nodes[s.stack[i]].item {
-            .Type(ty) => v.is_dirty(s, types, ty)
-            .Pack(tp) => v.is_pack_dirty(s, types, tp)
-        }
+        dirty = is_dirty_item(s, types, mut v, s.nodes.keys[s.stack[i]].item())
     }
     if !dirty { return }
 
     i = s.stack.len()
     while i > first {
         i -= 1
-        s.nodes[s.stack[i]].dirty = true
-        match s.nodes[s.stack[i]].item {
+        let member = s.stack[i]
+        s.mark(member.to_u64(), NODE_DIRTY)
+        match s.nodes.keys[member].item() {
             .Type(ty) => found_dirty(mut s, mut types, mut v, ty)
             .Pack(tp) => found_dirty_pack(mut s, mut types, mut v, tp)
         }
@@ -320,9 +362,9 @@ priv fn found_dirty_pack<V: Substitutor>(mut s: Substitution, mut types: TypeSto
     s.new_packs.insert(tp, types.follow_pack(new))
 }
 
-priv fn Substitution.edge(mut s: Substitution, types: TypeStore, ty: TypeId) { s.edges.push(.Type(s.log.follow(types, ty))) }
+priv fn Substitution.edge(mut s: Substitution, types: TypeStore, ty: TypeId) { s.edges.push(s.follow(types, ty).node()) }
 priv fn Substitution.optional_edge(mut s: Substitution, types: TypeStore, ty: Option<TypeId>) { if ty is .Some(x) { s.edge(types, x) } }
-priv fn Substitution.pack_edge(mut s: Substitution, types: TypeStore, tp: TypePackId) { s.edges.push(.Pack(s.log.follow_pack(types, tp))) }
+priv fn Substitution.pack_edge(mut s: Substitution, types: TypeStore, tp: TypePackId) { s.edges.push(s.log.follow_pack(types, tp).node()) }
 
 priv fn Substitution.property_edges(mut s: Substitution, types: TypeStore, props: Props, indexer: Option<TableIndexer>) {
     for p in props.entries {

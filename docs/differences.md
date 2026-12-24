@@ -30,7 +30,8 @@ Everything else is meant to be identical. A difference belongs here only if it i
   `~/.bluau_history`, with the same escaping as isocline.
 - **Profiling.** `--profile` samples at VM interrupt points using elapsed time. This keeps the VM on one thread.
   Timing and stack attribution can vary from upstream's timer thread.
-- **Machine code.** `--codegen` and its variants execute machine code on x64 Linux only. Elsewhere they print the warning of a Luau
+- **Machine code.** `bluau` compiles functions that run a lot unless `--no-codegen` is given, where `luau` needs `--codegen-lazy`
+  for that. `--codegen` and its variants execute machine code on x64 Linux only. Elsewhere they print the warning of a Luau
   build without support and interpret. The code is another one than upstream's, so `--dump-promotion` gives other sizes. Hooks that
   call C functions by their address (`CALL_ATOMIC_*`) can only be printed. `math.sin` and others can differ in the last digit, with and
   without machine code, because they are ported too.

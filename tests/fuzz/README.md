@@ -1,13 +1,14 @@
 # Fuzzing against upstream
 
 `fuzz.py` generates programs, runs each through one of our commands and through upstream's, and keeps every program on which
-they differ. It needs Python 3.10 or later, our commands in `build/` and upstream's in `$LUAU_REF/build`.
+they differ. It needs Python 3.10 or later, our commands in `build/` and upstream's in `$LUAU_REF/build`. `BLUAU_BUILD` names another folder for ours.
 
 ```sh
 . tools/env.sh
 tools/build.sh
 tests/fuzz/fuzz.py run analyze --time 300 --reduce 20      # 300 seconds, shrink the first example of each finding
 tests/fuzz/fuzz.py run run --seed 7 --count 5000           # programs 0 to 4999 of seed 7
+tests/fuzz/fuzz.py run tiers --variants 5 --time 600       # machine code that is made while a program runs
 tests/fuzz/fuzz.py recheck -v                              # what was found before: does it still differ?
 ```
 
@@ -24,12 +25,14 @@ A program depends only on its source, its seed and its number, so `--seed` and `
 | `stress` | `bluau-vm` with `BLUAU_VM_STRESS=1`, which checks the heap at every safe point | tables may list their entries in another order |
 | `native`, `lazy` | `bluau --codegen-cold`, `--codegen-lazy` | every function in machine code, or those that run a lot |
 | `shuffle`, `native-stress` | `bluau-vm --codegen` with `BLUAU_VM_SHUFFLE=1` | the memory of the VM moves whenever machine code calls a helper; the second also checks the heap |
+| `tiers` | `bluau-vm` | the same program interpreted, compiled up front and compiled after 0 to 100 calls and iterations, also with `BLUAU_VM_STRESS` and `BLUAU_VM_SHUFFLE` |
 | `analyze` | `bluau-analyze` | both solvers, default and strict mode, with and without `--annotate` |
 | `complete` | autocomplete at up to 60 positions of a file, plain and with something typed there | `complete/build.sh` builds both sides |
 | `require` | `bluau` on a folder of modules with configuration files | |
 | `config` | `bluau-analyze` on such a folder | |
 
-`--all` gives every program every combination of flags, `--variant=FLAGS` only that one.
+`--all` gives every program every combination of flags, `--variants 5` five of them, `--variant=FLAGS` only that one. Flags and
+environment variables behind a `|` are for our command alone: `--variant="-O2 | --codegen-lazy BLUAU_VM_THRESHOLD=1"`.
 
 ## Programs
 
@@ -40,6 +43,8 @@ A program depends only on its source, its seed and its number, so `--seed` and `
 | `typed` | `typed.py` | programs in which most expressions have the type that is wanted, for the type checker |
 | `runtime` | `runtime.py` | programs that run: shared tables, functions and coroutines that interfere with each other |
 | `chaos` | `chaos.py` | any operator, metamethod, closure and loop on a few shared variables, each statement in a `pcall` |
+| `hot` | `hot.py` | functions that get hot, and then an odd argument, a new metatable, another environment or a collection |
+| `frames` | `frames.py` | functions that enter each other through calls, pcall, coroutines and metamethods, several levels deep |
 | `scenario` | `scenarios.py` | templates aimed at risky places, with random parameters |
 | `nested` | `mutate.py` | very deep and very long programs, around the limits |
 | `corpus` | | upstream's scripts and the snippets in its unit tests, unchanged |

@@ -8,23 +8,22 @@ const SYSTEMV_GPR_ORDER: [RegisterX64; 6] = [RDI, RSI, RDX, RCX, R8, R9]
 /// Common order for first 4 fp arguments on Windows/SystemV
 const XMM_ORDER: [RegisterX64; 4] = [XMM0, XMM1, XMM2, XMM3]
 
-@derive(Copy)
-struct CallArgument {
-    source: OperandX64 = NO_OPERAND_X64
-    target: OperandX64 = NO_OPERAND_X64
-    source_op: IrOp = IrOp {}
-    /// `registers_of` the source
-    source_regs: u32 = 0
-}
-
 /// Passes arguments to a call, moving them in an order that keeps the registers they come from intact.
 ///
 /// Sets of registers are masks of `RegisterX64.unit`, and sets of arguments are masks of their indexes.
 struct IrCallWrapperX64 {
     abi: ABIX64
     inst_idx: u32
-    args: [CallArgument; 6]
     arg_count: u32 = 0
+
+    // What is known of each argument is in tables of its own: reading an argument as a whole right after it was written field by
+    // field would have to wait for that
+    sources: [OperandX64; 6] = [NO_OPERAND_X64; 6]
+    targets: [OperandX64; 6] = [NO_OPERAND_X64; 6]
+    /// The instruction whose value the source holds, if it is one
+    source_insts: [u32; 6] = [INVALID_INST_IDX; 6]
+    /// `registers_of` the source
+    source_regs: [u32; 6] = [0; 6]
     gpr_pos: u32 = 0
     xmm_pos: u32 = 0
     func_op: OperandX64 = NO_OPERAND_X64
@@ -38,7 +37,7 @@ struct IrCallWrapperX64 {
 }
 
 fn IrCallWrapperX64.new(abi: ABIX64, inst_idx: u32 = INVALID_INST_IDX) -> IrCallWrapperX64 {
-    IrCallWrapperX64 { abi, inst_idx, args: [CallArgument {}; 6] }
+    IrCallWrapperX64 { abi, inst_idx }
 }
 
 /// `source_op` is the operand whose value `source` holds.
@@ -50,10 +49,13 @@ fn IrCallWrapperX64.add_argument<S: ToOperandX64>(mut w: IrCallWrapperX64, targe
 @overflow(wrap)
 priv fn IrCallWrapperX64.add_operand(mut w: IrCallWrapperX64, target_size: SizeX64, source: OperandX64, source_op: IrOp) {
     // Instruction operands rely on current instruction index for lifetime tracking
-    assert w.inst_idx != INVALID_INST_IDX || source_op.kind == .None
+    assert w.inst_idx != INVALID_INST_IDX || source_op.kind() == .None
     let i = w.arg_count
     assert i < MAX_CALL_ARGUMENTS
-    w.args[i] = CallArgument { source, target: w.get_next_argument_target(target_size), source_op, source_regs: registers_of(source) }
+    w.sources[i] = source
+    w.targets[i] = w.get_next_argument_target(target_size)
+    w.source_regs[i] = registers_of(source)
+    if source_op.kind() == .Inst { w.source_insts[i] = source_op.index() }
     w.arg_count = i + 1
 
     // On Windows, gpr/xmm register positions move in sync
@@ -80,14 +82,12 @@ priv fn IrCallWrapperX64.call_operand(mut w: IrCallWrapperX64, mut l: IrLowering
     w.func_op = func
     w.func_regs = registers_of(func)
     w.add_uses(w.func_regs)
-    for i in 0..w.arg_count { w.add_uses(w.args[i].source_regs) }
+    for i in 0..w.arg_count { w.add_uses(w.source_regs[i]) }
     let immediates: u32 = 0
     for i in 0..w.arg_count {
-        let arg = w.args[i]
-        if arg.source_op.kind == .Inst {
-            let inst_idx = arg.source_op.index
-
-            // Source registers are recorded separately from source operands in CallArgument
+        let inst_idx = w.source_insts[i]
+        if inst_idx != INVALID_INST_IDX {
+            // Source registers are recorded separately from source operands here
             // If source is the last use of IrInst, clear the register from the operand
             if l.is_last_use_reg(inst_idx, w.inst_idx) {
                 l.regs.locations[inst_idx].reg = NOREG_X64
@@ -96,15 +96,16 @@ priv fn IrCallWrapperX64.call_operand(mut w: IrCallWrapperX64, mut l: IrLowering
                 let _ = l.take_reg(l.regs.locations[inst_idx].reg, INVALID_INST_IDX)
             }
         }
+        let source = w.sources[i]
         // Immediate values are stored at the end since they are not interfering and target register can still be used temporarily
-        if arg.source.is_imm() { immediates |= 1 << i }
-        else if arg.target.is_mem() { w.store_on_stack(mut l, arg) }
-        else if arg.source.is_reg() && arg.source_regs == registers_of(arg.target) {
+        if source.is_imm() { immediates |= 1 << i }
+        else if w.targets[i].is_mem() { w.store_on_stack(mut l, i) }
+        else if source.is_reg() && w.source_regs[i] == registers_of(w.targets[i]) {
             // Skip arguments that are already in their place
-            w.remove_uses(mut l, arg.source_regs)
+            w.remove_uses(mut l, w.source_regs[i])
 
             // If target is not used as source in other arguments, prevent register allocator from giving it out
-            let target = arg.target.base()
+            let target = w.targets[i].base()
             if w.uses[target.unit()] == 0 { l.hold_reg(target) }
 
             // Otherwise, make sure we won't free it when last source use is completed
@@ -119,11 +120,11 @@ priv fn IrCallWrapperX64.call_operand(mut w: IrCallWrapperX64, mut l: IrLowering
         // Find target argument register that is not an active source
         if w.find_non_interfering_argument() is .Some(i) {
             // This section is only for handling register targets
-            let arg = w.args[i]
-            w.remove_uses(mut l, arg.source_regs)
-            assert arg.target.is_reg() && w.uses[arg.target.base().unit()] == 0
-            l.hold_reg(arg.target.base())
-            move_to_target(mut l.build, arg)
+            let target = w.targets[i]
+            w.remove_uses(mut l, w.source_regs[i])
+            assert target.is_reg() && w.uses[target.base().unit()] == 0
+            l.hold_reg(target.base())
+            move_to_target(mut l.build, target.base(), w.sources[i])
             w.candidates &= ~(1 << i)
         } else {
             // If all registers cross-interfere (rcx <- rdx, rdx <- rcx), one has to be renamed
@@ -139,18 +140,18 @@ priv fn IrCallWrapperX64.call_operand(mut w: IrCallWrapperX64, mut l: IrLowering
         immediates &= immediates - 1
 
         // There could be a conflict with the function source register
-        if w.func_regs & registers_of(w.args[i].target) != 0 {
-            w.rename_conflicting_register(mut l, conflicting_register(w.func_op, registers_of(w.args[i].target)))
+        if w.func_regs & registers_of(w.targets[i]) != 0 {
+            w.rename_conflicting_register(mut l, conflicting_register(w.func_op, registers_of(w.targets[i])))
         }
-        if w.args[i].target.is_reg() { l.hold_reg(w.args[i].target.base()) }
-        l.build.mov(w.args[i].target, w.args[i].source)
+        if w.targets[i].is_reg() { l.hold_reg(w.targets[i].base()) }
+        l.build.mov(w.targets[i], w.sources[i])
     }
 
     // Free registers used in the function call
     w.remove_uses(mut l, w.func_regs)
 
     // Just before the call is made, argument registers are all marked as free in register allocator
-    for i in 0..w.arg_count { if w.args[i].target.is_reg() { l.free_reg(w.args[i].target.base()) } }
+    for i in 0..w.arg_count { if w.targets[i].is_reg() { l.free_reg(w.targets[i].base()) } }
     l.preserve_and_free_inst_values()
     l.assert_all_free()
     l.build.call(w.func_op)
@@ -165,17 +166,18 @@ priv fn IrCallWrapperX64.call_operand(mut w: IrCallWrapperX64, mut l: IrLowering
 
 /// Handles an argument that is passed in memory.
 @inline(never)
-priv fn IrCallWrapperX64.store_on_stack(mut w: IrCallWrapperX64, mut l: IrLoweringX64, arg: CallArgument) {
-    if !arg.source.is_mem() {
-        w.remove_uses(mut l, arg.source_regs)
-        l.build.mov(arg.target, arg.source)
+priv fn IrCallWrapperX64.store_on_stack(mut w: IrCallWrapperX64, mut l: IrLoweringX64, i: u32) {
+    let source = w.sources[i]
+    if !source.is_mem() {
+        w.remove_uses(mut l, w.source_regs[i])
+        l.build.mov(w.targets[i], source)
         return
     }
-    let tmp = l.scoped_reg(arg.target.size())
+    let tmp = l.scoped_reg(w.targets[i].size())
     defer { tmp.drop(mut l) }
-    w.remove_uses(mut l, arg.source_regs)
-    if arg.source.size() == .None { l.build.lea(tmp.reg, arg.source) } else { l.build.mov(tmp.reg, arg.source) }
-    l.build.mov(arg.target, tmp.reg)
+    w.remove_uses(mut l, w.source_regs[i])
+    if source.size() == .None { l.build.lea(tmp.reg, source) } else { l.build.mov(tmp.reg, source) }
+    l.build.mov(w.targets[i], tmp.reg)
 }
 
 fn IrCallWrapperX64.suggest_next_argument_register(w: IrCallWrapperX64, mut l: IrLoweringX64, size: SizeX64) -> RegisterX64 {
@@ -214,7 +216,7 @@ priv fn mask_of(reg: RegisterX64) -> u32 { if reg.size_bits() == 0 { 0 } else { 
 priv fn IrCallWrapperX64.find_non_interfering_argument(w: IrCallWrapperX64) -> Option<u32> {
     // Usually it isn't a source of any
     let i = w.candidates.trailing_zeros()
-    if w.uses[w.args[i].target.base().unit()] == 0 { return .Some(i) }
+    if w.uses[w.targets[i].base().unit()] == 0 { return .Some(i) }
     w.find_non_interfering_argument_slow()
 }
 
@@ -226,16 +228,14 @@ priv fn IrCallWrapperX64.find_non_interfering_argument_slow(w: IrCallWrapperX64)
 
         // The sources of the argument itself don't count
         let others = w.func_regs
-        for k in 0..w.arg_count { if k != i && w.candidates >> k & 1 != 0 { others |= w.args[k].source_regs } }
-        if others & registers_of(w.args[i].target) == 0 { return .Some(i) }
+        for k in 0..w.arg_count { if k != i && w.candidates >> k & 1 != 0 { others |= w.source_regs[k] } }
+        if others & registers_of(w.targets[i]) == 0 { return .Some(i) }
         left &= left - 1
     }
     .None
 }
 
-priv fn move_to_target(mut build: AssemblyBuilderX64, arg: CallArgument) {
-    let target = arg.target.base()
-    let source = arg.source
+priv fn move_to_target(mut build: AssemblyBuilderX64, target: RegisterX64, source: OperandX64) {
     if source.is_reg() {
         if source.base().is_xmm() { build.vmovsd_merge(target, source.base(), source.base()) }
         else { build.mov(target, source.base()) }
@@ -248,9 +248,9 @@ priv fn move_to_target(mut build: AssemblyBuilderX64, arg: CallArgument) {
 @inline(never)
 priv fn IrCallWrapperX64.find_conflicting_target(w: IrCallWrapperX64) -> RegisterX64 {
     let targets: u32 = 0
-    for i in 0..w.arg_count { if w.candidates >> i & 1 != 0 { targets |= registers_of(w.args[i].target) } }
+    for i in 0..w.arg_count { if w.candidates >> i & 1 != 0 { targets |= registers_of(w.targets[i]) } }
     for i in 0..w.arg_count {
-        if w.candidates >> i & 1 != 0 && w.args[i].source_regs & targets != 0 { return conflicting_register(w.args[i].source, targets) }
+        if w.candidates >> i & 1 != 0 && w.source_regs[i] & targets != 0 { return conflicting_register(w.sources[i], targets) }
     }
     conflicting_register(w.func_op, targets)
 }
@@ -268,9 +268,9 @@ priv fn IrCallWrapperX64.rename_conflicting_register(mut w: IrCallWrapperX64, mu
     if conflict.is_xmm() { l.build.vmovsd_merge(fresh_reg, conflict, conflict) }
     else { l.build.mov(fresh_reg, conflict) }
     for i in 0..w.arg_count {
-        if w.candidates >> i & 1 != 0 && w.args[i].source_regs & mask_of(conflict) != 0 {
-            w.args[i].source = with_renamed_register(w.args[i].source, conflict, fresh_reg)
-            w.args[i].source_regs ^= mask_of(conflict) | mask_of(fresh_reg)
+        if w.candidates >> i & 1 != 0 && w.source_regs[i] & mask_of(conflict) != 0 {
+            w.sources[i] = with_renamed_register(w.sources[i], conflict, fresh_reg)
+            w.source_regs[i] ^= mask_of(conflict) | mask_of(fresh_reg)
             w.add_uses(mask_of(fresh_reg))
             w.remove_uses(mut l, mask_of(conflict))
         }

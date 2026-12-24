@@ -1,0 +1,373 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+// What the tests inside of `Subtyping` hand to each other, and what they remember.
+
+/// What one test found out: upstream's `SubtypingResult`.
+///
+/// There are very many, and nearly all have nothing but flags. So this is `Copy`, and whatever takes memory is in the
+/// `AnswerLog`. `AnswerLog.result` makes a `SubtypingResult` for the outside.
+@derive(Copy)
+priv struct Answer {
+    /// The `ANSWER_` bits
+    flags: u32 = 0
+    /// Why it isn't a subtype: a step in `AnswerLog.steps`, counted from 1. 0 is an empty reasoning.
+    reasons: u32 = 0
+    /// What to report besides: one of `AnswerLog.issues`, counted from 1. 0 is nothing.
+    issues: u32 = 0
+}
+
+/// `isSubtype`
+priv const ANSWER_YES: u32 = 1
+/// `normalizationTooComplex`
+priv const ANSWER_TOO_COMPLEX: u32 = 2
+/// `isCacheable` is false.
+priv const ANSWER_FOR_NOW: u32 = 4
+/// `isErrorSuppressing`
+priv const ANSWER_SUPPRESSING: u32 = 8
+/// `assumingConstraints`
+priv const ANSWER_ASSUMING: u32 = 16
+/// There is no answer yet, and `reasons` is the slot of the two types in the cache. Never comes out of a test.
+priv const ANSWER_OPEN: u32 = 32
+/// Only in the cache: we are inside of the test of these two types.
+priv const ANSWER_ACTIVE: u32 = 64
+/// Only in the cache: the rest is an answer.
+priv const ANSWER_KNOWN: u32 = 128
+
+/// `SubtypingResult{isSubtype}`
+@inline
+priv fn answer(is_subtype: bool) -> Answer { Answer { flags: if is_subtype { ANSWER_YES } else { 0 } } }
+
+/// `SubtypingResult{false, /* normalizationTooComplex */ true}`
+priv fn answer_too_complex() -> Answer { Answer { flags: ANSWER_TOO_COMPLEX } }
+
+/// `SubtypingResult{isSubtype, /* normalizationTooComplex */ false, /* isCacheable */ false}`
+priv fn answer_for_now(is_subtype: bool) -> Answer { Answer { flags: if is_subtype { ANSWER_YES | ANSWER_FOR_NOW } else { ANSWER_FOR_NOW } } }
+
+@inline
+priv fn has_flag(a: Answer, flag: u32) -> bool { a.flags & flag != 0 }
+
+/// How a reasoning came about. Most are never read, so a test only notes what upstream does to its `DenseHashSet` at
+/// this point, and `reasoning_of` does it when somebody asks. There can be many, so this has the fields of a
+/// `PathComponent` in as little space as possible.
+@derive(Copy)
+priv struct ReasonStep {
+    kind: StepKind
+    part: PartKind = .Field
+    value: u32 = 0
+    /// The step before
+    of: u32
+}
+
+@derive(Copy, Eq)
+priv enum StepKind {
+    /// `withSubComponent`, `withSuperComponent` and `withBothComponent`
+    WithinSub, WithinSuper, WithinBoth
+    /// `withSubPath` and `withSuperPath`, where the first of the two components is the tail or the metatable.
+    WithinSubTail, WithinSubMetatable, WithinSuperTail
+    /// `withPropertyModifierViolation`
+    Violation
+    /// The types are the other way around.
+    TurnedAround
+    Invariant
+    /// It has no reasons any more, but upstream's table keeps its size.
+    Cleared
+    /// `mergeReasonings`, where `value` is the second step.
+    Joined
+}
+
+/// What `value` is.
+@derive(Copy, Eq) priv enum PartKind { Read, Write, Index, UnionIndex, IntersectionIndex, Field, PackField, PackSlice, Reduction, GenericPackMapping }
+
+priv const TYPE_FIELDS: [TypeField; 8] = [.Table, .Metatable, .LowerBound, .UpperBound, .IndexLookup, .IndexResult, .Negated, .Variadic]
+priv const PACK_FIELDS: [PackField; 3] = [.Arguments, .Returns, .Tail]
+
+priv fn pack_component(c: PathComponent) -> (PartKind, u32) {
+    match c {
+        .Property { name, is_read } => (if is_read { .Read } else { .Write }, name.raw)
+        .Index(i) => (match i.kind { .Pack => PartKind.Index, .Union => .UnionIndex, .Intersection => .IntersectionIndex }, i.index.to_u32())
+        .Type(field) => (.Field, type_field_number(field))
+        .Pack(field) => (.PackField, pack_field_number(field))
+        .PackSlice(start) => (.PackSlice, start.to_u32())
+        .Reduction(ty) => (.Reduction, ty.raw)
+        .GenericPackMapping(tp) => (.GenericPackMapping, tp.raw)
+    }
+}
+
+priv fn unpack_component(part: PartKind, value: u32) -> PathComponent {
+    match part {
+        .Read => PathComponent.read(Name { raw: value })
+        .Write => PathComponent.write(Name { raw: value })
+        .Index => PathComponent.index(value.to_u64())
+        .UnionIndex => PathComponent.union_index(value.to_u64())
+        .IntersectionIndex => PathComponent.intersection_index(value.to_u64())
+        .Field => .Type(TYPE_FIELDS[value.to_u64()])
+        .PackField => .Pack(PACK_FIELDS[value.to_u64()])
+        .PackSlice => .PackSlice(value.to_u64())
+        .Reduction => .Reduction(TypeId { raw: value })
+        .GenericPackMapping => .GenericPackMapping(TypePackId { raw: value })
+    }
+}
+
+priv enum AnswerIssue {
+    Error(TypeError)
+    Mismatch(GenericBoundsMismatch)
+    /// The issues of two answers, in this order
+    Both(u32, u32)
+}
+
+/// The memory behind the answers of a `Subtyping`, which stays as long as the cache refers to it.
+priv struct AnswerLog {
+    steps: Vec<ReasonStep> = []
+    issues: Vec<AnswerIssue> = []
+    /// How much of both the cache may refer to
+    kept_steps: u64 = 0
+    kept_issues: u64 = 0
+}
+
+priv fn add_step(mut log: AnswerLog, step: ReasonStep) -> u32 {
+    log.steps.push(step)
+    log.steps.len().to_u32()
+}
+
+priv fn add_issue(mut log: AnswerLog, move issue: AnswerIssue) -> u32 {
+    log.issues.push(move issue)
+    log.issues.len().to_u32()
+}
+
+/// Upstream's `push_back` on the errors or mismatches of a result
+priv fn report_issue(mut log: AnswerLog, mut a: Answer, move issue: AnswerIssue) {
+    let added = add_issue(mut log, move issue)
+    join_issues(mut log, mut a, added)
+}
+
+priv fn join_issues(mut log: AnswerLog, mut a: Answer, issues: u32) {
+    if issues == 0 { return }
+    a.issues = if a.issues == 0 { issues } else { add_issue(mut log, .Both(a.issues, issues)) }
+}
+
+/// Merging makes a new table even if there is nothing to merge.
+priv fn join_reasons(mut log: AnswerLog, a: u32, b: u32) -> u32 {
+    if has_no_reasons(log, a) && has_no_reasons(log, b) { 0 } else { add_step(mut log, ReasonStep { kind: .Joined, value: b, of: a }) }
+}
+
+priv fn has_no_reasons(log: AnswerLog, step: u32) -> bool { step == 0 || log.steps[step.to_u64() - 1].kind == .Cleared }
+
+/// `andAlso`: both must hold.
+@inline
+priv fn and_also(mut log: AnswerLog, mut a: Answer, other: Answer) {
+    // Most tests succeed, and that changes nothing.
+    if other.flags != ANSWER_YES || other.issues != 0 { and_also_noting(mut log, mut a, other) }
+}
+
+priv fn and_also_noting(mut log: AnswerLog, mut a: Answer, other: Answer) {
+    // If the other result is not a subtype, we want to join all of its
+    // reasonings to this one. If this result already has reasonings of its own,
+    // those need to be attributed here whenever this _also_ failed.
+    if !has_flag(other, ANSWER_YES) { a.reasons = if has_flag(a, ANSWER_YES) { other.reasons } else { join_reasons(mut log, a.reasons, other.reasons) } }
+    a.flags = (a.flags & other.flags & ANSWER_YES) | ((a.flags | other.flags) & ~ANSWER_YES)
+    join_issues(mut log, mut a, other.issues)
+}
+
+/// `orElse`: one of the two must hold.
+priv fn or_else(mut log: AnswerLog, mut a: Answer, other: Answer) {
+    // If this result is a subtype, we do not join the reasoning lists. If this
+    // result is not a subtype, but the other is a subtype, we want to _clear_
+    // our reasoning list. If both results are not subtypes, we join the
+    // reasoning lists.
+    let taken = other.flags & (ANSWER_YES | ANSWER_TOO_COMPLEX | ANSWER_FOR_NOW)
+    if !has_flag(a, ANSWER_YES) {
+        if has_flag(other, ANSWER_YES) {
+            a.reasons = 0
+            a.flags = (a.flags & ~ANSWER_ASSUMING) | (other.flags & ANSWER_ASSUMING)
+        } else {
+            a.reasons = join_reasons(mut log, a.reasons, other.reasons)
+            taken |= other.flags & ANSWER_SUPPRESSING
+        }
+    } else if has_flag(other, ANSWER_YES) {
+        a.flags &= other.flags | ~ANSWER_ASSUMING
+    }
+    a.flags |= taken
+    join_issues(mut log, mut a, other.issues)
+}
+
+// Upstream drops the reasoning of a successful result, so there is nothing to note for one.
+
+/// `withSubComponent`
+@inline
+priv fn within_sub(mut log: AnswerLog, a: Answer, c: PathComponent) -> Answer { if has_flag(a, ANSWER_YES) { a } else { note_within(mut log, a, .WithinSub, c) } }
+
+/// `withSuperComponent`
+@inline
+priv fn within_super(mut log: AnswerLog, a: Answer, c: PathComponent) -> Answer { if has_flag(a, ANSWER_YES) { a } else { note_within(mut log, a, .WithinSuper, c) } }
+
+/// `withBothComponent`
+@inline
+priv fn within_both(mut log: AnswerLog, a: Answer, c: PathComponent) -> Answer { if has_flag(a, ANSWER_YES) { a } else { note_within(mut log, a, .WithinBoth, c) } }
+
+/// Any step that adds to the paths
+priv fn note_within(mut log: AnswerLog, a: Answer, kind: StepKind, c: PathComponent) -> Answer {
+    if has_flag(a, ANSWER_YES) { return a }
+    let (part, value) = pack_component(c)
+    Answer { reasons: add_step(mut log, ReasonStep { kind, part, value, of: a.reasons }), ..a }
+}
+
+/// Any other step
+priv fn note_step(mut log: AnswerLog, a: Answer, kind: StepKind) -> Answer { Answer { reasons: add_step(mut log, ReasonStep { kind, of: a.reasons }), ..a } }
+
+/// Turns a covariant result into a contravariant one, whose types are the other way around.
+///
+/// If we don't swap the paths here, we will end up producing an invalid path
+/// whenever we involve contravariance. We'll end up appending path
+/// components that should belong to the supertype to the subtype, and vice
+/// versa.
+@inline
+priv fn turned_around(mut log: AnswerLog, a: Answer) -> Answer { if has_flag(a, ANSWER_YES) { a } else { note_step(mut log, a, .TurnedAround) } }
+
+@inline
+priv fn made_invariant(mut log: AnswerLog, a: Answer) -> Answer { if has_flag(a, ANSWER_YES) { a } else { note_step(mut log, a, .Invariant) } }
+
+/// `reasoning.clear()`
+priv fn without_reasons(mut log: AnswerLog, a: Answer) -> Answer {
+    if has_no_reasons(log, a.reasons) { a } else { note_step(mut log, a, .Cleared) }
+}
+
+// Reading
+
+/// The answer for the outside
+priv fn result_of(log: AnswerLog, names: NameTable, a: Answer) -> SubtypingResult {
+    let result = SubtypingResult {
+        is_subtype: has_flag(a, ANSWER_YES), normalization_too_complex: has_flag(a, ANSWER_TOO_COMPLEX), is_cacheable: !has_flag(a, ANSWER_FOR_NOW),
+        is_error_suppressing: has_flag(a, ANSWER_SUPPRESSING), assuming_constraints: has_flag(a, ANSWER_ASSUMING)
+    }
+    if !result.is_subtype && a.reasons != 0 { result.reasoning = reasoning_of(log, names, a.reasons) }
+    let pending: Vec<u32> = []
+    if a.issues != 0 { pending.push(a.issues) }
+    while pending.try_pop() is .Some(at) {
+        match log.issues[at.to_u64() - 1] {
+            .Error(e) => result.errors.push(e.clone())
+            .Mismatch(m) => result.generic_bounds_mismatches.push(m.clone())
+            .Both(first, second) => {
+                pending.push(second)
+                pending.push(first)
+            }
+        }
+    }
+    result
+}
+
+/// Does what the steps say. Several can refer to the same one, because the cache does.
+priv fn reasoning_of(log: AnswerLog, names: NameTable, last: u32) -> SubtypingReasonings {
+    // The steps that matter, and how many others need each.
+    let uses: Map<u32, u32> = Map.new()
+    let needed: Vec<u32> = [last]
+    let i: u64 = 0
+    while i < needed.len() {
+        let x = log.steps[needed[i].to_u64() - 1]
+        for input in [x.of, if x.kind == .Joined { x.value } else { 0 }] {
+            if input == 0 { continue }
+            let known = uses.get_cloned(input) ?? 0
+            uses.insert(input, known + 1)
+            if known == 0 { needed.push(input) }
+        }
+        i += 1
+    }
+
+    // A step only refers to earlier ones.
+    needed.sort()
+    let done: Map<u32, SubtypingReasonings> = Map.new()
+    for step in needed {
+        let x = log.steps[step.to_u64() - 1]
+        let r = take_input(mut done, mut uses, x.of)
+        // The value of a join is a step.
+        let c: PathComponent = if x.kind == .Joined { .Pack(.Tail) } else { unpack_component(x.part, x.value) }
+        match x.kind {
+            .WithinSub => r.prefix_sub(names, [c])
+            .WithinSuper => r.prefix_super(names, [c])
+            .WithinBoth => {
+                r.prefix_sub(names, [c])
+                r.prefix_super(names, [c])
+            }
+            .WithinSubTail => r.prefix_sub(names, [.Pack(.Tail), c])
+            .WithinSubMetatable => r.prefix_sub(names, [.Type(.Metatable), c])
+            .WithinSuperTail => r.prefix_super(names, [.Pack(.Tail), c])
+            .Violation => r.mark_property_modifier_violation()
+            .TurnedAround => r.turn_around(names)
+            .Invariant => r.make_invariant(names)
+            .Cleared => r.clear()
+            .Joined => merge_reasonings(mut r, take_input(mut done, mut uses, x.value))
+        }
+        if step == last { return r }
+        done.insert(step, move r)
+    }
+    SubtypingReasonings {}
+}
+
+/// What came out of an earlier step. Its last user gets it, the others a copy.
+priv fn take_input(mut done: Map<u32, SubtypingReasonings>, mut uses: Map<u32, u32>, step: u32) -> SubtypingReasonings {
+    if step == 0 { return SubtypingReasonings {} }
+    let left = uses.get_cloned(step) ?? 0
+    if left > 1 {
+        uses.insert(step, left - 1)
+        return done.get_cloned(step) ?? SubtypingReasonings {}
+    }
+    done.remove(step) ?? SubtypingReasonings {}
+}
+
+// The cache
+
+/// Two followed types, and what we know about them: an answer with ANSWER_KNOWN, ANSWER_ACTIVE, or nothing yet.
+@derive(Copy) priv struct AnswerSlot { sub: TypeId = NO_TYPE, super: TypeId = NO_TYPE, answer: Answer = Answer {} }
+
+/// `resultCache` and `seenTypes` in one: open addressing by the two ids. Nothing is ever removed, so a slot keeps its
+/// place until the table grows. The length is zero or a power of two.
+priv struct AnswerCache { slots: Vec<AnswerSlot> = [], used: u64 = 0 }
+
+@inline
+@overflow(wrap)
+priv fn hash_pair(sub: TypeId, super: TypeId) -> u64 {
+    let x = ((sub.raw.to_u64() << 32) | super.raw.to_u64()) * 0x9e37_79b9_7f4a_7c15
+    x ^ (x >> 32)
+}
+
+/// The slot of the pair, or the free one where it belongs. There must be a free one.
+@inline
+priv fn find_answer(slots: [AnswerSlot], sub: TypeId, super: TypeId) -> u64 {
+    let mask = slots.len() - 1
+    let i = hash_pair(sub, super) & mask
+    while slots[i].sub != NO_TYPE && (slots[i].sub != sub || slots[i].super != super) { i = (i + 1) & mask }
+    i
+}
+
+/// The slot of the pair, which gets one if it had none.
+priv fn slot_of(mut cache: AnswerCache, sub: TypeId, super: TypeId) -> u64 {
+    if cache.used * 4 >= cache.slots.len() * 3 { grow_cache(mut cache) }
+    let i = find_answer(cache.slots, sub, super)
+    if cache.slots[i].sub == NO_TYPE {
+        cache.slots[i] = AnswerSlot { sub, super }
+        cache.used += 1
+    }
+    i
+}
+
+@cold
+priv fn grow_cache(mut cache: AnswerCache) {
+    let size = if cache.slots.is_empty() { 16 } else { cache.slots.len() * 2 }
+    let old = std.mem.replace(mut cache.slots, Vec.filled(size, AnswerSlot {}))
+    for slot in old {
+        if slot.sub == NO_TYPE { continue }
+        let i = find_answer(cache.slots, slot.sub, slot.super)
+        cache.slots[i] = slot
+    }
+}
+
+/// Puts an answer into its slot. One that isn't cacheable leaves the slot without any.
+priv fn keep_answer(mut cache: AnswerCache, mut log: AnswerLog, slot: u64, a: Answer, is_cacheable: bool) {
+    if !is_cacheable {
+        cache.slots[slot].answer = Answer {}
+        return
+    }
+    cache.slots[slot].answer = Answer { flags: a.flags | ANSWER_KNOWN, ..a }
+    if a.reasons != 0 { log.kept_steps = std.num.max(log.kept_steps, a.reasons.to_u64()) }
+    if a.issues != 0 { log.kept_issues = std.num.max(log.kept_issues, a.issues.to_u64()) }
+}

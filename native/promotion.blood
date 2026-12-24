@@ -2,8 +2,10 @@
 /// Compiles interpreted functions once they have run a lot, and compiles functions again with what their machine code recorded about
 /// the types of values (the parts of upstream's `CodeGenContext.cpp` for `enableRuntimeCompilation`).
 ///
-/// The collector looks at every function it marks (`examine`), and at the end of its cycle the ones worth it are compiled (`commit`).
-/// An embedder forwards `examine_function` and `commit_functions` of `luau.vm.Host` to these two.
+/// The interpreter counts, and hands a function to `promote` when it is worth it, in the middle of a run: at a call or an iteration of
+/// a loop, which goes on in machine code. For the second part, the collector looks at every function with machine code that it marks
+/// (`examine`), and at the end of its cycle the ones worth it are compiled again (`commit`). An embedder forwards `promote_function`,
+/// `examine_function` and `commit_functions` of `luau.vm.Host` to these three.
 namespace luau.native
 
 /// Number of counter hits after which the function might be rebuilt
@@ -12,8 +14,10 @@ const REBUILD_COUNTER_HITS: u32 = 10000
 const RELIABLE_FEEDBACK_HITS: u32 = 2000
 /// Maximum number of times a single function can be rebuilt
 const MAX_FUNCTION_REBUILDS: u32 = 5
-/// Number of calls and loop iterations after which an interpreted function is compiled
-const NATIVE_COMPILATION_HIT_THRESHOLD: u32 = 20000
+/// How often a function has to run in the interpreter before it is compiled
+const NATIVE_COMPILATION_HIT_THRESHOLD: u32 = 2000
+/// The interpreter looks at one in this many calls and iterations of loops
+const PROMOTION_PERIOD: u32 = 64
 
 @derive(Copy)
 struct RecordedRegTags { pcpos: u32, reg: u8, tag_mask: u32, hits: u64 }
@@ -42,6 +46,9 @@ pub enum PromotionKind {
 /// What has to be remembered between collections. An embedder keeps one of these for each VM.
 pub struct Promotion {
     pub what: PromotionKind = .Recompile
+    /// How often a function runs in the interpreter before it is compiled, where a loop counts by its part of the function. With 0,
+    /// functions are compiled at their first call, and with 1 or less, loops are entered after one iteration.
+    pub threshold: u32 = NATIVE_COMPILATION_HIT_THRESHOLD
     /// What `commit` did, for a log: the caller takes the lines out.
     pub log: Vec<str> = []
     pub keep_log: bool = false
@@ -50,6 +57,15 @@ pub struct Promotion {
 }
 
 pub fn Promotion.new(what: PromotionKind = .Recompile, keep_log: bool = false) -> Promotion { Promotion { what, keep_log } }
+
+/// Makes the interpreter count for `promote`, if machine code can be executed here. Nothing else is needed at the start: the first
+/// function that is compiled does the rest.
+pub fn Promotion.start(state: Promotion, mut vm: luau.vm.Vm) {
+    if state.what != .All || !is_supported() { return }
+    vm.machine.threshold = state.threshold
+    vm.machine.period = std.num.clamp(state.threshold / 16, 1, PROMOTION_PERIOD)
+    vm.machine.ticks = vm.machine.period
+}
 
 /// A counter in `Proto.execdata`, behind the positions of the instructions. `data` is `{ uint8_t expectedTag + 1, uint8_t vmReg,
 /// uint16_t tagMask }` or `{ uint8_t firstTag + 1, uint8_t vmReg, uint16_t flags }`.
@@ -79,13 +95,11 @@ fn counter_signals_rebuild(c: NativeCounter) -> bool {
 /// The collector has reached a function: notes it if it should be compiled at the end of the cycle.
 pub fn examine(mut state: Promotion, mut vm: luau.vm.Vm, id: luau.vm.ProtoId) {
     let p: view luau.vm.Proto = vm.heap.protos[id.raw]
+    if p.exectarget == 0 { return }
     let wanted = false
     let lock = false
     if p.execflags & luau.vm.PEF_DEBUGLOCKED != 0 || !p.optimized.is_none() || p.funid == 0 {
         lock = true
-    } else if p.exectarget == 0 {
-        // a function without machine code: promotion has to be enabled, and it has to have run enough
-        if state.what == .All { wanted = p.execcount >= NATIVE_COMPILATION_HIT_THRESHOLD } else { lock = true }
     } else {
         let count = count_counters(p)
         // without any counters, there is no need to examine it any more
@@ -212,8 +226,27 @@ fn log_history(vm: luau.vm.Vm, id: u32, history: FunctionBuildHistory) -> str {
     out
 }
 
-/// Compiles the functions that `examine` noted since the last time. Interpreted functions are compiled in place, others are rebuilt
-/// into a copy, so that calls which are running go on in the old code.
+/// Compiles an interpreted function in place. If that isn't possible, it stays interpreted for good, and the same for all of them
+/// if this computer can't execute machine code at all.
+pub fn promote(mut state: Promotion, mut vm: luau.vm.Vm, id: luau.vm.ProtoId, options: luau.codegen.CompilationOptions, instruction_limit: u32 = luau.codegen.HEURISTICS_INSTRUCTION_LIMIT)
+    -> Option<CompilationOutcome> needs { Engine, luau.codegen.HostIrHooks }
+{
+    if !create_here(mut vm) {
+        vm.machine.threshold = luau.vm.NONE
+        return .None
+    }
+    vm.heap.protos[id.raw].execcount = 0
+    if state.keep_log { state.log.push("${describe(vm, id.raw)} promoting to native") }
+    let outcome = compile_functions(mut vm, [id.raw], options, instruction_limit, [])
+    if vm.heap.protos[id.raw].exectarget == 0 {
+        vm.heap.protos[id.raw].execflags |= luau.vm.PEF_EXECLOCKED
+        if state.keep_log { state.log.push("${describe(vm, id.raw)} failed to compile") }
+    }
+    .Some(outcome)
+}
+
+/// Compiles the functions that `examine` noted since the last time. They are rebuilt into a copy, so that calls which are running go on
+/// in the old code.
 pub fn commit(mut state: Promotion, mut vm: luau.vm.Vm, options: luau.codegen.CompilationOptions, instruction_limit: u32 = luau.codegen.HEURISTICS_INSTRUCTION_LIMIT)
     -> Option<CompilationOutcome> needs { Engine, luau.codegen.HostIrHooks, luau.vm.Host }
 {
@@ -222,16 +255,8 @@ pub fn commit(mut state: Promotion, mut vm: luau.vm.Vm, options: luau.codegen.Co
     let feedbacks: Vec<luau.codegen.BytecodeFeedback> = []
     for id in std.mem.take(mut state.pending) {
         // Rechecking failure conditions since the time function was examined
-        if vm.heap.protos[id].execflags & luau.vm.PEF_DEBUGLOCKED != 0 || !vm.heap.protos[id].optimized.is_none() {
+        if vm.heap.protos[id].exectarget == 0 || vm.heap.protos[id].execflags & luau.vm.PEF_DEBUGLOCKED != 0 || !vm.heap.protos[id].optimized.is_none() {
             vm.heap.protos[id].execflags |= luau.vm.PEF_EXECLOCKED
-            continue
-        }
-        if vm.heap.protos[id].exectarget == 0 {
-            sources.push(id)
-            ids.push(id)
-            feedbacks.push(luau.codegen.BytecodeFeedback {})
-            vm.heap.protos[id].execcount = 0
-            if state.keep_log { state.log.push("${describe(vm, id)} promoting to native") }
             continue
         }
         let funid = vm.heap.protos[id].funid
@@ -275,8 +300,8 @@ pub fn commit(mut state: Promotion, mut vm: luau.vm.Vm, options: luau.codegen.Co
     for i in 0..ids.len() {
         let id = sources[i]
         let copy = ids[i]
-        // The first promotion is in place. A copy without code is garbage.
-        if copy == id || vm.heap.protos[copy].exectarget == 0 { continue }
+        // A copy without code is garbage.
+        if vm.heap.protos[copy].exectarget == 0 { continue }
         vm.heap.protos[copy].deoptimized = luau.vm.ProtoId { raw: id }
         vm.heap.protos[id].optimized = luau.vm.ProtoId { raw: copy }
         vm.barrier(luau.vm.LUA_TPROTO, id, luau.vm.Value.proto(luau.vm.ProtoId { raw: copy }))

@@ -5,8 +5,9 @@ namespace luau.compiler
 // recorded in postorder, so children have bytecode ids when a parent emits their closures.
 priv struct TreeIndex {
     order: Vec<(luau.ast.FunctionId, luau.ast.ExprId)> = []
-    shape_stats: Vec<luau.ast.StatId> = []
+    shapes: ShapeVisitor
     calls: Vec<luau.ast.ExprId> = []
+    interpolated: Vec<luau.ast.ExprId> = []
     // The Return statements of a function, not of functions inside it, are a range of `returned`.
     returns: Vec<(u32, u32)>
     returned: Vec<luau.ast.StatId> = []
@@ -21,91 +22,237 @@ priv struct TreeIndex {
     classes: bool = false
     getfenv: bool = false
     setfenv: bool = false
+    // What there is to fold, in the order in which its declarations are visible.
+    folds: Vec<FoldItem> = []
+    // Whether to fold at all, and calls and members of libraries too.
+    fold: bool
+    fold_library: bool
+    // The library with constants, NO_NAME unless they fold, and whether the host has others.
+    math_name: luau.ast.Name
+    host_constants: bool
+    // Whether something was found that only folding the whole tree handles.
+    fold_all: bool = false
+    char_name: luau.ast.Name
 }
 
-priv fn new_tree_index(a: luau.ast.Ast, root: luau.ast.StatId) -> TreeIndex {
+@derive(Copy)
+priv enum FoldItem { Expr(luau.ast.ExprId), Local(luau.ast.StatId) }
+
+// What the walk expects of folding an expression. Nearly all are FOLDS_NOT, and folding skips those: it only visits the
+// outermost ones that may turn out to be constants. Literals are constants at once. A table with constant fields isn't a
+// constant itself.
+priv const FOLDS_NOT: u8 = 0
+priv const FOLDS_NOW: u8 = 1
+priv const FOLDS_LATER: u8 = 2
+priv const FOLDS_FIELDS: u8 = 3
+
+priv fn new_tree_index(p: Analysis, a: luau.ast.Ast, root: luau.ast.StatId) -> TreeIndex {
+    let level = p.options.optimization_level
     TreeIndex {
         returns: filled<(u32, u32)>(a.functions.len(), (0, 0))
+        shapes: new_shape_visitor(a)
         block: root
         getfenv_name: a.names.get("getfenv")
         setfenv_name: a.names.get("setfenv")
+        fold: level >= 1
+        fold_library: level >= 2
+        math_name: if level >= 2 { a.names.get("math") } else { luau.ast.NO_NAME }
+        host_constants: level >= 2 && !p.options.known_members.is_empty()
+        char_name: a.names.get("char")
     }
 }
 
 // All at once, because each write to an element of a Vec costs a test.
 @inline
-priv fn use_variable(mut v: Variable, x: luau.ast.ExprId, upvalue: bool, escapes: bool) {
+priv fn use_variable(mut v: Variable, x: luau.ast.ExprId, upvalue: bool, escapes: bool) -> u8 {
     v.last_used = .Some(x)
     v.non_lexical_use = v.non_lexical_use || upvalue
     v.escapes = v.escapes || escapes
+    if v.written { FOLDS_NOT } else { v.kind }
 }
 
 @inline
-priv fn declare_variable(mut v: Variable, block: luau.ast.StatId, init: Option<luau.ast.ExprId>, exported: bool) {
+priv fn declare_variable(mut v: Variable, block: luau.ast.StatId, init: Option<luau.ast.ExprId>, exported: u8) {
     v.owner = .Some(block)
     v.init = init
     v.exported = exported
 }
 
+@inline(always)
+priv fn literal(mut p: Analysis, t: TreeIndex, x: luau.ast.ExprId, k: Constant) -> u8 {
+    if t.fold { p.constants[x.raw] = k }
+    FOLDS_NOW
+}
+
+// Nothing around this expression can be a constant, so it is the outermost one.
+@inline(always)
+priv fn fold_later(mut t: TreeIndex, x: luau.ast.ExprId, kind: u8) {
+    if kind == FOLDS_LATER { t.folds.push(.Expr(x)) }
+}
+
 // `escapes` says that the value is used where a constant table must not be: other code could change it there.
 // Only the operands that a value passes through unchanged inherit it.
-priv fn walk_expr(mut p: Analysis, mut t: TreeIndex, a: luau.ast.Ast, x: luau.ast.ExprId, escapes: bool) {
+@inline(always)
+priv fn walk_expr(mut p: Analysis, mut t: TreeIndex, a: luau.ast.Ast, x: luau.ast.ExprId, escapes: bool) -> u8 {
     match a.expr_kind(x) {
-        .ConstantNil | .ConstantBool(_) | .ConstantNumber { .. } | .ConstantString { .. } | .Varargs => ()
-        .Local { local, upvalue } => {
-            use_variable(mut p.variables[local.raw], x, upvalue, escapes)
-        }
-        .Global(name) => {
-            if name == t.getfenv_name { t.getfenv = true }
-            if name == t.setfenv_name { t.setfenv = true }
-        }
-        .Group(expr) | .TypeAssertion { expr, .. } | .Instantiate { expr, .. } => walk_expr(mut p, mut t, a, expr, escapes)
-        .IndexName { expr, .. } | .Unary { expr, .. } => walk_expr(mut p, mut t, a, expr, false)
-        .Call { func, args, r#self, .. } => {
-            if r#self { walk_target(mut p, mut t, a, func) }
-            else {
-                t.calls.push(x)
-                walk_expr(mut p, mut t, a, func, false)
-            }
-            for arg in a.list(args) { walk_expr(mut p, mut t, a, arg, true) }
-        }
-        .IndexExpr { expr, index } => {
-            walk_expr(mut p, mut t, a, expr, false)
-            walk_expr(mut p, mut t, a, index, true)
-        }
-        .Function(id) => walk_function(mut p, mut t, a, x, id)
-        .Table(items) => {
-            for item in a.list(items) {
-                if item.key is .Some(key) { walk_expr(mut p, mut t, a, key, true) }
-                walk_expr(mut p, mut t, a, item.value, true)
-            }
-        }
-        .Binary { op, left, right } => {
-            // Comparisons require matching metamethods, and/or have none.
-            let inner = if op is .And | .Or { escapes } else { !comparison(op) }
-            walk_expr(mut p, mut t, a, left, inner)
-            walk_expr(mut p, mut t, a, right, inner)
-        }
-        .IfElse { condition, condition_local, true_expr, false_expr, .. } => {
-            if condition_local is .Some(v) { p.variables[v.raw].init = .Some(condition) }
-            walk_expr(mut p, mut t, a, condition, condition_local.is_some())
-            walk_expr(mut p, mut t, a, true_expr, escapes)
-            walk_expr(mut p, mut t, a, false_expr, escapes)
-        }
-        .InterpString { expressions, .. } | .Error { expressions, .. } => {
-            for e in a.list(expressions) { walk_expr(mut p, mut t, a, e, false) }
-        }
+        // More than half of all expressions, and not worth a call.
+        .ConstantNil => literal(mut p, t, x, .Nil)
+        .ConstantBool(v) => literal(mut p, t, x, .Boolean(v))
+        .ConstantNumber { value, .. } => literal(mut p, t, x, .Number(value))
+        .ConstantString { value, .. } => literal(mut p, t, x, .String(value))
+        .Varargs => FOLDS_NOT
+        .Local { local, upvalue } => use_variable(mut p.variables[local.raw], x, upvalue, escapes)
+        _ => walk_node(mut p, mut t, a, x, escapes)
     }
 }
 
-// Something that is assigned to or called as a method: the table escapes, the field doesn't.
-priv fn walk_target(mut p: Analysis, mut t: TreeIndex, a: luau.ast.Ast, x: luau.ast.ExprId) {
+// An expression that no other one contains.
+@inline(always)
+priv fn walk_root(mut p: Analysis, mut t: TreeIndex, a: luau.ast.Ast, x: luau.ast.ExprId, escapes: bool) {
+    let kind = walk_expr(mut p, mut t, a, x, escapes)
+    fold_later(mut t, x, kind)
+}
+
+@inline(never)
+priv fn walk_node(mut p: Analysis, mut t: TreeIndex, a: luau.ast.Ast, x: luau.ast.ExprId, escapes: bool) -> u8 {
     match a.expr_kind(x) {
-        .IndexName { expr, .. } => walk_expr(mut p, mut t, a, expr, true)
-        .IndexExpr { expr, index } => {
-            walk_expr(mut p, mut t, a, expr, true)
-            walk_expr(mut p, mut t, a, index, true)
+        .Global(name) => {
+            if name == t.getfenv_name { t.getfenv = true }
+            if name == t.setfenv_name { t.setfenv = true }
+            FOLDS_NOT
         }
+        .Group(expr) | .TypeAssertion { expr, .. } | .Instantiate { expr, .. } => {
+            let kind = walk_expr(mut p, mut t, a, expr, escapes)
+            if kind == FOLDS_NOW { FOLDS_LATER } else { kind }
+        }
+        .IndexName { expr, .. } => walk_member(mut p, mut t, a, expr, false)
+        .IndexExpr { expr, index } => walk_element(mut p, mut t, a, expr, index, false)
+        .Unary { expr, .. } => if walk_expr(mut p, mut t, a, expr, false) == FOLDS_NOT { FOLDS_NOT } else { FOLDS_LATER }
+        .Call { func, args, r#self, .. } => {
+            let callee = FOLDS_NOT
+            if r#self { callee = walk_target(mut p, mut t, a, func) }
+            else {
+                t.calls.push(x)
+                callee = walk_expr(mut p, mut t, a, func, false)
+            }
+            let args = a.list(args)
+            let constant = t.fold_library && !r#self && calls_builtin(mut p, t, a, func, args.is_empty())
+            let start = t.folds.len()
+            for arg in args {
+                let kind = walk_expr(mut p, mut t, a, arg, true)
+                fold_later(mut t, arg, kind)
+                constant = constant && (kind == FOLDS_NOW || kind == FOLDS_LATER)
+            }
+            if constant {
+                t.folds.truncate(start)
+                return FOLDS_LATER
+            }
+            fold_later(mut t, func, callee)
+            FOLDS_NOT
+        }
+        .Function(id) => {
+            walk_function(mut p, mut t, a, x, id)
+            FOLDS_NOT
+        }
+        .Table(items) => {
+            let constant = true
+            for item in a.list(items) {
+                let key = FOLDS_NOT
+                if item.key is .Some(k) {
+                    key = walk_expr(mut p, mut t, a, k, true)
+                    fold_later(mut t, k, key)
+                }
+                let kind = walk_expr(mut p, mut t, a, item.value, true)
+                fold_later(mut t, item.value, kind)
+                constant = constant && key != FOLDS_NOT && (kind == FOLDS_NOW || kind == FOLDS_LATER)
+            }
+            if constant { FOLDS_FIELDS } else { FOLDS_NOT }
+        }
+        .Binary { op, left, right } => {
+            let logical = op is .And | .Or
+            // Comparisons require matching metamethods, and/or have none.
+            let inner = if logical { escapes } else { !comparison(op) }
+            let l = walk_expr(mut p, mut t, a, left, inner)
+            let r = walk_expr(mut p, mut t, a, right, inner)
+            if l != FOLDS_NOT && (logical || r != FOLDS_NOT) { return FOLDS_LATER }
+            fold_later(mut t, left, l)
+            fold_later(mut t, right, r)
+            FOLDS_NOT
+        }
+        .IfElse { condition, condition_local, true_expr, false_expr, .. } => {
+            if condition_local is .Some(v) {
+                p.variables[v.raw].init = .Some(condition)
+                t.fold_all = true
+            }
+            let kind = walk_expr(mut p, mut t, a, condition, condition_local.is_some())
+            let yes = walk_expr(mut p, mut t, a, true_expr, escapes)
+            let no = walk_expr(mut p, mut t, a, false_expr, escapes)
+            if kind != FOLDS_NOT { return FOLDS_LATER }
+            fold_later(mut t, true_expr, yes)
+            fold_later(mut t, false_expr, no)
+            FOLDS_NOT
+        }
+        .InterpString { expressions, .. } => {
+            t.interpolated.push(x)
+            let constant = true
+            let start = t.folds.len()
+            for e in a.list(expressions) {
+                let kind = walk_expr(mut p, mut t, a, e, false)
+                fold_later(mut t, e, kind)
+                constant = constant && kind != FOLDS_NOT
+            }
+            if !constant { return FOLDS_NOT }
+            t.folds.truncate(start)
+            FOLDS_LATER
+        }
+        .Error { expressions, .. } => {
+            for e in a.list(expressions) { walk_root(mut p, mut t, a, e, false) }
+            FOLDS_NOT
+        }
+        _ => FOLDS_NOT
+    }
+}
+
+@inline
+priv fn walk_member(mut p: Analysis, mut t: TreeIndex, a: luau.ast.Ast, expr: luau.ast.ExprId, escapes: bool) -> u8 {
+    let kind = walk_expr(mut p, mut t, a, expr, escapes)
+    if kind == FOLDS_FIELDS || kind == FOLDS_LATER { return FOLDS_LATER }
+    if a.expr_kind(expr) is .Global(name) && (t.host_constants || name == t.math_name) { FOLDS_LATER } else { FOLDS_NOT }
+}
+
+// Whether a call may be one of a builtin whose result is constant if its arguments are.
+@inline(never)
+priv fn calls_builtin(mut p: Analysis, t: TreeIndex, a: luau.ast.Ast, func: luau.ast.ExprId, no_arguments: bool) -> bool {
+    let b = Builtin {}
+    match a.expr_kind(func) {
+        .Global(method) => b.method = method
+        .IndexName { expr, index, .. } => {
+            // string.char is the one that is a constant without arguments.
+            if no_arguments && index != t.char_name { return false }
+            let .Global(object) = a.expr_kind(expr) else { return true }
+            b = Builtin { object, method: index }
+        }
+        .Local { .. } => return true
+        _ => return false
+    }
+    builtin_id(mut p, a, b) != luau.bytecode.LBF_NONE
+}
+
+@inline
+priv fn walk_element(mut p: Analysis, mut t: TreeIndex, a: luau.ast.Ast, expr: luau.ast.ExprId, index: luau.ast.ExprId, escapes: bool) -> u8 {
+    let kind = walk_expr(mut p, mut t, a, expr, escapes)
+    let key = walk_expr(mut p, mut t, a, index, true)
+    if kind == FOLDS_FIELDS && key != FOLDS_NOT { return FOLDS_LATER }
+    fold_later(mut t, expr, kind)
+    fold_later(mut t, index, key)
+    FOLDS_NOT
+}
+
+// Something that is assigned to or called as a method: the table escapes, the field doesn't.
+priv fn walk_target(mut p: Analysis, mut t: TreeIndex, a: luau.ast.Ast, x: luau.ast.ExprId) -> u8 {
+    match a.expr_kind(x) {
+        .IndexName { expr, .. } => walk_member(mut p, mut t, a, expr, true)
+        .IndexExpr { expr, index } => walk_element(mut p, mut t, a, expr, index, true)
         _ => walk_expr(mut p, mut t, a, x, false)
     }
 }
@@ -138,7 +285,8 @@ priv fn walk_assigned(mut p: Analysis, mut t: TreeIndex, a: luau.ast.Ast, x: lua
     assigned(mut p, a, x)
     let shape = t.shape
     t.shape = false
-    walk_target(mut p, mut t, a, x)
+    let kind = walk_target(mut p, mut t, a, x)
+    fold_later(mut t, x, kind)
     t.shape = shape
 }
 
@@ -151,32 +299,52 @@ priv fn walk_stat(mut p: Analysis, mut t: TreeIndex, a: luau.ast.Ast, s: luau.as
             }
         }
         .If { condition, condition_local, thenbody, elsebody, .. } => {
-            if condition_local is .Some(v) { p.variables[v.raw].init = .Some(condition) }
-            walk_expr(mut p, mut t, a, condition, condition_local.is_some())
+            if condition_local is .Some(v) {
+                p.variables[v.raw].init = .Some(condition)
+                t.fold_all = true
+            }
+            walk_root(mut p, mut t, a, condition, condition_local.is_some())
             walk_stat(mut p, mut t, a, thenbody)
             if elsebody is .Some(e) { walk_stat(mut p, mut t, a, e) }
         }
         .Assign { vars, values } => {
-            if t.shape { t.shape_stats.push(s) }
+            if t.shape { shape_stat(mut t.shapes, a, s) }
             for x in a.list(vars) { walk_assigned(mut p, mut t, a, x) }
-            for x in a.list(values) { walk_expr(mut p, mut t, a, x, true) }
+            for x in a.list(values) { walk_root(mut p, mut t, a, x, true) }
         }
         .Local { vars, values, .. } => {
             let values = a.list(values)
             let vars = a.list(vars)
-            if t.shape { t.shape_stats.push(s) }
+            if t.shape { shape_stat(mut t.shapes, a, s) }
             for i in 0..vars.len() {
                 let v = vars[i]
                 let exported = a.local(v).is_exported
-                declare_variable(mut p.variables[v.raw], t.block, if i < values.len() { .Some(values[i]) } else { .None }, exported)
+                declare_variable(mut p.variables[v.raw], t.block, if i < values.len() { .Some(values[i]) } else { .None },
+                    if exported { EXPORTED_VALUE } else { NOT_EXPORTED })
                 if exported { p.exports.push(v) }
             }
-            for i in 0..values.len() { walk_expr(mut p, mut t, a, values[i], i < vars.len()) }
+            let constant = false
+            for i in 0..values.len() {
+                if i >= vars.len() {
+                    walk_root(mut p, mut t, a, values[i], false)
+                    continue
+                }
+                let kind = walk_expr(mut p, mut t, a, values[i], true)
+                if kind != FOLDS_NOT {
+                    p.variables[vars[i].raw].kind = if kind == FOLDS_NOW { FOLDS_LATER } else { kind }
+                    constant = true
+                }
+            }
+            if values.len() < vars.len() && nil_filled(a, values) {
+                for i in values.len()..vars.len() { p.variables[vars[i].raw].kind = FOLDS_LATER }
+                constant = true
+            }
+            if constant { t.folds.push(.Local(s)) }
         }
-        .Expr(x) => walk_expr(mut p, mut t, a, x, false)
+        .Expr(x) => walk_root(mut p, mut t, a, x, false)
         .Return(list) => {
             t.open_returns.push(s)
-            for x in a.list(list) { walk_expr(mut p, mut t, a, x, true) }
+            for x in a.list(list) { walk_root(mut p, mut t, a, x, true) }
         }
         .Break | .Continue => ()
         _ => walk_rare_stat(mut p, mut t, a, s)
@@ -188,61 +356,64 @@ priv fn walk_stat(mut p: Analysis, mut t: TreeIndex, a: luau.ast.Ast, s: luau.as
 priv fn walk_rare_stat(mut p: Analysis, mut t: TreeIndex, a: luau.ast.Ast, s: luau.ast.StatId) {
     match a.stat_kind(s) {
         .While { condition, condition_local, body, .. } => {
-            walk_expr(mut p, mut t, a, condition, condition_local.is_some())
+            walk_root(mut p, mut t, a, condition, condition_local.is_some())
             walk_stat(mut p, mut t, a, body)
         }
         .Repeat { condition, body, .. } => {
             walk_stat(mut p, mut t, a, body)
-            walk_expr(mut p, mut t, a, condition, false)
+            walk_root(mut p, mut t, a, condition, false)
         }
-        .For { r#from, to, step, body, .. } => {
-            if t.shape { t.shape_stats.push(s) }
-            walk_expr(mut p, mut t, a, r#from, false)
-            walk_expr(mut p, mut t, a, to, false)
-            if step is .Some(x) { walk_expr(mut p, mut t, a, x, false) }
+        .For { var, r#from, to, step, body, .. } => {
+            p.variables[var.raw].loop_number = true
+            if t.shape { shape_stat(mut t.shapes, a, s) }
+            walk_root(mut p, mut t, a, r#from, false)
+            walk_root(mut p, mut t, a, to, false)
+            if step is .Some(x) { walk_root(mut p, mut t, a, x, false) }
             walk_stat(mut p, mut t, a, body)
         }
         .ForIn { values, body, .. } => {
-            for x in a.list(values) { walk_expr(mut p, mut t, a, x, true) }
+            for x in a.list(values) { walk_root(mut p, mut t, a, x, true) }
             walk_stat(mut p, mut t, a, body)
         }
         .CompoundAssign { var, value, .. } => {
             // The operators have metamethods, so both operands escape.
             assigned(mut p, a, var)
-            if a.expr_kind(var) is .Local { .. } { walk_expr(mut p, mut t, a, var, true) }
-            else { walk_target(mut p, mut t, a, var) }
-            walk_expr(mut p, mut t, a, value, true)
+            if a.expr_kind(var) is .Local { .. } { walk_root(mut p, mut t, a, var, true) }
+            else {
+                let kind = walk_target(mut p, mut t, a, var)
+                fold_later(mut t, var, kind)
+            }
+            walk_root(mut p, mut t, a, value, true)
         }
         .Function { name, func } => {
-            if t.shape { t.shape_stats.push(s) }
+            if t.shape { shape_stat(mut t.shapes, a, s) }
             walk_assigned(mut p, mut t, a, name)
-            walk_expr(mut p, mut t, a, func, false)
+            walk_root(mut p, mut t, a, func, false)
         }
         .LocalFunction { name, func, .. } => {
             let exported = a.local(name).is_exported
-            declare_variable(mut p.variables[name.raw], t.block, .Some(func), exported)
+            declare_variable(mut p.variables[name.raw], t.block, .Some(func), if exported { EXPORTED_FUNCTION } else { NOT_EXPORTED })
             if exported {
                 p.variables[name.raw].non_lexical_use = true
-                p.variables[name.raw].exported_function = true
                 p.exports.push(name)
             }
-            walk_expr(mut p, mut t, a, func, false)
+            walk_root(mut p, mut t, a, func, false)
         }
         .TypeFunction { body, .. } => {
             let runtime = t.runtime
             t.runtime = false
-            walk_expr(mut p, mut t, a, body, false)
+            walk_root(mut p, mut t, a, body, false)
             t.runtime = runtime
         }
         .Class { expr_name, super, members, decl_modifier, .. } => {
             if t.runtime { t.classes = true }
             if expr_name is .Some(x) {
                 if decl_modifier is .None { assigned(mut p, a, x) }
-                walk_expr(mut p, mut t, a, x, false)
+                walk_root(mut p, mut t, a, x, false)
             }
-            if super is .Some(x) { walk_expr(mut p, mut t, a, x, false) }
+            if super is .Some(x) { walk_root(mut p, mut t, a, x, false) }
             for m in a.list(members) {
-                if m is .Method { function, .. } { walk_expr(mut p, mut t, a, function, false) }
+                if m is .Method { function, .. } { walk_root(mut p, mut t, a, function, false) }
             }
         }
         .TryCatch { try_body, catch_body, .. } => {
@@ -250,7 +421,7 @@ priv fn walk_rare_stat(mut p: Analysis, mut t: TreeIndex, a: luau.ast.Ast, s: lu
             walk_stat(mut p, mut t, a, catch_body)
         }
         .Error { expressions, statements, .. } => {
-            for x in a.list(expressions) { walk_expr(mut p, mut t, a, x, false) }
+            for x in a.list(expressions) { walk_root(mut p, mut t, a, x, false) }
             for c in a.list(statements) { walk_stat(mut p, mut t, a, c) }
         }
         _ => ()

@@ -19,24 +19,19 @@ pub struct FragmentTypeCheckResult {
     pub tree: luau.ast.Ast
     pub root: luau.ast.StatId
     pub ancestry: Vec<luau.ast.NodeId>
+    /// The type store before and after: see `Frontend.release_fragment`.
+    priv begin: StoreMark
+    priv end: StoreMark
 }
 
 @derive(Copy, Eq)
 pub enum FragmentAutocompleteStatus { Success, FragmentTypeCheckFail, InternalIce }
 
+/// Give it back with `Frontend.release_fragment`.
 pub struct FragmentAutocompleteResult {
     pub status: FragmentAutocompleteStatus = .Success
     pub checked: Option<FragmentTypeCheckResult> = .None
     pub completion: Option<AutocompleteResult> = .None
-}
-
-pub fn find_closest_scope(t: TypeStore, m: Module, pos: luau.ast.Position) -> ScopeId {
-    let closest = m.module_scope()
-    for pair in m.scopes {
-        let loc = t.scopes[pair.1.raw].location
-        if loc.contains(pos) && t.scopes[closest.raw].location.begin <= loc.begin { closest = pair.1 }
-    }
-    closest
 }
 
 priv struct FragmentUsage {
@@ -66,7 +61,7 @@ priv fn fragment_usage(mut t: TypeStore, tree: luau.ast.Ast, root: luau.ast.Stat
                     return true
                 }
                 let _ = usage.defs.insert(def)
-                if dfg.get_refinement_key(e) is .Some(key) { let _ = usage.defs.insert(dfg.key_arena.get(key).def) }
+                if dfg.get_refinement_key(e) is .Some(key) { let _ = usage.defs.insert(dfg.key_def(key)) }
                 if tree.expr_kind(e) is .Local { local, .. } {
                     let sym = t.symbol_of_local(tree, local)
                     usage.locals.push((def, sym))
@@ -100,17 +95,17 @@ priv fn clone_fragment_types(mut t: TypeStore, stale: Module, scope: ScopeId, de
     for def in usage.defs.items_view() {
         if scope.lookup_rvalue_refinement_type(t, def) is .Some(ty) {
             let copy = t.clone_type(arena, mut state, ty, .Some(dest))
-            t.scopes[dest.raw].rvalue_refinements.insert(def, copy)
+            dest.set_rvalue_refinement(mut t, def, copy)
         }
         if scope.lookup_unrefined_type(t, def) is .Some(ty) {
             let copy = t.clone_type(arena, mut state, ty, .Some(dest))
-            t.scopes[dest.raw].lvalue_types.insert(def, copy)
+            dest.set_lvalue_type(mut t, def, copy)
         }
     }
     for (def, sym) in usage.locals {
         if scope.linear_search_for_binding(t, sym.name, true) is .Some(pair) {
             let copy = t.clone_binding(arena, mut state, pair.1, .Some(dest))
-            t.scopes[dest.raw].lvalue_types.insert(def, copy.type_id)
+            dest.set_lvalue_type(mut t, def, copy.type_id)
             t.scopes[dest.raw].bindings.insert(pair.0, copy)
         }
     }
@@ -118,10 +113,12 @@ priv fn clone_fragment_types(mut t: TypeStore, stale: Module, scope: ScopeId, de
         let next: Option<ScopeId> = .Some(scope)
         while next is .Some(s) {
             next = t.scopes[s.raw].parent
-            let .Some(ty) = t.scopes[s.raw].refinements.lookup(LValue { base: sym }) else { continue }
+            let refined = t.scopes[s.raw].symbol_refinements.lookup(sym)
+            if refined.is_none() { refined = t.scopes[s.raw].refinements.lookup(LValue { base: sym }) }
+            let .Some(ty) = refined else { continue }
             if t.followed(ty) is .Never { continue }
             let copy = t.clone_type(arena, mut state, ty, .Some(dest))
-            t.scopes[dest.raw].rvalue_refinements.insert(def, copy)
+            dest.set_rvalue_refinement(mut t, def, copy)
             break
         }
     }
@@ -135,7 +132,7 @@ priv fn clone_fragment_types(mut t: TypeStore, stale: Module, scope: ScopeId, de
     for (alias, name) in usage.imported {
         if scope.lookup_imported_type(t, alias, name) is .Some(fun) {
             let copy = t.clone_type_fun(arena, mut state, fun, .Some(dest))
-            let bindings = t.scopes[dest.raw].imported_type_bindings.remove(alias) ?? Map.new()
+            let bindings = t.scopes[dest.raw].imported_type_bindings.get_cloned(alias) ?? Map.new()
             bindings.insert(name, move copy)
             t.scopes[dest.raw].imported_type_bindings.insert(alias, move bindings)
         }
@@ -150,7 +147,7 @@ priv fn clone_fragment_types(mut t: TypeStore, stale: Module, scope: ScopeId, de
             else if dest.lookup(t, sym) is .Some(id) { id }
             else if scope.lookup(t, sym) is .Some(id) { t.clone_type(arena, mut state, id, .Some(dest)) }
             else { continue }
-        t.scopes[dest.raw].lvalue_types.insert(def, ty)
+        dest.set_lvalue_type(mut t, def, ty)
     }
     let ret = t.scopes[scope.raw].return_type
     let copy = t.clone_pack(arena, mut state, ret, .Some(dest))
@@ -191,15 +188,24 @@ priv fn fragment_imports(f: Frontend, mut env: FragmentEnvironment, mut cg: Cons
     env.trace.exprs = move exprs
 }
 
-/// The new text of a module, parsed. It continues the syntax tree of the last check if there is one: see `parse_edited`.
-priv fn parse_new_text(f: Frontend, name: str, src: [u8]) -> luau.ast.ParseResult<luau.ast.StatId> {
-    if f.node(name) is .Some(node) { return parse_edited(node.source.parsed.ast, src, node.user_defined_classes) }
-    luau.ast.parse(src, luau.ast.ParseOptions { capture_comments: true })
+/// The new text of a module, parsed as far as completing at `cursor` needs it. It continues the syntax tree of the last
+/// check if there is one: see `parse_edited`.
+priv fn parse_new_text(f: Frontend, name: str, src: [u8], cursor: luau.ast.Position) -> luau.ast.ParseResult<luau.ast.StatId> {
+    let .Some(node) = f.node(name) else { return luau.ast.parse(src, luau.ast.ParseOptions { capture_comments: true }) }
+    let stale = node.source.parsed
+    if !node.text.is_empty() && !stale.depends_on_locals && !node.user_defined_classes && stale.root is .Some(root) {
+        let unchanged = find_unchanged(stale, root, node.text, src, cursor)
+        if !unchanged.stats.is_empty() {
+            let fresh = parse_edited(stale.ast, src, false, move unchanged)
+            if !fresh.depends_on_locals { return fresh }
+        }
+    }
+    parse_edited(stale.ast, src, node.user_defined_classes, luau.ast.Unchanged {})
 }
 
 pub fn typecheck_fragment(mut f: Frontend, name: str, cursor: luau.ast.Position, options: Option<FrontendOptions>, src: [u8], end: Option<luau.ast.Position>)
     -> Option<FragmentTypeCheckResult> needs { FileResolver, FrontendCallbacks, FragmentReporter } fails { InternalCompilerError } {
-    typecheck_parsed(mut f, name, cursor, options, src, parse_new_text(f, name, src), end)?
+    typecheck_parsed(mut f, name, cursor, options, src, parse_new_text(f, name, src, cursor), end)?
 }
 
 priv fn typecheck_parsed(mut f: Frontend, name: str, cursor: luau.ast.Position, options: Option<FrontendOptions>, src: [u8],
@@ -216,6 +222,7 @@ priv fn typecheck_parsed(mut f: Frontend, name: str, cursor: luau.ast.Position, 
     let id = node.id
     let module_name = node.name
     let limits = frontend_limits(opts, 1.0)
+    let begin = f.types.mark()
     let arena = f.types.new_arena()
     let interface = f.types.new_arena()
     f.types.arenas[arena.raw].owning_module = .Some(id)
@@ -259,15 +266,16 @@ priv fn typecheck_parsed(mut f: Frontend, name: str, cursor: luau.ast.Position, 
     visit_expected_types(mut f.types, arena, mut module.types, parsed.tree, scope, parsed.root)?
     f.types.freeze(arena)
     f.types.freeze(interface)
-    f.types.scopes[scope.raw].parent = .Some(closest)
+    scope.set_parent(mut f.types, closest)
     FragmentReporter.fragment(parsed.fragment_to_parse)
-    .Some(FragmentTypeCheckResult { module: move module, fresh_scope: scope, tree: move parsed.tree, root: parsed.root, ancestry: move parsed.ancestry })
+    .Some(FragmentTypeCheckResult { module: move module, fresh_scope: scope, tree: move parsed.tree, root: parsed.root, ancestry: move parsed.ancestry,
+        begin, end: f.types.mark() })
 }
 
 pub fn fragment_autocomplete(mut f: Frontend, name: str, pos: luau.ast.Position, options: Option<FrontendOptions>, src: [u8],
     end: Option<luau.ast.Position>, hot: bool) -> FragmentAutocompleteResult
     needs { FileResolver, FrontendCallbacks, FragmentReporter, StringCompletionCallback } fails { InternalCompilerError } {
-    autocomplete_parsed(mut f, name, pos, options, src, parse_new_text(f, name, src), end, hot)?
+    autocomplete_parsed(mut f, name, pos, options, src, parse_new_text(f, name, src, pos), end, hot)?
 }
 
 priv fn autocomplete_parsed(mut f: Frontend, name: str, pos: luau.ast.Position, options: Option<FrontendOptions>, src: [u8],
@@ -278,16 +286,20 @@ priv fn autocomplete_parsed(mut f: Frontend, name: str, pos: luau.ast.Position, 
     }
     FragmentReporter.waypoint(.TypecheckFragmentEnd)
     let completion = autocomplete_core(mut f.types, mut f.runtime, checked.module, checked.tree, checked.ancestry.clone(), .Some(checked.fresh_scope), pos, hot, .Fragment)?
+    checked.end = f.types.mark()
     FragmentReporter.waypoint(.AutocompleteEnd)
     FragmentAutocompleteResult { checked: .Some(move checked), completion: .Some(move completion) }
 }
 
 pub fn try_fragment_autocomplete(mut f: Frontend, name: str, pos: luau.ast.Position, options: Option<FrontendOptions>, src: [u8],
     end: Option<luau.ast.Position>) -> FragmentAutocompleteResult needs { FileResolver, FrontendCallbacks, FragmentReporter, StringCompletionCallback } {
-    let fresh = parse_new_text(f, name, src)
+    let fresh = parse_new_text(f, name, src, pos)
     let hot = is_within_hot_comment(fresh.hotcomments, pos)
     if !hot && is_within_comment(fresh.comment_locations, pos) { return FragmentAutocompleteResult {} }
-    autocomplete_parsed(mut f, name, pos, options, src, move fresh, end, hot) catch {
+    let begin = f.types.mark()
+    let result = autocomplete_parsed(mut f, name, pos, options, src, move fresh, end, hot) catch {
         InternalCompilerError { .. } => FragmentAutocompleteResult { status: .InternalIce }
     }
+    if result.checked.is_none() { forget_since(mut f, begin) }
+    result
 }

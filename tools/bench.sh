@@ -2,7 +2,8 @@
 # Times build/bluau against upstream's luau on upstream's benchmark scripts. Compare stdout with sample
 # durations masked, stderr and exit status. JOBS=N runs N at once (default 1). FLAGS applies to both commands.
 #
-#   tools/bench.sh [PATTERN]      scripts whose path contains PATTERN
+#   tools/bench.sh [PATTERN]      scripts whose path contains PATTERN, interpreted by both commands
+#   tools/bench.sh --default ...     bluau as it is without flags: it compiles hot functions while the script runs
 #   tools/bench.sh --files FILE...   an explicit subset, for splitting large runs
 #   tools/bench.sh --native ...      machine code: both commands get --codegen, and bluau runs a third time without it
 #
@@ -15,10 +16,13 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 export OURS="$here/build/bluau"
 [ -x "$OURS" ] || { echo "bench: $OURS missing; run tools/build.sh bluau" >&2; exit 2; }
 [ -x "$LUAU_REF/build/luau" ] || { echo "bench: luau missing; run tools/oracle.sh" >&2; exit 2; }
-export NATIVE=
+export NATIVE= OWN=--no-codegen
 if [ "${1:-}" = --native ]; then
     shift
-    NATIVE=1; FLAGS="--codegen ${FLAGS:-}"
+    NATIVE=1; OWN=; FLAGS="--codegen ${FLAGS:-}"
+elif [ "${1:-}" = --default ]; then
+    shift
+    OWN=
 fi
 export FLAGS
 tmp=$(mktemp -d) || exit 1
@@ -30,7 +34,7 @@ one() {
     t0=$(date +%s%N)
     (cd "$d" && timeout "${T:-120}" "$LUAU_REF/build/luau" "${flags[@]}" "$b") >"$f.a" 2>"$f.ae" </dev/null; rx=$?
     t1=$(date +%s%N)
-    (cd "$d" && timeout "${T:-120}" "$OURS" "${flags[@]}" "$b") >"$f.b" 2>"$f.be" </dev/null; ry=$?
+    (cd "$d" && timeout "${T:-120}" "$OURS" "${flags[@]}" $OWN "$b") >"$f.b" 2>"$f.be" </dev/null; ry=$?
     t2=$(date +%s%N)
     s="DIFFERS($rx,$ry)"
     if [ "$rx" -eq "$ry" ] && [ "$rx" -lt 124 ] && cmp -s "$f.ae" "$f.be" &&
@@ -38,7 +42,7 @@ one() {
     i=0
     if [ -n "$NATIVE" ]; then
         t2b=$(date +%s%N)
-        (cd "$d" && timeout "${T:-120}" "$OURS" "$b") >/dev/null 2>&1 </dev/null
+        (cd "$d" && timeout "${T:-120}" "$OURS" --no-codegen "$b") >/dev/null 2>&1 </dev/null
         i=$((($(date +%s%N) - t2b) / 1000000))
     fi
     echo "$s $(((t1 - t0) / 1000000)) $(((t2 - t1) / 1000000)) ${1#"$LUAU_REF"/bench/} $i"

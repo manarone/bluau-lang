@@ -1,12 +1,23 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
 namespace luau.cli.common
 
+/// Finds modules on disk. It looks at a file only when the answer depends on it: a relative path and its absolute form are the
+/// same file, and folders that a `require` just passes through only have to exist.
 pub struct VfsNavigator {
-    pub real_path: str = ""
-    pub absolute_real_path: str = ""
+    real_path: str = ""
+    absolute_real_path: str = ""
+    /// Whether the paths above were just found to be a file.
+    found_file: bool = false
     module_path: str = ""
     absolute_module_path: str = ""
+    /// Folders above, whose own files (`init.luau` or one of the same name) nobody asked for yet.
+    passed: Vec<Place> = []
+    /// The working directory, or "" before it was needed.
+    pub cwd: str = ""
 }
+
+/// A module path, and the same from the root.
+priv struct Place { module_path: str, absolute_module_path: str }
 
 priv const SUFFIXES: [str; 2] = [".luau", ".lua"]
 priv const INIT_SUFFIXES: [str; 2] = ["/init.luau", "/init.lua"]
@@ -18,43 +29,75 @@ priv fn module_path(path: str) -> str {
     s
 }
 
-priv fn real_path(path: str) -> (luau.require.NavigateResult, str) needs { std.sys.Fs } {
+/// What to append to a module path to get its file. A folder without an init file has nothing to append.
+priv fn real_suffix(path: str) -> (luau.require.NavigateResult, str) needs { std.sys.Fs } {
     let result = ""
     if !path.ends_with("/init") {
         for suffix in SUFFIXES {
-            let candidate = "$path$suffix"
-            if is_file(candidate) {
+            if is_file("$path$suffix") {
                 if !result.is_empty() { return (luau.require.NavigateResult.Ambiguous, "") }
-                result = move candidate
+                result = suffix.clone()
             }
         }
     }
     if is_directory(path) {
         if !result.is_empty() { return (luau.require.NavigateResult.Ambiguous, "") }
         for suffix in INIT_SUFFIXES {
-            let candidate = "$path$suffix"
-            if is_file(candidate) {
+            if is_file("$path$suffix") {
                 if !result.is_empty() { return (luau.require.NavigateResult.Ambiguous, "") }
-                result = move candidate
+                result = suffix.clone()
             }
         }
-        if result.is_empty() { result = path.clone() }
-    }
-    if result.is_empty() { return (luau.require.NavigateResult.NotFound, "") }
+    } else if result.is_empty() { return (luau.require.NavigateResult.NotFound, "") }
     (luau.require.NavigateResult.Success, move result)
 }
 
-priv fn update_real_paths(mut nav: VfsNavigator) -> luau.require.NavigateResult needs { std.sys.Fs } {
-    let (status, path) = real_path(nav.module_path)
-    let (absolute_status, absolute) = real_path(nav.absolute_module_path)
-    if status != .Success || absolute_status != .Success { return status }
-    nav.real_path = move path
-    nav.absolute_real_path = move absolute
-    .Success
+/// Whether the last component is the name of something, and not "", "." or "..".
+priv fn ends_with_name(path: str) -> bool {
+    let last: view str = path[(if (try path.rfind("/")).ok() is .Some(i) { i + 1 } else { 0 })..]
+    !last.is_empty() && last != "." && last != ".."
+}
+
+/// Sets the paths to the files of a place. Also returns whether it did: they stay as they are if there is no single file.
+priv fn VfsNavigator.find(mut nav: VfsNavigator, place: Place) -> (luau.require.NavigateResult, bool) needs { std.sys.Fs } {
+    let (status, suffix) = real_suffix(place.module_path)
+    let absolute_suffix = suffix.clone()
+    // Relative to itself, the working directory or one above it is called "." or "..", so files next to it have other names.
+    if !ends_with_name(place.module_path) && place.module_path != place.absolute_module_path {
+        let (absolute_status, found) = real_suffix(place.absolute_module_path)
+        if absolute_status != .Success { return (status, false) }
+        absolute_suffix = move found
+    }
+    if status != .Success { return (status, false) }
+    nav.found_file = !suffix.is_empty() && !absolute_suffix.is_empty()
+    nav.real_path = "${place.module_path}$suffix"
+    nav.absolute_real_path = "${place.absolute_module_path}$absolute_suffix"
+    (status, true)
+}
+
+priv fn VfsNavigator.update_real_paths(mut nav: VfsNavigator) -> luau.require.NavigateResult needs { std.sys.Fs } {
+    let (status, updated) = nav.find(Place { module_path: nav.module_path.clone(), absolute_module_path: nav.absolute_module_path.clone() })
+    if updated { nav.passed.clear() }
+    status
+}
+
+/// Finds the files of the folders that were passed. The last one that has an unambiguous answer counts.
+priv fn VfsNavigator.settle(mut nav: VfsNavigator) needs { std.sys.Fs } {
+    while (try nav.passed.pop()).ok() is .Some(place) {
+        let (_, updated) = nav.find(place)
+        if updated { nav.passed.clear() }
+    }
+}
+
+priv fn VfsNavigator.working_directory(mut nav: VfsNavigator) -> Option<str> needs { std.sys.Fs } {
+    if nav.cwd.is_empty() { nav.cwd = get_current_working_directory()? }
+    .Some(nav.cwd.clone())
 }
 
 pub fn VfsNavigator.reset_to_stdin(mut nav: VfsNavigator) -> luau.require.NavigateResult needs { std.sys.Fs } {
-    let .Some(cwd) = get_current_working_directory() else { return .NotFound }
+    let .Some(cwd) = nav.working_directory() else { return .NotFound }
+    nav.passed.clear()
+    nav.found_file = false
     nav.real_path = "./stdin"
     nav.absolute_real_path = normalize_path("$cwd/stdin")
     nav.module_path = "./stdin"
@@ -64,21 +107,28 @@ pub fn VfsNavigator.reset_to_stdin(mut nav: VfsNavigator) -> luau.require.Naviga
 
 pub fn VfsNavigator.reset_to_path(mut nav: VfsNavigator, path: str) -> luau.require.NavigateResult needs { std.sys.Fs } {
     let normalized = normalize_path(path)
-    nav.module_path = module_path(normalized)
-    if is_absolute_path(normalized) { nav.absolute_module_path = nav.module_path.clone() }
-    else {
-        let .Some(cwd) = get_current_working_directory() else { return .NotFound }
+    if is_absolute_path(normalized) {
+        nav.module_path = module_path(normalized)
+        nav.absolute_module_path = nav.module_path.clone()
+    } else {
+        let .Some(cwd) = nav.working_directory() else { return .NotFound }
+        nav.module_path = module_path(normalized)
         nav.absolute_module_path = module_path(normalize_path("$cwd/$normalized"))
     }
-    update_real_paths(mut nav)
+    nav.update_real_paths()
 }
 
 pub fn VfsNavigator.to_parent(mut nav: VfsNavigator) -> luau.require.NavigateResult needs { std.sys.Fs } {
-    if nav.absolute_module_path == "/" || nav.absolute_module_path.split("/").len() <= 2 { return .NotFound }
+    // nothing is above a path with a single slash
+    if (nav.absolute_module_path.rfind("/") ?? 0) == 0 { return .NotFound }
     nav.module_path = normalize_path("${nav.module_path}/..")
     nav.absolute_module_path = normalize_path("${nav.absolute_module_path}/..")
     // Upward traversal is unambiguous even if a sibling file has the same name.
-    let status = update_real_paths(mut nav)
+    if is_directory(nav.module_path) {
+        nav.passed.push(Place { module_path: nav.module_path.clone(), absolute_module_path: nav.absolute_module_path.clone() })
+        return .Success
+    }
+    let status = nav.update_real_paths()
     if status == .Ambiguous { .Success } else { status }
 }
 
@@ -86,10 +136,22 @@ pub fn VfsNavigator.to_child(mut nav: VfsNavigator, name: str) -> luau.require.N
     if name == ".config" { return .NotFound }
     nav.module_path = normalize_path("${nav.module_path}/$name")
     nav.absolute_module_path = normalize_path("${nav.absolute_module_path}/$name")
-    update_real_paths(mut nav)
+    nav.update_real_paths()
 }
 
-pub fn VfsNavigator.config_status(nav: VfsNavigator) -> luau.require.ConfigStatus needs { std.sys.Fs } {
+/// The file of the module, as the path that led to it says and from the root.
+pub fn VfsNavigator.file(mut nav: VfsNavigator, absolute: bool) -> str needs { std.sys.Fs } {
+    nav.settle()
+    if absolute { nav.absolute_real_path.clone() } else { nav.real_path.clone() }
+}
+
+pub fn VfsNavigator.is_module_present(mut nav: VfsNavigator, absolute: bool) -> bool needs { std.sys.Fs } {
+    nav.settle()
+    nav.found_file || is_file(if absolute { nav.absolute_real_path } else { nav.real_path })
+}
+
+pub fn VfsNavigator.config_status(mut nav: VfsNavigator) -> luau.require.ConfigStatus needs { std.sys.Fs } {
+    nav.settle()
     let dir = module_path(nav.real_path)
     let json = is_file(join_paths(dir, luau.config.CONFIG_NAME))
     let luau_file = is_file(join_paths(dir, luau.config.LUAU_CONFIG_NAME))
@@ -97,7 +159,7 @@ pub fn VfsNavigator.config_status(nav: VfsNavigator) -> luau.require.ConfigStatu
     else if luau_file { .PresentLuau } else { .Absent }
 }
 
-pub fn VfsNavigator.get_config(nav: VfsNavigator) -> Option<Vec<u8>> needs { std.sys.Fs } {
+pub fn VfsNavigator.get_config(mut nav: VfsNavigator) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let filename = match nav.config_status() {
         .PresentJson => luau.config.CONFIG_NAME
         .PresentLuau => luau.config.LUAU_CONFIG_NAME

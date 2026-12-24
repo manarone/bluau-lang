@@ -3,272 +3,443 @@ namespace luau.analysis
 
 priv const TYPE_FUNCTION_SERDE_LIMIT: u64 = 100_000
 
-// Types and packs share one pool. Only types can be pushed as userdata. A generic pack
-// exposed to a script becomes a generic type with is_pack set.
+// The types that scripts have, upstream's `TypeFunctionType` and `TypeFunctionTypePackVar`. They live in the guest memory of
+// the VM that the script runs in, so that the library reaches them without a lock.
+//
+// Each type or pack is a record: `what` is one of the RT_ numbers with some flags, and `a` and `b` depend on it. The contents
+// of tables and functions are blocks in `words`, and so are lists of components. Scripts copy types all the time, so copies
+// share these, and a block gets copied when one of them changes: see `rt_own_table`. Nothing is freed before the call ends.
+
+/// Types and packs share the records. Only types can be pushed as userdata. A generic pack exposed to a script becomes a
+/// generic type with RT_IS_PACK set.
 @derive(Copy, Eq, Hash) priv struct RuntimeId { raw: u32 }
-// Unnamed parameters may have an empty name in the checker. Upstream gives each
-// one the name g<index> while it lives in the type function arena.
-@derive(Copy, Eq, Hash) priv struct RuntimeGeneric { named: bool, name: Name, index: u32 = 0 }
 
-priv fn rt_generic(named: bool, name: Name, index: u32) -> RuntimeGeneric {
-    if named { RuntimeGeneric { named, name } } else { RuntimeGeneric { named, name: EMPTY_NAME, index } }
-}
+// The first ones are what `tag` can be.
+priv const RT_NIL: u32 = 0
+priv const RT_BOOLEAN: u32 = 1
+priv const RT_NUMBER: u32 = 2
+priv const RT_STRING: u32 = 3
+priv const RT_THREAD: u32 = 4
+priv const RT_BUFFER: u32 = 5
+/// `a` is the block.
+priv const RT_TABLE: u32 = 6
+priv const RT_FUNCTION: u32 = 7
+priv const RT_ANY: u32 = 8
+priv const RT_UNKNOWN: u32 = 9
+priv const RT_NEVER: u32 = 10
+/// `a` is 0 for false, 1 for true, and 2 for the string with the name `b`.
+priv const RT_SINGLETON: u32 = 11
+priv const RT_UNION: u32 = 12
+priv const RT_INTERSECTION: u32 = 13
+/// `a` is what it negates.
+priv const RT_NEGATION: u32 = 14
+/// `a` is a block like that of a table, and `b` the type of the checker.
+priv const RT_EXTERN: u32 = 15
+/// `a` is the name or, without RT_NAMED, its index. It can have RT_IS_PACK.
+///
+/// Unnamed parameters may have an empty name in the checker. Upstream gives each one the name g<index> while it lives in the
+/// type function arena.
+priv const RT_GENERIC: u32 = 16
+priv const RT_TAG_COUNT: u32 = 17
+/// Packs. `a` is one more than the tail, or 0.
+priv const RT_PACK: u32 = 17
+/// `a` is the type.
+priv const RT_VARIADIC: u32 = 18
+/// Like RT_GENERIC
+priv const RT_GENERIC_PACK: u32 = 19
 
-priv fn rt_generic_name(types: TypeStore, g: RuntimeGeneric) -> str {
-    if g.named { types.names.text(g.name) } else { "g${g.index}" }
-}
+priv const RT_WHAT: u32 = 0xff
+priv const RT_NAMED: u32 = 0x100
+priv const RT_IS_PACK: u32 = 0x200
+priv const RT_FROZEN: u32 = 0x400
 
-@derive(Copy, Eq)
-priv enum RuntimeKind {
-    Primitive(Primitive)
-    Any
-    Unknown
-    Never
-    Singleton(SingletonType)
-    Union
-    Intersection
-    Negation(RuntimeId)
-    Table(u32)
-    Extern(u32, TypeId)
-    Function(u32)
-    Generic(RuntimeGeneric, bool)
-    Pack(Option<RuntimeId>)
-    Variadic(RuntimeId)
-    GenericPack(RuntimeGeneric)
-}
+// The block of a table has these words, and then the name of each property, and one more than its read and its write type, or 0.
+// The properties are in the order of their names' text.
+priv const RT_TABLE_PROPS: u64 = 0
+/// How many properties the block has room for
+priv const RT_TABLE_ROOM: u64 = 1
+/// Whether more than one record may refer to the block. Then it never changes again.
+priv const RT_TABLE_SHARED: u64 = 2
+/// One more than the metatable, or 0
+priv const RT_TABLE_METATABLE: u64 = 3
+/// The same for the parent. Read and write parents are always the same upstream.
+priv const RT_TABLE_PARENT: u64 = 4
+/// 0 for no indexer, 1 for one, 2 for one that is read-only
+priv const RT_TABLE_INDEXER: u64 = 5
+priv const RT_TABLE_KEY: u64 = 6
+priv const RT_TABLE_VALUE: u64 = 7
+priv const RT_TABLE_SIZE: u64 = 8
 
-priv struct RuntimeNode {
-    kind: RuntimeKind
-    // Union or intersection components, or the head of a type pack.
-    parts: Vec<RuntimeId> = []
-    frozen: bool = false
-}
+// The block of a function has these words, and then its generics, generic packs, and one more than the name of each argument, or 0.
+priv const RT_FUNCTION_SHARED: u64 = 0
+priv const RT_FUNCTION_PARAMS: u64 = 1
+priv const RT_FUNCTION_RETURNS: u64 = 2
+priv const RT_FUNCTION_GENERICS: u64 = 3
+priv const RT_FUNCTION_PACKS: u64 = 4
+priv const RT_FUNCTION_NAMES: u64 = 5
+priv const RT_FUNCTION_SIZE: u64 = 6
 
 @derive(Copy)
 priv struct RuntimeProp { name: Name, read: Option<RuntimeId> = .None, write: Option<RuntimeId> = .None }
 
-@derive(Copy)
-priv struct RuntimeIndexer { key: RuntimeId, value: RuntimeId, read_only: bool = false }
+/// How large the memory is. A call cuts it back to what it was, which frees all that the call made.
+@derive(Copy) priv struct RuntimeSize { records: u64 = 0, words: u64 = 0 }
 
-priv struct RuntimeTable {
-    props: Vec<RuntimeProp> = []
-    indexer: Option<RuntimeIndexer> = .None
-    metatable: Option<RuntimeId> = .None
-    // Read and write parents are always the same upstream.
-    parent: Option<RuntimeId> = .None
+priv fn rt_size(g: luau.vm.GuestMemory) -> RuntimeSize { RuntimeSize { records: g.records.len(), words: g.words.len() } }
+
+priv fn rt_cut(mut g: luau.vm.GuestMemory, to: RuntimeSize) {
+    g.records.truncate(to.records)
+    g.words.truncate(to.words)
 }
 
-priv struct RuntimeFunction {
-    generics: Vec<RuntimeId> = []
-    generic_packs: Vec<RuntimeId> = []
-    params: RuntimeId
-    returns: RuntimeId
-    names: Vec<Option<Name>> = []
+/// The word that stands for an optional type, and the other way around.
+priv fn rt_pack_id(id: Option<RuntimeId>) -> u32 { if id is .Some(x) { x.raw + 1 } else { 0 } }
+priv fn rt_unpack_id(word: u32) -> Option<RuntimeId> { if word == 0 { .None } else { .Some(RuntimeId { raw: word - 1 }) } }
+
+priv fn rt_add(mut g: luau.vm.GuestMemory, what: u32, a: u32 = 0, b: u32 = 0) -> RuntimeId {
+    g.records.push(luau.vm.GuestRecord { what, a, b })
+    RuntimeId { raw: g.records.len().to_u32() - 1 }
 }
 
-priv struct RuntimePool {
-    nodes: Vec<RuntimeNode> = []
-    tables: Vec<RuntimeTable> = []
-    functions: Vec<RuntimeFunction> = []
-}
+/// What the type is, one of the RT_ numbers
+priv fn rt_what(g: luau.vm.GuestMemory, id: RuntimeId) -> u32 { g.records[id.raw].what & RT_WHAT }
 
-/// How large a pool is. A call cuts it back to what it was, which frees all that the call made.
-@derive(Copy) priv struct RuntimePoolSize { nodes: u64 = 0, tables: u64 = 0, functions: u64 = 0 }
-
-priv fn rt_pool_size(p: RuntimePool) -> RuntimePoolSize {
-    RuntimePoolSize { nodes: p.nodes.len(), tables: p.tables.len(), functions: p.functions.len() }
-}
-
-priv fn rt_cut_pool(mut p: RuntimePool, to: RuntimePoolSize) {
-    p.nodes.truncate(to.nodes)
-    p.tables.truncate(to.tables)
-    p.functions.truncate(to.functions)
-}
-
-priv fn rt_add(mut p: RuntimePool, kind: RuntimeKind) -> RuntimeId {
-    p.nodes.push(RuntimeNode { kind })
-    RuntimeId { raw: p.nodes.len().to_u32() - 1 }
-}
-
-priv fn rt_table(mut p: RuntimePool, move t: RuntimeTable, external: Option<TypeId> = .None) -> RuntimeKind {
-    let i = p.tables.len().to_u32()
-    p.tables.push(move t)
-    if external is .Some(ty) { .Extern(i, ty) } else { .Table(i) }
-}
-
-priv fn rt_function(mut p: RuntimePool, move f: RuntimeFunction) -> RuntimeKind {
-    let i = p.functions.len().to_u32()
-    p.functions.push(move f)
-    .Function(i)
-}
-
-priv fn rt_tag(p: RuntimePool, id: RuntimeId) -> str {
-    match p.nodes[id.raw].kind {
-        .Primitive(prim) => match prim {
-            .Nil => "nil"
-            .Boolean => "boolean"
-            .Number => "number"
-            .String => "string"
-            .Thread => "thread"
-            .Buffer => "buffer"
-            .Table => "table"
-            .Function => "function"
-        }
-        .Any => "any"
-        .Unknown => "unknown"
-        .Never => "never"
-        .Singleton(_) => "singleton"
-        .Union => "union"
-        .Intersection => "intersection"
-        .Negation(_) => "negation"
-        .Table(_) => "table"
-        .Extern(_, _) => "extern"
-        .Function(_) => "function"
-        .Generic(_, _) => "generic"
-        .Pack(_) | .Variadic(_) | .GenericPack(_) => "pack"
+priv fn rt_tag_name(what: u32) -> str {
+    match what {
+        RT_NIL => "nil"
+        RT_BOOLEAN => "boolean"
+        RT_NUMBER => "number"
+        RT_STRING => "string"
+        RT_THREAD => "thread"
+        RT_BUFFER => "buffer"
+        RT_TABLE => "table"
+        RT_FUNCTION => "function"
+        RT_ANY => "any"
+        RT_UNKNOWN => "unknown"
+        RT_NEVER => "never"
+        RT_SINGLETON => "singleton"
+        RT_UNION => "union"
+        RT_INTERSECTION => "intersection"
+        RT_NEGATION => "negation"
+        RT_EXTERN => "extern"
+        RT_GENERIC => "generic"
+        _ => "pack"
     }
 }
+
+priv fn rt_tag(g: luau.vm.GuestMemory, id: RuntimeId) -> str { rt_tag_name(rt_what(g, id)) }
+
+// Lists of components
+
+/// The components of a union or intersection, or the head of a pack
+priv fn rt_parts(g: luau.vm.GuestMemory, id: RuntimeId) -> [u32] from g {
+    let first = g.records[id.raw].first.to_u64()
+    g.words[first..first + g.records[id.raw].count.to_u64()]
+}
+
+priv fn rt_set_parts(mut g: luau.vm.GuestMemory, id: RuntimeId, list: [RuntimeId]) {
+    g.records[id.raw].first = g.words.len().to_u32()
+    g.records[id.raw].count = list.len().to_u32()
+    for x in list { g.words.push(x.raw) }
+}
+
+// Tables
+
+/// A block for a table without contents, with room for some properties.
+priv fn rt_new_block(mut g: luau.vm.GuestMemory, room: u64) -> u32 {
+    let t = g.words.len()
+    for i in 0..RT_TABLE_SIZE + room * 3 { g.words.push(0) }
+    g.words[t + RT_TABLE_ROOM] = room.to_u32()
+    t.to_u32()
+}
+
+priv fn rt_table_word(g: luau.vm.GuestMemory, t: u32, field: u64) -> u32 { g.words[t.to_u64() + field] }
+
+priv fn rt_prop_count(g: luau.vm.GuestMemory, t: u32) -> u64 { g.words[t.to_u64() + RT_TABLE_PROPS].to_u64() }
+
+priv fn rt_prop(g: luau.vm.GuestMemory, t: u32, i: u64) -> RuntimeProp {
+    let at = t.to_u64() + RT_TABLE_SIZE + i * 3
+    RuntimeProp { name: Name { raw: g.words[at] }, read: rt_unpack_id(g.words[at + 1]), write: rt_unpack_id(g.words[at + 2]) }
+}
+
+priv fn rt_set_prop(mut g: luau.vm.GuestMemory, t: u32, i: u64, prop: RuntimeProp) {
+    let at = t.to_u64() + RT_TABLE_SIZE + i * 3
+    g.words[at] = prop.name.raw
+    g.words[at + 1] = rt_pack_id(prop.read)
+    g.words[at + 2] = rt_pack_id(prop.write)
+}
+
+/// Which property has this name.
+priv fn rt_find_prop(g: luau.vm.GuestMemory, t: u32, name: Name) -> Option<u64> {
+    let first = t.to_u64() + RT_TABLE_SIZE
+    let props: [u32] = g.words[first..first + rt_prop_count(g, t) * 3]
+    let i: u64 = 0
+    while i < props.len() {
+        if props[i] == name.raw { return .Some(i / 3) }
+        i += 3
+    }
+    .None
+}
+
+/// Where a new property goes.
+priv fn rt_prop_place(g: luau.vm.GuestMemory, names: NameTable, t: u32, name: Name) -> u64 {
+    let lo: u64 = 0
+    let hi = rt_prop_count(g, t)
+    while lo < hi {
+        let m = (hi + lo) / 2
+        if names.less(rt_prop(g, t, m).name, name) { lo = m + 1 } else { hi = m }
+    }
+    lo
+}
+
+priv fn rt_remove_prop(mut g: luau.vm.GuestMemory, t: u32, i: u64) {
+    let count = rt_prop_count(g, t)
+    for k in i + 1..count {
+        let next = rt_prop(g, t, k)
+        rt_set_prop(mut g, t, k - 1, next)
+    }
+    g.words[t.to_u64() + RT_TABLE_PROPS] = count.to_u32() - 1
+}
+
+/// Puts a new property at this place of a table that owns its block. If that is full, the table gets a larger one.
+priv fn rt_insert_prop(mut g: luau.vm.GuestMemory, id: RuntimeId, i: u64, prop: RuntimeProp) {
+    let t = g.records[id.raw].a
+    let count = rt_prop_count(g, t)
+    if count.to_u32() == rt_table_word(g, t, RT_TABLE_ROOM) {
+        t = rt_copy_block(mut g, t, count * 2 + 4)
+        g.records[id.raw].a = t
+    }
+    let k = count
+    while k > i {
+        let before = rt_prop(g, t, k - 1)
+        rt_set_prop(mut g, t, k, before)
+        k -= 1
+    }
+    rt_set_prop(mut g, t, i, prop)
+    g.words[t.to_u64() + RT_TABLE_PROPS] = count.to_u32() + 1
+}
+
+priv fn rt_copy_block(mut g: luau.vm.GuestMemory, source: u32, room: u64) -> u32 {
+    let t = rt_new_block(mut g, room)
+    let old = source.to_u64()
+    let new = t.to_u64()
+    for i in 0..RT_TABLE_SIZE + rt_prop_count(g, source) * 3 { g.words[new + i] = g.words[old + i] }
+    g.words[new + RT_TABLE_ROOM] = room.to_u32()
+    g.words[new + RT_TABLE_SHARED] = 0
+    t
+}
+
+/// The block of a table type, for a change. It becomes a copy if others may refer to it too. So call this right before the
+/// change, after everything that could run Luau code.
+priv fn rt_own_table(mut g: luau.vm.GuestMemory, id: RuntimeId) -> u32 {
+    let t = g.records[id.raw].a
+    if rt_table_word(g, t, RT_TABLE_SHARED) == 0 { return t }
+    let copy = rt_copy_block(mut g, t, rt_prop_count(g, t) + 2)
+    g.records[id.raw].a = copy
+    copy
+}
+
+// Functions
+
+priv fn rt_new_function(mut g: luau.vm.GuestMemory, params: RuntimeId, returns: RuntimeId, generics: [RuntimeId], packs: [RuntimeId], names: [u32]) -> u32 {
+    let f = g.words.len().to_u32()
+    g.words.push(0)
+    g.words.push(params.raw)
+    g.words.push(returns.raw)
+    g.words.push(generics.len().to_u32())
+    g.words.push(packs.len().to_u32())
+    g.words.push(names.len().to_u32())
+    for x in generics { g.words.push(x.raw) }
+    for x in packs { g.words.push(x.raw) }
+    for x in names { g.words.push(x) }
+    f
+}
+
+priv fn rt_function_id(g: luau.vm.GuestMemory, f: u32, field: u64) -> RuntimeId { RuntimeId { raw: g.words[f.to_u64() + field] } }
+
+/// The generics, or the generic packs, or the names of the arguments
+priv fn rt_function_list(g: luau.vm.GuestMemory, f: u32, field: u64) -> [u32] from g {
+    let first = f.to_u64() + RT_FUNCTION_SIZE
+    for i in RT_FUNCTION_GENERICS..field { first += g.words[f.to_u64() + i].to_u64() }
+    g.words[first..first + g.words[f.to_u64() + field].to_u64()]
+}
+
+/// See `rt_own_table`.
+priv fn rt_own_function(mut g: luau.vm.GuestMemory, id: RuntimeId) -> u32 {
+    let f = g.records[id.raw].a
+    let old = f.to_u64()
+    if g.words[old + RT_FUNCTION_SHARED] == 0 { return f }
+    let copy = g.words.len().to_u32()
+    let size = RT_FUNCTION_SIZE + g.words[old + RT_FUNCTION_GENERICS].to_u64() + g.words[old + RT_FUNCTION_PACKS].to_u64() + g.words[old + RT_FUNCTION_NAMES].to_u64()
+    for i in 0..size { g.words.push(g.words[old + i]) }
+    g.words[copy.to_u64() + RT_FUNCTION_SHARED] = 0
+    g.records[id.raw].a = copy
+    copy
+}
+
+// Copies
 
 // allocTypeUserData takes a variant by value. Its children are still shared.
-priv fn rt_shallow_copy(mut p: RuntimePool, src: RuntimeId, frozen: bool = false) -> RuntimeId {
-    let kind = match p.nodes[src.raw].kind {
-        .Table(t) => rt_table(mut p, p.tables[t].clone())
-        .Extern(t, ty) => rt_table(mut p, p.tables[t].clone(), .Some(ty))
-        .Function(f) => rt_function(mut p, p.functions[f].clone())
-        other => other
+priv fn rt_shallow_copy(mut g: luau.vm.GuestMemory, src: RuntimeId, frozen: bool = false) -> RuntimeId {
+    let node = g.records[src.raw]
+    match node.what & RT_WHAT {
+        RT_TABLE | RT_EXTERN => g.words[node.a.to_u64() + RT_TABLE_SHARED] = 1
+        RT_FUNCTION => g.words[node.a.to_u64() + RT_FUNCTION_SHARED] = 1
+        _ => ()
     }
-    let parts = p.nodes[src.raw].parts.clone()
-    p.nodes.push(RuntimeNode { kind, parts: move parts, frozen })
-    RuntimeId { raw: p.nodes.len().to_u32() - 1 }
+    node.what = (node.what & (RT_WHAT | RT_NAMED | RT_IS_PACK)) | (if frozen { RT_FROZEN } else { 0 })
+    g.records.push(node)
+    RuntimeId { raw: g.records.len().to_u32() - 1 }
 }
 
-priv fn rt_edges(p: RuntimePool, id: RuntimeId, mut out: Vec<RuntimeId>, equality: bool) {
-    out.append_copy(p.nodes[id.raw].parts)
-    match p.nodes[id.raw].kind {
-        .Negation(inner) | .Variadic(inner) => out.push(inner)
-        .Pack(.Some(tail)) if !equality => out.push(tail)
-        .Function(f) => {
-            out.append_copy(p.functions[f].generics)
-            out.append_copy(p.functions[f].generic_packs)
-            out.push(p.functions[f].params)
-            out.push(p.functions[f].returns)
+/// The types and packs that one refers to. For `equality`, those that upstream compares.
+priv fn rt_edges(g: luau.vm.GuestMemory, id: RuntimeId, mut out: Vec<RuntimeId>, equality: bool) {
+    for x in rt_parts(g, id) { out.push(RuntimeId { raw: x }) }
+    let node = g.records[id.raw]
+    match node.what & RT_WHAT {
+        RT_NEGATION | RT_VARIADIC => out.push(RuntimeId { raw: node.a })
+        RT_PACK => if !equality && node.a != 0 { out.push(RuntimeId { raw: node.a - 1 }) }
+        RT_FUNCTION => {
+            for x in rt_function_list(g, node.a, RT_FUNCTION_GENERICS) { out.push(RuntimeId { raw: x }) }
+            for x in rt_function_list(g, node.a, RT_FUNCTION_PACKS) { out.push(RuntimeId { raw: x }) }
+            out.push(rt_function_id(g, node.a, RT_FUNCTION_PARAMS))
+            out.push(rt_function_id(g, node.a, RT_FUNCTION_RETURNS))
         }
-        .Table(t) | .Extern(t, _) => {
-            for prop in p.tables[t].props {
+        RT_TABLE | RT_EXTERN => {
+            for i in 0..rt_prop_count(g, node.a) {
+                let prop = rt_prop(g, node.a, i)
                 if prop.read is .Some(x) { out.push(x) }
                 if prop.write is .Some(x) && (equality || prop.read != prop.write) { out.push(x) }
             }
             if !equality {
-                if p.tables[t].metatable is .Some(m) { out.push(m) }
-                if p.tables[t].parent is .Some(parent) { out.push(parent) }
+                if rt_unpack_id(rt_table_word(g, node.a, RT_TABLE_METATABLE)) is .Some(m) { out.push(m) }
+                if rt_unpack_id(rt_table_word(g, node.a, RT_TABLE_PARENT)) is .Some(parent) { out.push(parent) }
             }
-            if p.tables[t].indexer is .Some(index) {
-                out.push(index.key)
-                out.push(index.value)
+            if rt_table_word(g, node.a, RT_TABLE_INDEXER) != 0 {
+                out.push(RuntimeId { raw: rt_table_word(g, node.a, RT_TABLE_KEY) })
+                out.push(RuntimeId { raw: rt_table_word(g, node.a, RT_TABLE_VALUE) })
             }
         }
         _ => ()
     }
 }
 
-/// The visit-once iterative type function visitor, used to freeze alias values and to
-/// enumerate the nodes of a copy. Externs are immutable and shared by a copy.
-priv fn rt_walk(p: RuntimePool, root: RuntimeId, copying: bool) -> Vec<RuntimeId> {
+/// The visit-once iterative type function visitor, used to freeze alias values and to enumerate the types of a copy.
+/// Externs are immutable and shared by a copy. Each type that was seen has its own id as its mark.
+priv fn rt_walk(mut g: luau.vm.GuestMemory, root: RuntimeId, copying: bool) -> Vec<RuntimeId> {
+    g.begin_walk()
     let queue: Vec<RuntimeId> = [root]
-    let seen: Set<RuntimeId> = Set.new()
     let order: Vec<RuntimeId> = []
     let i: u64 = 0
     while i < queue.len() {
         let id = queue[i]
         i += 1
-        if !seen.insert(id) { continue }
+        if g.marks[id.raw] >> 32 == g.mark { continue }
+        g.marks[id.raw] = (g.mark << 32) | id.raw.to_u64()
         order.push(id)
         if copying && order.len() + 1 >= TYPE_FUNCTION_SERDE_LIMIT { break }
-        if copying && p.nodes[id.raw].kind is .Extern(_, _) { continue }
-        rt_edges(p, id, mut queue, false)
+        if copying && rt_what(g, id) == RT_EXTERN { continue }
+        rt_edges(g, id, mut queue, false)
     }
     order
 }
 
-priv fn rt_freeze(mut p: RuntimePool, root: RuntimeId) {
-    let order = rt_walk(p, root, false)
-    for id in order { p.nodes[id.raw].frozen = true }
+priv fn rt_freeze(mut g: luau.vm.GuestMemory, root: RuntimeId) {
+    let order = rt_walk(mut g, root, false)
+    for id in order { g.records[id.raw].what |= RT_FROZEN }
 }
 
-priv fn rt_remap(map: Map<RuntimeId, RuntimeId>, id: RuntimeId) -> RuntimeId { map.lookup(id) ?? id }
-
-priv fn rt_remap_optional(map: Map<RuntimeId, RuntimeId>, id: Option<RuntimeId>) -> Option<RuntimeId> {
-    .Some(rt_remap(map, id?))
+/// What a type became in the walk that is going on, or the type itself.
+priv fn rt_remap(g: luau.vm.GuestMemory, id: u32) -> u32 {
+    let mark = g.marks[id]
+    if mark >> 32 == g.mark { (mark & 0xffff_ffff).to_u32() } else { id }
 }
 
-priv fn rt_deep_copy(mut p: RuntimePool, root: RuntimeId) -> Option<RuntimeId> {
-    let order = rt_walk(p, root, true)
+priv fn rt_remap_word(mut g: luau.vm.GuestMemory, at: u64) { g.words[at] = rt_remap(g, g.words[at]) }
+
+/// The same for a word that is one more than an id, or 0.
+priv fn rt_remap_optional(mut g: luau.vm.GuestMemory, at: u64) { if g.words[at] != 0 { g.words[at] = rt_remap(g, g.words[at] - 1) + 1 } }
+
+priv fn rt_deep_copy(mut g: luau.vm.GuestMemory, root: RuntimeId) -> Option<RuntimeId> {
+    let order = rt_walk(mut g, root, true)
     if order.len() + 1 >= TYPE_FUNCTION_SERDE_LIMIT { return .None }
-    let copies: Map<RuntimeId, RuntimeId> = Map.new()
+    let first = g.records.len()
     for id in order {
-        if p.nodes[id.raw].kind is .Extern(_, _) { continue }
-        copies.insert(id, rt_shallow_copy(mut p, id))
+        if rt_what(g, id) == RT_EXTERN { continue }
+        let copy = rt_shallow_copy(mut g, id)
+        g.marks[id.raw] = (g.mark << 32) | copy.raw.to_u64()
     }
-    for id in copies.values_view() {
-        for part in mut p.nodes[id.raw].parts { part = rt_remap(copies, part) }
-        match p.nodes[id.raw].kind {
-            .Negation(t) => p.nodes[id.raw].kind = .Negation(rt_remap(copies, t))
-            .Variadic(t) => p.nodes[id.raw].kind = .Variadic(rt_remap(copies, t))
-            .Pack(tail) => p.nodes[id.raw].kind = .Pack(rt_remap_optional(copies, tail))
-            .Table(t) => {
-                for prop in mut p.tables[t].props {
-                    prop.read = rt_remap_optional(copies, prop.read)
-                    prop.write = rt_remap_optional(copies, prop.write)
+    for i in first..g.records.len() {
+        let id = RuntimeId { raw: i.to_u32() }
+        if g.records[i].count != 0 {
+            let parts: Vec<RuntimeId> = []
+            for x in rt_parts(g, id) { parts.push(RuntimeId { raw: rt_remap(g, x) }) }
+            rt_set_parts(mut g, id, parts)
+        }
+        match rt_what(g, id) {
+            RT_NEGATION | RT_VARIADIC => g.records[i].a = rt_remap(g, g.records[i].a)
+            RT_PACK => if g.records[i].a != 0 { g.records[i].a = rt_remap(g, g.records[i].a - 1) + 1 }
+            RT_TABLE => {
+                let t = rt_own_table(mut g, id)
+                let at = t.to_u64()
+                for k in 0..rt_prop_count(g, t) {
+                    rt_remap_optional(mut g, at + RT_TABLE_SIZE + k * 3 + 1)
+                    rt_remap_optional(mut g, at + RT_TABLE_SIZE + k * 3 + 2)
                 }
-                p.tables[t].metatable = rt_remap_optional(copies, p.tables[t].metatable)
-                if p.tables[t].indexer is .Some(idx) {
-                    p.tables[t].indexer = .Some(RuntimeIndexer { key: rt_remap(copies, idx.key), value: rt_remap(copies, idx.value), read_only: idx.read_only })
+                rt_remap_optional(mut g, at + RT_TABLE_METATABLE)
+                if g.words[at + RT_TABLE_INDEXER] != 0 {
+                    rt_remap_word(mut g, at + RT_TABLE_KEY)
+                    rt_remap_word(mut g, at + RT_TABLE_VALUE)
                 }
             }
-            .Function(f) => {
-                for t in mut p.functions[f].generics { t = rt_remap(copies, t) }
-                for t in mut p.functions[f].generic_packs { t = rt_remap(copies, t) }
-                p.functions[f].params = rt_remap(copies, p.functions[f].params)
-                p.functions[f].returns = rt_remap(copies, p.functions[f].returns)
+            RT_FUNCTION => {
+                let at = rt_own_function(mut g, id).to_u64()
+                rt_remap_word(mut g, at + RT_FUNCTION_PARAMS)
+                rt_remap_word(mut g, at + RT_FUNCTION_RETURNS)
+                let count = g.words[at + RT_FUNCTION_GENERICS].to_u64() + g.words[at + RT_FUNCTION_PACKS].to_u64()
+                for k in 0..count { rt_remap_word(mut g, at + RT_FUNCTION_SIZE + k) }
             }
             _ => ()
         }
     }
-    .Some(rt_remap(copies, root))
+    .Some(RuntimeId { raw: rt_remap(g, root.raw) })
 }
 
 // Upstream compares properties in key order, ignoring their names, the metatable,
 // indexer read-only flags, argument names and the tails of finite packs.
-priv fn rt_equal(p: RuntimePool, a: RuntimeId, b: RuntimeId, mut seen: Set<(RuntimeId, RuntimeId)>, depth: u32) -> bool fails { InternalCompilerError } {
+priv fn rt_equal(g: luau.vm.GuestMemory, a: RuntimeId, b: RuntimeId, mut seen: Set<(RuntimeId, RuntimeId)>, depth: u32) -> bool fails { InternalCompilerError } {
     if depth >= 100 { fail InternalCompilerError.recursion_limit("areEqual") }
-    if a == b || !seen.insert((a, b)) { return true }
-    let right = p.nodes[b.raw].kind
-    match p.nodes[a.raw].kind {
-        .Table(l) => {
-            let .Table(r) = right else { return false }
-            if p.tables[l].indexer.is_some() != p.tables[r].indexer.is_some() || p.tables[l].props.len() != p.tables[r].props.len() { return false }
-            for i in 0..p.tables[l].props.len() {
-                let x = p.tables[l].props[i]
-                let y = p.tables[r].props[i]
+    if a == b { return true }
+    let left = g.records[a.raw]
+    let right = g.records[b.raw]
+    if (left.what ^ right.what) & (RT_WHAT | RT_NAMED | RT_IS_PACK) != 0 { return false }
+    let what = left.what & RT_WHAT
+    match what {
+        RT_UNION | RT_INTERSECTION | RT_PACK => if left.count != right.count { return false }
+        RT_NEGATION | RT_VARIADIC => ()
+        RT_EXTERN => return left.b == right.b
+        RT_TABLE => {
+            if (rt_table_word(g, left.a, RT_TABLE_INDEXER) != 0) != (rt_table_word(g, right.a, RT_TABLE_INDEXER) != 0) { return false }
+            if rt_prop_count(g, left.a) != rt_prop_count(g, right.a) { return false }
+            for i in 0..rt_prop_count(g, left.a) {
+                let x = rt_prop(g, left.a, i)
+                let y = rt_prop(g, right.a, i)
                 if x.read.is_some() != y.read.is_some() || x.write.is_some() != y.write.is_some() { return false }
             }
         }
-        .Extern(_, ty) => return right is .Extern(_, other) && ty == other
-        .Function(l) => {
-            let .Function(r) = right else { return false }
-            if p.functions[l].generics.len() != p.functions[r].generics.len() || p.functions[l].generic_packs.len() != p.functions[r].generic_packs.len() { return false }
+        RT_FUNCTION => {
+            if rt_function_list(g, left.a, RT_FUNCTION_GENERICS).len() != rt_function_list(g, right.a, RT_FUNCTION_GENERICS).len() { return false }
+            if rt_function_list(g, left.a, RT_FUNCTION_PACKS).len() != rt_function_list(g, right.a, RT_FUNCTION_PACKS).len() { return false }
         }
-        .Pack(_) => if !(right is .Pack(_)) { return false }
-        .Variadic(_) => if !(right is .Variadic(_)) { return false }
-        .Negation(_) => if !(right is .Negation(_)) { return false }
-        other => if other != right { return false }
+        _ => return left.a == right.a && left.b == right.b
     }
+    if !seen.insert((a, b)) { return true }
     let lhs: Vec<RuntimeId> = []
     let rhs: Vec<RuntimeId> = []
-    rt_edges(p, a, mut lhs, true)
-    rt_edges(p, b, mut rhs, true)
+    rt_edges(g, a, mut lhs, true)
+    rt_edges(g, b, mut rhs, true)
     if lhs.len() != rhs.len() { return false }
-    let next = if right is .Pack(_) | .Variadic(_) { depth } else { depth + 1 }
-    for i in 0..lhs.len() { if !rt_equal(p, lhs[i], rhs[i], mut seen, next)? { return false } }
+    let next = if what == RT_PACK || what == RT_VARIADIC { depth } else { depth + 1 }
+    for i in 0..lhs.len() { if !rt_equal(g, lhs[i], rhs[i], mut seen, next)? { return false } }
     true
 }

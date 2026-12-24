@@ -57,16 +57,38 @@ pub enum IrOpKind {
     VmExit
 }
 
+/// The kinds by their number. There is one for each value of four bits, so that finding it needs no check.
+const OP_KINDS: [IrOpKind; 16] = [.None, .Undef, .Constant, .Condition, .Inst, .Block, .VmReg, .VmConst, .VmUpvalue, .VmExit,
+    .None, .None, .None, .None, .None, .None]
+
+/// What the derived `Ordinal.index` answers, which isn't inlined.
+@inline(always) priv fn number_of_kind(kind: IrOpKind) -> u32 {
+    match kind {
+        .None => 0
+        .Undef => 1
+        .Constant => 2
+        .Condition => 3
+        .Inst => 4
+        .Block => 5
+        .VmReg => 6
+        .VmConst => 7
+        .VmUpvalue => 8
+        .VmExit => 9
+    }
+}
+
 /// VmExit uses a special value to indicate that pcpos update should be skipped
 /// This is only used during type checking at function entry
 pub const VM_EXIT_ENTRY_GUARD_PC: u32 = (1 << 28) - 1
 
+/// The kind of an operand in the lower 4 bits, and an index in the upper 28: `vm_exit(VM_EXIT_ENTRY_GUARD_PC)` has all of
+/// those set. One integer is passed in a register, and an instruction has seven of these.
 @derive(Copy, Eq, Hash)
-pub struct IrOp {
-    pub kind: IrOpKind = .None
-    /// At most 28 bits: `vm_exit(VM_EXIT_ENTRY_GUARD_PC)` has all of them set
-    pub index: u32 = 0
-}
+pub struct IrOp { priv raw: u32 = 0 }
+
+@inline(always) pub fn IrOp.new(kind: IrOpKind, index: u32) -> IrOp { IrOp { raw: index << 4 | number_of_kind(kind) } }
+@inline(always) pub fn IrOp.kind(op: IrOp) -> IrOpKind { OP_KINDS[op.raw & 15] }
+@inline(always) pub fn IrOp.index(op: IrOp) -> u32 { op.raw >> 4 }
 
 @derive(Copy, Eq, std.arena.Ordinal)
 pub enum IrValueKind {
@@ -97,7 +119,7 @@ pub struct IrInst {
     pub use_count: u16 = 0
 }
 
-@inline pub fn IrInst.has_op(inst: IrInst, idx: u64) -> bool { inst.ops[idx].kind != .None }
+@inline pub fn IrInst.has_op(inst: IrInst, idx: u64) -> bool { inst.ops[idx].kind() != .None }
 
 /// Writes an operand, which can be one that the instruction didn't have.
 @inline pub fn IrInst.set_op(mut inst: IrInst, idx: u64, op: IrOp) {
@@ -239,23 +261,29 @@ pub struct StoreLocationHint {
     pub kind: IrValueKind = .Unknown // Value kind
 }
 
-pub struct VmExitStoreRecord {
-    pub inst_idx: u32 = INVALID_INST_IDX
-    pub backup: IrInst = IrInst {}
-}
-
-pub struct VmExitStoreInfo {
+/// The stores to a register that were removed in front of a guard whose exit still needs them: of a tag, a value or both, or of
+/// the whole TValue.
+@derive(Copy)
+pub struct VmExitStores {
     pub reg: u8 = 0
     pub expected_tag: u8 = UNKNOWN_TAG
-    pub stores: Vec<VmExitStoreRecord> = []
+    pub count: u8 = 0
+    /// Where the stores were
+    pub inst_idxs: [u32; 2] = [INVALID_INST_IDX; 2]
+    pub backups: [IrInst; 2] = [IrInst {}; 2]
 }
 
-@derive(Default)
-pub struct VmExitSyncInfo {
-    pub reg_stores: Vec<VmExitStoreInfo> = []
-    pub block: IrOp = IrOp {}
-    pub vm_exit: IrOp = IrOp {}
-    pub arg_ops: Vec<IrOp> = []
+/// A guard that leaves to the VM through a block which performs removed stores.
+@derive(Copy)
+pub struct VmExitSync {
+    pub guard: u32
+    pub vm_exit: IrOp
+    /// Its part of `IrFunction.vm_exit_stores`
+    pub first_store: u32
+    pub store_count: u32 = 0
+    /// Its part of `IrFunction.vm_exit_args`, the values that the block takes from outside
+    pub first_arg: u32 = 0
+    pub arg_count: u32 = 0
 }
 
 @derive(Copy)
@@ -271,6 +299,11 @@ priv struct TagSpan { start: u32 = 0, len: u32 = 0 }
 pub struct TagLists {
     priv spans: Vec<TagSpan> = []
     priv tags: Vec<u8> = []
+}
+
+fn TagLists.clear(mut t: TagLists) {
+    t.spans.clear()
+    t.tags.clear()
 }
 
 /// Makes room for `block_count` blocks.
@@ -328,15 +361,19 @@ pub struct IrFunction {
     /// For each instruction, an operand that can be used to recompute the value
     pub value_restore_ops: Vec<ValueRestoreLocation> = []
     pub valid_restore_op_blocks: Vec<u32> = []
-    pub store_location_hints: Map<u32, StoreLocationHint> = Map.new()
-    pub vm_exit_info: Map<u32, VmExitSyncInfo> = Map.new()
-    pub block_to_vm_exit_map: Map<u32, u32> = Map.new()
+    /// The guards with exit sync blocks. Those blocks are the last ones, in the same order.
+    pub vm_exits: Vec<VmExitSync> = []
+    pub first_vm_exit_block: u32 = 0
+    pub vm_exit_stores: Vec<VmExitStores> = []
+    pub vm_exit_args: Vec<IrOp> = []
     pub bc_original_type_info: BytecodeTypeInfo = BytecodeTypeInfo {} // Bytecode type information as loaded
     pub bc_type_info: BytecodeTypeInfo = BytecodeTypeInfo {} // Bytecode type information with additional inferences
     pub counter_sets: Vec<IrCounterSet> = []
     pub feedback: BytecodeFeedback = BytecodeFeedback {}
     pub env_info: VmEnvironmentInfo = VmEnvironmentInfo {}
     pub proto: Proto = Proto {}
+    /// How many instructions stand for another value now
+    pub substitution_count: u32 = 0
     /// False for functions built without bytecode, whose dumps leave out the values of constants
     pub has_proto: bool = false
     pub variadic: bool = false
@@ -352,6 +389,33 @@ pub struct IrFunction {
     pub fallback_entry_tags: TagLists = TagLists {}
 }
 
+/// Forgets everything but keeps the memory of the lists, except for those that few functions need.
+pub fn IrFunction.reset(mut f: IrFunction) {
+    let old = std.mem.replace(mut f, IrFunction {})
+    f.blocks = emptied(mut old.blocks)
+    f.instructions = emptied(mut old.instructions)
+    f.constants = emptied(mut old.constants)
+    f.bc_blocks = emptied(mut old.bc_blocks)
+    f.bc_types = emptied(mut old.bc_types)
+    f.bc_mapping = emptied(mut old.bc_mapping)
+    f.value_restore_ops = emptied(mut old.value_restore_ops)
+    f.valid_restore_op_blocks = emptied(mut old.valid_restore_op_blocks)
+    f.vm_exits = emptied(mut old.vm_exits)
+    f.vm_exit_stores = emptied(mut old.vm_exit_stores)
+    f.vm_exit_args = emptied(mut old.vm_exit_args)
+    f.bc_type_info.argument_types = emptied(mut old.bc_type_info.argument_types)
+    f.bc_type_info.reg_types = emptied(mut old.bc_type_info.reg_types)
+    f.bc_type_info.upvalue_types = emptied(mut old.bc_type_info.upvalue_types)
+    f.bc_type_info.reg_type_offsets = emptied(mut old.bc_type_info.reg_type_offsets)
+    f.block_exit_tags = std.mem.replace(mut old.block_exit_tags, TagLists {})
+    f.block_exit_tags.clear()
+    f.fallback_entry_tags = std.mem.replace(mut old.fallback_entry_tags, TagLists {})
+    f.fallback_entry_tags.clear()
+    f.cfg = std.mem.replace(mut old.cfg, CfgInfo {})
+    f.cfg.reset()
+    f.proto = std.mem.replace(mut old.proto, Proto {})
+}
+
 /// The bytecode word at `pos`, and its fields.
 @inline pub fn IrFunction.insn(f: IrFunction, pos: i32) -> u32 { f.proto.code[pos.to_u32()] }
 @inline pub fn IrFunction.insn_op(f: IrFunction, pos: i32) -> u32 { luau.bytecode.insn_op(f.insn(pos)) }
@@ -360,8 +424,8 @@ pub struct IrFunction {
 @inline pub fn IrFunction.insn_c(f: IrFunction, pos: i32) -> u32 { luau.bytecode.insn_c(f.insn(pos)) }
 @inline pub fn IrFunction.insn_d(f: IrFunction, pos: i32) -> i32 { luau.bytecode.insn_d(f.insn(pos)) }
 @inline pub fn IrFunction.const_op(f: IrFunction, op: IrOp) -> IrConst {
-    assert op.kind == .Constant
-    f.constants[op.index]
+    assert op.kind() == .Constant
+    f.constants[op.index()]
 }
 
 pub fn IrFunction.tag_op(f: IrFunction, op: IrOp) -> u8 {
@@ -373,8 +437,8 @@ pub fn IrFunction.tag_op(f: IrFunction, op: IrOp) -> u8 {
 }
 
 pub fn IrFunction.as_tag_op(f: IrFunction, op: IrOp) -> Option<u8> {
-    if op.kind != .Constant { return .None }
-    if f.constants[op.index] is .Tag(value) { .Some(value) } else { .None }
+    if op.kind() != .Constant { return .None }
+    if f.constants[op.index()] is .Tag(value) { .Some(value) } else { .None }
 }
 
 pub fn IrFunction.int_op(f: IrFunction, op: IrOp) -> i32 {
@@ -394,13 +458,13 @@ pub fn IrFunction.int64_op(f: IrFunction, op: IrOp) -> i64 {
 }
 
 pub fn IrFunction.as_int_op(f: IrFunction, op: IrOp) -> Option<i32> {
-    if op.kind != .Constant { return .None }
-    if f.constants[op.index] is .Int(value) { .Some(value) } else { .None }
+    if op.kind() != .Constant { return .None }
+    if f.constants[op.index()] is .Int(value) { .Some(value) } else { .None }
 }
 
 pub fn IrFunction.as_int64_op(f: IrFunction, op: IrOp) -> Option<i64> {
-    if op.kind != .Constant { return .None }
-    if f.constants[op.index] is .Int64(value) { .Some(value) } else { .None }
+    if op.kind() != .Constant { return .None }
+    if f.constants[op.index()] is .Int64(value) { .Some(value) } else { .None }
 }
 
 pub fn IrFunction.uint_op(f: IrFunction, op: IrOp) -> u32 {
@@ -420,8 +484,8 @@ pub fn IrFunction.import_op(f: IrFunction, op: IrOp) -> u32 {
 }
 
 pub fn IrFunction.as_uint_op(f: IrFunction, op: IrOp) -> Option<u32> {
-    if op.kind != .Constant { return .None }
-    if f.constants[op.index] is .Uint(value) { .Some(value) } else { .None }
+    if op.kind() != .Constant { return .None }
+    if f.constants[op.index()] is .Uint(value) { .Some(value) } else { .None }
 }
 
 pub fn IrFunction.double_op(f: IrFunction, op: IrOp) -> f64 {
@@ -433,14 +497,54 @@ pub fn IrFunction.double_op(f: IrFunction, op: IrOp) -> f64 {
 }
 
 pub fn IrFunction.as_double_op(f: IrFunction, op: IrOp) -> Option<f64> {
-    if op.kind != .Constant { return .None }
-    if f.constants[op.index] is .Double(value) { .Some(value) } else { .None }
+    if op.kind() != .Constant { return .None }
+    if f.constants[op.index()] is .Double(value) { .Some(value) } else { .None }
+}
+
+/// The number of the guard that jumps to an exit sync block.
+@inline(always) pub fn IrFunction.vm_exit_of_block(f: IrFunction, block_idx: u32) -> u32 {
+    assert f.blocks[block_idx].kind == .ExitSync
+    block_idx - f.first_vm_exit_block
+}
+
+/// The values that exit sync block `block_idx` takes from outside.
+pub fn IrFunction.vm_exit_args_of_block(f: IrFunction, block_idx: u32) -> [IrOp] from { f } {
+    let exit: view VmExitSync = f.vm_exits[f.vm_exit_of_block(block_idx)]
+    f.vm_exit_args[exit.first_arg..exit.first_arg + exit.arg_count]
+}
+
+/// The exit sync block that an instruction jumps to, if it is a guard with one.
+pub fn IrFunction.find_vm_exit_block(f: IrFunction, inst_idx: u32) -> Option<u32> {
+    for i in 0..f.instructions[inst_idx].op_count {
+        let op = f.instructions[inst_idx].ops[i]
+        if op.kind() == .Block && f.blocks[op.index()].kind == .ExitSync { return .Some(op.index()) }
+    }
+    .None
+}
+
+/// Leaves a hint about the location of a value in place of the store that would have put it there. Removed instructions have no
+/// operands, so nothing else looks at these.
+pub fn IrFunction.leave_hint(mut f: IrFunction, inst_idx: u32, hint: StoreLocationHint) {
+    assert f.instructions[inst_idx].cmd == .NOP
+    f.instructions[inst_idx].ops[0] = hint.op
+    f.instructions[inst_idx].ops[1] = IrOp.new(.Inst, hint.inst_idx)
+    f.instructions[inst_idx].ops[2] = IrOp.new(.Undef, hint.kind.index().to_u32())
+}
+
+@inline(always) pub fn IrFunction.has_hint(f: IrFunction, inst_idx: u32) -> bool {
+    f.instructions[inst_idx].cmd == .NOP && f.instructions[inst_idx].ops[0].kind() == .VmReg
+}
+
+pub fn IrFunction.find_hint(f: IrFunction, inst_idx: u32) -> Option<StoreLocationHint> {
+    if !f.has_hint(inst_idx) { return .None }
+    let ops = f.instructions[inst_idx].ops
+    .Some(StoreLocationHint { op: ops[0], inst_idx: ops[1].index(), kind: IrValueKind.of(ops[2].index().to_u64()) })
 }
 
 /// The lowering makes room for all instructions first.
 @inline(always)
 pub fn IrFunction.record_restore_location(mut f: IrFunction, inst_idx: u32, location: ValueRestoreLocation) {
-    assert location.op.kind == .None || location.op.kind == .VmReg || location.op.kind == .VmConst
+    assert location.op.kind() == .None || location.op.kind() == .VmReg || location.op.kind() == .VmConst
     f.value_restore_ops[inst_idx] = location
 }
 
@@ -462,7 +566,7 @@ pub fn IrFunction.find_restore_location(f: IrFunction, inst_idx: u32, limit_to_c
 }
 
 pub fn IrFunction.has_restore_location(f: IrFunction, inst_idx: u32, limit_to_current_block: bool) -> bool {
-    f.find_restore_location(inst_idx, limit_to_current_block).op.kind != .None
+    f.find_restore_location(inst_idx, limit_to_current_block).op.kind() != .None
 }
 
 pub fn IrFunction.get_bytecode_types_at(f: IrFunction, pcpos: i32) -> BytecodeTypes {
@@ -470,26 +574,26 @@ pub fn IrFunction.get_bytecode_types_at(f: IrFunction, pcpos: i32) -> BytecodeTy
 }
 
 pub fn condition_op(op: IrOp) -> IrCondition {
-    assert op.kind == .Condition
-    IrCondition.of(op.index.to_u64())
+    assert op.kind() == .Condition
+    IrCondition.of(op.index().to_u64())
 }
 
 @inline pub fn vm_reg_op(op: IrOp) -> i32 {
-    assert op.kind == .VmReg
-    op.index.to_i32()
+    assert op.kind() == .VmReg
+    op.index().to_i32()
 }
 
 @inline pub fn vm_const_op(op: IrOp) -> i32 {
-    assert op.kind == .VmConst
-    op.index.to_i32()
+    assert op.kind() == .VmConst
+    op.index().to_i32()
 }
 
 @inline pub fn vm_upvalue_op(op: IrOp) -> i32 {
-    assert op.kind == .VmUpvalue
-    op.index.to_i32()
+    assert op.kind() == .VmUpvalue
+    op.index().to_i32()
 }
 
 @inline pub fn vm_exit_op(op: IrOp) -> u32 {
-    assert op.kind == .VmExit
-    op.index
+    assert op.kind() == .VmExit
+    op.index()
 }

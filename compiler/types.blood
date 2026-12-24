@@ -3,10 +3,16 @@ namespace luau.compiler
 
 priv struct TypeMap {
     locals: Vec<u32>
-    // LBC_TYPE_* of each expression, which needs nine bits.
-    exprs: Vec<u16>
-    functions: Vec<Vec<u8>>
+    // LBC_TYPE_* of each expression plus one, 0 until someone asks for it, or nothing if types aren't tracked.
+    // Read it with expr_type.
+    exprs: Vec<u16> = []
+    // The argument types of each function, empty if none is interesting.
+    functions: Vec<Vec<u8>> = []
 }
+
+// Marks a type that can be reported but takes no part in finding other types.
+priv const OPAQUE: u16 = 0x8000
+priv const TYPE_MASK: u16 = 0x01ff
 
 @derive(Copy)
 priv enum Resolved { None, Primitive(u32), Annotation(luau.ast.TypeId) }
@@ -185,25 +191,32 @@ priv fn resolve_field(mut t: TypeVisitor, p: Analysis, a: luau.ast.Ast, x: luau.
             if prop.name == index && !prop.quoted { return record_type(mut t, p, a, x, .Annotation(prop.ty)) }
         }
     }
+    let ty = field_type(p, a, expr, index, t.types.exprs[expr.raw].to_u32())
+    if ty == luau.bytecode.LBC_TYPE_INVALID { return }
+    if primitive_operand(ty) { t.exprs[x.raw] = .Primitive(ty) }
+    t.types.exprs[x.raw] = ty.to_u16()
+}
+
+priv fn primitive_operand(ty: u32) -> bool {
+    ty is luau.bytecode.LBC_TYPE_BOOLEAN | luau.bytecode.LBC_TYPE_NUMBER | luau.bytecode.LBC_TYPE_STRING | luau.bytecode.LBC_TYPE_VECTOR
+}
+
+// The type of a field of a vector of the given type, or of a library.
+priv fn field_type(p: Analysis, a: luau.ast.Ast, expr: luau.ast.ExprId, index: luau.ast.Name, base: u32) -> u32 {
+    if base == luau.bytecode.LBC_TYPE_VECTOR {
+        let name = a.names.bytes(index)
+        if name.len() == 1 && name[0] is 'X' | 'Y' | 'Z' | 'x' | 'y' | 'z' { return luau.bytecode.LBC_TYPE_NUMBER }
+    }
+    let .Global(object) = a.expr_kind(expr) else { return luau.bytecode.LBC_TYPE_INVALID }
+    let lib = a.names.bytes(object)
     let name = a.names.bytes(index)
-    if t.types.exprs[expr.raw] == luau.bytecode.LBC_TYPE_VECTOR && name.len() == 1 && name[0] is 'X' | 'Y' | 'Z' | 'x' | 'y' | 'z' {
-        return record_type(mut t, p, a, x, .Primitive(luau.bytecode.LBC_TYPE_NUMBER))
-    }
-    if a.expr_kind(expr) is .Global(object) {
-        let lib = a.names.bytes(object)
-        if global(p, object) is .Default && lib.eq("vector") && (name.eq("zero") || name.eq("one")) {
-            return record_type(mut t, p, a, x, .Primitive(luau.bytecode.LBC_TYPE_VECTOR))
-        }
-        for m in p.options.known_members {
-            if lib.eq(m.library) && name.eq(m.member) && m.ty != luau.bytecode.LBC_TYPE_ANY && m.ty != luau.bytecode.LBC_TYPE_INTEGER_DEPRECATED {
-                if m.ty is luau.bytecode.LBC_TYPE_BOOLEAN | luau.bytecode.LBC_TYPE_NUMBER | luau.bytecode.LBC_TYPE_STRING | luau.bytecode.LBC_TYPE_VECTOR {
-                    t.exprs[x.raw] = .Primitive(m.ty)
-                }
-                t.types.exprs[x.raw] = m.ty.to_u16()
-                return
-            }
+    if lib.eq("vector") && global(p, object) is .Default && (name.eq("zero") || name.eq("one")) { return luau.bytecode.LBC_TYPE_VECTOR }
+    for m in p.options.known_members {
+        if lib.eq(m.library) && name.eq(m.member) && m.ty != luau.bytecode.LBC_TYPE_ANY && m.ty != luau.bytecode.LBC_TYPE_INTEGER_DEPRECATED {
+            return m.ty
         }
     }
+    luau.bytecode.LBC_TYPE_INVALID
 }
 
 priv fn type_expr(mut t: TypeVisitor, p: Analysis, a: luau.ast.Ast, x: luau.ast.ExprId) {
@@ -413,7 +426,90 @@ priv fn type_stat(mut t: TypeVisitor, p: Analysis, a: luau.ast.Ast, s: luau.ast.
     }
 }
 
-priv fn build_type_map(mut b: luau.bytecode.BytecodeBuilder, p: Analysis, a: luau.ast.Ast, root: luau.ast.StatId) -> TypeMap fails { CompileError } {
+@inline
+priv fn expr_type(mut t: TypeMap, p: Analysis, a: luau.ast.Ast, x: luau.ast.ExprId) -> u32 {
+    if x.raw >= t.exprs.len() { return luau.bytecode.LBC_TYPE_INVALID }
+    let known = t.exprs[x.raw]
+    if known != 0 { return (known & TYPE_MASK).to_u32() - 1 }
+    infer_type(mut t, p, a, x)
+}
+
+// The type of an operand, if it says something about the result.
+priv fn operand_type(mut t: TypeMap, p: Analysis, a: luau.ast.Ast, x: luau.ast.ExprId) -> u32 {
+    let ty = expr_type(mut t, p, a, x)
+    if t.exprs[x.raw] & OPAQUE != 0 { luau.bytecode.LBC_TYPE_INVALID } else { ty }
+}
+
+// The same rules as in type_expr for a chunk without type annotations. Few expressions are ever asked for their type.
+priv fn infer_type(mut t: TypeMap, p: Analysis, a: luau.ast.Ast, x: luau.ast.ExprId) -> u32 {
+    let none = luau.bytecode.LBC_TYPE_INVALID
+    let opaque = false
+    let ty = match a.expr_kind(x) {
+        .ConstantBool(_) => luau.bytecode.LBC_TYPE_BOOLEAN
+        .ConstantNumber { .. } => luau.bytecode.LBC_TYPE_NUMBER
+        .ConstantString { .. } | .InterpString { .. } => luau.bytecode.LBC_TYPE_STRING
+        .Local { local, .. } => t.locals[local.raw]
+        .Group(expr) => operand_type(mut t, p, a, expr)
+        .Unary { op, expr } => match op {
+            .Not => luau.bytecode.LBC_TYPE_BOOLEAN
+            .Len => luau.bytecode.LBC_TYPE_NUMBER
+            .Minus => {
+                let ty = operand_type(mut t, p, a, expr)
+                if ty == luau.bytecode.LBC_TYPE_VECTOR || ty == luau.bytecode.LBC_TYPE_NUMBER { ty } else { none }
+            }
+        }
+        .Binary { op, left, right } => {
+            if comparison(op) { luau.bytecode.LBC_TYPE_BOOLEAN }
+            else if op is .Concat | .And | .Or { none }
+            else {
+                let l = operand_type(mut t, p, a, left)
+                let r = operand_type(mut t, p, a, right)
+                if l == none || r == none { none }
+                else if l == luau.bytecode.LBC_TYPE_VECTOR || r == luau.bytecode.LBC_TYPE_VECTOR { luau.bytecode.LBC_TYPE_VECTOR }
+                else if l == luau.bytecode.LBC_TYPE_NUMBER && r == luau.bytecode.LBC_TYPE_NUMBER { l }
+                else { none }
+            }
+        }
+        .IfElse { true_expr, false_expr, .. } => {
+            let same = expr_type(mut t, p, a, true_expr) == expr_type(mut t, p, a, false_expr)
+            if same { operand_type(mut t, p, a, true_expr) } else { none }
+        }
+        .IndexName { expr, index, .. } => {
+            let field = field_type(p, a, expr, index, expr_type(mut t, p, a, expr))
+            opaque = field != none && !primitive_operand(field)
+            field
+        }
+        // Calls of builtins were entered up front: inlining can turn others into builtins for a while.
+        _ => none
+    }
+    t.exprs[x.raw] = (ty.to_u16() + 1) | if opaque { OPAQUE } else { 0 }
+    ty
+}
+
+// Without annotations the type of a local is that of its first value. No later assignment changes it.
+priv fn infer_types(p: Analysis, a: luau.ast.Ast, calls: [luau.ast.ExprId], interpolated: [luau.ast.ExprId]) -> TypeMap {
+    let t = TypeMap { locals: filled(a.locals.len(), luau.bytecode.LBC_TYPE_INVALID), exprs: Vec.filled<u16>(a.exprs.len(), 0) }
+    for x in calls {
+        if p.builtins[x.raw] != 0 { t.exprs[x.raw] = builtin_result(p.builtins[x.raw].to_u32()).to_u16() + 1 }
+    }
+    // Upstream doesn't look for types inside interpolated strings.
+    for x in interpolated {
+        a.visit(.Expr(x)) { node =>
+            if node is .Expr(e) && e != x { t.exprs[e.raw] = luau.bytecode.LBC_TYPE_INVALID.to_u16() + 1 }
+            true
+        }
+    }
+    // A value only refers to locals that were declared before it, which have lower ids.
+    for i in 0..a.locals.len() {
+        let v = p.variables[i]
+        if v.loop_number { t.locals[i] = luau.bytecode.LBC_TYPE_NUMBER }
+        else if v.init is .Some(x) && v.last_used.is_some() { t.locals[i] = operand_type(mut t, p, a, x) }
+    }
+    t
+}
+
+priv fn build_type_map(mut b: luau.bytecode.BytecodeBuilder, p: Analysis, a: luau.ast.Ast, root: luau.ast.StatId,
+    calls: [luau.ast.ExprId], interpolated: [luau.ast.ExprId]) -> TypeMap fails { CompileError } {
     let userdata: Map<luau.ast.Name, u32> = Map.new()
     for spec in p.options.userdata_types {
         let name = a.names.get(spec)
@@ -422,13 +518,17 @@ priv fn build_type_map(mut b: luau.bytecode.BytecodeBuilder, p: Analysis, a: lua
     if p.options.userdata_types.len() > 32 {
         fail CompileError { loc: a.stat(root).loc, message: "Exceeded userdata type limit in the compilation options" }
     }
+    if p.options.type_info_level < 1 && p.options.optimization_level < 2 { return TypeMap { locals: [] } }
+    // The type of a local is reported if it is used outside of interpolated strings, which only the full pass can tell.
+    if a.types.is_empty() && a.type_packs.is_empty() && (p.options.type_info_level < 1 || interpolated.is_empty()) {
+        return infer_types(p, a, calls, interpolated)
+    }
     let types = TypeMap {
         locals: filled(a.locals.len(), luau.bytecode.LBC_TYPE_INVALID)
         exprs: filled(a.exprs.len(), luau.bytecode.LBC_TYPE_INVALID.to_u16())
         functions: Vec.with_capacity<Vec<u8>>(a.functions.len())
     }
     for _ in 0..a.functions.len() { types.functions.push([]) }
-    if p.options.type_info_level < 1 && p.options.optimization_level < 2 { return types }
     let t = TypeVisitor {
         types, userdata
         locals: filled(a.locals.len(), Resolved.None)
@@ -436,5 +536,6 @@ priv fn build_type_map(mut b: luau.bytecode.BytecodeBuilder, p: Analysis, a: lua
     }
     type_stat(mut t, p, a, root)
     for i in 0..32 { if t.used[i] { b.use_userdata_type(i.to_u32()) } }
+    for ty in mut t.types.exprs { ty += 1 }
     t.types
 }

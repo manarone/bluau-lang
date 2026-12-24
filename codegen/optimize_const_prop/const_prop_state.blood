@@ -24,14 +24,18 @@ struct ValueFacts {
     /// The value inside of a TValue
     value: IrOp = IrOp {}
     link_reg: u8 = 0
-    has_link: bool = false
     /// The tag of a TValue, which will never change
     tag: u8 = 0
-    has_tag: bool = false
-    // Properties associated with a table contained in an SSA register pointer
-    not_readonly: bool = false
-    no_metatable: bool = false
+    /// Whether there are a link and a tag
+    chain_flags: u8 = 0
+    /// Properties associated with a table contained in an SSA register pointer
+    heap_flags: u8 = 0
 }
+
+const FACT_LINK: u8 = 1 << 0
+const FACT_TAG: u8 = 1 << 1
+const FACT_NOT_READONLY: u8 = 1 << 0
+const FACT_NO_METATABLE: u8 = 1 << 1
 
 /// The value that a kind of load from a VM register can reuse while the register has this version.
 @derive(Copy)
@@ -182,6 +186,13 @@ struct ArgumentTag { reg: u8, tag: u8 }
 /// Starts with what the types of the arguments say.
 fn ConstPropState.new(f: IrFunction) -> ConstPropState {
     let s = ConstPropState {}
+    s.start_function(f)
+    s
+}
+
+/// Prepares for another function. Everything that is known about the last one is forgotten when the first chain starts.
+fn ConstPropState.start_function(mut s: ConstPropState, f: IrFunction) {
+    s.argument_tags.clear()
     let types: view Vec<u8> = f.bc_original_type_info.argument_types
     for i in 0..types.len() {
         let et = types[i]
@@ -192,8 +203,15 @@ fn ConstPropState.new(f: IrFunction) -> ConstPropState {
         if f.cfg.captured.regs.test(i.to_u32()) { continue }
         if try_get_luau_tag_for_bc_type(tag, true) is .Some(vm_tag) { s.argument_tags.push(ArgumentTag { reg: i.to_u8(), tag: vm_tag }) }
     }
-    s
 }
+
+/// The same for `CompiledFunction.guards`.
+fn argument_guards(f: IrFunction) -> Vec<u32> {
+    let s = ConstPropState.new(f)
+    [(a.reg.to_u32() << 8) | a.tag.to_u32() for a in s.argument_tags]
+}
+
+fn ConstPropState.drop_large_tables(mut s: ConstPropState) { if s.facts.len() > MAX_KEPT_TABLE { s.facts = [] } }
 
 /// Makes room for facts about all instructions, and some that are added later.
 fn ConstPropState.cover(mut s: ConstPropState, inst_count: u64) {
@@ -208,46 +226,48 @@ fn ConstPropState.cover(mut s: ConstPropState, inst_count: u64) {
 }
 
 @inline fn vm_reg_index(op: IrOp) -> u8 {
-    assert op.kind == .VmReg
-    op.index.to_u8()
+    assert op.kind() == .VmReg
+    op.index().to_u8()
 }
 
 /// The register whose tag and value are those of `op` as well.
 @inline fn ConstPropState.try_get_register(mut s: ConstPropState, op: IrOp) -> Option<u8> {
-    if op.kind == .VmReg {
-        let reg = op.index.to_u8()
+    if op.kind() == .VmReg {
+        let reg = op.index().to_u8()
         s.note_register(reg)
         return .Some(reg)
     }
-    if op.kind != .Inst { return .None }
-    s.try_get_linked_register(op.index)
+    if op.kind() != .Inst { return .None }
+    s.try_get_linked_register(op.index())
+}
+
+@inline(always) priv fn ConstPropState.has_chain_fact(s: ConstPropState, inst_idx: u32, flag: u8) -> bool {
+    s.facts[inst_idx].chain_stamp >= s.chain_start && s.facts[inst_idx].chain_flags & flag != 0
 }
 
 @inline fn ConstPropState.try_get_linked_register(s: ConstPropState, inst_idx: u32) -> Option<u8> {
-    let facts = s.facts[inst_idx]
-    if facts.chain_stamp < s.chain_start || !facts.has_link { return .None }
+    if !s.has_chain_fact(inst_idx, FACT_LINK) { return .None }
     // Check that the target register hasn't changed the value
-    if facts.link_version < s.versions[facts.link_reg] { return .None }
-    .Some(facts.link_reg)
+    let reg = s.facts[inst_idx].link_reg
+    if s.facts[inst_idx].link_version < s.versions[reg] { return .None }
+    .Some(reg)
 }
 
 /// The tag that was recorded for a value itself
 @inline fn ConstPropState.try_get_inst_tag(s: ConstPropState, inst_idx: u32) -> u8 {
-    let facts = s.facts[inst_idx]
-    if facts.chain_stamp >= s.chain_start && facts.has_tag { facts.tag } else { UNKNOWN_TAG }
+    if s.has_chain_fact(inst_idx, FACT_TAG) { s.facts[inst_idx].tag } else { UNKNOWN_TAG }
 }
 
 fn ConstPropState.set_inst_tag(mut s: ConstPropState, inst_idx: u32, tag: u8) {
     s.start_chain_facts(inst_idx)
     s.facts[inst_idx].tag = tag
-    s.facts[inst_idx].has_tag = true
+    s.facts[inst_idx].chain_flags |= FACT_TAG
 }
 
 @inline priv fn ConstPropState.start_chain_facts(mut s: ConstPropState, inst_idx: u32) {
     if s.facts[inst_idx].chain_stamp < s.chain_start {
         s.facts[inst_idx].chain_stamp = s.clock
-        s.facts[inst_idx].has_tag = false
-        s.facts[inst_idx].has_link = false
+        s.facts[inst_idx].chain_flags = 0
     }
 }
 
@@ -257,25 +277,24 @@ fn ConstPropState.set_inst_value(mut s: ConstPropState, inst_idx: u32, value: Ir
 }
 
 @inline fn ConstPropState.is_not_readonly(s: ConstPropState, inst_idx: u32) -> bool {
-    s.facts[inst_idx].heap_stamp >= s.heap_since && s.facts[inst_idx].not_readonly
+    s.facts[inst_idx].heap_stamp >= s.heap_since && s.facts[inst_idx].heap_flags & FACT_NOT_READONLY != 0
 }
 
 @inline fn ConstPropState.has_no_metatable(s: ConstPropState, inst_idx: u32) -> bool {
-    s.facts[inst_idx].heap_stamp >= s.heap_since && s.facts[inst_idx].no_metatable
+    s.facts[inst_idx].heap_stamp >= s.heap_since && s.facts[inst_idx].heap_flags & FACT_NO_METATABLE != 0
 }
 
-/// Adds properties of a table to those that are known.
-fn ConstPropState.note_table(mut s: ConstPropState, inst_idx: u32, not_readonly: bool, no_metatable: bool) {
-    let known = s.facts[inst_idx].heap_stamp >= s.heap_since
-    s.facts[inst_idx].not_readonly = not_readonly || (known && s.facts[inst_idx].not_readonly)
-    s.facts[inst_idx].no_metatable = no_metatable || (known && s.facts[inst_idx].no_metatable)
+/// Adds properties of a table (`FACT_NOT_READONLY`, `FACT_NO_METATABLE`) to those that are known.
+fn ConstPropState.note_table(mut s: ConstPropState, inst_idx: u32, properties: u8) {
+    let known: u8 = if s.facts[inst_idx].heap_stamp >= s.heap_since { s.facts[inst_idx].heap_flags } else { 0 }
+    s.facts[inst_idx].heap_flags = known | properties
     s.facts[inst_idx].heap_stamp = s.clock
 }
 
 fn ConstPropState.try_get_tag(mut s: ConstPropState, op: IrOp) -> u8 {
     if s.try_get_register(op) is .Some(reg) { if s.tags[reg] != UNKNOWN_TAG { return s.tags[reg] } }
     // SSA register might be associated by a tag through a CHECK_TAG
-    if op.kind == .Inst { s.try_get_inst_tag(op.index) } else { UNKNOWN_TAG }
+    if op.kind() == .Inst { s.try_get_inst_tag(op.index()) } else { UNKNOWN_TAG }
 }
 
 fn ConstPropState.update_tag(mut s: ConstPropState, op: IrOp, tag: u8) {
@@ -302,7 +321,7 @@ fn ConstPropState.try_get_value(mut s: ConstPropState, op: IrOp) -> IrOp {
 }
 
 fn ConstPropState.save_value(mut s: ConstPropState, op: IrOp, value: IrOp) {
-    assert value.kind == .Constant
+    assert value.kind() == .Constant
     if s.try_get_register(op) is .Some(reg) {
         if s.values[reg] != value {
             s.values[reg] = value
@@ -313,7 +332,7 @@ fn ConstPropState.save_value(mut s: ConstPropState, op: IrOp, value: IrOp) {
 
 fn ConstPropState.kill_store(mut s: ConstPropState, mut build: IrBuilder, block_idx: u32, inst_idx: u32) {
     let inst = build.function.instructions[inst_idx]
-    if inst.ops[0].kind == .VmReg && s.marked_dead.test(vm_reg_op(inst.ops[0]).to_u32()) {
+    if inst.ops[0].kind() == .VmReg && s.marked_dead.test(vm_reg_op(inst.ops[0]).to_u32()) {
         s.marked_dead.reset(vm_reg_op(inst.ops[0]).to_u32())
         replace_inst(mut build.function, block_idx, inst_idx, IrInst.new(.MARK_USED, [inst.ops[0], build.const_int(1)]))
     } else {
@@ -436,14 +455,10 @@ fn ConstPropState.invalidate_table_array_size(mut s: ConstPropState) {
 fn ConstPropState.create_reg_link(mut s: ConstPropState, inst_idx: u32, reg_op: IrOp) {
     let reg = vm_reg_index(reg_op)
     s.start_chain_facts(inst_idx)
-    assert !s.facts[inst_idx].has_link
-    s.facts[inst_idx].has_link = true
+    assert s.facts[inst_idx].chain_flags & FACT_LINK == 0
+    s.facts[inst_idx].chain_flags |= FACT_LINK
     s.facts[inst_idx].link_reg = reg
     s.facts[inst_idx].link_version = s.versions[reg]
-}
-
-@inline priv fn ConstPropState.has_reg_link(s: ConstPropState, inst_idx: u32) -> bool {
-    s.facts[inst_idx].chain_stamp >= s.chain_start && s.facts[inst_idx].has_link
 }
 
 // Attach register version number to the register operand in a load instruction
@@ -454,7 +469,7 @@ priv fn ConstPropState.versioned_component_load(mut s: ConstPropState, reg_op: I
     s.note_register(reg)
     let version = s.versions[reg]
     assert version <= REGISTER_VERSION_LIMIT
-    IrInst.new(.LOAD_FLOAT, [IrOp { kind: .VmReg, index: reg.to_u32() | (version << 8) }, offset]).key()
+    IrInst.new(.LOAD_FLOAT, [IrOp.new(.VmReg, reg.to_u32() | (version << 8)), offset]).key()
 }
 
 /// Whether the value of an instruction can still be used. Previous load might have been removed as unused
@@ -517,7 +532,7 @@ fn ConstPropState.substitute_or_record(mut s: ConstPropState, mut build: IrBuild
     let key = build.function.instructions[inst_idx].key()
     assert key.cmd != .SUBSTITUTE
     if s.get_previous_inst_index(build.function, key) is .Some(prev_idx) {
-        substitute(mut build.function, inst_idx, IrOp { kind: .Inst, index: prev_idx })
+        substitute(mut build.function, inst_idx, IrOp.new(.Inst, prev_idx))
         return
     }
     s.value_map.insert(key, inst_idx)
@@ -547,10 +562,10 @@ fn ConstPropState.substitute_or_record_vm_reg_load(mut s: ConstPropState, mut bu
     if previous is .Some(prev_idx) {
         // Previous value might not be linked to a register yet
         // For example, it could be a NEW_TABLE stored into a register and we might need to track guards made with this value
-        if !s.has_reg_link(prev_idx) { s.create_reg_link(prev_idx, source) }
+        if !s.has_chain_fact(prev_idx, FACT_LINK) { s.create_reg_link(prev_idx, source) }
 
         // Substitute load instruction with the previous value
-        substitute(mut build.function, load_inst_idx, IrOp { kind: .Inst, index: prev_idx })
+        substitute(mut build.function, load_inst_idx, IrOp.new(.Inst, prev_idx))
         return true
     }
     s.create_reg_link(load_inst_idx, source)
@@ -561,13 +576,13 @@ fn ConstPropState.substitute_or_record_vm_reg_load(mut s: ConstPropState, mut bu
 fn ConstPropState.forward_vm_reg_store_to_load(mut s: ConstPropState, mut build: IrBuilder, store_inst_idx: u32, load_cmd: IrCmd) {
     let target = build.function.instructions[store_inst_idx].ops[0]
     let value = build.function.instructions[store_inst_idx].ops[1]
-    assert value.kind == .Inst
+    assert value.kind() == .Inst
 
     // To avoid captured register invalidation tracking in lowering later, values from stores into captured registers are not propagated
     // This prevents the case where store creates an alternative value location in case of a spill and is then clobbered in a user call
     if build.function.cfg.captured.regs.test(vm_reg_index(target).to_u32()) { return }
     // Future loads of this register version can use the value we stored
-    s.record_versioned_load(load_cmd, target, value.index)
+    s.record_versioned_load(load_cmd, target, value.index())
 }
 
 fn ConstPropState.forward_vm_reg_split_store_to_load(mut s: ConstPropState, mut build: IrBuilder, store_inst_idx: u32) {
@@ -577,18 +592,18 @@ fn ConstPropState.forward_vm_reg_split_store_to_load(mut s: ConstPropState, mut 
     // To avoid captured register invalidation tracking in lowering later, values from stores into captured registers are not propagated
     // This prevents the case where store creates an alternative value location in case of a spill and is then clobbered in a user call
     if build.function.cfg.captured.regs.test(vm_reg_index(store_inst.ops[0]).to_u32()) { return }
-    if store_inst.ops[2].kind != .Inst { return }
+    if store_inst.ops[2].kind() != .Inst { return }
     let tag = build.function.tag_op(store_inst.ops[1])
-    if tag == LUA_TBOOLEAN { s.record_versioned_load(.LOAD_INT, store_inst.ops[0], store_inst.ops[2].index) }
-    else if tag == LUA_TNUMBER { s.record_versioned_load(.LOAD_DOUBLE, store_inst.ops[0], store_inst.ops[2].index) }
-    else if is_gco(tag) { s.record_versioned_load(.LOAD_POINTER, store_inst.ops[0], store_inst.ops[2].index) }
+    if tag == LUA_TBOOLEAN { s.record_versioned_load(.LOAD_INT, store_inst.ops[0], store_inst.ops[2].index()) }
+    else if tag == LUA_TNUMBER { s.record_versioned_load(.LOAD_DOUBLE, store_inst.ops[0], store_inst.ops[2].index()) }
+    else if is_gco(tag) { s.record_versioned_load(.LOAD_POINTER, store_inst.ops[0], store_inst.ops[2].index()) }
 }
 
 // When loading from a VM register, there might be an instruction that has loaded the whole TValue
 // That TValue might have a CHECK_TAG data associated with it
 fn ConstPropState.substitute_tag_load_with_t_value_data(mut s: ConstPropState, mut build: IrBuilder, load_inst_idx: u32) -> bool {
     let load_inst = build.function.instructions[load_inst_idx]
-    assert load_inst.ops[0].kind == .VmReg
+    assert load_inst.ops[0].kind() == .VmReg
     if s.get_previous_versioned_load_index(mut build, .LOAD_TVALUE, load_inst.ops[0]) is .Some(prev_idx) {
         let tag = s.try_get_inst_tag(prev_idx)
         if tag != UNKNOWN_TAG {
@@ -607,23 +622,23 @@ fn ConstPropState.substitute_or_record_value_load_with_t_value_data(
     load_inst_idx: u32
 ) -> bool {
     let load_inst = build.function.instructions[load_inst_idx]
-    assert load_inst.ops[0].kind == .VmReg
+    assert load_inst.ops[0].kind() == .VmReg
     if s.get_previous_versioned_load_index(mut build, .LOAD_TVALUE, load_inst.ops[0]) is .Some(prev_idx) {
         if s.facts[prev_idx].value_stamp >= s.values_since {
             let value_op = s.facts[prev_idx].value
-            if value_op.kind == .Inst {
-                let value_idx = value_op.index
+            if value_op.kind() == .Inst {
+                let value_idx = value_op.index()
                 let value = build.function.instructions[value_idx]
                 if build.function.instructions[value_idx].use_count != 0 && value.cmd == load_inst.cmd {
-                    substitute(mut build.function, load_inst_idx, IrOp { kind: .Inst, index: value_op.index })
+                    substitute(mut build.function, load_inst_idx, IrOp.new(.Inst, value_op.index()))
                     load_inst = build.function.instructions[load_inst_idx]
                     return true
                 }
                 if build.function.instructions[value_idx].use_count != 0 && get_cmd_value_kind(value.cmd) == get_cmd_value_kind(load_inst.cmd) {
-                    substitute(mut build.function, load_inst_idx, IrOp { kind: .Inst, index: value_op.index })
+                    substitute(mut build.function, load_inst_idx, IrOp.new(.Inst, value_op.index()))
                     return true
                 }
-            } else if value_op.kind == .Constant {
+            } else if value_op.kind() == .Constant {
                 if get_const_value_kind(build.function.const_op(value_op)) == get_cmd_value_kind(load_inst.cmd) {
                     substitute(mut build.function, load_inst_idx, value_op)
                     return true
@@ -631,7 +646,7 @@ fn ConstPropState.substitute_or_record_value_load_with_t_value_data(
             }
         } else {
             // Current instruction is now the holder of the value in the TValue
-            s.set_inst_value(prev_idx, IrOp { kind: .Inst, index: load_inst_idx })
+            s.set_inst_value(prev_idx, IrOp.new(.Inst, load_inst_idx))
         }
     }
     false
@@ -645,11 +660,11 @@ fn ConstPropState.try_redirect_vm_reg_load_to_t_value_origin(
     load_inst_idx: u32
 ) -> bool {
     let load_inst = build.function.instructions[load_inst_idx]
-    assert load_inst.ops[0].kind == .VmReg
+    assert load_inst.ops[0].kind() == .VmReg
     if s.get_previous_versioned_load_index(mut build, .LOAD_TVALUE, load_inst.ops[0]) is .Some(prev_idx) {
         let tvalue_load_idx = prev_idx
         let tvalue_load = build.function.instructions[tvalue_load_idx]
-        if tvalue_load.cmd != .LOAD_TVALUE || tvalue_load.ops[0].kind != .VmReg { return false }
+        if tvalue_load.cmd != .LOAD_TVALUE || tvalue_load.ops[0].kind() != .VmReg { return false }
         let prev_load_reg = vm_reg_op(tvalue_load.ops[0]).to_u8()
         if prev_load_reg.to_i32() == vm_reg_op(load_inst.ops[0]) { return false }
         // Previous load is still linked to the same register
@@ -666,7 +681,7 @@ fn ConstPropState.substitute_or_record_vm_upvalue_load(mut s: ConstPropState, mu
     let known = s.upvalues[upvalue]
     if known.stamp >= s.values_since && known.inst_idx != INVALID_INST_IDX {
         // Substitute load instruction with the previous value
-        substitute(mut build.function, load_inst_idx, IrOp { kind: .Inst, index: known.inst_idx })
+        substitute(mut build.function, load_inst_idx, IrOp.new(.Inst, known.inst_idx))
         return
     }
 
@@ -677,7 +692,7 @@ fn ConstPropState.substitute_or_record_vm_upvalue_load(mut s: ConstPropState, mu
 fn ConstPropState.forward_vm_upvalue_store_to_load(mut s: ConstPropState, f: IrFunction, store_inst_idx: u32) {
     // Future loads of this upvalue version can use the value we stored
     let upvalue = vm_upvalue_op(f.instructions[store_inst_idx].ops[0]).to_u8()
-    s.upvalues[upvalue] = UpvalueLoad { stamp: s.clock, inst_idx: f.instructions[store_inst_idx].ops[1].index }
+    s.upvalues[upvalue] = UpvalueLoad { stamp: s.clock, inst_idx: f.instructions[store_inst_idx].ops[1].index() }
 }
 
 // For a LOAD_FLOAT operation, it is possible to find an operand from a previous STORE_VECTOR instruction
@@ -696,15 +711,15 @@ fn ConstPropState.find_substitute_component_load_from_store_vector(
         if offset == 0 { arg_op = store.ops[1] }
         else if offset == 4 { arg_op = store.ops[2] }
         else if offset == 8 { arg_op = store.ops[3] }
-        if arg_op.kind == .Inst {
-            let arg_idx = arg_op.index
+        if arg_op.kind() == .Inst {
+            let arg_idx = arg_op.index()
             let arg = build.function.instructions[arg_idx]
 
             // Argument can only be re-used if it contains the value of the same precision
             if arg.cmd == .LOAD_FLOAT || arg.cmd == .BUFFER_READF32 || arg.cmd == .NUM_TO_FLOAT || arg.cmd == .UINT_TO_FLOAT {
                 return .Some(arg_op)
             }
-        } else if arg_op.kind == .Constant {
+        } else if arg_op.kind() == .Constant {
             // Constant can be used if we bring it down to correct precision
             return .Some(build.const_double(build.function.double_op(arg_op).to_f32().to_f64()))
         }
@@ -739,8 +754,8 @@ fn is_exact_buffer_offset(base: BufferAccessBase) -> bool {
 fn get_offset_base(f: IrFunction, value: IrOp) -> BufferAccessBase {
     let base = BufferAccessBase { op: value, scale: 1, offset: 0 }
     loop {
-        if base.op.kind != .Inst { break }
-        let inst_idx = base.op.index
+        if base.op.kind() != .Inst { break }
+        let inst_idx = base.op.index()
         let inst = f.instructions[inst_idx]
         let lhs_num = f.as_double_op(inst.ops[0])
         let rhs_num = f.as_double_op(inst.ops[1])
@@ -799,8 +814,8 @@ fn try_merge_and_kill_buffer_length_check(
     let prev_check = build.function.instructions[prev_check_idx]
 
     // Integral guard should match if it's present
-    if prev_check.ops[4].kind != .Undef && prev_check.ops[4] != integral_source { return false }
-    if curr_check.ops[4].kind != .Undef && curr_check.ops[4] != integral_source { return false }
+    if prev_check.ops[4].kind() != .Undef && prev_check.ops[4] != integral_source { return false }
+    if curr_check.ops[4].kind() != .Undef && curr_check.ops[4] != integral_source { return false }
     let prev_min_offset = build.function.int_op(prev_check.ops[2])
     let prev_max_offset = build.function.int_op(prev_check.ops[3])
     let curr_min_offset = build.function.int_op(curr_check.ops[2]) + extra_offset
@@ -838,33 +853,33 @@ fn try_merge_buffer_range_check(
 
     // Can't merge checks between different buffers
     if inst.ops[0] != prev.ops[0] { return false }
-    let curr_index_idx = inst.ops[1].index
-    let prev_index_idx = prev.ops[1].index
-    if inst.ops[1].kind != .Inst || prev.ops[1].kind != .Inst { return false }
+    let curr_index_idx = inst.ops[1].index()
+    let prev_index_idx = prev.ops[1].index()
+    if inst.ops[1].kind() != .Inst || prev.ops[1].kind() != .Inst { return false }
     // When both come from a conversion from a double
     if build.function.instructions[curr_index_idx].cmd == .NUM_TO_INT && build.function.instructions[prev_index_idx].cmd == .NUM_TO_INT {
         let offset_base_curr = get_offset_base(build.function, build.function.instructions[curr_index_idx].ops[0])
         let offset_base_prev = get_offset_base(build.function, build.function.instructions[prev_index_idx].ops[0])
 
         // If they both are based on the same register (not a constant) with different constant offsets, merge checks
-        if offset_base_curr.op == offset_base_prev.op && offset_base_curr.scale == offset_base_prev.scale && offset_base_curr.op.kind != .Constant {
+        if offset_base_curr.op == offset_base_prev.op && offset_base_curr.scale == offset_base_prev.scale && offset_base_curr.op.kind() != .Constant {
             // Difference between base offsets
             let extra_offset = offset_base_curr.offset - offset_base_prev.offset
             let curr_index_op = inst.ops[1]
             let prev_index_op = prev.ops[1]
-            if offset_base_curr.op.kind != .Inst || !is_exact_buffer_offset(offset_base_curr) || !is_exact_buffer_offset(offset_base_prev) {
+            if offset_base_curr.op.kind() != .Inst || !is_exact_buffer_offset(offset_base_curr) || !is_exact_buffer_offset(offset_base_prev) {
                 return false
             }
 
             // We can only update our source if it was defined after previous guard in the current block
-            let can_rebase = curr_index_op.index >= build.function.blocks[block_idx].start && curr_index_op.index <= build.function.blocks[block_idx].finish && prev_idx < curr_index_op.index
+            let can_rebase = curr_index_op.index() >= build.function.blocks[block_idx].start && curr_index_op.index() <= build.function.blocks[block_idx].finish && prev_idx < curr_index_op.index()
             if !try_merge_and_kill_buffer_length_check(mut build, block_idx, inst_idx, prev_idx, extra_offset, offset_base_prev.op) {
                 return false
             }
 
             // We can replace the way we get our offset from double addition to integer addition
             if extra_offset != 0 && can_rebase && build.function.instructions[curr_index_idx].cmd != .NOP {
-                replace_inst(mut build.function, block_idx, curr_index_op.index, IrInst.new(.ADD_INT, [prev_index_op, build.const_int(extra_offset)]))
+                replace_inst(mut build.function, block_idx, curr_index_op.index(), IrInst.new(.ADD_INT, [prev_index_op, build.const_int(extra_offset)]))
             }
             return true
         }
@@ -893,11 +908,11 @@ fn ConstPropState.substitute_or_record_buffer_load(
     let load_inst = build.function.instructions[inst_idx]
 
     // Only constant offsets are supported
-    if load_inst.ops[1].kind != .Constant { return }
+    if load_inst.ops[1].kind() != .Constant { return }
     let offset = build.function.int_op(load_inst.ops[1])
     let tag = build.function.tag_op(load_inst.ops[2])
-    if load_inst.cmd == .BUFFER_READF64 && load_inst.ops[0].kind == .Inst {
-        let addr_inst_idx = load_inst.ops[0].index
+    if load_inst.cmd == .BUFFER_READF64 && load_inst.ops[0].kind() == .Inst {
+        let addr_inst_idx = load_inst.ops[0].index()
         let addr_inst = build.function.instructions[addr_inst_idx]
 
         // Forward component reads from NEW_VECTOR directly
@@ -906,7 +921,7 @@ fn ConstPropState.substitute_or_record_buffer_load(
             if offset == 0 { component = addr_inst.ops[0] }
             else if offset == 8 { component = addr_inst.ops[1] }
             else if offset == 16 { component = addr_inst.ops[2] }
-            if component.kind != .None {
+            if component.kind() != .None {
                 substitute(mut build.function, inst_idx, component)
                 load_inst = build.function.instructions[inst_idx]
                 return
@@ -914,11 +929,11 @@ fn ConstPropState.substitute_or_record_buffer_load(
         }
 
         // Forward component reads from a constant vector pointer
-        if addr_inst.cmd == .LOAD_POINTER && addr_inst.ops[0].kind == .VmReg && build.function.has_proto {
+        if addr_inst.cmd == .LOAD_POINTER && addr_inst.ops[0].kind() == .VmReg && build.function.has_proto {
             if s.get_previous_versioned_load_index(mut build, .LOAD_TVALUE, addr_inst.ops[0]) is .Some(prev_idx) {
                 let tvalue_load_idx = prev_idx
                 let tvalue_load = build.function.instructions[tvalue_load_idx]
-                if tvalue_load.cmd == .LOAD_TVALUE && tvalue_load.ops[0].kind == .VmConst {
+                if tvalue_load.cmd == .LOAD_TVALUE && tvalue_load.ops[0].kind() == .VmConst {
                     if build.function.proto.k[vm_const_op(tvalue_load.ops[0]).to_u32()] is .Vector(x, y, z) {
                         if offset == 0 || offset == 8 || offset == 16 {
                             let component = if offset == 0 { x } else if offset == 8 { y } else { z }
@@ -940,7 +955,7 @@ fn ConstPropState.substitute_or_record_buffer_load(
                 match load_inst.cmd {
                     .BUFFER_READI8 => {
                         if info.load_cmd == .BUFFER_READI8 {
-                            if info.value.kind == .Inst {
+                            if info.value.kind() == .Inst {
                                 replace_inst(mut build.function, block_idx, inst_idx, IrInst.new(.SEXTI8_INT, [info.value]))
                                 s.substitute_or_record(mut build, inst_idx)
                             } else {
@@ -952,7 +967,7 @@ fn ConstPropState.substitute_or_record_buffer_load(
                     }
                     .BUFFER_READU8 => {
                         if info.load_cmd == .BUFFER_READI8 {
-                            if info.value.kind == .Inst {
+                            if info.value.kind() == .Inst {
                                 replace_inst(mut build.function, block_idx, inst_idx, IrInst.new(.BITAND_UINT, [info.value, build.const_int(0xff)]))
                                 s.substitute_or_record(mut build, inst_idx)
                             } else {
@@ -964,7 +979,7 @@ fn ConstPropState.substitute_or_record_buffer_load(
                     }
                     .BUFFER_READI16 => {
                         if info.load_cmd == .BUFFER_READI16 {
-                            if info.value.kind == .Inst {
+                            if info.value.kind() == .Inst {
                                 replace_inst(mut build.function, block_idx, inst_idx, IrInst.new(.SEXTI16_INT, [info.value]))
                                 s.substitute_or_record(mut build, inst_idx)
                             } else {
@@ -976,7 +991,7 @@ fn ConstPropState.substitute_or_record_buffer_load(
                     }
                     .BUFFER_READU16 => {
                         if info.load_cmd == .BUFFER_READI16 {
-                            if info.value.kind == .Inst {
+                            if info.value.kind() == .Inst {
                                 replace_inst(mut build.function, block_idx, inst_idx, IrInst.new(.BITAND_UINT, [info.value, build.const_int(0xffff)]))
                                 s.substitute_or_record(mut build, inst_idx)
                             } else {
@@ -988,8 +1003,8 @@ fn ConstPropState.substitute_or_record_buffer_load(
                     }
                     .BUFFER_READI32 => {
                         if info.load_cmd == .BUFFER_READI32 {
-                            let src_idx = info.value.index
-                            if info.value.kind == .Inst && produces_dirty_high_register_bits(build.function.instructions[src_idx].cmd) {
+                            let src_idx = info.value.index()
+                            if info.value.kind() == .Inst && produces_dirty_high_register_bits(build.function.instructions[src_idx].cmd) {
                                 replace_inst(mut build.function, block_idx, inst_idx, IrInst.new(.TRUNCATE_UINT, [info.value]))
                                 s.substitute_or_record(mut build, inst_idx)
                             } else {
@@ -1042,7 +1057,7 @@ fn ConstPropState.substitute_or_record_buffer_load(
 
     // Record this load for future reuse
     s.buffer_load_store_info.push(BufferLoadStoreInfo {
-        load_cmd: load_inst.cmd, access_size, tag, from_store: false, address: load_inst.ops[0], value: IrOp { kind: .Inst, index: inst_idx }, offset
+        load_cmd: load_inst.cmd, access_size, tag, from_store: false, address: load_inst.ops[0], value: IrOp.new(.Inst, inst_idx), offset
     })
 }
 
@@ -1077,9 +1092,9 @@ fn ConstPropState.invalidate_buffer_range(
         let info = s.buffer_load_store_info[i]
         let intersecting_range = offset.wrapping_add(access_size.to_i32() - 1) >= info.offset && offset <= info.offset.wrapping_add(info.access_size.to_i32() - 1)
         if intersecting_range && info.tag == tag {
-            let curr_ptr_idx = store_inst.ops[0].index
+            let curr_ptr_idx = store_inst.ops[0].index()
             let curr_ptr = f.instructions[curr_ptr_idx]
-            let info_ptr_idx = info.address.index
+            let info_ptr_idx = info.address.index()
             let info_ptr = f.instructions[info_ptr_idx]
 
             // Pointers from separate allocations cannot be the same
@@ -1110,7 +1125,7 @@ fn ConstPropState.forward_buffer_store_to_load(
 
     // Store of smaller type will truncate data
     // Dynamic values are handled in 'substituteOrRecordBufferLoad'
-    if store_inst.ops[2].kind == .Constant {
+    if store_inst.ops[2].kind() == .Constant {
         if load_cmd == .BUFFER_READI8 {
             value = build.const_int(build.function.int_op(store_inst.ops[2]).to_i8().to_i32())
         } else if load_cmd == .BUFFER_READI16 {
@@ -1136,7 +1151,7 @@ fn get_combined_array_load_offset_op(
     let array_addr_inst = build.function.instructions[array_addr_inst_idx]
     assert array_addr_inst.cmd == .GET_ARR_ADDR
     let load_offset = build.function.as_int_op(load_offset_op) ?? 0
-    if array_addr_inst.ops[1].kind == .Constant {
+    if array_addr_inst.ops[1].kind() == .Constant {
         let array_addr_offset = build.function.int_op(array_addr_inst.ops[1]).wrapping_mul(SIZEOF_TVALUE)
         if array_addr_offset != 0 || load_offset == 0 {
             // Only one of the offsets can be a constant non-zero
@@ -1144,13 +1159,13 @@ fn get_combined_array_load_offset_op(
             return build.const_int(array_addr_offset)
         }
     } else {
-        assert array_addr_inst.ops[1].kind == .Inst
+        assert array_addr_inst.ops[1].kind() == .Inst
 
         // Cannot apply load offset to a dynamic array address
         assert load_offset == 0
         return array_addr_inst.ops[1]
     }
-    assert load_offset_op.kind == .Constant
+    assert load_offset_op.kind() == .Constant
     load_offset_op
 }
 
@@ -1176,7 +1191,7 @@ fn ConstPropState.invalidate_table_store_location(
             for el_i in 0..s.check_slot_match_cache.len() {
                 let check_idx = s.check_slot_match_cache[el_i].pointer
                 let check = build.function.instructions[check_idx]
-                let slot_addr_idx = check.ops[0].index
+                let slot_addr_idx = check.ops[0].index()
                 let slot_addr = build.function.instructions[slot_addr_idx]
                 if slot_addr.ops[2] == target_addr.ops[2] {
                     s.check_slot_match_cache[el_i].known_to_not_be_nil = false
@@ -1189,7 +1204,7 @@ fn ConstPropState.invalidate_table_store_location(
             let i: u64 = 0
             while i < s.array_value_cache.len() {
                 // Clear cached results at unknown positions and matching known position
-                if s.array_value_cache[i].offset.kind != .Constant || build.function.int_op(s.array_value_cache[i].offset) == offset {
+                if s.array_value_cache[i].offset.kind() != .Constant || build.function.int_op(s.array_value_cache[i].offset) == offset {
                     swap_remove(mut s.array_value_cache, i)
                 } else {
                     i += 1

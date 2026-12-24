@@ -69,6 +69,8 @@ pub const LUA_CALLINFO_PROTECTED: u32 = 32
 /// Call frame of a metamethod that was entered from the interpreter loop. Upstream runs a loop of its own for it; here RETURN puts
 /// its result where the instruction that needed it wants it.
 pub const LUA_CALLINFO_META: u32 = 64
+/// Call frame of the order function of `table.sort` that was entered from the interpreter loop. RETURN goes on with the sort.
+pub const LUA_CALLINFO_SORT: u32 = 128
 
 /// Information about a call.
 ///
@@ -116,6 +118,9 @@ pub struct Thread {
     pub isactive: bool,
     /// Call the debugstep hook after each instruction.
     pub singlestep: bool,
+    /// When table operations or INDEX/NEWINDEX is invoked from Luau, what is the expected slot for
+    /// lookup? This is only valid during the operation.
+    pub cachedslot: i32,
     /// First free slot in the stack.
     pub top: u64,
     /// Base of the current function.
@@ -131,18 +136,10 @@ pub struct Thread {
     pub nccalls: u32,
     /// Nested native calls when resuming the coroutine.
     pub baseccalls: u32,
-    /// When table operations or INDEX/NEWINDEX is invoked from Luau, what is the expected slot for
-    /// lookup?
-    pub cachedslot: i32,
-    /// Table of globals.
-    pub gt: TableId,
     /// List of open upvalues in this stack.
     pub openupval: UpvalId,
     /// When invoked from Luau using NAMECALL, what method do we need to invoke?
     pub namecall: StrId,
-    /// Optional table of all the callbacks to run when this thread completes (see coroutine.finally).
-    pub finalizers: TableId,
-    pub userdata: u64,
 }
 
 /// The bytes upstream allocates for a thread besides its stacks, and per call.
@@ -152,12 +149,27 @@ pub const SIZEOF_CALLINFO: u64 = 48
 pub const SIZEOF_LG: u64 = 22048
 
 /// A thread in the pool. The state of the running thread is in `Vm.cur` instead.
-pub struct ThreadSlot { pub marked: u8, pub memcat: u8, pub state: Thread }
+pub struct ThreadSlot {
+    pub marked: u8,
+    pub memcat: u8,
+    /// Whether the function that `coroutine.wrap` made has resumed this thread, and not `coroutine.resume`.
+    pub wrapped: bool = false,
+    /// Whether it waits in a call of `coroutine.yield` that `Vm.op_yield` did.
+    pub waits: bool = false,
+    /// The thread that waits for this one in the same loop of the interpreter, see `Vm.op_resume`.
+    pub resumer: ThreadId = NO_THREAD,
+    /// Table of globals.
+    pub gt: TableId,
+    /// Optional table of all the callbacks to run when this thread completes (see coroutine.finally).
+    pub finalizers: TableId = NO_TABLE,
+    pub userdata: u64 = 0,
+    pub state: Thread,
+}
 
 fn Thread.vacant() -> Thread {
     Thread {
-        status: 0, activememcat: 0, isactive: false, singlestep: false, top: 0, base: 0, ci: 0, stack: [], stacksize: 0, base_ci: [],
-        nccalls: 0, baseccalls: 0, cachedslot: 0, gt: NO_TABLE, openupval: NO_UPVAL, namecall: NO_STR, finalizers: NO_TABLE, userdata: 0,
+        status: 0, activememcat: 0, isactive: false, singlestep: false, cachedslot: 0, top: 0, base: 0, ci: 0, stack: [], stacksize: 0, base_ci: [],
+        nccalls: 0, baseccalls: 0, openupval: NO_UPVAL, namecall: NO_STR,
     }
 }
 
@@ -190,6 +202,8 @@ pub struct Vm {
     pub tmname: [StrId; 21],
     pub heap: Heap,
     jit_inliner: bool = false,
+    /// The thread that the innermost loop of the interpreter was started for. If another one runs, that loop has resumed it.
+    loop_thread: ThreadId = NO_THREAD,
     /// Table used by `make_ref` and `LUA_REGISTRYINDEX`.
     pub registry: TableId,
     /// Next free slot in the registry.
@@ -227,10 +241,18 @@ pub struct Vm {
     pub output: Vec<u8>,
     /// An empty buffer that library functions build strings in.
     pub scratch: std.bytes.Bytes,
+    /// Memory that `table.concat` writes its result to.
+    pub text: Vec<u8> = [],
     /// The matcher that pattern functions use.
     pub matcher: luau.vm.kernel.Matcher,
     /// The local time zone, once `os.date` needed it.
     pub time_zone: Option<luau.vm.kernel.TimeZone>,
+    /// For the embedder.
+    pub guest: GuestMemory = GuestMemory {},
+    /// The innermost sort whose order function the interpreter loop runs, the other ones, and what they have left to do.
+    sort: SortCall = SortCall.none(),
+    outer_sorts: Vec<SortCall> = [],
+    sort_ranges: Vec<SortRange> = [],
 }
 
 /// Creates a state without any library: `lua_newstate`.
@@ -251,10 +273,11 @@ pub fn Vm.new() -> Vm {
     }
     vm.heap.charge(SIZEOF_LG, 0)
     // the main thread is never collected
-    vm.heap.threads.push(ThreadSlot { marked: WHITE0BIT | FIXEDBIT, memcat: 0, state: Thread.vacant() })
+    vm.heap.threads.push(ThreadSlot { marked: WHITE0BIT | FIXEDBIT, memcat: 0, gt: NO_TABLE, state: Thread.vacant() })
     vm.cur = vm.heap.stack_init(0)
-    vm.cur.gt = vm.heap.new_table(0) // table of globals
-    vm.table_reserve(vm.cur.gt, 0, 2)
+    let globals = vm.heap.new_table(0)
+    vm.set_globals(globals)
+    vm.table_reserve(globals, 0, 2)
     vm.registry = vm.heap.new_table(0)
     vm.table_reserve(vm.registry, 0, 2)
     vm.heap.resize_strings(LUA_MINSTRTABSIZE) // initial size of string table
@@ -312,9 +335,8 @@ pub fn Vm.create_thread(mut vm: Vm) -> ThreadId {
     vm.heap.charge(SIZEOF_THREAD, memcat)
     let th = vm.heap.stack_init(memcat)
     th.activememcat = memcat // inherit the active memory category
-    th.gt = vm.cur.gt
     th.singlestep = vm.cur.singlestep
-    let slot = ThreadSlot { marked: vm.heap.white(), memcat, state: move th }
+    let slot = ThreadSlot { marked: vm.heap.white(), memcat, gt: vm.globals(), state: move th }
     if vm.heap.free_threads.try_pop() is .Some(i) {
         vm.heap.threads[i] = move slot
         ThreadId { raw: i }
@@ -324,36 +346,48 @@ pub fn Vm.create_thread(mut vm: Vm) -> ThreadId {
     }
 }
 
+/// The table of globals of the current thread.
+@inline pub fn Vm.globals(vm: Vm) -> TableId { vm.heap.threads[vm.cur_id.raw].gt }
+
+fn Vm.set_globals(mut vm: Vm, t: TableId) { vm.heap.threads[vm.cur_id.raw].gt = t }
+
 /// The state of any thread.
 @inline
 pub fn Vm.thread(vm: Vm, id: ThreadId) -> view Thread {
     if id.raw == vm.cur_id.raw { vm.cur } else { vm.heap.threads[id.raw].state }
 }
 
-/// Moves the state of a thread here. The stacks that were here go there.
+/// Moves the state of a thread to its place in the pool and gives the thread other stacks.
 ///
 /// This copies one field after the other, because several of them have usually been written just before: a processor has to wait
 /// when it loads 32 bytes at once that were stored in smaller pieces. `black_box` keeps the compiler from joining the loads.
 @inline(always)
-fn Thread.take_state(mut to: Thread, mut from: Thread) {
-    std.mem.swap(mut to.stack, mut from.stack)
-    std.mem.swap(mut to.base_ci, mut from.base_ci)
+fn Thread.leave(mut th: Thread, mut to: Thread, move stack: Vec<Value>, move frames: Vec<CallInfo>) {
+    to.stack = std.mem.replace(mut th.stack, move stack)
+    to.base_ci = std.mem.replace(mut th.base_ci, move frames)
+    to.copy_state(th)
+}
+
+@inline(always)
+fn Thread.copy_state(mut to: Thread, from: Thread) {
     to.top = std.u64.black_box(from.top)
     to.base = std.u64.black_box(from.base)
     to.ci = std.u64.black_box(from.ci)
-    to.stacksize = std.u64.black_box(from.stacksize)
     to.nccalls = std.u32.black_box(from.nccalls)
     to.baseccalls = std.u32.black_box(from.baseccalls)
-    to.cachedslot = from.cachedslot
     to.status = std.u8.black_box(from.status)
-    to.activememcat = from.activememcat
     to.isactive = from.isactive
+    to.copy_settings(from)
+}
+
+/// Copies what doesn't change when a thread is resumed or yields.
+@inline(always)
+fn Thread.copy_settings(mut to: Thread, from: Thread) {
+    to.stacksize = from.stacksize
+    to.activememcat = from.activememcat
     to.singlestep = from.singlestep
-    to.gt = from.gt
     to.openupval = from.openupval
     to.namecall = from.namecall
-    to.finalizers = from.finalizers
-    to.userdata = from.userdata
 }
 
 /// Makes `id` the current thread, which every operation on `Vm` works on, and returns the one that
@@ -361,8 +395,10 @@ fn Thread.take_state(mut to: Thread, mut from: Thread) {
 pub fn Vm.enter_thread(mut vm: Vm, id: ThreadId) -> ThreadId {
     let old = vm.cur_id
     if old.raw != id.raw {
-        vm.heap.threads[old.raw].state.take_state(mut vm.cur)
-        vm.cur.take_state(mut vm.heap.threads[id.raw].state)
+        let stack = std.mem.take(mut vm.heap.threads[id.raw].state.stack)
+        let frames = std.mem.take(mut vm.heap.threads[id.raw].state.base_ci)
+        vm.cur.leave(mut vm.heap.threads[old.raw].state, move stack, move frames)
+        vm.cur.copy_state(vm.heap.threads[id.raw].state)
         vm.cur_id = id
     }
     old
@@ -385,7 +421,7 @@ pub fn Vm.reset_thread(mut vm: Vm) needs { Host } {
     // clear thread stack
     if vm.cur.stacksize != BASIC_STACK_SIZE + EXTRA_STACK { vm.resize_stack(BASIC_STACK_SIZE) }
     for s in mut vm.cur.stack { s = NIL }
-    vm.cur.finalizers = NO_TABLE
+    vm.heap.threads[vm.cur_id.raw].finalizers = NO_TABLE
 }
 
 /// Whether the thread is in its initial state: `lua_isthreadreset`.

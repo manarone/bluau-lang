@@ -96,6 +96,8 @@ pub struct CfgInfo {
     pub predecessors_offsets: Vec<u32> = []
     pub successors: Vec<u32> = []
     pub successors_offsets: Vec<u32> = []
+    /// The predecessor of each block that is used once, after `update_last_use_locations`
+    pub only_predecessor: Vec<u32> = []
     /// Immediate dominators (unique parent in the dominator tree)
     pub idoms: Vec<u32> = []
     /// Children in the dominator tree
@@ -129,34 +131,40 @@ pub fn update_use_counts(mut f: IrFunction) {
     }
 }
 
-/// The values that are passed to an exit sync block, which are not uses in the block itself.
-priv fn exit_sync_args(guards: Map<u32, u32>, exits: Map<u32, VmExitSyncInfo>, block_idx: u32) -> Vec<IrOp> {
-    if guards.lookup(block_idx) is .Some(key) {
-        if exits.get_view(key) is .Some(sync_info) { return sync_info.arg_ops.clone() }
-    }
-    assert false
-    []
-}
-
-/// Sets where each value is used last, for instructions that don't know yet.
+/// Sets where each value is used last, which overwrites what `last_use` was used for before. Blocks have to come after the
+/// ones whose values they use.
+///
+/// Also finds the predecessor of each block that has only one, which is all that lowering needs to know of the edges.
 pub fn update_last_use_locations(mut f: IrFunction, sorted_blocks: [u32]) {
+    refill(mut f.cfg.only_predecessor, f.blocks.len(), std.u32.MAX)
     let insts = f.instructions.slice_mut(0, f.instructions.len())
     for block_idx in sorted_blocks {
         let block = f.blocks[block_idx]
         if block.kind == .Dead { continue }
         assert block.start != std.u32.MAX
         assert block.finish != std.u32.MAX
-        let sync_args: Vec<IrOp> = if block.kind == .ExitSync { exit_sync_args(f.block_to_vm_exit_map, f.vm_exit_info, block_idx) } else { [] }
+        // The values that are passed to an exit sync block are not uses in the block itself
+        let first_arg: u32 = 0
+        let end_arg: u32 = 0
+        if block.kind == .ExitSync {
+            let exit = f.vm_exits[block_idx - f.first_vm_exit_block]
+            first_arg = exit.first_arg
+            end_arg = exit.first_arg + exit.arg_count
+        }
         for inst_idx in block.start..=block.finish {
+            insts[inst_idx].last_use = 0
             for i in 0..insts[inst_idx].arg_count() {
                 let op = insts[inst_idx].ops[i]
-                if op.kind == .Inst {
-                    if sync_args.is_empty() || !sync_args.contains(op) { insts[op.index].last_use = inst_idx }
-                } else if op.kind == .Block && f.blocks[op.index].kind == .ExitSync {
-                    if f.vm_exit_info.get_view(inst_idx) is .Some(sync_info) {
-                        // Arguments of the exit block are all instructions
-                        for arg_op in sync_info.arg_ops { if arg_op.kind == .Inst { insts[arg_op.index].last_use = inst_idx } }
-                    }
+                if op.kind() == .Inst {
+                    if first_arg == end_arg || !contains_op(f.vm_exit_args.view_of()[first_arg..end_arg], op) { insts[op.index()].last_use = inst_idx }
+                    continue
+                }
+                if op.kind() != .Block { continue }
+                f.cfg.only_predecessor[op.index()] = block_idx
+                if f.blocks[op.index()].kind == .ExitSync {
+                    // Arguments of the exit block are all instructions
+                    let exit = f.vm_exits[op.index() - f.first_vm_exit_block]
+                    for arg in exit.first_arg..exit.first_arg + exit.arg_count { insts[f.vm_exit_args[arg].index()].last_use = inst_idx }
                 }
             }
         }
@@ -168,16 +176,16 @@ pub fn update_last_use_locations_in_block(mut f: IrFunction, block_idx: u32) {
     for inst_idx in f.blocks[block_idx].start..=f.blocks[block_idx].finish {
         for i in 0..f.instructions[inst_idx].op_count {
             let op = f.instructions[inst_idx].ops[i]
-            if op.kind == .Inst { f.instructions[op.index].last_use = inst_idx }
+            if op.kind() == .Inst { f.instructions[op.index()].last_use = inst_idx }
         }
     }
 }
 
 pub fn is_used_in_vm_exit_sync(f: IrFunction, inst_idx: u32, target_inst_idx: u32) -> bool {
-    if f.vm_exit_info.get_view(inst_idx) is .Some(sync_info) {
-        for arg_op in sync_info.arg_ops {
-            assert arg_op.kind == .Inst
-            if arg_op.index == target_inst_idx { return true }
+    if f.find_vm_exit_block(inst_idx) is .Some(exit_block) {
+        for arg_op in f.vm_exit_args_of_block(exit_block) {
+            assert arg_op.kind() == .Inst
+            if arg_op.index() == target_inst_idx { return true }
         }
     }
     false
@@ -189,8 +197,8 @@ pub fn get_next_inst_use(f: IrFunction, target_inst_idx: u32, start_inst_idx: u3
     assert start_inst_idx < f.instructions.len()
     for i in start_inst_idx..=f.instructions[target_inst_idx].last_use {
         for op in f.instructions[i].args() {
-            if op.kind == .Inst && op.index == target_inst_idx { return (i, false) }
-            if op.kind == .Block && f.blocks[op.index].kind == .ExitSync && is_used_in_vm_exit_sync(f, i, target_inst_idx) {
+            if op.kind() == .Inst && op.index() == target_inst_idx { return (i, false) }
+            if op.kind() == .Block && f.blocks[op.index()].kind == .ExitSync && is_used_in_vm_exit_sync(f, i, target_inst_idx) {
                 return (i, true)
             }
         }
@@ -214,10 +222,10 @@ pub fn get_live_in_out_value_count(f: IrFunction, start_idx: u32, visit_chain: b
             if is_pseudo(inst.cmd) { continue }
             live_outs += inst.use_count.to_u32()
             for op in inst.ops[..inst.op_count] {
-                if op.kind != .Inst { continue }
+                if op.kind() != .Inst { continue }
                 // If an operand refers to something inside the current block chain, it completes the instruction we marked as 'live out'
                 // If it refers to something outside, it has to be a 'live in'
-                if (blocks.any { b => op.index >= f.blocks[b].start && op.index <= f.blocks[b].finish }) {
+                if (blocks.any { b => op.index() >= f.blocks[b].start && op.index() <= f.blocks[b].finish }) {
                     assert live_outs != 0
                     live_outs -= 1
                 } else {
@@ -243,8 +251,8 @@ pub fn is_self_contained(f: IrFunction, start_idx: u32) -> bool {
         if is_pseudo(inst.cmd) { continue }
         live_outs += inst.use_count.to_u32()
         for op in inst.ops[..inst.op_count] {
-            if op.kind != .Inst { continue }
-            if op.index < first.start || op.index > first.finish { return false }
+            if op.kind() != .Inst { continue }
+            if op.index() < first.start || op.index() > first.finish { return false }
             live_outs -= 1
         }
     }
@@ -293,22 +301,22 @@ impl VmRegVisitor for BlockVmRegLiveInComputation {
     fn use_varargs(mut x: Self, mut _: IrFunction, start: u8) -> () { use_varargs_of(mut x, start) }
 
     fn def_reg(mut x: Self, mut _: IrFunction, op: IrOp, offset: u32) -> () {
-        x.def_rs.regs.set(op.index + offset)
+        x.def_rs.regs.set(op.index() + offset)
     }
 
     fn use_reg(mut x: Self, mut _: IrFunction, op: IrOp, offset: u32) -> () {
-        if !x.def_rs.regs.test(op.index + offset) {
-            x.in_rs.regs.set(op.index + offset)
+        if !x.def_rs.regs.test(op.index() + offset) {
+            x.in_rs.regs.set(op.index() + offset)
         }
     }
 
     fn maybe_def(mut x: Self, mut _: IrFunction, op: IrOp) -> () {
-        if op.kind == .VmReg { x.def_rs.regs.set(op.index) }
+        if op.kind() == .VmReg { x.def_rs.regs.set(op.index()) }
     }
 
     fn maybe_use(mut x: Self, mut _: IrFunction, op: IrOp) -> () {
-        if op.kind == .VmReg {
-            if !x.def_rs.regs.test(op.index) { x.in_rs.regs.set(op.index) }
+        if op.kind() == .VmReg {
+            if !x.def_rs.regs.test(op.index()) { x.in_rs.regs.set(op.index()) }
         }
     }
 
@@ -341,21 +349,31 @@ impl VmRegVisitor for BlockVmRegLiveInComputation {
 // Extending the set of live-in registers of a block requires re-checking of that block.
 // Propagation runs iteratively, using a worklist of blocks to visit until a fixed point is reached.
 // This algorithm can be easily extended to cover phi instructions, but we don't use those yet.
-priv fn compute_cfg_live_in_out_reg_sets(mut f: IrFunction) {
+//
+// The same walk over the instructions lists the predecessors and successors of each block.
+priv fn compute_cfg_edges_and_live_regs(mut f: IrFunction) {
     // Clear existing data
     // 'in_regs' and 'captured' data is not cleared because it will be overwritten below
     // Try to compute Luau VM register use-def info
-    f.cfg.in_regs = Vec.filled(f.blocks.len(), RegisterSet {})
-    f.cfg.def_regs = Vec.filled(f.blocks.len(), RegisterSet {})
-    f.cfg.out_regs = Vec.filled(f.blocks.len(), RegisterSet {})
+    refill(mut f.cfg.in_regs, f.blocks.len(), RegisterSet {})
+    refill(mut f.cfg.def_regs, f.blocks.len(), RegisterSet {})
+    refill(mut f.cfg.out_regs, f.blocks.len(), RegisterSet {})
     // Captured registers are tracked for the whole function
     // It should be possible to have a more precise analysis for them in the future
     let captured_regs = RegBits {}
     // First we compute live-in set of each block
+    let edges = BlockEdgeWriter.start(mut f)
     for block_idx in 0..f.blocks.len().to_u32() {
-        if f.blocks[block_idx].kind == .Dead { continue }
+        f.cfg.successors_offsets.push(f.cfg.successors.len().to_u32())
+        let block = f.blocks[block_idx]
+        if block.kind == .Dead { continue }
         let visitor = BlockVmRegLiveInComputation { captured_regs }
-        visit_vm_reg_defs_uses_in_block(mut visitor, mut f, block_idx)
+        for inst_idx in block.start..=block.finish {
+            let cmd = f.instructions[inst_idx].cmd
+            if !can_visit_registers_or_has_blocks(cmd) { continue }
+            if can_visit_registers(cmd) { visit_vm_reg_defs_uses(mut visitor, mut f, f.instructions[inst_idx]) }
+            if has_block_ops(cmd) { edges.add_edges(mut f, block_idx, inst_idx) }
+        }
         f.cfg.in_regs[block_idx] = visitor.in_rs
         f.cfg.def_regs[block_idx] = visitor.def_rs
         captured_regs = visitor.captured_regs
@@ -433,32 +451,61 @@ priv fn compute_cfg_live_in_out_reg_sets(mut f: IrFunction) {
     }
 }
 
+/// Forgets the function but keeps the memory of the lists.
+fn CfgInfo.reset(mut c: CfgInfo) {
+    let old = std.mem.replace(mut c, CfgInfo {})
+    c.predecessors = emptied(mut old.predecessors)
+    c.predecessors_offsets = emptied(mut old.predecessors_offsets)
+    c.successors = emptied(mut old.successors)
+    c.successors_offsets = emptied(mut old.successors_offsets)
+    c.only_predecessor = emptied(mut old.only_predecessor)
+    c.in_regs = emptied(mut old.in_regs)
+    c.def_regs = emptied(mut old.def_regs)
+    c.out_regs = emptied(mut old.out_regs)
+}
+
+/// Where the next predecessor of each block is written
+priv struct BlockEdgeWriter { next: Vec<u32> }
+
+/// Clears the lists of predecessors and successors. How often a block is used says how many predecessors it has.
+priv fn BlockEdgeWriter.start(mut f: IrFunction) -> BlockEdgeWriter {
+    // Offsets into the predecessor list are used as the position where to write next predecessor
+    let next: Vec<u32> = Vec.with_capacity(f.blocks.len())
+    let edge_count: u32 = 0
+    for i in 0..f.blocks.len() {
+        next.push(edge_count)
+        edge_count += f.blocks[i].use_count
+    }
+    f.cfg.predecessors_offsets.clear()
+    f.cfg.predecessors_offsets.append_copy(next)
+    refill(mut f.cfg.predecessors, edge_count.to_u64(), 0)
+    f.cfg.successors_offsets.clear()
+    f.cfg.successors_offsets.reserve(f.blocks.len())
+    f.cfg.successors.clear()
+    f.cfg.successors.reserve(edge_count.to_u64())
+    BlockEdgeWriter { next }
+}
+
+/// Adds the blocks that an instruction can jump to.
+@inline priv fn BlockEdgeWriter.add_edges(mut w: BlockEdgeWriter, mut f: IrFunction, block_idx: u32, inst_idx: u32) {
+    for i in 0..f.instructions[inst_idx].op_count {
+        let op = f.instructions[inst_idx].ops[i]
+        if op.kind() != .Block { continue }
+        f.cfg.predecessors[w.next[op.index()]] = block_idx
+        w.next[op.index()] += 1
+        f.cfg.successors.push(op.index())
+    }
+}
+
 /// Calculate lists of block predecessors and successors
 pub fn compute_cfg_block_edges(mut f: IrFunction) {
-    // Offsets into the predecessor list are used as the position where to write next predecessor
-    let next: Vec<u32> = []
-    let edge_count: u32 = 0
-    f.cfg.predecessors_offsets.clear()
-    f.cfg.successors_offsets.clear()
-    f.cfg.successors.clear()
-    for block in f.blocks {
-        f.cfg.predecessors_offsets.push(edge_count)
-        next.push(edge_count)
-        edge_count += block.use_count
-    }
-    f.cfg.predecessors = Vec.filled(edge_count.to_u64(), 0)
+    let edges = BlockEdgeWriter.start(mut f)
     for block_idx in 0..f.blocks.len().to_u32() {
-        let block = f.blocks[block_idx]
         f.cfg.successors_offsets.push(f.cfg.successors.len().to_u32())
+        let block = f.blocks[block_idx]
         if block.kind == .Dead { continue }
-        for inst in f.instructions.view_of()[block.start..=block.finish] {
-            if !has_block_ops(inst.cmd) { continue }
-            for op in inst.ops[..inst.op_count] {
-                if op.kind != .Block { continue }
-                f.cfg.predecessors[next[op.index]] = block_idx
-                next[op.index] += 1
-                f.cfg.successors.push(op.index)
-            }
+        for inst_idx in block.start..=block.finish {
+            if has_block_ops(f.instructions[inst_idx].cmd) { edges.add_edges(mut f, block_idx, inst_idx) }
         }
     }
 }
@@ -673,10 +720,7 @@ pub fn compute_cfg_info(mut f: IrFunction) {
 
 /// The part of the CFG data that compiling a function needs. Upstream computes dominators as well, which only
 /// `dump_dot_dj_graph` and `compute_iterated_dominance_frontier_for_defs` look at.
-fn compute_cfg_flow(mut f: IrFunction) {
-    compute_cfg_block_edges(mut f)
-    compute_cfg_live_in_out_reg_sets(mut f)
-}
+fn compute_cfg_flow(mut f: IrFunction) { compute_cfg_edges_and_live_regs(mut f) }
 
 /// The part of `items` that belongs to a block.
 @inline priv fn block_range(items: [u32], offsets: [u32], block_idx: u32) -> [u32] from { items } {
@@ -686,6 +730,15 @@ fn compute_cfg_flow(mut f: IrFunction) {
 
 pub fn predecessors(cfg: CfgInfo, block_idx: u32) -> [u32] from { cfg } {
     block_range(cfg.predecessors, cfg.predecessors_offsets, block_idx)
+}
+
+/// The predecessor of a block that has just one.
+pub fn find_only_predecessor(f: IrFunction, block_idx: u32) -> Option<u32> {
+    if f.blocks[block_idx].use_count != 1 { return .None }
+    if block_idx < f.cfg.only_predecessor.len() { return .Some(f.cfg.only_predecessor[block_idx]) }
+    if block_idx >= f.cfg.predecessors_offsets.len() { return .None }
+    let preds = predecessors(f.cfg, block_idx)
+    if preds.len() == 1 { .Some(preds[0]) } else { .None }
 }
 
 pub fn successors(cfg: CfgInfo, block_idx: u32) -> [u32] from { cfg } {

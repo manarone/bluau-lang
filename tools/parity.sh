@@ -5,7 +5,8 @@
 #   tools/parity.sh compile [FILE...]            bluau-compile --text (set FLAGS, e.g. FLAGS="-O2 -g2")
 #   tools/parity.sh binary  [FILE...]            bluau-compile --binary
 #   tools/parity.sh codegen [FILE...]           bluau-compile --codegen (e.g. FLAGS="--codegenasm --target=a64 -O2 -t1")
-#   tools/parity.sh run     [FILE...]            bluau against luau
+#   tools/parity.sh run     [FILE...]            bluau against luau. OURS_FLAGS are for bluau only: without any it compiles hot
+#                                                functions, OURS_FLAGS=--no-codegen interprets, FLAGS=--codegen is for both
 #   tools/parity.sh analyze [FILE...]            bluau-analyze (e.g. FLAGS="--solver=old --mode=strict")
 #
 # Without FILE it covers every .luau/.lua file in the upstream checkout. Prints one line per mismatch and
@@ -20,13 +21,13 @@ set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 . "$here/tools/env.sh"
 mode=${1:?usage: tools/parity.sh ast|compile|binary|codegen|run|analyze [FILE...]}; shift
-flags=${FLAGS:-}
+flags=${FLAGS:-}; own=
 case $mode in
     ast) ref="luau-ast"; ours="bluau-ast"; args="" ;;
     compile) ref="luau-compile"; ours="bluau-compile"; args="--text $flags" ;;
     binary) ref="luau-compile"; ours="bluau-compile"; args="--binary $flags" ;;
     codegen) ref="luau-compile"; ours="bluau-compile"; args="--codegen $flags" ;;
-    run) ref="luau"; ours="bluau"; args="$flags" ;;
+    run) ref="luau"; ours="bluau"; args="$flags"; own=${OURS_FLAGS:-} ;;
     analyze) ref="luau-analyze"; ours="bluau-analyze"; args="$flags" ;;
     *) echo "parity: unknown mode $mode" >&2; exit 2 ;;
 esac
@@ -65,7 +66,7 @@ for f in "${files[@]}"; do
     fi
     if [ $ra -ge 132 ] && [ $ra -le 139 ]; then crashed=$((crashed + 1)); echo "CRASHED upstream (status $ra, ours not compared) $f"; continue; fi
     # shellcheck disable=SC2086
-    (cd "$dir" && timeout "${T:-20}" "$ours" $args "$base") >"$tmp/b" 2>"$tmp/be" </dev/null; rb=$?
+    (cd "$dir" && timeout "${T:-20}" "$ours" $args $own "$base") >"$tmp/b" 2>"$tmp/be" </dev/null; rb=$?
     if [ $ra -eq $rb ] && same_output "$tmp/a" "$tmp/b" && cmp -s "$tmp/ae" "$tmp/be"; then
         pass=$((pass + 1))
     else

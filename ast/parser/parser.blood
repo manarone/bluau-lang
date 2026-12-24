@@ -53,12 +53,30 @@ pub struct ParseResult<T> {
     pub errors: Vec<ParseError>
     pub comment_locations: Vec<Comment>
     pub cst: Cst
+    /// Which errors there are depends on more than the tokens of a statement: there are constants, exports or type functions.
+    pub depends_on_locals: bool = false
+    /// Whether `...` is used outside of all functions
+    pub has_varargs: bool = false
+    /// How deep the parser went, to compare with RECURSION_LIMIT
+    pub deepest: u32 = 0
+    /// Statements that `parse_edited_into` didn't read, and what they are in the earlier version
+    pub reused: Vec<(StatId, StatId)> = []
 }
 
 pub const PARSE_NAME_ERROR: str = "%error-id%"
 pub const RECURSION_LIMIT: u32 = 1000
 pub const TYPE_LENGTH_LIMIT: u64 = 1000
 pub const ERROR_LIMIT: u64 = 100
+
+priv const UNBOUND: u32 = std.u32.MAX
+
+// The token that opened something, for the message that it isn't closed.
+@derive(Copy)
+priv struct Opening { kind: Token = .Eof, begin: Position = Position {} }
+
+// Constructs that can be nested up to a limit.
+@derive(Copy)
+priv enum Nesting { Expression, Block, Type, Elseif, FunctionName }
 
 @derive(Copy)
 priv struct FunctionScope { vararg: bool, loop_depth: u32 = 0 }
@@ -86,31 +104,57 @@ priv struct Parser {
     header: bool = true
     cst: Cst
     depth: u32 = 0
+    deepest: u32 = 0
     error_limit: u64 = ERROR_LIMIT
-    suspect: Lexeme = Lexeme {}
+    suspect: Opening = Opening {}
     scopes: Vec<FunctionScope> = []
     type_function_depth: u32 = 0
     in_class_method: bool = false
     locals: Vec<LocalId> = []
-    local_map: Map<Name, LocalId> = Map.new()
+    // The local that each name stands for now, by the id of the name. Names past the end stand for none.
+    bound: Vec<u32> = []
+    // What has been read of the lists that aren't complete. Each function that reads one remembers where it starts, and
+    // moves it into the tree as a whole.
+    expr_stack: Vec<ExprId> = []
+    stat_stack: Vec<StatId> = []
+    item_stack: Vec<TableItem> = []
+    binding_stack: Vec<Binding> = []
+    type_stack: Vec<TypeId> = []
+    argument_stack: Vec<TypeOrPack> = []
+    name_stack: Vec<Option<ArgumentName>> = []
+    text_stack: Vec<Text> = []
+    prop_stack: Vec<TableProp> = []
+    // The same for the concrete syntax, all empty unless it is wanted: positions of commas, of colons after names, table
+    // items. Complete lists of positions wait in `positions` for their node. The last two are indexed from 1, with 0 for none.
+    commas: Vec<Position> = []
+    colons: Vec<Position> = []
+    item_syntax: Vec<CstTableItem> = []
+    positions: Vec<Position> = []
+    attr_syntax: Vec<Vec<CstAttrList>> = []
+    type_syntax: Vec<CstTypeInstantiation> = []
     exports: Set<Name> = Set.new()
     has_module_return: bool = false
     stop_end: u32 = 0
     stop_equals: u32 = 0
     stop_paren: u32 = 0
     stop_arrow: u32 = 0
-    error_name: Name
+    // Whether the source ends with a line feed, or is empty.
+    ends_line: bool
+    depends_on_locals: bool = false
+    has_varargs: bool = false
+    unchanged: Unchanged = Unchanged {}
+    next_unchanged: u64 = 0
+    reused: Vec<(StatId, StatId)> = []
 }
 
-priv fn new_parser(move ast: Ast, move source: Vec<u8>, options: ParseOptions) -> Parser {
-    let _ = ast.names.intern("self")
-    let _ = ast.names.intern("number")
-    let error_name = ast.names.intern(PARSE_NAME_ERROR)
-    let p = Parser { ast, cst: Cst {}, error_name, l: Lexer { source, skip_comments: true }, options: options.clone() }
+priv fn new_parser(move ast: Ast, source: [u8], options: ParseOptions) -> Parser {
+    let l = Lexer.new(mut ast.names, source)
+    l.skip_comments = true
+    let p = Parser { ast, cst: Cst {}, l, options: options.clone(), ends_line: source.is_empty() || source[source.len() - 1] == '\n' }
     p.scopes.push(FunctionScope { vararg: true })
     if options.parse_fragment is .Some(f) {
         p.l.resume(f.resume_position)
-        p.local_map = f.local_map.clone()
+        f.local_map.for_each { name, local => bind(mut p.bound, name, local.raw) }
         p.locals = f.local_stack.clone()
     }
     next_lexeme(mut p)
@@ -124,7 +168,7 @@ priv fn finish<T>(move p: Parser, move result: Result<T, ParseAbort>, single: bo
     match move result {
         .Ok(id) => {
             lines = p.l.current.loc.end.line
-            if !p.l.source.is_empty() && p.l.source[p.l.source.len() - 1] != '\n' { lines += 1 }
+            if !p.ends_line { lines += 1 }
             if single && p.l.next(mut p.ast.names).kind != .Eof {
                 p.errors.push(ParseError { loc: p.l.current.loc, message: "Expected end of file" })
             } else { root = .Some(id) }
@@ -134,79 +178,125 @@ priv fn finish<T>(move p: Parser, move result: Result<T, ParseAbort>, single: bo
             p.hotcomments.clear()
         }
     }
-    ParseResult { ast: p.ast, root, lines, hotcomments: p.hotcomments, errors: p.errors, comment_locations: p.comments, cst: p.cst }
+    ParseResult { ast: p.ast, root, lines, hotcomments: p.hotcomments, errors: p.errors, comment_locations: p.comments, cst: p.cst,
+        depends_on_locals: p.depends_on_locals, has_varargs: p.has_varargs, deepest: p.deepest, reused: p.reused }
 }
 
 pub fn parse(source: [u8], options: ParseOptions) -> ParseResult<StatId> {
-    parse_into(Ast {}, copy_bytes(source), options)
+    let p = new_parser(Ast {}, source, options)
+    let result = try parse_chunk(mut p)
+    finish(move p, move result, false)
 }
 
 /// For fragments, pass the tree owning the names and locals in parse_fragment.
 pub fn parse_into(move ast: Ast, move source: Vec<u8>, options: ParseOptions) -> ParseResult<StatId> {
-    let p = new_parser(move ast, move source, options)
+    let p = new_parser(move ast, source, options)
     let result = try parse_chunk(mut p)
     finish(move p, move result, false)
 }
 
 pub fn parse_expr(source: [u8], options: ParseOptions) -> ParseResult<ExprId> {
-    parse_expr_into(Ast {}, copy_bytes(source), options)
+    let p = new_parser(Ast {}, source, options)
+    let result = try expression(mut p, 0)
+    finish(move p, move result, true)
 }
 
 pub fn parse_expr_into(move ast: Ast, move source: Vec<u8>, options: ParseOptions) -> ParseResult<ExprId> {
-    let p = new_parser(move ast, move source, options)
+    let p = new_parser(move ast, source, options)
     let result = try expression(mut p, 0)
     finish(move p, move result, true)
 }
 
 pub fn parse_type(source: [u8], options: ParseOptions) -> ParseResult<TypeId> {
-    parse_type_into(Ast {}, copy_bytes(source), options)
+    let p = new_parser(Ast {}, source, options)
+    let result = try type_annotation(mut p, false)
+    finish(move p, move result, true)
 }
 
 pub fn parse_type_into(move ast: Ast, move source: Vec<u8>, options: ParseOptions) -> ParseResult<TypeId> {
-    let p = new_parser(move ast, move source, options)
+    let p = new_parser(move ast, source, options)
     let result = try type_annotation(mut p, false)
     finish(move p, move result, true)
 }
 
 priv fn next_lexeme(mut p: Parser) {
-    let t = p.l.next_with_comments(mut p.ast.names, true)
+    p.l.previous = p.l.current.loc
+    scan(mut p.l, mut p.ast.names)
+    if p.l.current.kind is .Comment | .BlockComment | .BrokenComment { record_comments(mut p) }
+}
+
+@inline(never)
+priv fn record_comments(mut p: Parser) {
+    let t = p.l.current
     while t.kind is .Comment | .BlockComment | .BrokenComment {
         if p.options.capture_comments { p.comments.push(Comment { kind: t.kind, loc: t.loc }) }
         // A broken comment is both a comment and an error token.
         if t.kind == .BrokenComment { return }
-        if t.kind == .Comment && t.length != 0 && p.l.source[t.start] == '!' {
-            let bytes = t.data(p.l.source)
+        if t.kind == .Comment && t.length != 0 && p.ast.names.store[t.start] == '!' {
+            let bytes = t.data(p.ast.names)
             let end = bytes.len()
             while end > 0 && is_space(bytes[end - 1]) { end -= 1 }
             p.hotcomments.push(HotComment { header: p.header, loc: t.loc, content: copy_bytes(bytes[1..end]) })
         }
-        t = p.l.next_with_comments(mut p.ast.names, false)
+        scan(mut p.l, mut p.ast.names)
+        t = p.l.current
     }
 }
 
 priv fn look_token(mut p: Parser) -> Lexeme { p.l.lookahead(mut p.ast.names) }
 
+// Whether the token after the current one is of a kind. Its first characters tell for punctuation, without reading it.
+@inline(never)
+priv fn next_is(mut p: Parser, kind: Token) -> bool {
+    let at = p.l.offset
+    while is_space(p.ast.names.store[at]) { at += 1 }
+    let c = p.ast.names.store[at]
+    let first: u8 = match kind { .Less => '<', .Assign => '=', .Colon => ':', .Dot3 => '.', .RBracket => ']', _ => 0 }
+    // Only a comment can hide what comes next.
+    if first == 0 || c == '-' { return look_token(mut p).kind == kind }
+    if c != first { return false }
+    let next = p.ast.names.store[at + 1]
+    match kind {
+        .Dot3 => next == '.' && p.ast.names.store[at + 2] == '.'
+        .Colon => next != ':'
+        .RBracket => true
+        _ => next != '='
+    }
+}
+
+@inline(always)
 priv fn consume(mut p: Parser, kind: Token) -> bool {
     if p.l.current.kind != kind { return false }
     next_lexeme(mut p)
     true
 }
 
-priv fn at_name(p: Parser, name: str) -> bool {
-    p.l.current.kind == .Name && p.ast.names.bytes(p.l.current.name).eq(name)
-}
+@inline(always)
+priv fn at_name(p: Parser, name: Name) -> bool { p.l.current.name == name && p.l.current.kind == .Name }
 
-priv fn describe(p: Parser) -> str { p.l.current.description(p.l.source) }
+@inline(always)
+priv fn opening(p: Parser) -> Opening { Opening { kind: p.l.current.kind, begin: p.l.current.loc.begin } }
 
-priv fn recurse(mut p: Parser, context: str) fails { ParseAbort } {
+priv fn describe(p: Parser) -> str { p.l.current.description(p.ast.names) }
+
+@inline(always)
+priv fn recurse(mut p: Parser, nesting: Nesting) fails { ParseAbort } {
     p.depth += 1
-    if p.depth > RECURSION_LIMIT {
-        fail recursion_error(mut p, context)
+    if p.depth > p.deepest {
+        p.deepest = p.depth
+        if p.depth > RECURSION_LIMIT { fail recursion_error(mut p, nesting) }
     }
 }
 
 @cold
-priv fn recursion_error(mut p: Parser, context: str) -> ParseAbort {
+priv fn recursion_error(mut p: Parser, nesting: Nesting) -> ParseAbort {
+    let context = match nesting {
+        .Expression => "expression"
+        .Block => "block"
+        .Type => "type annotation"
+        .Elseif => "elseif"
+        .FunctionName => "function name"
+    }
     p.errors.push(ParseError { loc: p.l.current.loc,
         message: "Exceeded allowed recursion depth; simplify your $context to make the code compile" })
     ParseAbort {}
@@ -220,7 +310,7 @@ priv fn diagnostic_bytes(p: Parser, message: str) -> Option<Vec<u8>> {
     let t = p.l.current
     if !(t.kind is .QuotedString | .RawString | .InterpStringBegin | .InterpStringMid |
         .InterpStringEnd | .InterpStringSimple) { return .None }
-    let bytes = t.data(p.l.source)
+    let bytes = t.data(p.ast.names)
     if (try std.text.from_utf8_slice(bytes)).ok().is_some() { return .None }
     let desc = describe(p)
     let start = message.find(desc) catch { std.NotFound {} => return .None }
@@ -269,23 +359,30 @@ priv fn expected(mut p: Parser, kind: Token, context: str) fails { ParseAbort } 
     report(mut p, p.l.current.loc, "Expected ${kind.description()}$detail, got ${describe(p)}")?
 }
 
+@inline(never)
 priv fn skip_extra(mut p: Parser, kind: Token) -> bool {
-    if look_token(mut p).kind != kind { return false }
+    if !next_is(mut p, kind) { return false }
     next_lexeme(mut p)
     next_lexeme(mut p)
     true
 }
 
+@inline(always)
 priv fn expect(mut p: Parser, kind: Token, context: str) -> bool fails { ParseAbort } {
     if consume(mut p, kind) { return true }
+    unexpected(mut p, kind, context)?
+}
+
+@inline(never)
+priv fn unexpected(mut p: Parser, kind: Token, context: str) -> bool fails { ParseAbort } {
     expected(mut p, kind, context)?
     let _ = skip_extra(mut p, kind)
     false
 }
 
 @cold
-priv fn mismatch(mut p: Parser, kind: Token, open: Lexeme, extra: str) fails { ParseAbort } {
-    let pos = open.loc.begin
+priv fn mismatch(mut p: Parser, kind: Token, open: Opening, extra: str) fails { ParseAbort } {
+    let pos = open.begin
     let at = if p.l.current.loc.begin.line == pos.line { "column ${pos.column + 1}" } else { "line ${pos.line + 1}" }
     report(mut p, p.l.current.loc, "Expected ${kind.description()} (to close ${open.kind.description()} at $at), got ${describe(p)}$extra")?
 }
@@ -294,16 +391,21 @@ priv fn stop_recovery(p: Parser) -> bool {
     match p.l.current.kind {
         .Eof => true
         .ReservedEnd => p.stop_end != 0
-        .Char('=') => p.stop_equals != 0
-        .Char(')') => p.stop_paren != 0
+        .Assign => p.stop_equals != 0
+        .RParen => p.stop_paren != 0
         .SkinnyArrow => p.stop_arrow != 0
         _ => false
     }
 }
 
-priv fn expect_match(mut p: Parser, c: u8, open: Lexeme, search: bool) -> bool fails { ParseAbort } {
-    let k = Token.Char(c)
+@inline(always)
+priv fn expect_match(mut p: Parser, k: Token, open: Opening, search: bool) -> bool fails { ParseAbort } {
     if consume(mut p, k) { return true }
+    recover_match(mut p, k, open, search)?
+}
+
+@inline(never)
+priv fn recover_match(mut p: Parser, k: Token, open: Opening, search: bool) -> bool fails { ParseAbort } {
     mismatch(mut p, k, open, "")?
     if !search { return skip_extra(mut p, k) }
     // Search only the previous token's line, leaving outer delimiters alone.
@@ -312,22 +414,26 @@ priv fn expect_match(mut p: Parser, c: u8, open: Lexeme, search: bool) -> bool f
     consume(mut p, k)
 }
 
-priv fn expect_end(mut p: Parser, kind: Token, open: Lexeme) -> bool fails { ParseAbort } {
-    let pos = open.loc.begin
-    if p.l.current.kind != kind {
-        let suspect = p.suspect
-        let extra = if suspect.kind != .Eof && suspect.loc.begin.line > pos.line {
-            "; did you forget to close ${suspect.kind.description()} at line ${suspect.loc.begin.line + 1}?"
-        } else { "" }
-        mismatch(mut p, kind, open, extra)?
-        return skip_extra(mut p, kind)
-    }
+@inline(never)
+priv fn expect_end(mut p: Parser, kind: Token, open: Opening) -> bool fails { ParseAbort } {
+    let pos = open.begin
+    if p.l.current.kind != kind { return recover_end(mut p, kind, open)? }
     // Misleading indentation can help explain a later missing end.
-    if p.l.current.loc.begin.line != pos.line && p.l.current.loc.begin.column != pos.column && p.suspect.loc.begin.line < pos.line {
+    if p.l.current.loc.begin.line != pos.line && p.l.current.loc.begin.column != pos.column && p.suspect.begin.line < pos.line {
         p.suspect = open
     }
     next_lexeme(mut p)
     true
+}
+
+@inline(never)
+priv fn recover_end(mut p: Parser, kind: Token, open: Opening) -> bool fails { ParseAbort } {
+    let suspect = p.suspect
+    let extra = if suspect.kind != .Eof && suspect.begin.line > open.begin.line {
+        "; did you forget to close ${suspect.kind.description()} at line ${suspect.begin.line + 1}?"
+    } else { "" }
+    mismatch(mut p, kind, open, extra)?
+    skip_extra(mut p, kind)
 }
 
 priv fn parse_name_opt(mut p: Parser, context: str) -> Option<ArgumentName> fails { ParseAbort } {
@@ -342,7 +448,7 @@ priv fn parse_name_opt(mut p: Parser, context: str) -> Option<ArgumentName> fail
 
 priv fn parse_name(mut p: Parser, context: str, full_error: bool) -> ArgumentName fails { ParseAbort } {
     if parse_name_opt(mut p, context)? is .Some(name) { return name }
-    ArgumentName { name: p.error_name, loc: if full_error { p.l.current.loc } else { Location.span(p.l.current.loc.begin, 0) } }
+    ArgumentName { name: NAME_ERROR, loc: if full_error { p.l.current.loc } else { Location.span(p.l.current.loc.begin, 0) } }
 }
 
 priv fn parse_index_name(mut p: Parser, context: str, pos: Position) -> ArgumentName fails { ParseAbort } {
@@ -352,30 +458,74 @@ priv fn parse_index_name(mut p: Parser, context: str, pos: Position) -> Argument
         next_lexeme(mut p)
         return name
     }
-    ArgumentName { name: p.error_name, loc: Location.span(p.l.current.loc.begin, 0) }
+    ArgumentName { name: NAME_ERROR, loc: Location.span(p.l.current.loc.begin, 0) }
+}
+
+@inline(always)
+priv fn lookup_local(p: Parser, name: Name) -> Option<LocalId> {
+    if name.raw >= p.bound.len() || p.bound[name.raw] == UNBOUND { .None } else { .Some(LocalId { raw: p.bound[name.raw] }) }
+}
+
+priv fn bind(mut bound: Vec<u32>, name: Name, local: u32) {
+    while bound.len() <= name.raw { bound.push(UNBOUND) }
+    bound[name.raw] = local
 }
 
 priv fn push_local(mut p: Parser, b: Binding) -> LocalId {
     let depth = p.scopes.len() - 1
     let name = b.name.name
-    let id = p.ast.add_local(Local { name, loc: b.name.loc, shadow: p.local_map.lookup(name),
+    if b.is_const { p.depends_on_locals = true }
+    let id = p.ast.add_local(Local { name, loc: b.name.loc, shadow: lookup_local(p, name),
         function_depth: depth.to_u32(), loop_depth: p.scopes[depth].loop_depth, annotation: b.annotation, is_const: b.is_const })
     p.locals.push(id)
-    p.local_map.insert(name, id)
+    bind(mut p.bound, name, id.raw)
     id
 }
 
+@inline(never)
 priv fn restore_locals(mut p: Parser, base: u64) {
-    while p.locals.len() > base {
-        let id = p.locals[p.locals.len() - 1]
-        p.locals.truncate(p.locals.len() - 1)
-        let local = p.ast.locals[id.raw]
-        if local.shadow is .Some(old) { p.local_map.insert(local.name, old) }
-        else { let _ = p.local_map.remove(local.name) }
+    let i = p.locals.len()
+    while i > base {
+        i -= 1
+        let local: view Local = p.ast.locals[p.locals[i].raw]
+        p.bound[local.name.raw] = if local.shadow is .Some(old) { old.raw } else { UNBOUND }
     }
+    p.locals.truncate(base)
 }
 
 priv fn stored_pos(found: bool, pos: Position) -> Position { if found { pos } else { MISSING } }
+
+// Moves what a list has on a stack into its pool.
+@inline(always)
+priv fn take_list<T: std.Copy + std.Clone>(mut stack: Vec<T>, mut pool: Vec<T>, base: u64) -> List<T> {
+    let count = stack.len() - base
+    if count == 0 { return List {} }
+    let start = pool.len()
+    for i in base..stack.len() { pool.push(stack[i].clone()) }
+    stack.truncate(base)
+    List { start: start.to_u32(), count: count.to_u32() }
+}
+
+@inline(always)
+priv fn add_one<T: std.Copy>(mut pool: Vec<T>, move x: T) -> List<T> {
+    let start = pool.len().to_u32()
+    pool.push(move x)
+    List { start, count: 1 }
+}
+
+// The positions on a stack from `base`, until a node copies them. None unless the concrete syntax is wanted.
+@inline(always)
+priv fn take_commas(mut p: Parser, base: u64) -> List<Position> { take_list(mut p.commas, mut p.positions, base) }
+
+priv fn take_attr_syntax(mut p: Parser, id: u32) -> Vec<CstAttrList> {
+    if id == 0 { [] } else { std.mem.take(mut p.attr_syntax[id - 1]) }
+}
+
+priv fn take_type_syntax(mut p: Parser, id: u32) -> CstTypeInstantiation {
+    if id == 0 { CstTypeInstantiation {} } else { std.mem.replace(mut p.type_syntax[id - 1], CstTypeInstantiation {}) }
+}
+
+priv fn positions(p: Parser, list: List<Position>) -> Vec<Position> { p.positions.view_of()[list.start..list.start + list.count].to_vec() }
 
 
 pub fn parse_mode(comments: [HotComment]) -> Option<Mode> {

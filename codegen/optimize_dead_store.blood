@@ -7,7 +7,7 @@ priv fn is_unsafe_to_sink(inst: IrInst) -> bool {
         // VM register reads: STORE_TAG/STORE_DOUBLE/STORE_TVALUE/etc. to the same VM register
         .LOAD_TAG | .LOAD_POINTER | .LOAD_DOUBLE | .LOAD_INT | .LOAD_FLOAT | .LOAD_TVALUE => {
             // Constants are immutable
-            if inst.ops[0].kind == .VmConst { return false }
+            if inst.ops[0].kind() == .VmConst { return false }
             true
         }
 
@@ -34,7 +34,7 @@ priv fn is_unsafe_to_sink(inst: IrInst) -> bool {
         .GET_ARR_ADDR | .GET_SLOT_NODE_ADDR | .GET_HASH_NODE_ADDR => true
 
         // Source closure that is not the current execution function can get collected by a GC assist
-        .GET_CLOSURE_UPVAL_ADDR => inst.ops[0].kind != .Undef
+        .GET_CLOSURE_UPVAL_ADDR => inst.ops[0].kind() != .Undef
         _ => false
     }
 }
@@ -60,12 +60,14 @@ struct StoreRegInfo {
 }
 
 struct RemoveDeadStoreState {
-    /// How many uses of each instruction are still ahead
-    remaining_uses: Vec<u32>
     /// The number of the block chain in which each store became one that can't move to an exit
-    pinned_in: Vec<u32>
+    pinned_in: Vec<u32> = []
     chain: u32 = 0
-    all_recorded_vm_exit_syncs: Vec<u32> = []
+    /// The blocks of the chain
+    chain_blocks: Vec<u32> = []
+    /// Guards whose exits need stores, and where those of the current chain start
+    exits: Vec<VmExitSync> = []
+    first_exit_in_chain: u64 = 0
     info: [StoreRegInfo; 256] = [StoreRegInfo {}; 256]
     /// Registers with something in `info`: a function can have many that it doesn't use at the same time
     active: RegBits = RegBits {}
@@ -78,7 +80,23 @@ struct RemoveDeadStoreState {
     has_gco_to_clear: bool = false
     /// Have there been any object allocations which might remain unused
     has_allocations: bool = false
-    recorded_vm_exit_syncs: Vec<u32> = []
+
+    /// How often each value is used by stores and values that move to exits, with `PRIVATE_TO_EXITS` if nothing else uses it
+    exit_uses: Vec<u32> = []
+    /// The values with an entry in `exit_uses`, more than once if they are used more than once
+    used_by_exits: Vec<u32> = []
+    // What the block that is generated consists of
+    exit_stores: Vec<IrInst> = []
+    exit_values: Vec<u32> = []
+    exit_inputs: Vec<IrOp> = []
+    exit_clones: Vec<u32> = []
+}
+
+const PRIVATE_TO_EXITS: u32 = 1 << 31
+
+fn RemoveDeadStoreState.drop_large_tables(mut s: RemoveDeadStoreState) {
+    if s.pinned_in.len() > MAX_KEPT_TABLE { s.pinned_in = [] }
+    if s.exit_uses.len() > MAX_KEPT_TABLE { s.exit_uses = [] }
 }
 
 /// Forgets everything about the previous block chain.
@@ -95,7 +113,8 @@ fn RemoveDeadStoreState.reset(mut s: RemoveDeadStoreState, f: IrFunction) {
     s.has_gco_to_clear = false
     s.has_allocations = false
     s.chain += 1
-    s.recorded_vm_exit_syncs.clear()
+    s.chain_blocks.clear()
+    s.first_exit_in_chain = s.exits.len()
 }
 
 /// A store to `reg` is about to be recorded, after which the register might be used in a VM exit again.
@@ -105,10 +124,17 @@ fn RemoveDeadStoreState.reset(mut s: RemoveDeadStoreState, f: IrFunction) {
     s.ignore_at_exit.reset(reg)
 }
 
-pub fn record_hint_before_kill(mut f: IrFunction, store_inst_idx: u32) {
+/// Removes a store that puts a value into a register, and leaves a hint in its place.
+fn kill_store_with_hint(mut f: IrFunction, store_inst_idx: u32) {
+    let hint = find_store_hint(f, store_inst_idx)
+    kill_inst(mut f, store_inst_idx)
+    if hint is .Some(hint) { f.leave_hint(store_inst_idx, hint) }
+}
+
+priv fn find_store_hint(f: IrFunction, store_inst_idx: u32) -> Option<StoreLocationHint> {
     let store_inst = f.instructions[store_inst_idx]
     let dest = store_inst.ops[0]
-    if dest.kind != .VmReg { return }
+    if dest.kind() != .VmReg { return .None }
     let value = IrOp {}
     let kind: IrValueKind = .Unknown
     match store_inst.cmd {
@@ -130,14 +156,14 @@ pub fn record_hint_before_kill(mut f: IrFunction, store_inst_idx: u32) {
         }
         .STORE_SPLIT_TVALUE => {
             value = store_inst.ops[2]
-            if value.kind == .Inst { kind = get_cmd_value_kind(f.instructions[value.index].cmd) }
-            if kind == .Unknown { return }
+            if value.kind() == .Inst { kind = get_cmd_value_kind(f.instructions[value.index()].cmd) }
+            if kind == .Unknown { return .None }
         }
-        .STORE_VECTOR => { return } // multi-component, not useful as a single-value restore hint
-        _ => { return }
+        .STORE_VECTOR => { return .None } // multi-component, not useful as a single-value restore hint
+        _ => { return .None }
     }
-    if value.kind != .Inst { return }
-    f.store_location_hints.insert(store_inst_idx, StoreLocationHint { op: dest, inst_idx: value.index, kind })
+    if value.kind() != .Inst { return .None }
+    .Some(StoreLocationHint { op: dest, inst_idx: value.index(), kind })
 }
 
 fn RemoveDeadStoreState.kill_tag_store(mut s: RemoveDeadStoreState, mut f: IrFunction, reg: u32) {
@@ -172,8 +198,7 @@ fn RemoveDeadStoreState.kill_tag_and_value_store_pair(mut s: RemoveDeadStoreStat
             s.info[reg].tag_inst_idx = INVALID_INST_IDX
         }
         if s.info[reg].value_inst_idx != INVALID_INST_IDX {
-            record_hint_before_kill(mut f, s.info[reg].value_inst_idx)
-            kill_inst(mut f, s.info[reg].value_inst_idx)
+            kill_store_with_hint(mut f, s.info[reg].value_inst_idx)
             s.info[reg].value_inst_idx = INVALID_INST_IDX
         }
         s.info[reg].maybe_gco = false
@@ -183,8 +208,7 @@ fn RemoveDeadStoreState.kill_tag_and_value_store_pair(mut s: RemoveDeadStoreStat
 fn RemoveDeadStoreState.kill_t_value_store(mut s: RemoveDeadStoreState, mut f: IrFunction, reg: u32) {
     // TValue can only be killed if it is not overlaid by a partial tag/value write
     if s.info[reg].tvalue_inst_idx != INVALID_INST_IDX && s.info[reg].tag_inst_idx == INVALID_INST_IDX && s.info[reg].value_inst_idx == INVALID_INST_IDX {
-        record_hint_before_kill(mut f, s.info[reg].tvalue_inst_idx)
-        kill_inst(mut f, s.info[reg].tvalue_inst_idx)
+        kill_store_with_hint(mut f, s.info[reg].tvalue_inst_idx)
         s.info[reg].tvalue_inst_idx = INVALID_INST_IDX
         s.info[reg].maybe_gco = false
     }
@@ -236,7 +260,7 @@ fn RemoveDeadStoreState.set_known_tag(mut s: RemoveDeadStoreState, f: IrFunction
 // We must ensure that this lifetime extension does not cross instructions which invalidate physical locations
 // This is similar to value propagation barriers in OptimizeConstProp.cpp
 priv fn has_inst_operand(inst: IrInst) -> bool {
-    for i in 0..inst.arg_count() { if inst.ops[i].kind == .Inst { return true } }
+    for i in 0..inst.arg_count() { if inst.ops[i].kind() == .Inst { return true } }
     false
 }
 
@@ -257,31 +281,35 @@ fn RemoveDeadStoreState.invalidate_value_propagation(mut s: RemoveDeadStoreState
 
 // VmExit information contains data that needs a sync if the stores are removed as unused
 // If the store was not removed as dead, we don't need to sync it in the exit
-fn RemoveDeadStoreState.prune_vm_exit_info(s: RemoveDeadStoreState, mut f: IrFunction) {
-    for sync_idx in s.recorded_vm_exit_syncs {
-        if !f.vm_exit_info.contains(sync_idx) { continue } // There were no stores
-        let info = f.vm_exit_info.take_or_default(sync_idx)
-        let i: u64 = 0
-        while i < info.reg_stores.len() {
-            let j: u64 = 0
-            while j < info.reg_stores[i].stores.len() {
-                let store = f.instructions[info.reg_stores[i].stores[j].inst_idx]
+fn RemoveDeadStoreState.prune_vm_exit_info(mut s: RemoveDeadStoreState, mut f: IrFunction) {
+    for exit in s.first_exit_in_chain..s.exits.len() {
+        let first = s.exits[exit].first_store
+        let count = s.exits[exit].store_count
+        let i: u32 = 0
+        while i < count {
+            let at = first + i
+            let j: u8 = 0
+            while j < f.vm_exit_stores[at].count {
+                let store = f.instructions[f.vm_exit_stores[at].inst_idxs[j]]
                 if store.cmd != .NOP {
                     for k in 0..store.arg_count() { remove_use(mut f, store.ops[k]) }
-                    if info.reg_stores[i].stores.try_pop() is .Some(last) && j < info.reg_stores[i].stores.len() {
-                        info.reg_stores[i].stores[j] = move last
-                    }
+                    // The last one takes its place
+                    let last = f.vm_exit_stores[at].count - 1
+                    f.vm_exit_stores[at].inst_idxs[j] = f.vm_exit_stores[at].inst_idxs[last]
+                    f.vm_exit_stores[at].backups[j] = f.vm_exit_stores[at].backups[last]
+                    f.vm_exit_stores[at].count = last
                 } else {
                     j += 1
                 }
             }
-            if info.reg_stores[i].stores.is_empty() {
-                if info.reg_stores.try_pop() is .Some(last) && i < info.reg_stores.len() { info.reg_stores[i] = move last }
+            if f.vm_exit_stores[at].count == 0 {
+                count -= 1
+                f.vm_exit_stores[at] = f.vm_exit_stores[first + count]
             } else {
                 i += 1
             }
         }
-        f.vm_exit_info.insert(sync_idx, move info)
+        s.exits[exit].store_count = count
     }
 }
 
@@ -295,10 +323,10 @@ fn RemoveDeadStoreState.check_live_ins(
     inst_idx: u32,
     record_vm_exit_sync: bool
 ) {
-    if op.kind == .VmExit {
+    if op.kind() == .VmExit {
         if record_vm_exit_sync && vm_exit_op(op) != VM_EXIT_ENTRY_GUARD_PC {
-            let sync_info = VmExitSyncInfo { vm_exit: op }
-            s.recorded_vm_exit_syncs.push(inst_idx)
+            let first_store = f.vm_exit_stores.len().to_u32()
+            let store_count: u32 = 0
 
             // Reverse order so that we capture lexically close VM registers first
             // In case the limit is hit, shortest live ranges will be included
@@ -307,7 +335,7 @@ fn RemoveDeadStoreState.check_live_ins(
                 before = reg
                 let reg_info = s.info[reg]
                 if reg_info.tag_inst_idx == INVALID_INST_IDX && reg_info.value_inst_idx == INVALID_INST_IDX && reg_info.tvalue_inst_idx == INVALID_INST_IDX {
-                    if reg_info.maybe_gco && sync_info.reg_stores.len() >= 16 { s.read(reg) }
+                    if reg_info.maybe_gco && store_count >= 16 { s.read(reg) }
                     continue
                 }
                 let stores = [reg_info.tag_inst_idx, reg_info.value_inst_idx, reg_info.tvalue_inst_idx]
@@ -320,7 +348,7 @@ fn RemoveDeadStoreState.check_live_ins(
                     continue
                 }
                 if s.ignore_at_exit.test(reg) && !reg_info.maybe_gco { continue }
-                if sync_info.reg_stores.len() >= 16 {
+                if store_count >= 16 {
                     s.read(reg)
                     continue
                 }
@@ -329,8 +357,8 @@ fn RemoveDeadStoreState.check_live_ins(
                     s.read(reg)
                     continue
                 }
-                let store_info = VmExitStoreInfo { reg: reg.to_u8() }
-                if reg_info.tag_inst_idx == INVALID_INST_IDX { store_info.expected_tag = reg_info.known_tag }
+                let entry = VmExitStores { reg: reg.to_u8() }
+                if reg_info.tag_inst_idx == INVALID_INST_IDX { entry.expected_tag = reg_info.known_tag }
                 if reg_info.tvalue_inst_idx != INVALID_INST_IDX {
                     let store = f.instructions[reg_info.tvalue_inst_idx]
                     assert store.cmd == .STORE_SPLIT_TVALUE || store.cmd == .STORE_TVALUE || store.cmd == .STORE_VECTOR || (store.cmd == .STORE_TAG && f.tag_op(store.ops[1]) == LUA_TNIL)
@@ -338,12 +366,15 @@ fn RemoveDeadStoreState.check_live_ins(
                 for store_idx in stores {
                     if store_idx == INVALID_INST_IDX { continue }
                     let store = f.instructions[store_idx]
-                    store_info.stores.push(VmExitStoreRecord { inst_idx: store_idx, backup: store })
+                    entry.inst_idxs[entry.count] = store_idx
+                    entry.backups[entry.count] = store
+                    entry.count += 1
                     for k in 0..store.arg_count() { add_use(mut f, store.ops[k]) }
                 }
-                if !store_info.stores.is_empty() { sync_info.reg_stores.push(store_info) }
+                f.vm_exit_stores.push(entry)
+                store_count += 1
             }
-            if !sync_info.reg_stores.is_empty() { f.vm_exit_info.insert(inst_idx, move sync_info) }
+            if store_count != 0 { s.exits.push(VmExitSync { guard: inst_idx, vm_exit: op, first_store, store_count }) }
         } else {
             let reg = s.stored.next(0)
             while reg < 256 {
@@ -352,10 +383,10 @@ fn RemoveDeadStoreState.check_live_ins(
             }
             s.has_gco_to_clear = false
         }
-    } else if op.kind == .Block {
-        if op.index < f.cfg.in_regs.len() {
+    } else if op.kind() == .Block {
+        if op.index() < f.cfg.in_regs.len() {
             if !s.stored.any() { return }
-            let live = s.stored.both(f.cfg.in_regs[op.index].all_regs())
+            let live = s.stored.both(f.cfg.in_regs[op.index()].all_regs())
             let reg = live.next(0)
             while reg < 256 {
                 s.read(reg)
@@ -364,7 +395,7 @@ fn RemoveDeadStoreState.check_live_ins(
         } else {
             s.read_all_regs()
         }
-    } else if op.kind == .Undef {
+    } else if op.kind() == .Undef {
         // Nothing to do for a debug abort
     } else {
         assert false // unexpected jump target type
@@ -428,10 +459,10 @@ impl VmRegVisitor for RemoveDeadStoreState {
     fn def_reg(mut v: RemoveDeadStoreState, mut f: IrFunction, op: IrOp, offset: u32) { v.define(mut f, vm_reg_op(op).to_u32() + offset) }
     fn use_reg(mut v: RemoveDeadStoreState, mut f: IrFunction, op: IrOp, offset: u32) { v.read(vm_reg_op(op).to_u32() + offset) }
     fn maybe_def(mut v: RemoveDeadStoreState, mut f: IrFunction, op: IrOp) {
-        if op.kind == .VmReg { v.define(mut f, vm_reg_op(op).to_u32()) }
+        if op.kind() == .VmReg { v.define(mut f, vm_reg_op(op).to_u32()) }
     }
     fn maybe_use(mut v: RemoveDeadStoreState, mut f: IrFunction, op: IrOp) {
-        if op.kind == .VmReg { v.read(vm_reg_op(op).to_u32()) }
+        if op.kind() == .VmReg { v.read(vm_reg_op(op).to_u32()) }
     }
     fn def_range(mut v: RemoveDeadStoreState, mut f: IrFunction, start: i32, count: i32) {
         if count == -1 { v.define_from(mut f, start) }
@@ -454,7 +485,7 @@ fn RemoveDeadStoreState.read_all_regs(mut s: RemoveDeadStoreState) {
 fn RemoveDeadStoreState.has_remaining_uses(s: RemoveDeadStoreState, f: IrFunction, inst_idx: u32) -> bool {
     for i in 0..f.instructions[inst_idx].arg_count() {
         let op = f.instructions[inst_idx].ops[i]
-        if op.kind == .Inst && s.remaining_uses[op.index] != 0 { return true }
+        if op.kind() == .Inst && f.instructions[op.index()].last_use != 0 { return true }
     }
     false
 }
@@ -607,7 +638,7 @@ priv fn try_replace_value_with_full_store(
             return true
         } else if prev.cmd == .STORE_VECTOR {
             let prev_tag_op = prev.ops[4]
-            assert prev_tag_op.kind != .None
+            assert prev_tag_op.kind() != .None
             let prev_tag = build.function.tag_op(prev_tag_op)
             assert state.info[reg].known_tag == prev_tag
             replace_inst(mut build.function, block_idx, inst_index, IrInst.new(.STORE_SPLIT_TVALUE, [target_op, prev_tag_op, value_op]))
@@ -665,7 +696,7 @@ priv fn try_replace_vector_value_with_full_store(
             return true
         } else if prev.cmd == .STORE_VECTOR {
             let prev_tag_op = prev.ops[4]
-            assert prev_tag_op.kind != .None
+            assert prev_tag_op.kind() != .None
             let prev_tag = build.function.tag_op(prev_tag_op)
             assert state.info[reg].known_tag == prev_tag
             let store_inst = build.function.instructions[inst_index]
@@ -680,16 +711,17 @@ priv fn try_replace_vector_value_with_full_store(
     false
 }
 
-priv fn update_remaining_uses(mut state: RemoveDeadStoreState, f: IrFunction, index: u32) {
-    state.remaining_uses[index] = f.instructions[index].use_count.to_u32()
+/// How many uses of an instruction are still ahead is counted in its `last_use`, which gets its real value only after this pass.
+@inline(always) priv fn update_remaining_uses(mut f: IrFunction, index: u32) {
+    f.instructions[index].last_use = f.instructions[index].use_count.to_u32()
     for i in 0..f.instructions[index].arg_count() {
         let op = f.instructions[index].ops[i]
-        if op.kind == .Inst { state.remaining_uses[op.index] -= 1 }
+        if op.kind() == .Inst { f.instructions[op.index()].last_use -= 1 }
     }
 }
 
 priv fn mark_dead_stores_in_inst(mut state: RemoveDeadStoreState, mut build: IrBuilder, block_idx: u32, index: u32) {
-    update_remaining_uses(mut state, build.function, index)
+    update_remaining_uses(mut build.function, index)
     if !can_affect_stores(build.function.instructions[index].cmd) { return }
     let inst = build.function.instructions[index]
     match inst.cmd {
@@ -698,13 +730,13 @@ priv fn mark_dead_stores_in_inst(mut state: RemoveDeadStoreState, mut build: IrB
 
             // Associate this LOAD_TAG with a source or the register tag
             // Duplicate LOAD_TAG instructions would be replaced by previous optimization passes, so generally we have one source active
-            if inst.ops[0].kind == .VmReg && !build.function.cfg.captured.regs.test(vm_reg_op(inst.ops[0]).to_u32()) {
+            if inst.ops[0].kind() == .VmReg && !build.function.cfg.captured.regs.test(vm_reg_op(inst.ops[0]).to_u32()) {
                 state.active.set(vm_reg_op(inst.ops[0]).to_u32())
                 state.info[vm_reg_op(inst.ops[0]).to_u32()].tag_source_inst_idx = index
             }
         }
         .STORE_TAG => {
-            if inst.ops[0].kind == .VmReg {
+            if inst.ops[0].kind() == .VmReg {
                 let reg = vm_reg_op(inst.ops[0]).to_u32()
                 if build.function.cfg.captured.regs.test(reg) { return }
                 state.start_store(reg)
@@ -725,14 +757,14 @@ priv fn mark_dead_stores_in_inst(mut state: RemoveDeadStoreState, mut build: IrB
         }
         .STORE_EXTRA => {
             // To simplify, extra field store is preserved along with all other stores made so far
-            if inst.ops[0].kind == .VmReg {
+            if inst.ops[0].kind() == .VmReg {
                 let reg = vm_reg_op(inst.ops[0]).to_u32()
                 state.read(reg)
                 state.ignore_at_exit.reset(reg)
             }
         }
         .STORE_POINTER => {
-            if inst.ops[0].kind == .VmReg {
+            if inst.ops[0].kind() == .VmReg {
                 let reg = vm_reg_op(inst.ops[0]).to_u32()
                 if build.function.cfg.captured.regs.test(reg) { return }
                 state.start_store(reg)
@@ -760,7 +792,7 @@ priv fn mark_dead_stores_in_inst(mut state: RemoveDeadStoreState, mut build: IrB
             }
         }
         .STORE_DOUBLE | .STORE_INT => {
-            if inst.ops[0].kind == .VmReg {
+            if inst.ops[0].kind() == .VmReg {
                 let reg = vm_reg_op(inst.ops[0]).to_u32()
                 if build.function.cfg.captured.regs.test(reg) { return }
                 state.start_store(reg)
@@ -780,7 +812,7 @@ priv fn mark_dead_stores_in_inst(mut state: RemoveDeadStoreState, mut build: IrB
             }
         }
         .STORE_VECTOR => {
-            if inst.ops[0].kind == .VmReg {
+            if inst.ops[0].kind() == .VmReg {
                 let reg = vm_reg_op(inst.ops[0]).to_u32()
                 if build.function.cfg.captured.regs.test(reg) { return }
                 state.start_store(reg)
@@ -800,7 +832,7 @@ priv fn mark_dead_stores_in_inst(mut state: RemoveDeadStoreState, mut build: IrB
             }
         }
         .STORE_TVALUE => {
-            if inst.ops[0].kind == .VmReg {
+            if inst.ops[0].kind() == .VmReg {
                 let reg = vm_reg_op(inst.ops[0]).to_u32()
                 if build.function.cfg.captured.regs.test(reg) { return }
                 state.start_store(reg)
@@ -816,7 +848,7 @@ priv fn mark_dead_stores_in_inst(mut state: RemoveDeadStoreState, mut build: IrB
             }
         }
         .STORE_SPLIT_TVALUE => {
-            if inst.ops[0].kind == .VmReg {
+            if inst.ops[0].kind() == .VmReg {
                 let reg = vm_reg_op(inst.ops[0]).to_u32()
                 if build.function.cfg.captured.regs.test(reg) { return }
                 state.start_store(reg)
@@ -837,8 +869,8 @@ priv fn mark_dead_stores_in_inst(mut state: RemoveDeadStoreState, mut build: IrB
             state.check_live_ins(mut build.function, inst.ops[2], index, true)
 
             // Tag guard establishes the tag value of the register in the current block
-            let load_idx = inst.ops[0].index
-            if inst.ops[0].kind == .Inst && build.function.instructions[load_idx].cmd == .LOAD_TAG && build.function.instructions[load_idx].ops[0].kind == .VmReg {
+            let load_idx = inst.ops[0].index()
+            if inst.ops[0].kind() == .Inst && build.function.instructions[load_idx].cmd == .LOAD_TAG && build.function.instructions[load_idx].ops[0].kind() == .VmReg {
                 let reg = vm_reg_op(build.function.instructions[load_idx].ops[0]).to_u32()
 
                 // Check that the LOAD_TAG instruction is still an active source of the tag in this register
@@ -973,8 +1005,6 @@ priv fn mark_dead_stores_in_block(mut build: IrBuilder, block_idx: u32, mut stat
 priv fn mark_dead_stores_in_block_chain(mut state: RemoveDeadStoreState, mut build: IrBuilder, mut visited: Vec<u8>, start_idx: u32) {
     state.reset(build.function)
 
-    // We will be visiting this chain a few times to clean unreferenced temporaries
-    let block_idx_chain: Vec<u32> = []
     let tags = [UNKNOWN_TAG; 256]
     let known = propagate_tags_from_predecessors(build.function, start_idx, mut tags)
     for i in 0..known {
@@ -988,14 +1018,14 @@ priv fn mark_dead_stores_in_block_chain(mut state: RemoveDeadStoreState, mut bui
     loop {
         assert visited[block_idx] == 0
         visited[block_idx] = 1
-        block_idx_chain.push(block_idx)
+        state.chain_blocks.push(block_idx)
         mark_dead_stores_in_block(mut build, block_idx, mut state)
 
         // Unconditional jump into a block with a single user (current block) allows us to continue optimization
         // with the information we have gathered so far (unless we have already visited that block earlier)
         let term_inst = build.function.instructions[build.function.blocks[block_idx].finish]
-        if term_inst.cmd != .JUMP || term_inst.ops[0].kind != .Block { break }
-        let target_idx = term_inst.ops[0].index
+        if term_inst.cmd != .JUMP || term_inst.ops[0].kind() != .Block { break }
+        let target_idx = term_inst.ops[0].index()
         let target = build.function.blocks[target_idx]
         if target.use_count != 1 || visited[target_idx] != 0 || target.kind == .Fallback { break }
 
@@ -1004,10 +1034,9 @@ priv fn mark_dead_stores_in_block_chain(mut state: RemoveDeadStoreState, mut bui
         block_idx = target_idx
     }
     state.prune_vm_exit_info(mut build.function)
-    state.all_recorded_vm_exit_syncs.append_copy(state.recorded_vm_exit_syncs)
 
     // If there are allocating instructions, check if they have 'read' uses after DSE
-    if state.has_allocations { remove_unread_allocations(mut state, mut build.function, block_idx_chain) }
+    if state.has_allocations { remove_unread_allocations(mut build.function, state.chain_blocks) }
 }
 
 priv fn is_buffer_write(cmd: IrCmd) -> bool {
@@ -1019,17 +1048,17 @@ priv fn is_buffer_write(cmd: IrCmd) -> bool {
 }
 
 /// Removes writes into objects that are never read, which leaves their allocations without users.
-priv fn remove_unread_allocations(mut state: RemoveDeadStoreState, mut f: IrFunction, block_idx_chain: [u32]) {
+priv fn remove_unread_allocations(mut f: IrFunction, block_idx_chain: [u32]) {
     let found_unused = false
 
     // Remove uses in instructions writing to the allocations
     for block_idx in block_idx_chain {
         for index in f.blocks[block_idx].start..=f.blocks[block_idx].finish {
             let inst = f.instructions[index]
-            state.remaining_uses[index] = inst.use_count.to_u32()
+            f.instructions[index].last_use = inst.use_count.to_u32()
             if is_buffer_write(inst.cmd) {
-                state.remaining_uses[inst.ops[0].index] -= 1
-                if state.remaining_uses[inst.ops[0].index] == 0 { found_unused = true }
+                f.instructions[inst.ops[0].index()].last_use -= 1
+                if f.instructions[inst.ops[0].index()].last_use == 0 { found_unused = true }
             }
         }
     }
@@ -1039,176 +1068,182 @@ priv fn remove_unread_allocations(mut state: RemoveDeadStoreState, mut f: IrFunc
     for block_idx in block_idx_chain {
         for index in f.blocks[block_idx].start..=f.blocks[block_idx].finish {
             let inst = f.instructions[index]
-            if !is_buffer_write(inst.cmd) || state.remaining_uses[inst.ops[0].index] != 0 { continue }
-            let pointer = f.instructions[inst.ops[0].index]
+            if !is_buffer_write(inst.cmd) || f.instructions[inst.ops[0].index()].last_use != 0 { continue }
+            let pointer = f.instructions[inst.ops[0].index()]
             if pointer.cmd == .NEW_USERDATA || pointer.cmd == .NEW_VECTOR { kill_inst(mut f, index) }
         }
     }
 }
 
 /// Counts a use of `inst`'s operands by an exit block and queues them (duplicates are possible, but that's safe).
-priv fn record_exit_uses(mut use_counts: Map<u32, u32>, mut worklist: Vec<u32>, inst: IrInst) {
+priv fn RemoveDeadStoreState.record_exit_uses(mut s: RemoveDeadStoreState, inst: IrInst) {
     for k in 0..inst.arg_count() {
         let op = inst.ops[k]
-        if op.kind != .Inst { continue }
-        let i = use_counts.ensure_default(op.index)
-        use_counts.with_value_mut(i) { mut n => n += 1 }
-        worklist.push(op.index)
+        if op.kind() != .Inst { continue }
+        s.exit_uses[op.index()] += 1
+        s.used_by_exits.push(op.index())
     }
 }
 
-/// Values that are only used inside exit sync blocks store instructions or sunk operations.
-priv fn find_exit_sync_private_insts(f: IrFunction, recorded_vm_exit_syncs: [u32]) -> Set<u32> {
-    let private: Set<u32> = Set.new()
-
-    // Tracking the use count from exit blocks, if instruction exit use count equals overall use count, it's only used in the exit
-    let use_counts: Map<u32, u32> = Map.new()
-    let worklist: Vec<u32> = []
-
+/// Marks values that are only used inside exit sync blocks store instructions or sunk operations.
+priv fn RemoveDeadStoreState.find_exit_sync_private_insts(mut s: RemoveDeadStoreState, f: IrFunction) {
     // Recording use counts of the original inputs (exit store instruction arguments)
-    for sync_idx in recorded_vm_exit_syncs {
-        if f.vm_exit_info.get_view(sync_idx) is .Some(sync_info) {
-            for reg_store in sync_info.reg_stores {
-                for record in reg_store.stores { record_exit_uses(mut use_counts, mut worklist, record.backup) }
-            }
+    for i in 0..s.exits.len() {
+        for at in s.exits[i].first_store..s.exits[i].first_store + s.exits[i].store_count {
+            for j in 0..f.vm_exit_stores[at].count { s.record_exit_uses(f.vm_exit_stores[at].backups[j]) }
         }
     }
 
     // Looping though recorded inputs
     // If the use count of the instruction all come from sync exits, the instruction can be marked private to exits and its inputs are checked
-    while worklist.try_pop() is .Some(inst_idx) {
-        if private.contains(inst_idx) { continue }
+    let next: u64 = 0
+    while next < s.used_by_exits.len() {
+        let inst_idx = s.used_by_exits[next]
+        next += 1
+        // One that is marked already has another count
+        if f.instructions[inst_idx].use_count != s.exit_uses[inst_idx] { continue }
         let inst = f.instructions[inst_idx]
-        if inst.use_count == (use_counts.lookup(inst_idx) ?? 0) && !has_side_effects(inst.cmd) && !is_unsafe_to_sink(inst) {
-            let _ = private.insert(inst_idx)
-            record_exit_uses(mut use_counts, mut worklist, inst)
+        if !has_side_effects(inst.cmd) && !is_unsafe_to_sink(inst) {
+            s.exit_uses[inst_idx] |= PRIVATE_TO_EXITS
+            s.record_exit_uses(inst)
         }
     }
-    private
 }
 
-priv fn add_inputs(mut inputs: Vec<IrOp>, inst: IrInst) {
+priv fn RemoveDeadStoreState.add_exit_inputs(mut s: RemoveDeadStoreState, inst: IrInst) {
     for i in 0..inst.arg_count() {
         let op = inst.ops[i]
-        if op.kind == .Inst && !inputs.any({ x => x == op }) { inputs.push(op) }
+        if op.kind() == .Inst && !contains_op(s.exit_inputs, op) { s.exit_inputs.push(op) }
     }
 }
 
-/// Emits a copy of an instruction whose operands are looked up among the copies made for this exit.
-priv fn clone_into_exit(mut build: IrBuilder, inst: IrInst, redirects: Map<u32, u32>, inputs: [IrOp]) {
-    let clone = IrInst { last_use: 0, use_count: 0, ..inst } // No uses yet
-    for i in 0..clone.op_count {
-        let op = clone.ops[i]
-        if op.kind != .Inst { continue }
-        if redirects.lookup(op.index) is .Some(new_index) { clone.ops[i].index = new_index }
-        else { assert contains_op(inputs, op) } // Values can only be used if they are defined in the same block or be an input
+/// Emits a copy of an instruction whose operands are looked up among the copies made for this exit, which start at `first_clone`.
+priv fn clone_into_exit(mut build: IrBuilder, inst: IrInst, first_clone: u32, clones: [u32], inputs: [IrOp]) {
+    let ops = inst.ops
+    for i in 0..inst.op_count {
+        let op = ops[i]
+        if op.kind() != .Inst { continue }
+        let cloned = false
+        for k in 0..clones.len() {
+            if clones[k] == op.index() {
+                ops[i] = IrOp.new(.Inst, first_clone + k.to_u32())
+                cloned = true
+                break
+            }
+        }
+        assert cloned || contains_op(inputs, op) // Values can only be used if they are defined in the same block or be an input
     }
-    let _ = build.push_inst(clone)
+    build.clone_inst(inst.cmd, ops)
 }
 
-priv fn contains_op(items: [IrOp], op: IrOp) -> bool {
+fn contains_op(items: [IrOp], op: IrOp) -> bool {
     for x in items { if x == op { return true } }
     false
 }
 
 /// Moves the stores that a guard's exit still needs into a block of their own in front of the exit, along with the values
 /// nothing else uses.
-priv fn generate_vm_exit_block(mut build: IrBuilder, exit_sync_private: Set<u32>, sync_idx: u32) {
-    if !build.function.vm_exit_info.contains(sync_idx) { return }
-    let sync_info = build.function.vm_exit_info.take_or_default(sync_idx)
-    if sync_info.reg_stores.is_empty() {
-        build.function.vm_exit_info.insert(sync_idx, move sync_info)
-        return
-    }
-
+priv fn generate_vm_exit_block(mut build: IrBuilder, mut s: RemoveDeadStoreState, exit: VmExitSync) {
     // We will be collecting instructions we want to move into the VM exit in reverse order
-    let store_instructions: Vec<IrInst> = []
-    let arg_instructions: Vec<u32> = []
-
-    // Set of inputs we already sunk inside
-    let sunk_instructions: Set<u32> = Set.new()
-    let inputs: Vec<IrOp> = []
+    s.exit_stores.clear()
+    s.exit_values.clear()
+    s.exit_inputs.clear()
+    s.exit_clones.clear()
 
     // Start with the store instructions we got
-    for reg_store in sync_info.reg_stores {
-        if reg_store.expected_tag != UNKNOWN_TAG {
-            for record in reg_store.stores {
-                let cmd = record.backup.cmd
+    for at in exit.first_store..exit.first_store + exit.store_count {
+        let entry = build.function.vm_exit_stores[at]
+        if entry.expected_tag != UNKNOWN_TAG {
+            for j in 0..entry.count {
+                let cmd = entry.backups[j].cmd
                 let partial_store = cmd == .STORE_DOUBLE || cmd == .STORE_INT || cmd == .STORE_POINTER
 
                 // If it's only a partial store and could be used for a spill, restore the tag from the constant
-                if partial_store && build.function.store_location_hints.contains(record.inst_idx) {
-                    store_instructions.push(IrInst.new(.STORE_TAG, [build.vm_reg(reg_store.reg.to_i32()), build.const_tag(reg_store.expected_tag)]))
+                if partial_store && build.function.has_hint(entry.inst_idxs[j]) {
+                    s.exit_stores.push(IrInst.new(.STORE_TAG, [build.vm_reg(entry.reg.to_i32()), build.const_tag(entry.expected_tag)]))
                     break
                 }
             }
         }
-        for record in reg_store.stores {
-            store_instructions.push(record.backup)
-            add_inputs(mut inputs, record.backup)
+        for j in 0..entry.count {
+            s.exit_stores.push(entry.backups[j])
+            s.add_exit_inputs(entry.backups[j])
         }
     }
 
     // For each input we got, see if we can move it inside the exit block
     // This is possible when one or more exit syncs are the only users of the value
     let i: u64 = 0
-    while i < inputs.len() {
-        let inst_idx = inputs[i].index
-        if !exit_sync_private.contains(inst_idx) {
+    while i < s.exit_inputs.len() {
+        let inst_idx = s.exit_inputs[i].index()
+        if s.exit_uses[inst_idx] & PRIVATE_TO_EXITS == 0 {
             i += 1
             continue
         }
 
         // Check if some other sunk instruction has already placed this input to the list before
         // If so, move the input to the back of the list so that it is cloned first
-        if !sunk_instructions.insert(inst_idx) { arg_instructions.retain({ x => x != inst_idx }) }
-        arg_instructions.push(inst_idx)
-        let _ = inputs.remove(i) ?? IrOp {}
-        add_inputs(mut inputs, build.function.instructions[inst_idx])
+        if s.exit_values.contains(inst_idx) { s.exit_values.retain({ x => x != inst_idx }) }
+        s.exit_values.push(inst_idx)
+        let _ = s.exit_inputs.remove(i) ?? IrOp {}
+        s.add_exit_inputs(build.function.instructions[inst_idx])
     }
-    sync_info.arg_ops.append_copy(inputs)
 
     // We now should have an extracted instruction chain with no side effects in reverse order
-    sync_info.block = build.block(.ExitSync)
-    build.function.block_to_vm_exit_map.insert(sync_info.block.index, sync_idx)
-    build.begin_block(sync_info.block)
+    let block = build.block(.ExitSync)
+    if build.function.vm_exits.is_empty() { build.function.first_vm_exit_block = block.index() }
+    assert block.index() == build.function.first_vm_exit_block + build.function.vm_exits.len().to_u32()
+    build.function.vm_exits.push(VmExitSync { first_arg: build.function.vm_exit_args.len().to_u32(), arg_count: s.exit_inputs.len().to_u32(), ..exit })
+    build.function.vm_exit_args.append_copy(s.exit_inputs)
+    build.begin_block(block)
 
     // Instructions that referenced the original will have to be adjusted to use the clone
-    let redirects: Map<u32, u32> = Map.new()
-    while arg_instructions.try_pop() is .Some(inst_idx) {
-        let new_index = build.function.instructions.len().to_u32()
-        clone_into_exit(mut build, build.function.instructions[inst_idx], redirects, inputs)
-        redirects.insert(inst_idx, new_index)
+    let first_clone = build.function.instructions.len().to_u32()
+    while s.exit_values.try_pop() is .Some(inst_idx) {
+        clone_into_exit(mut build, build.function.instructions[inst_idx], first_clone, s.exit_clones, s.exit_inputs)
+        s.exit_clones.push(inst_idx)
     }
-    for store_instruction in store_instructions {
-        clone_into_exit(mut build, store_instruction, redirects, inputs)
-        for i in 0..store_instruction.arg_count() { remove_use(mut build.function, store_instruction.ops[i]) }
+    for k in 0..s.exit_stores.len() {
+        let store = s.exit_stores[k]
+        clone_into_exit(mut build, store, first_clone, s.exit_clones, s.exit_inputs)
+        for j in 0..store.arg_count() { remove_use(mut build.function, store.ops[j]) }
     }
-    build.emit(.JUMP, sync_info.vm_exit)
+    build.emit(.JUMP, exit.vm_exit)
 
     // Replace guard VM exit with an exit sync block
-    let guard_inst = build.function.instructions[sync_idx]
-    for op_idx in 0..MAX_OPS {
-        if guard_inst.ops[op_idx].kind == .VmExit && guard_inst.ops[op_idx] == sync_info.vm_exit {
-            replace_op(mut build.function, sync_idx, op_idx, sync_info.block)
+    let guard_inst = build.function.instructions[exit.guard]
+    for op_idx in 0u64..guard_inst.op_count.to_u64() {
+        if guard_inst.ops[op_idx] == exit.vm_exit {
+            replace_op(mut build.function, exit.guard, op_idx, block)
             break
         }
     }
-    build.function.vm_exit_info.insert(sync_idx, move sync_info)
 }
 
 /// Removes stores to VM registers that are overwritten before anything can read them. Exits to the VM get blocks which
 /// perform the removed stores that they need.
 pub fn mark_dead_stores_in_block_chains(mut build: IrBuilder) {
+    let state = RemoveDeadStoreState {}
+    mark_dead_stores_in_block_chains_with(mut build, mut state)
+}
+
+/// `state` can be used again for the next function.
+fn mark_dead_stores_in_block_chains_with(mut build: IrBuilder, mut state: RemoveDeadStoreState) {
     let visited: Vec<u8> = Vec.filled(build.function.blocks.len(), 0)
     let inst_count = build.function.instructions.len()
-    let state = RemoveDeadStoreState { remaining_uses: Vec.filled(inst_count, 0), pinned_in: Vec.filled(inst_count, 0) }
+    if state.pinned_in.len() < inst_count { state.pinned_in = Vec.filled(inst_count + inst_count / 4, 0) }
+    if state.exit_uses.len() < inst_count { state.exit_uses = Vec.filled(inst_count + inst_count / 4, 0) }
+    state.exits.clear()
     for block_idx in 0..build.function.blocks.len().to_u32() {
         let kind = build.function.blocks[block_idx].kind
         if kind == .Fallback || kind == .Dead || visited[block_idx] != 0 { continue }
         mark_dead_stores_in_block_chain(mut state, mut build, mut visited, block_idx)
     }
-
-    let exit_sync_private = find_exit_sync_private_insts(build.function, state.all_recorded_vm_exit_syncs)
-    for sync_idx in state.all_recorded_vm_exit_syncs { generate_vm_exit_block(mut build, exit_sync_private, sync_idx) }
+    state.find_exit_sync_private_insts(build.function)
+    for i in 0..state.exits.len() {
+        let exit = state.exits[i]
+        if exit.store_count != 0 { generate_vm_exit_block(mut build, mut state, exit) }
+    }
+    for i in 0..state.used_by_exits.len() { state.exit_uses[state.used_by_exits[i]] = 0 }
+    state.used_by_exits.clear()
 }

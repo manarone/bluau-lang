@@ -35,36 +35,78 @@ pub struct CompilationOutcome {
 /// Whether machine code can be executed on this computer.
 pub fn is_supported() -> bool { std.os.linux() && std.os.host_cpu() == .X86_64 }
 
-/// Makes a VM able to execute machine code. Returns false if that isn't possible here; everything stays interpreted then.
-pub fn create(mut vm: luau.vm.Vm) -> bool needs { Engine } {
+/// All machine code of a VM is within this distance. As in upstream, functions stay interpreted when it is full.
+const ARENA_BYTES: u64 = 256 * 1024 * 1024
+/// Code starts at multiples of this.
+const CODE_ALIGNMENT: u64 = 64
+
+fn round_up(n: u64) -> u64 { (n + CODE_ALIGNMENT - 1) / CODE_ALIGNMENT * CODE_ALIGNMENT }
+
+/// Takes a part of the arena for machine code and returns where it is.
+fn take_code_memory(mut arena: luau.vm.CodeArena, bytes: u64) -> Option<u64> {
+    for i in 0..arena.free.len() {
+        let (at, room) = arena.free[i]
+        if room < bytes { continue }
+        arena.free[i] = (at + bytes, room - bytes)
+        if room == bytes { arena.free.retain({ part => part.1 != 0 }) }
+        return .Some(at)
+    }
+    if arena.bytes - arena.used < bytes { return .None }
+    let at = arena.used
+    arena.used += bytes
+    .Some(at)
+}
+
+/// Gives a part of the arena back.
+fn give_code_memory(mut arena: luau.vm.CodeArena, at: u64, bytes: u64) {
+    let parts = std.mem.take(mut arena.free)
+    parts.push((at, bytes))
+    parts.sort_by_key({ part => part.0 })
+    // neighbors become one part, and the last one belongs to what was never used if it ends there
+    for (at, bytes) in parts {
+        let last = arena.free.len()
+        if last > 0 && arena.free[last - 1].0 + arena.free[last - 1].1 == at { arena.free[last - 1].1 += bytes } else { arena.free.push((at, bytes)) }
+    }
+    let (at, bytes) = arena.free[arena.free.len() - 1]
+    if at + bytes == arena.used {
+        arena.used = at
+        let _ = arena.free.try_pop()
+    }
+}
+
+/// Makes a VM able to execute machine code, if it isn't already. Returns false if that isn't possible here; everything stays
+/// interpreted then.
+pub fn create(mut vm: luau.vm.Vm) -> bool needs { Engine } { is_supported() && create_here(mut vm) }
+
+/// The same where it is known that this computer is supported. (An operation of `luau.vm.Host` can't ask the system.)
+fn create_here(mut vm: luau.vm.Vm) -> bool needs { Engine } {
     if vm.machine.gate != 0 { return true }
-    if !is_supported() { return false }
-    let build = luau.codegen.AssemblyBuilderX64.new(false, .SystemV, 0)
-    luau.codegen.build_bluau_gate_x64(mut build)
-    let peek = luau.codegen.build_peek_x64(mut build)
-    if !build.finalize() { return false }
-    let place = Engine.place([], build.code)
-    let .Some((block, start)) = place else { return false }
-    if !verify_layout(mut vm, start + peek.to_u64()) {
-        Engine.release(block)
+    let reserved = Engine.reserve(ARENA_BYTES)
+    let .Some(address) = reserved else { return false }
+    let shared = luau.codegen.build_shared_code_x64()
+    let arena = luau.vm.CodeArena { address, bytes: ARENA_BYTES, used: round_up(shared.code.len()), shared_bytes: shared.code.len(), shared: std.mem.take(mut shared.locations) }
+    if !Engine.write(arena, 0, shared.code) || !verify_layout(mut vm, address + shared.peek.to_u64()) {
+        Engine.release(arena)
         return false
     }
-    vm.machine.gate = start
-    vm.heap.code_blocks.push(luau.vm.MachineBlock { address: block.address, bytes: block.bytes, users: 1 })
+    vm.machine.gate = address + shared.gate.to_u64()
+    vm.heap.code_arena = move arena
     true
 }
 
 /// Releases all machine code. Every function is interpreted from now on.
 pub fn close(mut vm: luau.vm.Vm) needs { Engine } {
+    if vm.machine.gate == 0 { return }
     for i in 0..vm.heap.protos.len() { if vm.heap.protos[i].exectarget != 0 { vm.heap.disable_machine_code(i.to_u32()) } }
     vm.heap.unused_code.clear()
-    for block in vm.heap.code_blocks { if block.users != 0 { Engine.release(CodeBlock { address: block.address, bytes: block.bytes }) } }
     vm.heap.code_blocks.clear()
+    Engine.release(vm.heap.code_arena)
+    vm.heap.code_arena = luau.vm.CodeArena {}
     vm.machine.gate = 0
 }
 
 /// Releases the blocks whose functions are gone.
-fn collect_code(mut vm: luau.vm.Vm) needs { Engine } {
+fn collect_code(mut vm: luau.vm.Vm) {
     let kept: Vec<u32> = []
     for id in std.mem.take(mut vm.heap.unused_code) {
         // a function that a breakpoint was set in can still be on its way out of its code
@@ -74,8 +116,7 @@ fn collect_code(mut vm: luau.vm.Vm) needs { Engine } {
         }
         vm.heap.code_blocks[id].users -= 1
         if vm.heap.code_blocks[id].users == 0 {
-            Engine.release(CodeBlock { address: vm.heap.code_blocks[id].address, bytes: vm.heap.code_blocks[id].bytes })
-            vm.heap.code_blocks[id].address = 0
+            give_code_memory(mut vm.heap.code_arena, vm.heap.code_blocks[id].at, vm.heap.code_blocks[id].bytes)
         }
     }
     vm.heap.unused_code = move kept
@@ -151,7 +192,7 @@ pub fn compile_functions(
     }
     let environment = luau.codegen.VmEnvironmentInfo { has_pcall: !vm.builtin_pcall.is_none(), has_xpcall: !vm.builtin_xpcall.is_none() }
     let settings = luau.codegen.AssemblyOptions { layout: .Bluau, compilation_options: options.clone() }
-    let code = luau.codegen.compile_for_bluau_x64(move protos, environment, settings, instruction_limit, feedbacks)
+    let code = luau.codegen.compile_for_bluau_x64(move protos, vm.heap.code_arena.shared, environment, settings, instruction_limit, feedbacks)
     for i in 0..ids.len() {
         let result = code.functions[i].result
         if result == .Success {
@@ -166,30 +207,45 @@ pub fn compile_functions(
         outcome.result = outcome.failures[0].result
         return outcome
     }
-    let place = Engine.place(code.data, code.code)
-    let .Some((block, start)) = place else {
+    // the data, and the code behind it at a multiple of the alignment
+    let data_bytes = round_up(code.data.len())
+    let bytes = data_bytes + round_up(code.code.len())
+    let place = take_code_memory(mut vm.heap.code_arena, bytes)
+    let .Some(place) = place else {
         outcome.result = .AllocationFailed
         outcome.functions_compiled = 0
         return outcome
     }
+    code.connect(0 - (place + data_bytes).to_i32())
+    let image = Vec.filled(data_bytes - code.data.len(), 0u8)
+    image.append_copy(code.data)
+    image.append_copy(code.code)
+    if !Engine.write(vm.heap.code_arena, place, image) {
+        give_code_memory(mut vm.heap.code_arena, place, bytes)
+        outcome.result = .AllocationFailed
+        outcome.functions_compiled = 0
+        return outcome
+    }
+    let start = vm.heap.code_arena.address + place + data_bytes
     outcome.native_code_bytes = code.code.len()
     outcome.native_data_bytes = code.data.len()
     let at = vm.heap.code_blocks.len().to_u32()
     for i in 0..at { if vm.heap.code_blocks[i].users == 0 { at = i } }
-    if at.to_u64() == vm.heap.code_blocks.len() { vm.heap.code_blocks.push(luau.vm.MachineBlock { address: 0, bytes: 0, users: 0 }) }
-    vm.heap.code_blocks[at] = luau.vm.MachineBlock { address: block.address, bytes: block.bytes, users: outcome.functions_compiled }
-    outcome.ranges.push(CodeRange { proto: luau.vm.NONE, address: start, bytes: code.code.len() })
+    if at.to_u64() == vm.heap.code_blocks.len() { vm.heap.code_blocks.push(luau.vm.MachineBlock { at: 0, bytes: 0, users: 0 }) }
+    vm.heap.code_blocks[at] = luau.vm.MachineBlock { at: place, bytes, users: outcome.functions_compiled }
+    outcome.ranges.push(CodeRange { proto: luau.vm.NONE, address: vm.heap.code_arena.address, bytes: vm.heap.code_arena.shared_bytes })
     for i in 0..ids.len() {
         if code.functions[i].result != .Success { continue }
         let id = ids[i]
         let entry = code.functions[i].entry.to_u64()
         // the range before ends here
         let last = outcome.ranges.len() - 1
-        outcome.ranges[last].bytes = start + entry - outcome.ranges[last].address
+        if last > 0 { outcome.ranges[last].bytes = start + entry - outcome.ranges[last].address }
         outcome.ranges.push(CodeRange { proto: id, address: start + entry, bytes: code.code.len() - entry })
         assert code.functions[i].positions.len() == vm.heap.protos[id].code.len()
         vm.heap.protos[id].execdata = std.mem.take(mut code.functions[i].positions)
         vm.heap.protos[id].execdata.append_copy(code.functions[i].counters)
+        vm.heap.protos[id].execguards = std.mem.take(mut code.functions[i].guards)
         vm.heap.protos[id].execblock = at
         vm.heap.protos[id].exectarget = start + code.functions[i].entry.to_u64()
     }

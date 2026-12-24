@@ -15,6 +15,53 @@ pub struct PendingType {
     pub dead: bool = false
 }
 
+/// Pending states by the raw id of a type or pack, in the order of the first change to each. Most logs have none, and nearly
+/// all others a few, so they are searched from the start until there are many.
+priv struct Changes<V> {
+    keys: Vec<u32> = []
+    values: Vec<V> = []
+    /// Where each key is, if there are more than FEW_CHANGES.
+    places: Map<u32, u32> = Map.new()
+}
+
+priv const FEW_CHANGES: u64 = 12
+priv const NOT_CHANGED: u64 = std.u64.MAX
+
+/// The index of the change to `key`, or NOT_CHANGED.
+@inline
+priv fn Changes.find<V>(c: Changes<V>, key: u32) -> u64 {
+    if c.keys.is_empty() { return NOT_CHANGED }
+    if c.keys.len() > FEW_CHANGES { return c.find_place(key) }
+    for i in 0..c.keys.len() { if c.keys[i] == key { return i } }
+    NOT_CHANGED
+}
+
+priv fn Changes.find_place<V>(c: Changes<V>, key: u32) -> u64 {
+    if c.places.lookup(key) is .Some(i) { i.to_u64() } else { NOT_CHANGED }
+}
+
+/// A change to what has changed before keeps its place.
+priv fn Changes.put<V>(mut c: Changes<V>, key: u32, move value: V) {
+    let i = c.find(key)
+    if i != NOT_CHANGED {
+        c.values[i] = move value
+        return
+    }
+    let n = c.keys.len()
+    c.keys.push(key)
+    c.values.push(move value)
+    if n == FEW_CHANGES { for k in 0..n { c.places.insert(c.keys[k], k.to_u32()) } }
+    if n >= FEW_CHANGES { c.places.insert(key, n.to_u32()) }
+}
+
+@inline
+priv fn Changes.clear<V>(mut c: Changes<V>) {
+    if c.keys.is_empty() { return }
+    if c.keys.len() > FEW_CHANGES { c.places.clear() }
+    c.keys.clear()
+    c.values.clear()
+}
+
 /// Log of what TypeIds we are rebinding, to be committed later.
 ///
 /// Logs live in the store and everything holds their `LogId`, whose methods are the ones of upstream's `TxnLog*`:
@@ -24,34 +71,61 @@ pub struct PendingType {
 /// A pending state is a `Type` with a payload of its own, so what upstream does to `getMutable<TableType>(pending)` is
 /// done to `types.tables[t.raw]`, where `log.queue(mut types, ty) is .Table(t)`.
 ///
-/// Call `types.drop_log(log)` when done with a log that wasn't committed, last made first.
+/// Call `types.drop_log(log)` when done with a log, last made first. Its memory serves the next one.
 pub struct TxnLog {
-    /// In the order of the first change to each type.
-    pub type_changes: Map<TypeId, PendingType> = Map.new()
-    pub pack_changes: Map<TypePackId, TypePackVar> = Map.new()
+    priv type_changes: Changes<PendingType> = Changes<PendingType> {}
+    priv pack_changes: Changes<TypePackVar> = Changes<TypePackVar> {}
     pub parent: LogId = NO_LOG
     /// Used to avoid infinite recursion when types are cyclic.
     /// Shared with all the descendent TxnLogs: only the list of the log called `seen_in` is used.
-    priv seen: Vec<(TypeOrPack, TypeOrPack)> = []
+    priv seen: Vec<u64> = []
     priv seen_in: LogId
     /// It is sometimes the case under DCR that we speculatively rebind
     /// GenericTypes to other types as though they were free.  We mark logs that
     /// contain these kinds of substitutions as radioactive so that we know that
     /// we must never commit one.
     pub radioactive: bool = false
+    /// Not in use any more, although a log that was made later still is.
+    priv dropped: bool = false
 }
 
 /// `TxnLog{}` for `NO_LOG`, and `TxnLog{parent}`.
 pub fn TypeStore.new_log(mut types: TypeStore, parent: LogId) -> LogId {
-    let log = LogId { raw: types.logs.len().to_u32() }
+    let log = LogId { raw: types.live_logs }
     let seen_in = if parent == NO_LOG { log } else { types.logs[parent.raw].seen_in }
-    types.logs.push(TxnLog { parent, seen_in })
+    if log.raw < types.logs.len() {
+        types.logs[log.raw].parent = parent
+        types.logs[log.raw].seen_in = seen_in
+        types.logs[log.raw].radioactive = false
+        types.logs[log.raw].dropped = false
+    } else {
+        // Whoever takes back a whole check cuts off the end of the list.
+        log = LogId { raw: types.logs.len().to_u32() }
+        types.logs.push(TxnLog { parent, seen_in: if parent == NO_LOG { log } else { seen_in } })
+    }
+    types.live_logs = log.raw + 1
     log
 }
 
 /// Forgets a log and its pending changes.
 pub fn TypeStore.drop_log(mut types: TypeStore, log: LogId) {
-    if log.raw.to_u64() + 1 == types.logs.len() { types.logs.truncate(log.raw.to_u64()) } else { log.clear(mut types) }
+    log.clear(mut types)
+    types.logs[log.raw].seen.clear()
+    types.logs[log.raw].dropped = true
+    while types.live_logs > 0 && types.logs[types.live_logs - 1].dropped { types.live_logs -= 1 }
+}
+
+/// Where the pending state of a type is: the log, and the index in it. Answers NOT_CHANGED if there is none.
+@inline
+priv fn LogId.locate(log: LogId, types: TypeStore, ty: TypeId) -> (LogId, u64) {
+    let current = log
+    while current != NO_LOG {
+        let l: view TxnLog = types.logs[current.raw]
+        let i = l.type_changes.find(ty.raw)
+        if i != NOT_CHANGED && !l.type_changes.values[i].dead { return (current, i) }
+        current = l.parent
+    }
+    (NO_LOG, NOT_CHANGED)
 }
 
 /// Returns the pending state of a type, or nothing if there isn't any. It is important
@@ -59,27 +133,26 @@ pub fn TypeStore.drop_log(mut types: TypeStore, log: LogId) {
 /// non-pending types freely, so you may need to call pending multiple times to view the
 /// entire pending state of a type graph.
 pub fn LogId.pending(log: LogId, types: TypeStore, ty: TypeId) -> Option<PendingType> {
-    let current = log
-    while current != NO_LOG {
-        if types.logs[current.raw].type_changes.get_cloned(ty) is .Some(p) { if !p.dead { return .Some(p) } }
-        current = types.logs[current.raw].parent
-    }
-    .None
+    let (owner, i) = log.locate(types, ty)
+    if i == NOT_CHANGED { .None } else { .Some(types.logs[owner.raw].type_changes.values[i]) }
 }
 
 /// The same for a type pack.
 pub fn LogId.pending_pack(log: LogId, types: TypeStore, tp: TypePackId) -> Option<TypePackVar> {
     let current = log
     while current != NO_LOG {
-        if types.logs[current.raw].pack_changes.get_cloned(tp) is .Some(p) { return .Some(p) }
-        current = types.logs[current.raw].parent
+        let l: view TxnLog = types.logs[current.raw]
+        let i = l.pack_changes.find(tp.raw)
+        if i != NOT_CHANGED { return .Some(l.pack_changes.values[i]) }
+        current = l.parent
     }
     .None
 }
 
 /// What a type is, respecting the log's pending state: `log->get<T>(ty)` and `log->getMutable<T>(ty)`.
 pub fn LogId.get(log: LogId, types: TypeStore, ty: TypeId) -> Type {
-    if log != NO_LOG && log.pending(types, ty) is .Some(p) { p.ty } else { types.get(ty) }
+    let (owner, i) = log.locate(types, ty)
+    if i == NOT_CHANGED { types.get(ty) } else { types.logs[owner.raw].type_changes.values[i].ty }
 }
 
 pub fn LogId.get_pack(log: LogId, types: TypeStore, tp: TypePackId) -> TypePackVar {
@@ -87,14 +160,43 @@ pub fn LogId.get_pack(log: LogId, types: TypeStore, tp: TypePackId) -> TypePackV
 }
 
 /// The type that `follow` continues with, or NO_TYPE: `followOnce`.
+@inline
 priv fn LogId.bound_to(log: LogId, types: TypeStore, ty: TypeId) -> TypeId {
-    if log.pending(types, ty) is .Some(p) { p.bound_to } else { types.nodes[ty.raw].bound_to }
+    let (owner, i) = log.locate(types, ty)
+    if i == NOT_CHANGED { types.nodes[ty.raw].bound_to } else { types.logs[owner.raw].type_changes.values[i].bound_to }
+}
+
+/// Whether the log or one of its parents has a pending type.
+@inline
+priv fn LogId.has_types(log: LogId, types: TypeStore) -> bool {
+    let current = log
+    while current != NO_LOG {
+        let l: view TxnLog = types.logs[current.raw]
+        if !l.type_changes.keys.is_empty() { return true }
+        current = l.parent
+    }
+    false
+}
+
+priv fn LogId.has_packs(log: LogId, types: TypeStore) -> bool {
+    let current = log
+    while current != NO_LOG {
+        let l: view TxnLog = types.logs[current.raw]
+        if !l.pack_changes.keys.is_empty() { return true }
+        current = l.parent
+    }
+    false
+}
+
+/// Whether committing the log would change nothing.
+pub fn LogId.is_unchanged(log: LogId, types: TypeStore) -> bool {
+    types.logs[log.raw].type_changes.keys.is_empty() && types.logs[log.raw].pack_changes.keys.is_empty()
 }
 
 /// Follows a type, accounting for pending type states. The returned type may have
 /// pending state; you should use `pending` or `get` to find out.
 pub fn LogId.follow(log: LogId, types: TypeStore, start: TypeId) -> TypeId {
-    if log == NO_LOG { return types.follow(start) }
+    if !log.has_types(types) { return types.follow(start) }
     let ty = start
     let steps: u64 = 0
     loop {
@@ -110,7 +212,7 @@ pub fn LogId.follow(log: LogId, types: TypeStore, start: TypeId) -> TypeId {
 /// Follows a type pack, accounting for pending type states. The returned type pack
 /// may have pending state; you should use `pending_pack` or `get_pack` to find out.
 pub fn LogId.follow_pack(log: LogId, types: TypeStore, start: TypePackId) -> TypePackId {
-    if log == NO_LOG { return types.follow_pack(start) }
+    if !log.has_packs(types) { return types.follow_pack(start) }
     let tp = start
     let steps: u64 = 0
     loop {
@@ -135,19 +237,24 @@ pub fn LogId.queue(log: LogId, mut types: TypeStore, ty: TypeId) -> Type {
     if types.nodes[ty.raw].persistent { types.logs[log.raw].radioactive = true }
     // Explicitly don't look in ancestors. If we have discovered something new
     // about this type, we don't want to mutate the parent's state.
-    if types.logs[log.raw].type_changes.get_cloned(ty) is .Some(p) && !p.dead { return p.ty }
+    let i = types.logs[log.raw].type_changes.find(ty.raw)
+    if i != NOT_CHANGED {
+        let p = types.logs[log.raw].type_changes.values[i]
+        if !p.dead { return p.ty }
+    }
     let copy = types.copy_type(types.get(ty))
     let node = types.nodes[ty.raw]
-    types.logs[log.raw].type_changes.insert(ty, PendingType { ty: copy, bound_to: node.bound_to, documentation_symbol: node.documentation_symbol })
+    types.logs[log.raw].type_changes.put(ty.raw, PendingType { ty: copy, bound_to: node.bound_to, documentation_symbol: node.documentation_symbol })
     copy
 }
 
 /// Queues a type pack for modification. The original type pack will not change until commit is called.
 pub fn LogId.queue_pack(log: LogId, mut types: TypeStore, tp: TypePackId) -> TypePackVar {
     if types.pack_nodes[tp.raw].persistent { types.logs[log.raw].radioactive = true }
-    if types.logs[log.raw].pack_changes.get_cloned(tp) is .Some(p) { return p }
+    let i = types.logs[log.raw].pack_changes.find(tp.raw)
+    if i != NOT_CHANGED { return types.logs[log.raw].pack_changes.values[i] }
     let copy = types.copy_pack(types.get_pack(tp))
-    types.logs[log.raw].pack_changes.insert(tp, copy)
+    types.logs[log.raw].pack_changes.put(tp.raw, copy)
     copy
 }
 
@@ -155,20 +262,20 @@ pub fn LogId.queue_pack(log: LogId, mut types: TypeStore, tp: TypePackId) -> Typ
 pub fn LogId.replace(log: LogId, mut types: TypeStore, ty: TypeId, replacement: Type) {
     if types.nodes[ty.raw].persistent { types.logs[log.raw].radioactive = true }
     let bound_to = if replacement is .Bound(target) { target } else { NO_TYPE }
-    types.logs[log.raw].type_changes.insert(ty, PendingType { ty: replacement, bound_to })
+    types.logs[log.raw].type_changes.put(ty.raw, PendingType { ty: replacement, bound_to })
 }
 
 /// Queues a replacement of a type pack with another type pack.
 pub fn LogId.replace_pack(log: LogId, mut types: TypeStore, tp: TypePackId, replacement: TypePackVar) {
     if types.pack_nodes[tp.raw].persistent { types.logs[log.raw].radioactive = true }
-    types.logs[log.raw].pack_changes.insert(tp, replacement)
+    types.logs[log.raw].pack_changes.put(tp.raw, replacement)
 }
 
 /// Queues a replacement of a table type with another table type that is bound to a specific value.
 pub fn LogId.bind_table(log: LogId, mut types: TypeStore, ty: TypeId, new_bound_to: Option<TypeId>) {
     if !(log.queue(mut types, ty) is .Table(_)) { return }
-    let .Some(p) = types.logs[log.raw].type_changes.get_cloned(ty) else { return }
-    types.logs[log.raw].type_changes.insert(ty, PendingType { bound_to: new_bound_to ?? NO_TYPE, ..p })
+    let i = types.logs[log.raw].type_changes.find(ty.raw)
+    if i != NOT_CHANGED { types.logs[log.raw].type_changes.values[i].bound_to = new_bound_to ?? NO_TYPE }
 }
 
 /// Queues a replacement of a type with a level with a duplicate of that type with a new type level.
@@ -209,11 +316,23 @@ pub fn LogId.get_level(log: LogId, types: TypeStore, ty: TypeId) -> Option<TypeL
 /// If both logs talk about the same type, pack, or table, the rhs takes
 /// priority.
 pub fn LogId.concat(log: LogId, mut types: TypeStore, rhs: LogId) {
-    let type_changes = std.mem.replace(mut types.logs[rhs.raw].type_changes, Map.new())
-    let pack_changes = std.mem.replace(mut types.logs[rhs.raw].pack_changes, Map.new())
-    for (ty, rep) in type_changes.into_entries() { if !rep.dead { types.logs[log.raw].type_changes.insert(ty, rep) } }
-    for (tp, rep) in pack_changes.into_entries() { types.logs[log.raw].pack_changes.insert(tp, rep) }
+    for i in 0..types.logs[rhs.raw].type_changes.keys.len() {
+        let key = types.logs[rhs.raw].type_changes.keys[i]
+        let rep = types.logs[rhs.raw].type_changes.values[i]
+        if !rep.dead { types.logs[log.raw].type_changes.put(key, rep) }
+    }
+    log.take_packs(mut types, rhs)
+}
+
+/// The end of joining two logs: packs of the rhs take priority.
+priv fn LogId.take_packs(log: LogId, mut types: TypeStore, rhs: LogId) {
+    for i in 0..types.logs[rhs.raw].pack_changes.keys.len() {
+        let key = types.logs[rhs.raw].pack_changes.keys[i]
+        let rep = types.logs[rhs.raw].pack_changes.values[i]
+        types.logs[log.raw].pack_changes.put(key, rep)
+    }
     if types.logs[rhs.raw].radioactive { types.logs[log.raw].radioactive = true }
+    rhs.clear(mut types)
 }
 
 /// Joins another log onto this one, and leaves it empty. A type that both change becomes a union.
@@ -225,8 +344,11 @@ pub fn LogId.concat_as_union(log: LogId, mut types: TypeStore, rhs: LogId, arena
     //
     // Of the two, identify the one with the 'bigger' scope and eliminate the
     // entry that rebinds it.
-    let changes = std.mem.replace(mut types.logs[rhs.raw].type_changes, Map.new())
-    let entries = changes.into_entries()
+    if types.logs[rhs.raw].type_changes.keys.is_empty() { return log.take_packs(mut types, rhs) }
+    let entries: Vec<(TypeId, PendingType)> = []
+    for i in 0..types.logs[rhs.raw].type_changes.keys.len() {
+        entries.push((TypeId { raw: types.logs[rhs.raw].type_changes.keys[i] }, types.logs[rhs.raw].type_changes.values[i]))
+    }
     for i in 0..entries.len() {
         let (right_ty, right_rep) = entries[i]
         if right_rep.dead { continue }
@@ -235,13 +357,15 @@ pub fn LogId.concat_as_union(log: LogId, mut types: TypeStore, rhs: LogId, arena
         let .Free(rf) = types.get(right_ty) else { continue }
         let .Bound(left_ty) = right_rep.ty else { continue }
         let .Free(lf) = types.get(left_ty) else { continue }
-        let .Some(left_rep) = types.logs[log.raw].type_changes.get_cloned(left_ty) else { continue }
+        let left = types.logs[log.raw].type_changes.find(left_ty.raw)
+        if left == NOT_CHANGED { continue }
+        let left_rep = types.logs[log.raw].type_changes.values[left]
         if left_rep.dead || !(left_rep.ty is .Bound(target) && target == right_ty) { continue }
         // left_ty has been bound to right_ty, but right_ty has also been bound
         // to left_ty. We find the one that belongs to the more deeply nested
         // scope and remove it from the log.
         if types.frees[lf.raw].level.subsumes(types.frees[rf.raw].level) {
-            types.logs[log.raw].type_changes.insert(left_ty, PendingType { dead: true, ..left_rep })
+            types.logs[log.raw].type_changes.values[left].dead = true
         } else {
             entries[i].1.dead = true
         }
@@ -249,22 +373,21 @@ pub fn LogId.concat_as_union(log: LogId, mut types: TypeStore, rhs: LogId, arena
 
     for (ty, right_rep) in entries {
         if right_rep.dead { continue }
-        if types.logs[log.raw].type_changes.get_cloned(ty) is .Some(left_rep) && !left_rep.dead {
+        let left = types.logs[log.raw].type_changes.find(ty.raw)
+        if left != NOT_CHANGED && !types.logs[log.raw].type_changes.values[left].dead {
+            let left_rep = types.logs[log.raw].type_changes.values[left]
             let left_ty = add_pending(mut types, arena, left_rep)
             let right_ty = add_pending(mut types, arena, right_rep)
             // Through this log, which by now has some of the changes of the other one.
             if log.follow(types, left_ty) != log.follow(types, right_ty) {
                 let both = types.make_union([left_ty, right_ty])
-                types.logs[log.raw].type_changes.insert(ty, PendingType { ty: both, bound_to: NO_TYPE, ..left_rep })
+                types.logs[log.raw].type_changes.put(ty.raw, PendingType { ty: both, bound_to: NO_TYPE, ..left_rep })
                 continue
             }
         }
-        types.logs[log.raw].type_changes.insert(ty, right_rep)
+        types.logs[log.raw].type_changes.put(ty.raw, right_rep)
     }
-
-    let pack_changes = std.mem.replace(mut types.logs[rhs.raw].pack_changes, Map.new())
-    for (tp, rep) in pack_changes.into_entries() { types.logs[log.raw].pack_changes.insert(tp, rep) }
-    if types.logs[rhs.raw].radioactive { types.logs[log.raw].radioactive = true }
+    log.take_packs(mut types, rhs)
 }
 
 /// `arena->addType(rep->pending.clone())`
@@ -295,16 +418,17 @@ priv fn LogId.occurs(log: LogId, types: TypeStore, needle: TypeId, haystack: Typ
 /// Clears the TxnLog afterwards.
 pub fn LogId.commit(log: LogId, mut types: TypeStore) {
     assert !types.logs[log.raw].radioactive
-    let type_changes = types.logs[log.raw].type_changes.clone()
-    type_changes.for_each { ty, rep =>
-        if !rep.dead && !log.occurs(types, rep.bound_to, ty) {
-            types.give_type(ty, rep.ty)
-            types.nodes[ty.raw].bound_to = rep.bound_to
-            types.nodes[ty.raw].documentation_symbol = rep.documentation_symbol
-        }
+    for i in 0..types.logs[log.raw].type_changes.keys.len() {
+        let ty = TypeId { raw: types.logs[log.raw].type_changes.keys[i] }
+        let rep = types.logs[log.raw].type_changes.values[i]
+        if rep.dead || log.occurs(types, rep.bound_to, ty) { continue }
+        types.give_type(ty, rep.ty)
+        types.nodes[ty.raw].bound_to = rep.bound_to
+        types.nodes[ty.raw].documentation_symbol = rep.documentation_symbol
     }
-    let pack_changes = std.mem.replace(mut types.logs[log.raw].pack_changes, Map.new())
-    for (tp, rep) in pack_changes.into_entries() { types.give_pack(tp, rep) }
+    for i in 0..types.logs[log.raw].pack_changes.keys.len() {
+        types.give_pack(TypePackId { raw: types.logs[log.raw].pack_changes.keys[i] }, types.logs[log.raw].pack_changes.values[i])
+    }
     log.clear(mut types)
 }
 
@@ -321,20 +445,28 @@ pub fn LogId.clear(log: LogId, mut types: TypeStore) {
 pub fn LogId.inverse(log: LogId, mut types: TypeStore) -> LogId {
     let inversed = types.new_log(NO_LOG)
     types.logs[inversed.raw].seen_in = types.logs[log.raw].seen_in
-    for i in 0..types.logs[log.raw].type_changes.len() {
-        let ty = types.logs[log.raw].type_changes.keys_view()[i]
-        if types.logs[log.raw].type_changes.values_view()[i].dead { continue }
-        let copy = types.copy_type(types.get(ty))
-        let node = types.nodes[ty.raw]
-        types.logs[inversed.raw].type_changes.insert(ty, PendingType { ty: copy, bound_to: node.bound_to, documentation_symbol: node.documentation_symbol })
+    for i in 0..types.logs[log.raw].type_changes.keys.len() {
+        if types.logs[log.raw].type_changes.values[i].dead { continue }
+        let key = types.logs[log.raw].type_changes.keys[i]
+        let node = types.nodes[key]
+        let copy = types.copy_type(node.ty)
+        types.logs[inversed.raw].type_changes.put(key, PendingType { ty: copy, bound_to: node.bound_to, documentation_symbol: node.documentation_symbol })
     }
-    for i in 0..types.logs[log.raw].pack_changes.len() {
-        let tp = types.logs[log.raw].pack_changes.keys_view()[i]
-        let copy = types.copy_pack(types.get_pack(tp))
-        types.logs[inversed.raw].pack_changes.insert(tp, copy)
+    for i in 0..types.logs[log.raw].pack_changes.keys.len() {
+        let key = types.logs[log.raw].pack_changes.keys[i]
+        let copy = types.copy_pack(types.get_pack(TypePackId { raw: key }))
+        types.logs[inversed.raw].pack_changes.put(key, copy)
     }
     types.logs[inversed.raw].radioactive = types.logs[log.raw].radioactive
     inversed
+}
+
+/// A number for two types or two packs, whatever their order.
+priv fn seen_pair(a: TypeOrPack, b: TypeOrPack) -> u64 {
+    let x = raw_id(a)
+    let y = raw_id(b)
+    let pair = (std.num.max(x, y).to_u64() << 32) | std.num.min(x, y).to_u64()
+    if a is .Pack(_) { pair | (1 << 63) } else { pair }
 }
 
 priv fn raw_id(x: TypeOrPack) -> u32 {
@@ -343,8 +475,6 @@ priv fn raw_id(x: TypeOrPack) -> u32 {
         .Pack(tp) => tp.raw
     }
 }
-
-priv fn seen_pair(a: TypeOrPack, b: TypeOrPack) -> (TypeOrPack, TypeOrPack) { if raw_id(a) > raw_id(b) { (a, b) } else { (b, a) } }
 
 /// Takes two types or two packs: `.Type(ty)`, `.Pack(tp)`. Their order doesn't matter.
 pub fn LogId.have_seen(log: LogId, types: TypeStore, lhs: TypeOrPack, rhs: TypeOrPack) -> bool {

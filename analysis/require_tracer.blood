@@ -6,46 +6,129 @@ pub struct RequireTraceResult {
     pub require_list: Vec<(str, luau.ast.Location)> = []
 }
 
+// Nearly all of a file has nothing to do with `require`. So this doesn't walk through the tree as upstream does: it looks for
+// the calls in the tree's list of expressions, which is in memory in one piece, and then only goes where one of them is.
+
 priv struct RequireTracer {
-    locals: Map<luau.ast.LocalId, luau.ast.ExprId> = Map.new()
+    /// The calls of `require` with their first argument, in the order of a visitor
     calls: Vec<(luau.ast.ExprId, luau.ast.ExprId)> = []
+    /// What each local was initialized with, by its id, once anything asked for one
+    locals: Vec<Option<luau.ast.ExprId>> = []
+    /// The locals that are assigned to later. Some of these assignments may be in places where upstream doesn't look.
+    assigned: Vec<bool> = []
+    has_locals: bool = false
+    /// Whether `locals` has only what a visitor finds, without the locals that it sees an assignment to
+    is_exact: bool = false
 }
 
-priv fn trace_require_node(mut t: RequireTracer, tree: luau.ast.Ast, node: luau.ast.NodeId) -> bool {
-    match node {
-        .Expr(e) => match tree.expr_kind(e) {
-            // Suppress require() :: any. Annotations elsewhere may use typeof.
-            .TypeAssertion { .. } => return false
-            .Call { func, args, .. } => {
-                let args = tree.list(args)
-                if !args.is_empty() && tree.expr_kind(func) is .Global(name) && tree.names.bytes(name).eq("require") {
-                    t.calls.push((e, args[0]))
-                }
-            }
-            _ => ()
+/// The first argument, if the expression is a call of `require` with one.
+@inline
+priv fn required_argument(tree: luau.ast.Ast, require: luau.ast.Name, kind: luau.ast.Expr) -> Option<luau.ast.ExprId> {
+    let .Call { func, args, .. } = kind else { return .None }
+    if args.is_empty() || !(tree.expr_kind(func) is .Global(name) && name == require) { return .None }
+    .Some(tree.list(args)[0])
+}
+
+/// The first of the calls, which are sorted, that starts at `pos` or later.
+priv fn first_call_from(calls: [luau.ast.Location], pos: luau.ast.Position) -> u64 {
+    let low: u64 = 0
+    let high = calls.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if calls[mid].begin < pos { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+priv fn has_call_within(calls: [luau.ast.Location], loc: luau.ast.Location) -> bool {
+    let i = first_call_from(calls, loc.begin)
+    i < calls.len() && calls[i].end <= loc.end
+}
+
+priv fn count_calls_within(calls: [luau.ast.Location], loc: luau.ast.Location) -> u64 {
+    let count: u64 = 0
+    for i in first_call_from(calls, loc.begin)..calls.len() {
+        if calls[i].begin > loc.end { break }
+        if calls[i].end <= loc.end { count += 1 }
+    }
+    count
+}
+
+priv fn find_requires(tree: luau.ast.Ast, root: luau.ast.StatId) -> RequireTracer {
+    let t = RequireTracer {}
+    let require = tree.names.get("require")
+    if require == luau.ast.NO_NAME { return t }
+    let calls: Vec<luau.ast.Location> = []
+    for node in tree.exprs { if required_argument(tree, require, node.kind).is_some() { calls.push(node.loc) } }
+    if calls.is_empty() { return t }
+    // Of two calls that start at the same place, the inner one comes first.
+    calls.sort_by { a, b => if a.begin != b.begin { a.begin.cmp(b.begin) } else { a.end.cmp(b.end) } }
+
+    let skipped: u64 = 0
+    tree.visit(.Stat(root)) { node =>
+        if !has_call_within(calls, tree.location(node)) { return false }
+        let .Expr(e) = node else { return true }
+        // Suppress require() :: any. Annotations elsewhere may use typeof.
+        if tree.expr_kind(e) is .TypeAssertion { .. } {
+            skipped += count_calls_within(calls, tree.expr(e).loc)
+            return false
         }
-        .Stat(s) => match tree.stat_kind(s) {
-            .Local { vars, values, .. } => {
-                let values = tree.list(values)
-                let vars = tree.list(vars)
-                for i in 0..std.num.min(vars.len(), values.len()) { t.locals.insert(vars[i], values[i]) }
+        if required_argument(tree, require, tree.expr_kind(e)) is .Some(argument) { t.calls.push((e, argument)) }
+        true
+    }
+    if t.calls.len() + skipped == calls.len() { return t }
+
+    // A visitor doesn't get to all of them. After syntax errors, the location of a node might not include those of its parts.
+    t.calls.clear()
+    tree.visit(.Stat(root)) { node =>
+        let .Expr(e) = node else { return true }
+        if required_argument(tree, require, tree.expr_kind(e)) is .Some(argument) { t.calls.push((e, argument)) }
+        !(tree.expr_kind(e) is .TypeAssertion { .. })
+    }
+    t
+}
+
+/// What the local was initialized with, unless its value may be another one by now.
+priv fn initial_value(mut t: RequireTracer, tree: luau.ast.Ast, root: luau.ast.StatId, local: luau.ast.LocalId) -> Option<luau.ast.ExprId> {
+    if !t.has_locals {
+        t.has_locals = true
+        t.locals = Vec.filled(tree.locals.len(), .None)
+        t.assigned = Vec.filled(tree.locals.len(), false)
+        for node in tree.stats { note_local_values(mut t, tree, node.kind) }
+    }
+    if t.assigned[local.raw] && !t.is_exact {
+        t.is_exact = true
+        t.locals = Vec.filled(tree.locals.len(), .None)
+        tree.visit(.Stat(root)) { node =>
+            if node is .Stat(s) { note_local_values(mut t, tree, tree.stat_kind(s)) }
+            !(node is .Expr(e) && tree.expr_kind(e) is .TypeAssertion { .. })
+        }
+    }
+    t.locals[local.raw]
+}
+
+priv fn note_local_values(mut t: RequireTracer, tree: luau.ast.Ast, kind: luau.ast.Stat) {
+    match kind {
+        .Local { vars, values, .. } => {
+            let list = tree.list(values)
+            let locals = tree.list(vars)
+            for i in 0..std.num.min(locals.len(), list.len()) { t.locals[locals[i].raw] = .Some(list[i]) }
+        }
+        .Assign { vars, .. } => {
+            for var in tree.list(vars) {
+                let .Local { local, .. } = tree.expr_kind(var) else { continue }
+                t.assigned[local.raw] = true
+                if t.is_exact { t.locals[local.raw] = .None }
             }
-            .Assign { vars, .. } => {
-                for var in tree.list(vars) {
-                    if tree.expr_kind(var) is .Local { local, .. } { let _ = t.locals.remove(local) }
-                }
-            }
-            _ => ()
         }
         _ => ()
     }
-    true
 }
 
-priv fn dependent_node(t: RequireTracer, tree: luau.ast.Ast, node: luau.ast.NodeId) -> Option<luau.ast.NodeId> {
+priv fn dependent_node(mut t: RequireTracer, tree: luau.ast.Ast, root: luau.ast.StatId, node: luau.ast.NodeId) -> Option<luau.ast.NodeId> {
     match node {
         .Expr(e) => match tree.expr_kind(e) {
-            .Local { local, .. } => .Some(.Expr(t.locals.lookup(local)?))
+            .Local { local, .. } => .Some(.Expr(initial_value(mut t, tree, root, local)?))
             .IndexName { expr, .. } | .IndexExpr { expr, .. } | .Group(expr) => .Some(.Expr(expr))
             .Call { func, r#self: true, .. } => {
                 if tree.expr_kind(func) is .IndexName { expr, .. } { .Some(.Expr(expr)) } else { .None }
@@ -63,35 +146,30 @@ priv fn dependent_node(t: RequireTracer, tree: luau.ast.Ast, node: luau.ast.Node
 }
 
 pub fn trace_requires(tree: luau.ast.Ast, root: luau.ast.StatId, current_module: str) -> RequireTraceResult needs { FileResolver } {
-    resolve_requires(find_requires(tree, root), tree, current_module)
+    let t = find_requires(tree, root)
+    resolve_requires(mut t, tree, root, current_module)
 }
 
 /// The same for a caller that can't wait for its turn: nothing if that would show.
 priv fn trace_requires_early(tree: luau.ast.Ast, root: luau.ast.StatId, current_module: str) -> Option<RequireTraceResult> needs { FileResolver, SourceReader } {
     let t = find_requires(tree, root)
     for call in t.calls { if !SourceReader.resolves_quietly(current_module, tree, call.1) { return .None } }
-    .Some(resolve_requires(t, tree, current_module))
+    .Some(resolve_requires(mut t, tree, root, current_module))
 }
 
-priv fn find_requires(tree: luau.ast.Ast, root: luau.ast.StatId) -> RequireTracer {
-    let t = RequireTracer {}
-    tree.visit(.Stat(root)) { node => trace_require_node(mut t, tree, node) }
-    t
-}
-
-priv fn resolve_requires(t: RequireTracer, tree: luau.ast.Ast, current_module: str) -> RequireTraceResult needs { FileResolver } {
+priv fn resolve_requires(mut t: RequireTracer, tree: luau.ast.Ast, root: luau.ast.StatId, current_module: str) -> RequireTraceResult needs { FileResolver } {
     let result = RequireTraceResult {}
     let work: Vec<luau.ast.NodeId> = []
     for call in t.calls { work.push(.Expr(call.1)) }
     // Append dependencies while walking the list, then resolve in reverse.
     let i: u64 = 0
     while i < work.len() {
-        if dependent_node(t, tree, work[i]) is .Some(dep) { work.push(dep) }
+        if dependent_node(mut t, tree, root, work[i]) is .Some(dep) { work.push(dep) }
         i += 1
     }
     while (try work.pop()).ok() is .Some(node) {
         if result.exprs.contains(node) { continue }
-        let dep = dependent_node(t, tree, node)
+        let dep = dependent_node(mut t, tree, root, node)
         let context = if dep is .Some(d) { result.exprs.lookup(d) }
             else { Option.Some(ModuleInfo { name: current_module.clone() }) }
         let info: Option<ModuleInfo> = match node {

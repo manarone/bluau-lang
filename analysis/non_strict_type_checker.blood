@@ -6,37 +6,76 @@ priv const NON_STRICT_RECURSION_LIMIT: u32 = 300
 
 /// What would raise an error at run time: if a value has the type that this gives for it, the code after this point
 /// fails. A definition that isn't here can have any value, so its type is `never`.
-priv struct NonStrictContext { types: Map<DefId, TypeId> = Map.new() }
+///
+/// Every expression and statement has one, and most are empty. So this is only the place of a map in
+/// `NonStrictTypeChecker.maps`, or none. It has one owner, who passes it on or gives it back with `ns_release`.
+@derive(Copy) priv struct NonStrictContext { map: u32 = NO_MAP }
+
+priv const NO_MAP: u32 = std.u32.MAX
+
+/// Adds a definition. `x` gets a map if it has none.
+priv fn ns_insert(mut c: NonStrictTypeChecker, mut x: NonStrictContext, def: DefId, ty: TypeId) {
+    if x.map == NO_MAP {
+        if c.free_maps.try_pop() is .Some(map) { x.map = map } else {
+            c.maps.push(Map.new())
+            x.map = c.maps.len().to_u32() - 1
+        }
+    }
+    c.maps[x.map].insert(def, ty)
+}
+
+priv fn ns_release(mut c: NonStrictTypeChecker, x: NonStrictContext) {
+    if x.map == NO_MAP { return }
+    // Clearing a map takes as long as it has room for entries.
+    if c.maps[x.map].len() > 32 { c.maps[x.map] = Map.new() } else { c.maps[x.map].clear() }
+    c.free_maps.push(x.map)
+}
+
+priv fn ns_failing(c: NonStrictTypeChecker, x: NonStrictContext, def: DefId) -> Option<TypeId> {
+    if x.map == NO_MAP { .None } else { c.maps[x.map].get_cloned(def) }
+}
 
 /// disjunction implements union over the domain of keys
 /// if the default value for a defId not in the map is `never`
 /// then never | T is T
-priv fn NonStrictContext.or(move left: NonStrictContext, move right: NonStrictContext, mut types: TypeStore, arena: ArenaId) -> NonStrictContext fails { InternalCompilerError } {
-    if left.types.is_empty() { return move right }
-    if right.types.is_empty() { return move left }
-    let result = move right
-    for i in 0..left.types.len() {
-        let def = left.types.keys_view()[i]
-        let ty = left.types.values_view()[i]
-        if result.types.get_cloned(def) is .Some(other) { ty = types.simplify_union(arena, ty, other)?.result }
-        result.types.insert(def, ty)
+priv fn ns_or(mut c: NonStrictTypeChecker, mut types: TypeStore, left: NonStrictContext, right: NonStrictContext) -> NonStrictContext fails { InternalCompilerError } {
+    if left.map == NO_MAP { return right }
+    if right.map == NO_MAP { return left }
+    if c.maps[right.map].is_empty() {
+        ns_release(mut c, right)
+        return left
     }
-    result
+    for i in 0..c.maps[left.map].len() {
+        let def = c.maps[left.map].keys_view()[i]
+        let ty = c.maps[left.map].values_view()[i]
+        if c.maps[right.map].get_cloned(def) is .Some(other) { ty = types.simplify_union(c.base.arena, ty, other)?.result }
+        c.maps[right.map].insert(def, ty)
+    }
+    ns_release(mut c, left)
+    right
 }
 
-priv fn NonStrictContext.and(left: NonStrictContext, right: NonStrictContext, mut types: TypeStore, arena: ArenaId) -> NonStrictContext fails { InternalCompilerError } {
+priv fn ns_and(mut c: NonStrictTypeChecker, mut types: TypeStore, left: NonStrictContext, right: NonStrictContext) -> NonStrictContext fails { InternalCompilerError } {
     let result = NonStrictContext {}
-    for i in 0..left.types.len() {
-        let def = left.types.keys_view()[i]
-        if right.types.get_cloned(def) is .Some(other) { result.types.insert(def, types.simplify_intersection(arena, left.types.values_view()[i], other)?.result) }
+    if left.map != NO_MAP && right.map != NO_MAP {
+        for i in 0..c.maps[left.map].len() {
+            let def = c.maps[left.map].keys_view()[i]
+            let ty = c.maps[left.map].values_view()[i]
+            let .Some(other) = c.maps[right.map].get_cloned(def) else { continue }
+            let both = types.simplify_intersection(c.base.arena, ty, other)?.result
+            ns_insert(mut c, mut result, def, both)
+        }
     }
+    ns_release(mut c, left)
+    ns_release(mut c, right)
     result
 }
 
-priv fn NonStrictContext.forget(mut x: NonStrictContext, dfg: DataFlowGraph, local: luau.ast.LocalId) {
+priv fn ns_forget(mut c: NonStrictTypeChecker, x: NonStrictContext, dfg: DataFlowGraph, local: luau.ast.LocalId) {
+    if x.map == NO_MAP { return }
     for def in local_operands(dfg, local) {
         // As upstream, stop at the first one that isn't there.
-        if x.types.remove(def).is_none() { return }
+        if c.maps[x.map].remove(def).is_none() { return }
     }
 }
 
@@ -64,6 +103,9 @@ priv struct NonStrictTypeChecker {
     no_type_function_errors: Set<TypeId> = Set.new()
     cached_negations: Map<TypeId, TypeId> = Map.new()
     recursion_count: u32 = 0
+    /// See `NonStrictContext`. The free ones are empty.
+    maps: Vec<Map<DefId, TypeId>> = []
+    free_maps: Vec<u32> = []
 }
 
 /// Checks a solved module in nonstrict mode, and adds what it finds to `module.errors`. `dfg` is the module's.
@@ -125,25 +167,28 @@ priv fn ns_stat(mut c: NonStrictTypeChecker, mut types: TypeStore, tree: luau.as
 }
 
 priv fn ns_stat_kind(mut c: NonStrictTypeChecker, mut types: TypeStore, tree: luau.ast.Ast, dfg: DataFlowGraph, id: luau.ast.StatId) -> NonStrictContext fails { InternalCompilerError } {
-    let arena = c.base.arena
     match tree.stat_kind(id) {
         .Block { body, .. } => return ns_block(mut c, mut types, tree, dfg, tree.list(body))?
         .If { condition, thenbody, elsebody, .. } => {
             let of_condition = ns_expr(mut c, mut types, tree, dfg, condition, .RValue)?
             let of_then = ns_stat(mut c, mut types, tree, dfg, thenbody)?
-            let .Some(s) = elsebody else { return move of_condition }
+            let .Some(s) = elsebody else {
+                ns_release(mut c, of_then)
+                return of_condition
+            }
             let of_else = ns_stat(mut c, mut types, tree, dfg, s)?
-            return NonStrictContext.or(move of_condition, of_then.and(of_else, mut types, arena)?, mut types, arena)?
+            let of_both = ns_and(mut c, mut types, of_then, of_else)?
+            return ns_or(mut c, mut types, of_condition, of_both)?
         }
         .While { condition, body, .. } => {
             let of_condition = ns_expr(mut c, mut types, tree, dfg, condition, .RValue)?
             let of_body = ns_stat(mut c, mut types, tree, dfg, body)?
-            return NonStrictContext.or(move of_condition, move of_body, mut types, arena)?
+            return ns_or(mut c, mut types, of_condition, of_body)?
         }
         .Repeat { condition, body, .. } => {
             let of_body = ns_stat(mut c, mut types, tree, dfg, body)?
             let of_condition = ns_expr(mut c, mut types, tree, dfg, condition, .RValue)?
-            return NonStrictContext.or(move of_body, move of_condition, mut types, arena)?
+            return ns_or(mut c, mut types, of_body, of_condition)?
         }
         .Expr(expr) => return ns_expr(mut c, mut types, tree, dfg, expr, .RValue)?
         .Function { func, .. } | .LocalFunction { func, .. } => return ns_expr(mut c, mut types, tree, dfg, func, .RValue)?
@@ -165,11 +210,15 @@ priv fn ns_stat_kind(mut c: NonStrictTypeChecker, mut types: TypeStore, tree: lu
         .Return(list) => ns_exprs(mut c, mut types, tree, dfg, tree.list(list))?
         .Local { values, .. } => ns_exprs(mut c, mut types, tree, dfg, tree.list(values))?
         .Assign { vars, values } => {
-            for var in tree.list(vars) { let _ = ns_expr(mut c, mut types, tree, dfg, var, .LValue)? }
+            for var in tree.list(vars) {
+                let of_var = ns_expr(mut c, mut types, tree, dfg, var, .LValue)?
+                ns_release(mut c, of_var)
+            }
             ns_exprs(mut c, mut types, tree, dfg, tree.list(values))?
         }
         .CompoundAssign { var, value, .. } => {
-            let _ = ns_expr(mut c, mut types, tree, dfg, var, .LValue)?
+            let of_var = ns_expr(mut c, mut types, tree, dfg, var, .LValue)?
+            ns_release(mut c, of_var)
             ns_exprs(mut c, mut types, tree, dfg, [value])?
         }
         .TypeAlias { generics, generic_packs, ty, .. } => {
@@ -192,7 +241,10 @@ priv fn ns_stat_kind(mut c: NonStrictTypeChecker, mut types: TypeStore, tree: lu
         }
         .Class { .. } => ns_class(mut c, mut types, tree, dfg, id)?
         .Error { expressions, statements, .. } => {
-            for s in tree.list(statements) { let _ = ns_stat(mut c, mut types, tree, dfg, s)? }
+            for s in tree.list(statements) {
+                let of_stat = ns_stat(mut c, mut types, tree, dfg, s)?
+                ns_release(mut c, of_stat)
+            }
             ns_exprs(mut c, mut types, tree, dfg, tree.list(expressions))?
         }
         // Upstream's new solver has no `try`.
@@ -210,12 +262,13 @@ priv fn ns_block(mut c: NonStrictTypeChecker, mut types: TypeStore, tree: luau.a
             if tree.stat_kind(stat) is .Local { vars, .. } {
                 // Iterating in reverse order
                 // local x ; B generates the context of B without x
+                ns_release(mut c, of_stat)
                 for local in tree.list(vars) {
-                    context.forget(dfg, local)
+                    ns_forget(mut c, context, dfg, local)
                     ns_optional_type(mut c, mut types, tree, dfg, tree.local(local).annotation)?
                 }
             } else {
-                context = NonStrictContext.or(move of_stat, move context, mut types, c.base.arena)?
+                context = ns_or(mut c, mut types, of_stat, context)?
             }
         }
     }
@@ -291,7 +344,10 @@ priv fn class_with_metamethod(types: TypeStore, start: ExternId, method: Name) -
 
 /// Visits expressions whose contexts don't matter.
 priv fn ns_exprs(mut c: NonStrictTypeChecker, mut types: TypeStore, tree: luau.ast.Ast, dfg: DataFlowGraph, exprs: [luau.ast.ExprId]) fails { InternalCompilerError } {
-    for expr in exprs { let _ = ns_expr(mut c, mut types, tree, dfg, expr, .RValue)? }
+    for expr in exprs {
+        let context = ns_expr(mut c, mut types, tree, dfg, expr, .RValue)?
+        ns_release(mut c, context)
+    }
 }
 
 priv fn ns_expr(mut c: NonStrictTypeChecker, mut types: TypeStore, tree: luau.ast.Ast, dfg: DataFlowGraph, id: luau.ast.ExprId, context: ValueContext) -> NonStrictContext fails { InternalCompilerError } {
@@ -306,7 +362,6 @@ priv fn ns_expr(mut c: NonStrictTypeChecker, mut types: TypeStore, tree: luau.as
 }
 
 priv fn ns_expr_kind(mut c: NonStrictTypeChecker, mut types: TypeStore, tree: luau.ast.Ast, dfg: DataFlowGraph, id: luau.ast.ExprId, context: ValueContext) -> NonStrictContext fails { InternalCompilerError } {
-    let arena = c.base.arena
     match tree.expr_kind(id) {
         .Group(inner) => return ns_expr(mut c, mut types, tree, dfg, inner, context)?
         .ConstantNil | .ConstantBool(_) | .ConstantNumber { .. } | .ConstantString { .. } | .Local { .. } | .Varargs => ()
@@ -322,7 +377,7 @@ priv fn ns_expr_kind(mut c: NonStrictTypeChecker, mut types: TypeStore, tree: lu
         .IndexExpr { expr, index } => {
             let of_expr = ns_expr(mut c, mut types, tree, dfg, expr, context)?
             let of_index = ns_expr(mut c, mut types, tree, dfg, index, .RValue)?
-            return NonStrictContext.or(move of_expr, move of_index, mut types, arena)?
+            return ns_or(mut c, mut types, of_expr, of_index)?
         }
         .Function(f) => return ns_function(mut c, mut types, tree, dfg, id, f)?
         .Table(items) => {
@@ -338,7 +393,7 @@ priv fn ns_expr_kind(mut c: NonStrictTypeChecker, mut types: TypeStore, tree: lu
         .Binary { left, right, .. } => {
             let of_left = ns_expr(mut c, mut types, tree, dfg, left, .RValue)?
             let of_right = ns_expr(mut c, mut types, tree, dfg, right, .RValue)?
-            return NonStrictContext.or(move of_left, move of_right, mut types, arena)?
+            return ns_or(mut c, mut types, of_left, of_right)?
         }
         .TypeAssertion { expr, annotation } => {
             ns_type(mut c, mut types, tree, dfg, annotation)?
@@ -348,7 +403,8 @@ priv fn ns_expr_kind(mut c: NonStrictTypeChecker, mut types: TypeStore, tree: lu
             let of_condition = ns_expr(mut c, mut types, tree, dfg, condition, .RValue)?
             let of_true = ns_expr(mut c, mut types, tree, dfg, true_expr, .RValue)?
             let of_false = ns_expr(mut c, mut types, tree, dfg, false_expr, .RValue)?
-            return NonStrictContext.or(move of_condition, of_true.and(of_false, mut types, arena)?, mut types, arena)?
+            let of_both = ns_and(mut c, mut types, of_true, of_false)?
+            return ns_or(mut c, mut types, of_condition, of_both)?
         }
         .InterpString { expressions, .. } | .Error { expressions, .. } => ns_exprs(mut c, mut types, tree, dfg, tree.list(expressions))?
         .Instantiate { expr, type_arguments } => {
@@ -370,7 +426,7 @@ priv fn ns_function(mut c: NonStrictTypeChecker, mut types: TypeStore, tree: lua
             let argument = tree.names.bytes(tree.local(local).name).to_vec()
             tc_report(mut c.base, types, tree.local(local).loc, .NonStrictFunctionDefinitionError { function_name, argument, argument_type: UNKNOWN_TYPE })
         }
-        remainder.forget(dfg, local)
+        ns_forget(mut c, remainder, dfg, local)
         ns_optional_type(mut c, mut types, tree, dfg, tree.local(local).annotation)?
     }
     ns_generics(mut c, mut types, tree, dfg, tree.list(fun.generics), tree.list(fun.generic_packs))?
@@ -383,8 +439,9 @@ priv fn ns_function(mut c: NonStrictTypeChecker, mut types: TypeStore, tree: lua
 priv fn ns_argument_always_fails(
     mut c: NonStrictTypeChecker, mut types: TypeStore, tree: luau.ast.Ast, dfg: DataFlowGraph, local: luau.ast.LocalId, scope: ScopeId, context: NonStrictContext
 ) -> bool fails { InternalCompilerError } {
+    if context.map == NO_MAP { return false }
     for def in local_operands(dfg, local) {
-        let .Some(ty) = context.types.get_cloned(def) else { continue }
+        let .Some(ty) = ns_failing(c, context, def) else { continue }
         let above = c.base.subtyping.is_subtype(mut types, mut c.base.normalizer, mut c.base.runtime, UNKNOWN_TYPE, ty, scope)?
         let below = c.base.subtyping.is_subtype(mut types, mut c.base.normalizer, mut c.base.runtime, ty, UNKNOWN_TYPE, scope)?
         if above.normalization_too_complex || below.normalization_too_complex { tc_report(mut c.base, types, tree.local(local).loc, .NormalizationTooComplex) }
@@ -398,7 +455,7 @@ priv fn ns_failing_type(
     mut c: NonStrictTypeChecker, mut types: TypeStore, tree: luau.ast.Ast, dfg: DataFlowGraph, expr: luau.ast.ExprId, scope: ScopeId, context: NonStrictContext
 ) -> Option<TypeId> fails { InternalCompilerError } {
     for def in expr_operands(dfg, expr) {
-        let .Some(ty) = context.types.get_cloned(def) else { continue }
+        let .Some(ty) = ns_failing(c, context, def) else { continue }
         let actual = ns_lookup(mut c, mut types, tree, expr)?
         // `shouldSkipRuntimeErrorTesting`
         if types.followed(actual) is .Never | .TypeFunctionInstance(_) { continue }
@@ -478,7 +535,7 @@ priv fn ns_call(mut c: NonStrictTypeChecker, mut types: TypeStore, tree: luau.as
             tc_report(mut c.base, types, tree.expr(arguments[i]).loc, .NormalizationTooComplex)
         }
         let failing = if takes_any { NEVER_TYPE } else { ns_negation(mut c, mut types, expected) }
-        for def in expr_operands(dfg, arguments[i]) { fresh.types.insert(def, failing) }
+        for def in expr_operands(dfg, arguments[i]) { ns_insert(mut c, mut fresh, def, failing) }
     }
 
     // Populate the context and now iterate through each of the arguments to the call to find out if we satisfy the types

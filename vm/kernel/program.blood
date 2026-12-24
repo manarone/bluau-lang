@@ -1,0 +1,526 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+// This code is based on Lua 5.x implementation licensed under MIT License; see LICENSE-lua.txt for details
+/// Compiled patterns. `Matcher.search` reads a pattern anew for each character it tries; a `Program` is a list of steps with the
+/// character classes as sets of bits, and knows where it needs no way back.
+///
+/// A pattern with an error has no program: upstream finds an error only when it gets there, and so does `Matcher.search`.
+/// The same goes for very long ones.
+namespace luau.vm.kernel
+
+/// A set of characters.
+@derive(Copy, Eq) priv struct CharSet { w: [u64; 4] }
+
+@inline(always) priv fn CharSet.has(t: CharSet, c: u8) -> bool { (t.w[c >> 6] >> (c & 63).to_u64()) & 1 != 0 }
+@inline priv fn CharSet.add(mut t: CharSet, c: u8) { t.w[c >> 6] |= 1u64 << (c & 63).to_u64() }
+@inline priv fn CharSet.not(t: CharSet) -> CharSet { CharSet { w: [~t.w[0], ~t.w[1], ~t.w[2], ~t.w[3]] } }
+@inline priv fn CharSet.or(t: CharSet, u: CharSet) -> CharSet { CharSet { w: [t.w[0] | u.w[0], t.w[1] | u.w[1], t.w[2] | u.w[2], t.w[3] | u.w[3]] } }
+@inline priv fn CharSet.meets(t: CharSet, u: CharSet) -> bool { (t.w[0] & u.w[0]) | (t.w[1] & u.w[1]) | (t.w[2] & u.w[2]) | (t.w[3] & u.w[3]) != 0 }
+
+priv const NO_CHARS: CharSet = CharSet { w: [0, 0, 0, 0] }
+priv const ALL_CHARS: CharSet = CharSet { w: [std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX] }
+
+/// The characters of the classes `%a` to `%z`, as `match_class` tells them; for a letter without a meaning the letter itself.
+priv const CLASS_SETS: [CharSet; 26] = class_sets()
+
+priv fn class_sets() -> [CharSet; 26] {
+    let t: [CharSet; 26] = [CharSet { w: [0, 0, 0, 0] }; 26]
+    for i in 0..26u64 { for c in 0..256u64 { if match_class(c.to_u8(), 'a' + i.to_u8()) { t[i].w[c / 64] |= 1u64 << (c % 64) } } }
+    t
+}
+
+/// The characters that `%x` matches for the character `x`.
+@overflow(wrap)
+priv fn class_set(x: u8) -> CharSet {
+    let lower: u8 = x | 0x20
+    if CTYPE[x] & ALPHA != 0 && (class_bits(lower) != 0 || lower == 'z') {
+        let t: CharSet = CLASS_SETS[lower - 'a']
+        return if x == lower { t } else { t.not() }
+    }
+    let t: CharSet = NO_CHARS
+    t.add(x)
+    t
+}
+
+/// The characters of the set `p[from..=ec]`, see `match_bracket_class`.
+@overflow(wrap)
+priv fn bracket_set(p: [u8], from: u64, ec: u64) -> CharSet {
+    let t: CharSet = NO_CHARS
+    let at: u64 = from + 1
+    let negated: bool = byte_or_nul(p, at) == '^'
+    if negated { at += 1 }
+    while at < ec {
+        let x: u8 = p[at]
+        if x == ESC {
+            at += 1
+            t = t.or(class_set(byte_or_nul(p, at)))
+        } else if at + 2 < ec && p[at + 1] == '-' {
+            let c: u32 = x.to_u32()
+            while c <= p[at + 2] {
+                t.add(c.to_u8())
+                c += 1
+            }
+            at += 2
+        } else {
+            t.add(x)
+        }
+        at += 1
+    }
+    if negated { t.not() } else { t }
+}
+
+@derive(Copy, Eq) @repr(u8) priv enum Op {
+    /// The whole pattern matched.
+    End
+    /// The character `char`.
+    Char
+    /// A character of the set.
+    One
+    /// `*`, `+`, `-` and `?` after the set.
+    Star
+    Plus
+    Minus
+    Optional
+    /// Captures number `char`
+    Open
+    Close
+    Position
+    /// `$` at the end
+    AtEnd
+    /// `%b` with `char` and `other`
+    Balance
+    /// `%f` with the set
+    Frontier
+    /// `%1` to `%9`: capture `char`
+    Again
+}
+
+@derive(Copy) priv struct Step {
+    op: Op
+    char: u8
+    other: u8
+    /// Fewer repetitions than possible can't lead to a match either.
+    final: bool
+    /// The character that has to follow the repetitions, 256 if it can be several.
+    next: u32
+    set: CharSet
+}
+
+/// A way back: go on at step `pc` with the subject at `at`, or after one more character for a `-`.
+@derive(Copy) priv struct Choice {
+    at: u32
+    /// The fewest repetitions end here.
+    from: u32
+    pc: u32
+    more: bool
+}
+
+/// More steps are left to `Matcher.search`, whose limit on the depth of a pattern can't be reached with this many.
+priv const MAX_STEPS: u64 = 64
+
+/// How a match can start.
+@derive(Copy, Eq) @repr(u8) priv enum First { Anything, Char, Set }
+
+pub struct Program {
+    priv steps: Vec<Step>
+    /// How many captures it has.
+    pub captures: u64
+    /// It starts with `^`.
+    pub anchored: bool
+    /// It has no special characters, see `is_plain_pattern`.
+    pub plain: bool
+    priv first: First
+    priv first_char: u8
+    priv first_set: CharSet
+    /// If the pattern doesn't match at a position, it can't match before the end of the run of characters there either.
+    priv skips_run: bool
+    /// The first step that isn't a mark.
+    priv head: u64
+}
+
+/// Programs of the patterns that were used lately, by the handle of the pattern.
+pub struct PatternCache {
+    priv ids: [u32; 32]
+    /// What is known about the pattern: `SEEN`, `COMPILED` or `REFUSED`.
+    priv states: [u8; 32]
+    priv programs: Vec<Program>
+}
+
+/// It was used once. Most patterns that are used again are used often, the others aren't worth a program.
+priv const SEEN: u8 = 0
+priv const COMPILED: u8 = 1
+/// It has no program.
+priv const REFUSED: u8 = 2
+
+pub fn PatternCache.new() -> PatternCache { PatternCache { ids: [std.u32.MAX; 32], states: [0; 32], programs: [] } }
+
+/// Forgets all patterns. This has to happen before a handle can stand for another string.
+pub fn PatternCache.clear(mut c: PatternCache) { c.ids = [std.u32.MAX; 32] }
+
+/// Whether the pattern `p` with handle `id` has a program, which is `c.program(id)` then.
+@inline
+pub fn PatternCache.prepare(mut c: PatternCache, id: u32, p: [u8]) -> bool {
+    if c.ids[id & 31] == id && c.states[id & 31] != SEEN { return c.states[id & 31] == COMPILED }
+    c.add(id, p)
+}
+
+@inline(never)
+priv fn PatternCache.add(mut c: PatternCache, id: u32, p: [u8]) -> bool {
+    let at: u32 = id & 31
+    if c.ids[at] != id {
+        c.ids[at] = id
+        c.states[at] = SEEN
+        return false
+    }
+    let .Some(g) = Program.new(p) else {
+        c.states[at] = REFUSED
+        return false
+    }
+    while c.programs.len() <= at { c.programs.push(Program.empty()) }
+    c.programs[at] = move g
+    c.states[at] = COMPILED
+    true
+}
+
+@inline(always)
+pub fn PatternCache.program(c: PatternCache, id: u32) -> view Program { c.programs[id & 31] }
+
+priv fn Program.empty() -> Program {
+    Program { steps: [], captures: 0, anchored: false, plain: false, first: .Anything, first_char: 0, first_set: NO_CHARS, skips_run: false, head: 0 }
+}
+
+@inline priv fn step(op: Op, char: u8, set: CharSet) -> Step { Step { op, char, other: 0, final: false, next: 256, set } }
+
+/// The program of a pattern, `.None` if it has none. A `^` at the start anchors it.
+@overflow(wrap)
+pub fn Program.new(p: [u8]) -> Option<Program> {
+    try { compile(p)? } catch { _ => .None }
+}
+
+@overflow(wrap)
+priv fn compile(p: [u8]) -> Option<Program> fails { PatternError } {
+    let steps: Vec<Step> = []
+    let captures: u64 = 0
+    let closed: [bool; 32] = [false; 32]
+    let open: Vec<u64> = []
+    let again: bool = false
+    let anchored: bool = byte_or_nul(p, 0) == '^'
+    let pi: u64 = if anchored { 1 } else { 0 }
+    while pi < p.len() {
+        if steps.len() >= MAX_STEPS { return .None }
+        let c: u8 = p[pi]
+        if c == '(' {
+            if captures >= MAX_CAPTURES { return .None }
+            let position: bool = byte_or_nul(p, pi + 1) == ')'
+            steps.push(step(if position { .Position } else { .Open }, captures.to_u8(), NO_CHARS))
+            if !position { open.push(captures) }
+            captures += 1
+            pi += if position { 2 } else { 1 }
+            continue
+        }
+        if c == ')' {
+            let .Some(l) = open.try_pop() else { return .None }
+            closed[l] = true
+            steps.push(step(.Close, l.to_u8(), NO_CHARS))
+            pi += 1
+            continue
+        }
+        if c == '$' && pi + 1 == p.len() {
+            steps.push(step(.AtEnd, 0, NO_CHARS))
+            pi += 1
+            continue
+        }
+        if c == ESC {
+            let e: u8 = byte_or_nul(p, pi + 1)
+            if e == 'b' {
+                if pi + 3 >= p.len() { return .None }
+                let t: Step = step(.Balance, p[pi + 2], NO_CHARS)
+                t.other = p[pi + 3]
+                steps.push(t)
+                pi += 4
+                continue
+            }
+            if e == 'f' {
+                pi += 2
+                if byte_or_nul(p, pi) != '[' { return .None }
+                let ep: u64 = set_end(p, pi + 1)?
+                steps.push(step(.Frontier, 0, bracket_set(p, pi, ep - 1)))
+                pi = ep
+                continue
+            }
+            if e - '0' < 10 {
+                let l: u64 = (e - '1').to_u64()
+                if l >= captures || !closed[l] { return .None }
+                again = true
+                steps.push(step(.Again, l.to_u8(), NO_CHARS))
+                pi += 2
+                continue
+            }
+        }
+        let ep: u64 = class_end(p, pi)?
+        let set: CharSet = if c == '.' { ALL_CHARS } else if c == '[' { bracket_set(p, pi, ep - 1) } else if c == ESC { class_set(byte_or_nul(p, pi + 1)) } else {
+            let one: CharSet = NO_CHARS
+            one.add(c)
+            one
+        }
+        pi = ep + 1
+        match byte_or_nul(p, ep) {
+            '*' => steps.push(step(.Star, 0, set))
+            '+' => steps.push(step(.Plus, 0, set))
+            '-' => steps.push(step(.Minus, 0, set))
+            '?' => steps.push(step(.Optional, 0, set))
+            _ => {
+                pi = ep
+                if only_char(set) is .Some(one) { steps.push(step(.Char, one, set)) } else { steps.push(step(.One, 0, set)) }
+            }
+        }
+    }
+    if open.len() > 0 { return .None }
+    steps.push(step(.End, 0, NO_CHARS))
+
+    for i in 0..steps.len() {
+        match steps[i].op {
+            .Star | .Plus | .Optional => { steps[i].final = is_final(steps, i) }
+            .Minus => {
+                let k: u64 = i + 1
+                while is_mark(steps[k].op) { k += 1 }
+                if steps[k].op == .Char { steps[i].next = steps[k].char.to_u32() }
+            }
+            _ => {}
+        }
+    }
+    let k: u64 = 0
+    while is_mark(steps[k].op) { k += 1 }
+    let head: Step = steps[k]
+    let first: First = match head.op {
+        .Char => .Char
+        .One | .Plus => .Set
+        _ => .Anything
+    }
+    if head.op == .Plus && only_char(head.set) is .Some(one) {
+        first = .Char
+        head.char = one
+    }
+    .Some(Program {
+        steps: move steps, captures, anchored, plain: is_plain_pattern(p), first, first_char: head.char, first_set: head.set,
+        skips_run: !again && head.final && (head.op == .Star || head.op == .Plus), head: k,
+    })
+}
+
+/// Steps that always match without taking a character.
+@inline priv fn is_mark(op: Op) -> bool { op == .Open || op == .Close || op == .Position }
+
+priv fn only_char(t: CharSet) -> Option<u8> {
+    if t.w[0].popcount() + t.w[1].popcount() + t.w[2].popcount() + t.w[3].popcount() != 1 { return .None }
+    for i in 0..4u64 { if t.w[i] != 0 { return .Some((i * 64 + t.w[i].trailing_zeros()).to_u8()) } }
+    .None
+}
+
+/// Whether the greedy step `i` never has to give a character back: whatever comes next can't take one of its set.
+priv fn is_final(steps: Vec<Step>, i: u64) -> bool {
+    let set: CharSet = steps[i].set
+    for k in i + 1..steps.len() {
+        let t: Step = steps[k]
+        match t.op {
+            .Open | .Close | .Position => {}
+            .End | .AtEnd => return true
+            .Char => return !set.has(t.char)
+            .One | .Plus => return !set.meets(t.set)
+            .Star | .Minus | .Optional => { if set.meets(t.set) { return false } }
+            .Balance => return !set.has(t.char)
+            .Frontier | .Again => return false
+        }
+    }
+    false
+}
+
+/// Finds the first match at `from` or after it, or only at `from` if the pattern is anchored. The match and its captures are in
+/// `ms` then.
+@overflow(wrap)
+pub fn Program.search(g: Program, mut ms: Matcher, s: [u8], from: u64) -> bool {
+    let steps: [Step] = g.steps
+    let len: u64 = s.len()
+    if ms.spans.len() > g.captures { ms.spans.truncate(g.captures) }
+    while ms.spans.len() < g.captures { ms.spans.push(CaptureSpan { init: 0, len: 0 }) }
+    if ms.choices.len() != MAX_STEPS { ms.choices = Vec.filled(MAX_STEPS, Choice { at: 0, from: 0, pc: 0, more: false }) }
+    let spans: [CaptureSpan] = ms.spans.slice_mut(0, g.captures)
+    let choices: [Choice] = ms.choices.slice_mut(0, MAX_STEPS)
+    let start: u64 = from
+    while start <= len {
+        if !g.anchored && g.first != .Anything {
+            // positions where the first character doesn't fit need no try
+            if g.first == .Char {
+                start = std.bytes.find_byte(s, start, len, g.first_char)
+            } else {
+                while start < len && !g.first_set.has(s[start]) { start += 1 }
+            }
+            if start == len { return false }
+        }
+        let si: u64 = start
+        let pc: u64 = 0
+        let depth: u64 = 0
+        let run_end: u64 = start
+        loop {
+            let t: view Step = steps[pc]
+            let ok: bool = match t.op {
+                .Char => si < len && s[si] == t.char
+                .One => si < len && t.set.has(s[si])
+                .Star | .Plus => {
+                    let first: u64 = si
+                    while si < len && t.set.has(s[si]) { si += 1 }
+                    if pc == g.head { run_end = si }
+                    if t.op == .Plus {
+                        if si == first { false } else {
+                            first += 1
+                            if !t.final && si > first {
+                                choices[depth] = Choice { at: si.to_u32(), from: first.to_u32(), pc: (pc + 1).to_u32(), more: false }
+                                depth += 1
+                            }
+                            si -= 1 // all steps that match go on one character further
+                            true
+                        }
+                    } else {
+                        if !t.final && si > first {
+                            choices[depth] = Choice { at: si.to_u32(), from: first.to_u32(), pc: (pc + 1).to_u32(), more: false }
+                            depth += 1
+                        }
+                        pc += 1
+                        continue
+                    }
+                }
+                .Optional => {
+                    if si < len && t.set.has(s[si]) {
+                        if !t.final {
+                            choices[depth] = Choice { at: (si + 1).to_u32(), from: si.to_u32(), pc: (pc + 1).to_u32(), more: false }
+                            depth += 1
+                        }
+                        si += 1
+                    }
+                    pc += 1
+                    continue
+                }
+                .Minus => {
+                    let at: u64 = si
+                    if t.next < 256 {
+                        // skip to the character that has to follow
+                        let c: u8 = t.next.to_u8()
+                        while at < len && s[at] != c && t.set.has(s[at]) { at += 1 }
+                        if at == len || s[at] != c { at = std.u64.MAX }
+                    }
+                    if at == std.u64.MAX { false } else {
+                        choices[depth] = Choice { at: at.to_u32(), from: 0, pc: pc.to_u32(), more: true }
+                        depth += 1
+                        si = at
+                        pc += 1
+                        continue
+                    }
+                }
+                .Open => {
+                    spans[t.char].init = si
+                    pc += 1
+                    continue
+                }
+                .Close => {
+                    spans[t.char].len = si - spans[t.char].init
+                    pc += 1
+                    continue
+                }
+                .Position => {
+                    spans[t.char] = CaptureSpan { init: si, len: CAP_POSITION }
+                    pc += 1
+                    continue
+                }
+                .End => {
+                    ms.start = start
+                    ms.end = si
+                    return true
+                }
+                .AtEnd => {
+                    if si == len {
+                        pc += 1
+                        continue
+                    }
+                    false
+                }
+                .Balance => {
+                    let end: u64 = balanced(s, si, t.char, t.other)
+                    if end != NO_MATCH {
+                        si = end
+                        pc += 1
+                        continue
+                    }
+                    false
+                }
+                .Frontier => {
+                    let previous: u8 = if si == 0 { 0 } else { s[si - 1] }
+                    if !t.set.has(previous) && t.set.has(byte_or_nul(s, si)) {
+                        pc += 1
+                        continue
+                    }
+                    false
+                }
+                .Again => {
+                    let span: CaptureSpan = spans[t.char]
+                    if span.len <= len - si && s[span.init..span.init + span.len] == s[si..si + span.len] {
+                        si += span.len
+                        pc += 1
+                        continue
+                    }
+                    false
+                }
+            }
+            if ok {
+                si += 1
+                pc += 1
+                continue
+            }
+            // go back to the last step that has something else to try
+            let found: bool = false
+            while depth > 0 {
+                let w: Choice = choices[depth - 1]
+                if w.more {
+                    let k: u64 = w.pc.to_u64()
+                    let at: u64 = w.at.to_u64()
+                    if at < len && steps[k].set.has(s[at]) {
+                        // one repetition more
+                        depth -= 1
+                        si = at + 1
+                        pc = k
+                        found = true
+                        break
+                    }
+                } else if w.at > w.from {
+                    // one repetition less
+                    choices[depth - 1].at = w.at - 1
+                    si = (w.at - 1).to_u64()
+                    pc = w.pc.to_u64()
+                    found = true
+                    break
+                }
+                depth -= 1
+            }
+            if !found { break }
+        }
+        if g.anchored { return false }
+        start = if g.skips_run { run_end + 1 } else { start + 1 }
+    }
+    false
+}
+
+/// Where the text in balance ends that starts at `from`: `matchbalance`.
+@overflow(wrap)
+priv fn balanced(s: [u8], from: u64, b: u8, e: u8) -> u64 {
+    if from >= s.len() || s[from] != b { return NO_MATCH }
+    let depth: u64 = 1
+    let i: u64 = from + 1
+    while i < s.len() {
+        let c: u8 = s[i]
+        i += 1
+        if c == e {
+            depth -= 1
+            if depth == 0 { return i }
+        } else if c == b {
+            depth += 1
+        }
+    }
+    NO_MATCH // string ends out of balance
+}

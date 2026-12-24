@@ -1,0 +1,118 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// Where a text differs from an earlier version of it: `from` up to `old_end` became `from` up to `new_end`.
+@derive(Copy) priv struct TextChange { start: luau.ast.Position, old_end: luau.ast.Position, new_end: luau.ast.Position }
+
+priv fn position_of(text: [u8], offset: u64) -> luau.ast.Position {
+    let line = std.bytes.count_byte(text[..offset], '\n')
+    let start = if std.bytes.rfind_byte(text[..offset], '\n') is .Some(i) { i + 1 } else { 0 }
+    luau.ast.Position { line: line.to_u32(), column: (offset - start).to_u32() }
+}
+
+/// Nothing if the texts are the same.
+priv fn text_change(old: [u8], new: [u8]) -> Option<TextChange> {
+    let same = std.bytes.common_prefix_len(old, new)
+    if same == old.len() && same == new.len() { return .None }
+    let most = std.num.min(old.len(), new.len()) - same
+    let back: u64 = 0
+    while back < most && old[old.len() - back - 1] == new[new.len() - back - 1] { back += 1 }
+    // What was typed can continue the token in front of it.
+    let start = same
+    while start > 0 && !luau.ast.is_space(new[start - 1]) { start -= 1 }
+    .Some(TextChange { start: position_of(new, start), old_end: position_of(old, old.len() - back), new_end: position_of(new, new.len() - back) })
+}
+
+/// Looks for the statements of a stale tree that the parser needn't read again. `errors` has where the errors begin, in order.
+@derive(Copy)
+priv struct ChangeSearch {
+    tree: view luau.ast.Ast
+    errors: [luau.ast.Position]
+    change: Option<TextChange>
+    cursor: luau.ast.Position
+}
+
+/// What `parse_edited_into` can leave out. It is parts of the blocks around the change and around the cursor: whatever is
+/// inside of an unchanged statement goes with it.
+priv fn find_unchanged(stale: luau.ast.ParseResult<luau.ast.StatId>, root: luau.ast.StatId, old: [u8], new: [u8], cursor: luau.ast.Position) -> luau.ast.Unchanged {
+    let errors: Vec<luau.ast.Position> = []
+    for e in stale.errors { errors.push(e.loc.begin) }
+    errors.sort_by { a, b => a.cmp(b) }
+    let change = text_change(old, new)
+    let found = luau.ast.Unchanged { cursor, deepest: stale.deepest }
+    if change is .Some(c) { found.change = c.start }
+    unchanged_in_block(ChangeSearch { tree: stale.ast, errors: errors, change, cursor }, StatContext { has_varargs: stale.has_varargs }, root, false, mut found)
+    found
+}
+
+/// What a statement can use of what is around it
+@derive(Copy) priv struct StatContext { in_loop: bool = false, has_varargs: bool }
+
+priv fn unchanged_in(c: ChangeSearch, around: StatContext, node: luau.ast.NodeId, mut found: luau.ast.Unchanged) {
+    let context = around
+    match node {
+        .Type(_) | .TypePack(_) => return
+        .Stat(id) => match c.tree.stat_kind(id) {
+            .Block { .. } => return unchanged_in_block(c, context, id, false, mut found)
+            .While { .. } | .For { .. } | .ForIn { .. } | .Repeat { .. } => context.in_loop = true
+            _ => ()
+        }
+        .Expr(id) => { if c.tree.expr_kind(id) is .Function(f) { context = StatContext { has_varargs: c.tree.function(f).vararg } } }
+        _ => ()
+    }
+    let children: Vec<luau.ast.NodeId> = []
+    c.tree.children(node, mut children)
+    for child in children { unchanged_in(c, context, child, mut found) }
+}
+
+/// `is_do` is for a block that is a statement: it ends with its keyword.
+priv fn unchanged_in_block(c: ChangeSearch, context: StatContext, id: luau.ast.StatId, is_do: bool, mut found: luau.ast.Unchanged) {
+    let loc = c.tree.stat(id).loc
+    let .Block { body: list, has_end } = c.tree.stat_kind(id) else { return }
+    let body = c.tree.list(list)
+    if is_do && has_end && loc.end.column >= 3 { loc.end.column -= 3 }
+    for i in 0..body.len() {
+        let next = if i + 1 < body.len() { c.tree.stat(body[i + 1]).loc.begin } else { loc.end }
+        if add_unchanged(c, context, body[i], next, i + 1 < body.len(), mut found) { continue }
+        if c.tree.stat_kind(body[i]) is .Block { .. } { unchanged_in_block(c, context, body[i], true, mut found) }
+        else { unchanged_in(c, context, .Stat(body[i]), mut found) }
+    }
+}
+
+/// `next` is where the token after the statement begins, and `followed` says that it is one of a statement in this block.
+priv fn add_unchanged(c: ChangeSearch, context: StatContext, id: luau.ast.StatId, next: luau.ast.Position, followed: bool, mut found: luau.ast.Unchanged) -> bool {
+    let stat: view luau.ast.StatNode = c.tree.stat(id)
+    let loc = stat.loc
+    let first = first_error_from(c.errors, loc.begin)
+    if first < c.errors.len() && c.errors[first] <= next { return false }
+    let after = next
+    if next >= found.change {
+        let .Some(change) = c.change else { return false }
+        if loc.begin < change.old_end { return false }
+        loc.shift(change.old_end, change.old_end, change.new_end)
+        after.shift(change.old_end, change.old_end, change.new_end)
+    }
+    let ends_block = stat.kind is .Return(_) | .Break | .Continue
+    // The cursor belongs to the last statement in front of it, up to where the next one begins.
+    if c.cursor >= loc.begin && (c.cursor <= loc.end || c.cursor < after || !followed || ends_block) { return false }
+    let first_local = found.locals.len().to_u32()
+    match stat.kind {
+        .Local { vars, .. } => for v in c.tree.list(vars) { found.locals.push(v) }
+        .LocalFunction { name, .. } => found.locals.push(name)
+        .Class { .. } => return false
+        _ => ()
+    }
+    found.stats.push(luau.ast.UnchangedStat { loc, next: after, old: id, has_semicolon: stat.has_semicolon, ends_block,
+        in_loop: context.in_loop, has_varargs: context.has_varargs, first_local, end_local: found.locals.len().to_u32() })
+    true
+}
+
+priv fn first_error_from(errors: [luau.ast.Position], pos: luau.ast.Position) -> u64 {
+    let first: u64 = 0
+    let end = errors.len()
+    while first < end {
+        let middle = first + (end - first) / 2
+        if errors[middle] < pos { first = middle + 1 } else { end = middle }
+    }
+    first
+}

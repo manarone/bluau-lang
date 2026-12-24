@@ -18,11 +18,12 @@ pub fn FlowSymbol.name(symbol: FlowSymbol, tree: luau.ast.Ast) -> luau.ast.Name 
     }
 }
 
-pub enum DefKind { Cell { subscripted: bool }, Phi { operands: Vec<DefId> } }
+/// A phi's operands are a range of the arena's `operands`. A capture that is filled in at the end has none until then.
+@derive(Copy) pub enum DefKind { Cell { subscripted: bool }, Phi { first: u32, count: u32 } }
 
+@derive(Copy)
 pub struct Def {
     pub kind: DefKind
-    pub name: FlowSymbol = .None
     pub location: luau.ast.Location = luau.ast.Location {}
 }
 
@@ -30,51 +31,111 @@ pub struct Def {
 pub struct DefArena {
     pub base: u32 = 0
     pub defs: Vec<Def> = []
+    priv operands: Vec<DefId> = []
 }
 
+@inline(always)
 pub fn DefArena.next_id(arena: DefArena) -> u32 { arena.base + arena.defs.len().to_u32() }
+@inline(always)
 pub fn DefArena.get(arena: DefArena, id: DefId) -> view Def from arena { arena.defs[id.raw - arena.base] }
 
-pub fn DefArena.fresh_cell(mut arena: DefArena, name: FlowSymbol, location: luau.ast.Location, subscripted: bool) -> DefId {
+/// The operands of a phi, or nothing.
+@inline(always)
+pub fn DefArena.operands_of(arena: DefArena, id: DefId) -> [DefId] from arena {
+    let (first, count) = match arena.defs[id.raw - arena.base].kind {
+        .Phi { first, count } => (first.to_u64(), count.to_u64())
+        .Cell(_) => (0u64, 0u64)
+    }
+    arena.operands.view_of()[first..first + count]
+}
+
+@inline(always)
+pub fn DefArena.is_phi(arena: DefArena, id: DefId) -> bool { arena.defs[id.raw - arena.base].kind is .Phi { .. } }
+
+pub fn DefArena.fresh_cell(mut arena: DefArena, location: luau.ast.Location, subscripted: bool) -> DefId {
     let id = DefId { raw: arena.next_id() }
-    arena.defs.push(Def { name, location, kind: .Cell(subscripted) })
+    arena.defs.push(Def { location, kind: .Cell(subscripted) })
     id
 }
 
 pub fn DefArena.contains_subscripted_definition(arena: DefArena, def: DefId) -> bool {
-    if arena.get(def).kind is .Cell(subscripted) { return subscripted }
+    if arena.defs[def.raw - arena.base].kind is .Cell(subscripted) { return subscripted }
+    let nested = false
+    for id in arena.operands_of(def) {
+        if arena.defs[id.raw - arena.base].kind is .Cell(value) { if value { return true } } else { nested = true }
+    }
+    nested && phi_contains_subscripted(arena, def)
+}
+
+/// The same when some operands are phis, which are captures. Those can refer to each other.
+priv fn phi_contains_subscripted(arena: DefArena, def: DefId) -> bool {
     let todo: Vec<DefId> = [def]
     let seen: Set<DefId> = Set.new()
-    while (try todo.pop()).ok() is .Some(id) {
-        if !seen.insert(id) { continue }
-        match arena.get(id).kind {
-            .Cell(value) => { if value { return true } }
-            .Phi(operands) => todo.append_copy(operands)
-        }
+    while todo.try_pop() is .Some(id) {
+        if arena.defs[id.raw - arena.base].kind is .Cell(value) { if value { return true } }
+        else if seen.insert(id) { for x in arena.operands_of(id) { todo.push(x) } }
     }
     false
 }
 
 pub fn DefArena.collect_operands(arena: DefArena, def: DefId, mut operands: Vec<DefId>) {
     if operands.contains(def) { return }
-    if arena.get(def).kind is .Phi(children) && !children.is_empty() {
-        for child in children { arena.collect_operands(child, mut operands) }
-    } else {
+    let children = arena.operands_of(def)
+    if children.is_empty() {
         // An empty phi stands for a capture that will be populated later.
         operands.push(def)
+    } else {
+        for child in children { arena.collect_operands(child, mut operands) }
     }
 }
 
-pub fn DefArena.phi(mut arena: DefArena, defs: [DefId]) -> DefId {
-    let operands: Vec<DefId> = []
-    for d in defs { arena.collect_operands(d, mut operands) }
-    if operands.len() == 1 { return operands[0] }
+priv fn add_phi(mut arena: DefArena, first: u64, count: u64) -> DefId {
     let id = DefId { raw: arena.next_id() }
-    arena.defs.push(Def { kind: .Phi(move operands) })
+    arena.defs.push(Def { kind: .Phi { first: first.to_u32(), count: count.to_u32() } })
     id
 }
 
+/// Joins definitions while the graph is built. Until it is done, every operand of a phi is a cell or an empty phi.
+pub fn DefArena.phi(mut arena: DefArena, defs: [DefId]) -> DefId {
+    let first = arena.operands.len()
+    for d in defs { push_leaves(mut arena, d, first) }
+    let count = arena.operands.len() - first
+    if count != 1 { return add_phi(mut arena, first, count) }
+    let only = arena.operands[first]
+    arena.operands.truncate(first)
+    only
+}
+
+/// `phi([a, b])`. A phi joined with itself is a new one, as upstream, but shares its operands.
 pub fn DefArena.join(mut arena: DefArena, a: DefId, b: DefId) -> DefId {
-    let pair: [DefId; 2] = [a, b]
-    arena.phi(pair)
+    if a == b {
+        if arena.defs[a.raw - arena.base].kind is .Phi { first, count } && count > 0 { return add_phi(mut arena, first.to_u64(), count.to_u64()) }
+        return a
+    }
+    let first = arena.operands.len()
+    push_leaves(mut arena, a, first)
+    push_leaves(mut arena, b, first)
+    add_phi(mut arena, first, arena.operands.len() - first)
+}
+
+priv fn push_leaves(mut arena: DefArena, def: DefId, start: u64) {
+    if arena.defs[def.raw - arena.base].kind is .Phi { first, count } && count > 0 {
+        for i in first..first + count { push_leaf(mut arena, arena.operands[i], start) }
+    } else { push_leaf(mut arena, def, start) }
+}
+
+@inline(always)
+priv fn push_leaf(mut arena: DefArena, def: DefId, start: u64) {
+    for i in start..arena.operands.len() { if arena.operands[i] == def { return } }
+    arena.operands.push(def)
+}
+
+/// Gives the phis of one capture their operands, once all versions of the variable are known.
+pub fn DefArena.fill_phis(mut arena: DefArena, phis: [DefId], versions: [DefId]) {
+    let operands: Vec<DefId> = []
+    for d in versions { arena.collect_operands(d, mut operands) }
+    let first = arena.operands.len().to_u32()
+    let count = operands.len().to_u32()
+    arena.operands.append_copy(operands)
+    for id in phis { arena.defs[id.raw - arena.base].kind = .Phi { first, count } }
 }

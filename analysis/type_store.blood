@@ -85,15 +85,25 @@ pub struct TypeStore {
 
     pub arenas: Vec<TypeArena> = []
     pub scopes: Vec<Scope> = []
+    pub def_types: DefTypes = DefTypes {}
     pub type_funs: Vec<TypeFun> = []
     pub user_funcs: Vec<UserDefinedFunctionData> = []
+    /// The first `live_logs` are in use. See `new_log`.
     pub logs: Vec<TxnLog> = []
+    priv live_logs: u32 = 0
+    /// What `name_of` answered last for each id of a name in a syntax tree. Ids of another tree can stand for other names.
+    priv tree_names: Vec<Name> = []
+    pub field_paths: FieldPaths = FieldPaths {}
     /// The modules that came from other stores, when modules are checked on several threads. See `cmp_age`.
     pub imports: Vec<Place> = []
     /// Whether any function type has been marked as deprecated, and the names of the properties that were. They only say where
     /// it is worth looking.
     pub has_deprecated_functions: bool = false
     pub deprecated_properties: Vec<Name> = []
+    /// Goes up when a type or pack that others may know already becomes something else. What was worked out about types is
+    /// still right while this stays the same. Whoever writes to a payload that isn't new has to count that too, if it
+    /// can happen while a module is checked; `set`, `bind` and `give_type` do it by themselves.
+    pub changes: u64 = 0
     /// The first one is empty: it is NO_TAGS.
     priv tag_lists: Vec<Vec<Name>> = [[]]
 
@@ -107,7 +117,7 @@ pub struct TypeStore {
 
 /// A `TypeArena`: the types that belong together, such as the interface types of one module.
 ///
-/// `runs` and `pack_runs` are the ranges of nodes it owns, `(first, end)`.
+/// `types` and `packs` are the nodes it owns.
 pub struct TypeArena {
     /// Once published, the module owns a read-only arena.
     pub frozen: bool = false
@@ -115,8 +125,25 @@ pub struct TypeArena {
     pub owning_module: Option<ModuleId> = .None
     pub type_count: u64 = 0
     pub pack_count: u64 = 0
-    priv runs: Vec<(u32, u32)> = []
-    priv pack_runs: Vec<(u32, u32)> = []
+    priv types: NodeRuns = NodeRuns {}
+    priv packs: NodeRuns = NodeRuns {}
+}
+
+/// Ranges of indexes, `(first, end)`. The one that grows is `first` to `end`, and `finished` has those before it.
+pub struct NodeRuns { finished: Vec<(u32, u32)> = [], first: u32 = 0, end: u32 = 0 }
+
+@inline(always)
+priv fn NodeRuns.add(mut r: NodeRuns, index: u32) {
+    if index != r.end { r.start(index) }
+    r.end = index + 1
+}
+
+/// From the first index of all to the last, `(first, end)`.
+pub fn NodeRuns.span(r: NodeRuns) -> (u32, u32) { (if r.finished.is_empty() { r.first } else { r.finished[0].0 }, r.end) }
+
+priv fn NodeRuns.start(mut r: NodeRuns, index: u32) {
+    if r.first != r.end { r.finished.push((r.first, r.end)) }
+    r.first = index
 }
 
 pub fn TypeStore.new() -> TypeStore {
@@ -132,19 +159,13 @@ pub fn TypeStore.new_arena(mut types: TypeStore) -> ArenaId {
     ArenaId { raw: types.arenas.len().to_u32() - 1 }
 }
 
-priv fn extend_run(mut runs: Vec<(u32, u32)>, index: u32) {
-    let n = runs.len()
-    if n > 0 && runs[n - 1].1 == index {
-        runs[n - 1].1 = index + 1
-    } else {
-        runs.push((index, index + 1))
-    }
-}
-
 /// `TypeArena::clear`: frees what the arena's types own. Their ids must not be used any more.
 pub fn TypeStore.clear_arena(mut types: TypeStore, arena: ArenaId) {
+    types.changes += 1
     let a = std.mem.replace(mut types.arenas[arena.raw], TypeArena { owning_module: types.arenas[arena.raw].owning_module })
-    for run in a.runs {
+    a.types.start(0)
+    a.packs.start(0)
+    for run in a.types.finished {
         for i in run.0..run.1 {
             match types.nodes[i].ty {
                 .PendingExpansion(p) => types.pending_expansions[p.raw] = PendingExpansionType { name: EMPTY_NAME }
@@ -160,7 +181,7 @@ pub fn TypeStore.clear_arena(mut types: TypeStore, arena: ArenaId) {
             types.nodes[i].bound_to = NO_TYPE
         }
     }
-    for run in a.pack_runs {
+    for run in a.packs.finished {
         for i in run.0..run.1 {
             match types.pack_nodes[i].tp {
                 .Pack(p) => types.packs[p.raw] = TypePack {}
@@ -176,46 +197,56 @@ pub fn TypeStore.clear_arena(mut types: TypeStore, arena: ArenaId) {
 
 /// `addTV`, and `addType` for a payload that `make_*` or a small variant made.
 pub fn TypeStore.add_type(mut types: TypeStore, arena: ArenaId, ty: Type) -> TypeId {
-    assert !types.arenas[arena.raw].frozen
     let id = TypeId { raw: types.nodes.len().to_u32() }
+    types.arenas[arena.raw].own_type(id.raw)
     let bound_to = if ty is .Bound(target) { target } else { NO_TYPE }
     types.nodes.push(TypeNode { ty, bound_to, arena })
-    types.arenas[arena.raw].type_count += 1
-    extend_run(mut types.arenas[arena.raw].runs, id.raw)
     id
 }
 
+@inline(always)
+priv fn TypeArena.own_type(mut a: TypeArena, index: u32) {
+    assert !a.frozen
+    a.type_count += 1
+    a.types.add(index)
+}
+
+@inline(always)
+priv fn TypeArena.own_pack(mut a: TypeArena, index: u32) {
+    assert !a.frozen
+    a.pack_count += 1
+    a.packs.add(index)
+}
+
 pub fn TypeStore.add_pack(mut types: TypeStore, arena: ArenaId, tp: TypePackVar) -> TypePackId {
-    assert !types.arenas[arena.raw].frozen
     let id = TypePackId { raw: types.pack_nodes.len().to_u32() }
+    types.arenas[arena.raw].own_pack(id.raw)
     types.pack_nodes.push(TypePackNode { tp, arena })
-    types.arenas[arena.raw].pack_count += 1
-    extend_run(mut types.arenas[arena.raw].pack_runs, id.raw)
     id
 }
 
 /// What the type is, without following it.
-@inline
+@inline(always)
 pub fn TypeStore.get(types: TypeStore, ty: TypeId) -> Type { types.nodes[ty.raw].ty }
 
-@inline
+@inline(always)
 pub fn TypeStore.get_pack(types: TypeStore, tp: TypePackId) -> TypePackVar { types.pack_nodes[tp.raw].tp }
 
 /// `get(follow(ty))`
-@inline
+@inline(always)
 pub fn TypeStore.followed(types: TypeStore, ty: TypeId) -> Type { types.nodes[types.follow(ty).raw].ty }
 
 /// `get(follow(tp))`
-@inline
+@inline(always)
 pub fn TypeStore.followed_pack(types: TypeStore, tp: TypePackId) -> TypePackVar {
     types.pack_nodes[types.follow_pack(tp).raw].tp
 }
 
 /// `ty->owningArena`
-@inline
+@inline(always)
 pub fn TypeStore.arena_of(types: TypeStore, ty: TypeId) -> ArenaId { types.nodes[ty.raw].arena }
 
-@inline
+@inline(always)
 pub fn TypeStore.arena_of_pack(types: TypeStore, tp: TypePackId) -> ArenaId { types.pack_nodes[tp.raw].arena }
 
 /// Changes the kind of a type: `emplaceType` and `asMutable(ty)->ty = ..`. The payload of `ty` is then what the type has,
@@ -224,12 +255,14 @@ pub fn TypeStore.arena_of_pack(types: TypeStore, tp: TypePackId) -> ArenaId { ty
 /// Keep binding with `bind`, which checks that the type doesn't become a cycle.
 pub fn TypeStore.set(mut types: TypeStore, id: TypeId, ty: Type) {
     assert !types.arenas[types.nodes[id.raw].arena.raw].frozen
+    types.changes += 1
     types.nodes[id.raw].ty = ty
     types.nodes[id.raw].bound_to = if ty is .Bound(target) { target } else { NO_TYPE }
 }
 
 pub fn TypeStore.set_pack(mut types: TypeStore, id: TypePackId, tp: TypePackVar) {
     assert !types.arenas[types.pack_nodes[id.raw].arena.raw].frozen
+    types.changes += 1
     types.pack_nodes[id.raw].tp = tp
 }
 
@@ -248,6 +281,7 @@ pub fn TypeStore.bind_pack(mut types: TypeStore, tp: TypePackId, target: TypePac
 /// Makes `ty` what `value` is, and takes over its payload. A type that stays the same kind keeps its payload's id, so
 /// that a `TableId` someone holds sees the change, as upstream's pointer would.
 pub fn TypeStore.give_type(mut types: TypeStore, ty: TypeId, value: Type) {
+    types.changes += 1
     match (types.get(ty), value) {
         (.Free(old), .Free(new)) => types.frees[old.raw] = types.frees[new.raw]
         (.Generic(old), .Generic(new)) => types.generics[old.raw] = types.generics[new.raw]
@@ -260,6 +294,7 @@ pub fn TypeStore.give_type(mut types: TypeStore, ty: TypeId, value: Type) {
 }
 
 pub fn TypeStore.give_pack(mut types: TypeStore, tp: TypePackId, value: TypePackVar) {
+    types.changes += 1
     match (types.get_pack(tp), value) {
         (.Free(old), .Free(new)) => types.free_packs[old.raw] = types.free_packs[new.raw]
         (.Pack(old), .Pack(new)) => types.packs.swap(old.raw.to_u64(), new.raw.to_u64())
@@ -325,7 +360,7 @@ pub fn TypeStore.copy_pack(mut types: TypeStore, tp: TypePackVar) -> TypePackVar
 // Following
 
 /// Follow BoundTypes until we get to something real
-@inline
+@inline(always)
 pub fn TypeStore.follow(types: TypeStore, ty: TypeId) -> TypeId {
     let next = types.nodes[ty.raw].bound_to
     if next == NO_TYPE { ty } else { types.follow_chain(next) }
@@ -600,7 +635,19 @@ pub fn TypeStore.tags_contain(types: TypeStore, tags: Tags, tag: Name) -> bool {
 
 /// The name in this store for a name of a syntax tree.
 pub fn TypeStore.name_of(mut types: TypeStore, tree: luau.ast.Ast, name: luau.ast.Name) -> Name {
-    types.names.intern(tree.names.bytes(name))
+    if name == luau.ast.NO_NAME { return EMPTY_NAME }
+    let text = tree.names.bytes(name)
+    let i = name.raw.to_u64()
+    if i < types.tree_names.len() {
+        // Comparing the text is cheaper than looking it up, and right for any tree.
+        let known = types.tree_names[i]
+        if types.names.bytes(known) == text { return known }
+    } else {
+        while types.tree_names.len() <= i { types.tree_names.push(EMPTY_NAME) }
+    }
+    let found = types.names.intern(text)
+    types.tree_names[i] = found
+    found
 }
 
 /// Publish the completed module. Arena disposal does not alter any surviving types.

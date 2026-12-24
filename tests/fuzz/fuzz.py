@@ -17,7 +17,9 @@ import tempfile
 import time
 
 import chaos
+import frames
 import grammar
+import hot
 import inferred
 import mutate
 import projects
@@ -29,7 +31,7 @@ from reduce import reduce_source
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 REF = os.path.join(os.environ.get("LUAU_REF", os.path.expanduser("~/.cache/luau-blood-ref/luau")), "build")
-OURS = os.path.join(ROOT, "build")
+OURS = os.path.abspath(os.environ.get("BLUAU_BUILD", os.path.join(ROOT, "build")))
 GIB = 1 << 30
 
 Result = collections.namedtuple("Result", "status out err cpu rss")
@@ -67,6 +69,10 @@ class Sources:
             return inferred.program(rng)
         if kind == "runtime":
             return runtime.program(rng)
+        if kind == "frames":
+            return frames.program(rng)
+        if kind == "hot":
+            return hot.program(rng)
         if kind == "chaos":
             return chaos.program(rng)
         if kind == "scenario":
@@ -86,7 +92,7 @@ class Sources:
         if kind == "broken-project":
             return mutate.mutate(rng, projects.program(rng), lambda: projects.program(rng), size)
         if kind == "mixed":  # mutations of generated programs
-            base = rng.choice([grammar, typed, inferred, runtime, chaos, scenarios]).program(rng)
+            base = rng.choice([grammar, typed, inferred, runtime, chaos, scenarios, hot, frames]).program(rng)
             return mutate.mutate(rng, base, other, size)
         raise SystemExit("fuzz: unknown source " + kind)
 
@@ -109,7 +115,12 @@ class Mode:
 
 
 CODE = "grammar grammar typed inferred chaos runtime scenario mutant mutant mutant mutant mixed nested"
-RUNNING = "runtime runtime chaos chaos scenario scenario mutant mixed"
+# The same program interpreted, compiled up front and compiled while it runs, after so many calls and iterations of loops,
+# also while the collector works at every safe point and while memory moves
+WHEN = ["", "--codegen"] + ["--codegen-lazy BLUAU_VM_THRESHOLD=%d" % n for n in (0, 1, 2, 7, 30, 100)]
+DISTURBED = ["", "", " BLUAU_VM_STRESS=1", " BLUAU_VM_SHUFFLE=1", " BLUAU_VM_STRESS=1 BLUAU_VM_SHUFFLE=1", " BLUAU_VM_STRESS=2"]
+TIERS = ["%s | %s%s" % (o, w, d) for o in ("-O1", "-O2", "-O0", "-O2 -g2", "-O1 -g0") for w in WHEN for d in DISTURBED]
+RUNNING = "runtime runtime chaos chaos hot frames scenario scenario mutant mixed"
 MODES = {
     "ast": Mode("luau-ast", "bluau-ast", [""], 1, CODE),
     "binary": Mode("luau-compile --binary", "bluau-compile --binary", COMPILE, 50, CODE),
@@ -121,6 +132,7 @@ MODES = {
     "lazy": Mode("luau --codegen-lazy", "bluau --codegen-lazy", ["-O1", "-O2"], 20, RUNNING, run=True),
     "shuffle": Mode("luau --codegen-cold", "bluau-vm --codegen", [""], 1, RUNNING, run=True, env={"BLUAU_VM_SHUFFLE": "1"}, cpu=20),
     "native-stress": Mode("luau --codegen-cold", "bluau-vm --codegen", [""], 1, RUNNING, run=True, env={"BLUAU_VM_STRESS": "1", "BLUAU_VM_SHUFFLE": "1"}, cpu=20),
+    "tiers": Mode("luau", "bluau-vm", TIERS, 1, "hot hot hot hot frames frames frames frames runtime chaos scenario mutant mixed", run=True, cpu=4),
     "analyze": Mode("luau-analyze -j1", "bluau-analyze -j1", ANALYZE, 20, "grammar typed typed inferred inferred inferred mutant mutant mutant mixed nested", cpu=5, size=6000),
     "require": Mode("luau", "bluau", ["-O1", "-O2 -g2", "-O0"], 10, "project project project broken-project", run=True, folder=True),
     "config": Mode("luau-analyze -j1", "bluau-analyze -j1", ["", "--solver=old", "--mode=strict", "--formatter=plain", "--formatter=gnu --annotate"], 10, "project project broken-project", cpu=5, folder=True),
@@ -176,6 +188,17 @@ def out_of_memory(r):
 
 def same(a, b):
     return a.status == b.status and clean(a.out) == clean(b.out) and clean(a.err) == clean(b.err)
+
+
+TRIGONOMETRY = re.compile(rb"\b(sin|cos|tan|asin|acos|atan|atan2|angle)\b")
+LONG_NUMBER = re.compile(rb"\d+\.\d{12,}(?:e[-+]\d+)?")
+
+
+def rounded(r):
+    """The last bit of trigonometry is another one upstream, see docs/differences.md."""
+    def fix(data):
+        return LONG_NUMBER.sub(lambda m: b"%.13g" % float(m.group(0)), data)
+    return r._replace(out=fix(r.out), err=fix(r.err))
 
 
 GENERIC = re.compile(rb"\bg\d+\b")
@@ -255,7 +278,8 @@ def signature(a, b):
     if crashed(b):
         trap = re.search(rb"blood (trap|crash|failure): .*", b.err)
         frames = re.findall(rb"^\s*(?:at |#\d+ |in )([\w.#]+)", b.err[trap.start():] if trap else b"", re.M)
-        text = trap.group(0) if trap else b"signal %d" % -b.status if b.status < 0 else b"status %d" % b.status
+        frames = [f if not f.startswith(b"0x") else b"*" + f[-3:] for f in frames]  # the same place at another address
+        text = re.sub(rb"addr=0x[0-9a-f]+", b"", trap.group(0)) if trap else b"signal %d" % -b.status if b.status < 0 else b"status %d" % b.status
         return "crash " + re.sub(rb"\d{3,}", b"N", text).decode("utf-8", "replace")[:90] + " " + b" ".join(frames[:3]).decode()
     if clean(a.err) != clean(b.err):
         x, y = first_difference(clean(a.err), clean(b.err))
@@ -271,11 +295,21 @@ class Bench:
 
     def __init__(self, name, folder):
         self.name, self.mode, self.dir = name, MODES[name], folder
+        self.kept = None  # what upstream answered last
         self.varied = False  # whether upstream had several answers for a program that judge_one found to be the same
-        self.env = dict(os.environ, **self.mode.env) if self.mode.env else None
         os.makedirs(folder, exist_ok=True)
 
+    def settings(self, variant):
+        """The environment variables of our command with this variant."""
+        found = dict(self.mode.env or {})
+        found.update(x.split("=", 1) for x in variant.partition("|")[2].split() if re.match(r"[A-Z_]+=", x))
+        return found
+
     def command(self, which, variant, files):
+        # behind a | stand flags and environment variables that only ours gets
+        variant, _, own = variant.partition("|")
+        if which == "ours":
+            variant += " " + " ".join(x for x in own.split() if not re.match(r"[A-Z_]+=", x))
         parts = (self.mode.ref if which == "ref" else self.mode.ours).split()
         folder = REF if which == "ref" and not parts[0].startswith("fuzz-") else OURS
         return [os.path.join(folder, parts[0])] + parts[1:] + variant.split() + files
@@ -283,13 +317,24 @@ class Bench:
     def ref(self, variant, files, cpu=None):
         return execute(self.command("ref", variant, files), self.dir, cpu or self.mode.cpu)
 
+    def first_ref(self, variant, files, cpu=None):
+        """The same, but variants that only differ in what ours gets share one run."""
+        key = (variant.partition("|")[0].strip(), tuple(files), cpu)
+        if "|" not in variant:
+            return self.ref(variant, files, cpu)
+        if self.kept is None or self.kept[0] != key:
+            self.kept = key, self.ref(variant, files, cpu)
+        return self.kept[1]
+
     def ours(self, variant, files, cpu=None):
-        return execute(self.command("ours", variant, files), self.dir, cpu or self.mode.cpu, self.env)
+        env = self.settings(variant)
+        return execute(self.command("ours", variant, files), self.dir, cpu or self.mode.cpu, dict(os.environ, **env) if env else None)
 
     def name_of(self, index):
         return "p%d%s" % (index, "/main.luau" if self.mode.folder else ".luau")
 
     def write(self, name, source):
+        self.kept = None
         if not self.mode.folder:
             with open(os.path.join(self.dir, name), "wb") as f:
                 f.write(source)
@@ -340,18 +385,19 @@ class Bench:
         together, alone = renamed(self.ref(variant, files)), [renamed(self.ref(variant, [f])) for f in files]
         return clean(together.out) != clean(b"".join(r.out for r in alone)) or clean(together.err) != clean(b"".join(r.err for r in alone))
 
-    def alike(self, a, b, sources):
+    def alike(self, variant, a, b, sources):
         """The collector's test mode changes when entries of tables go away, and with that their order."""
         if same(a, b):
             return True
-        if not self.mode.env or a.status != b.status or crashed(b):
+        if "BLUAU_VM_STRESS" not in self.settings(variant) or a.status != b.status or crashed(b):
             return False
         weak = any(b"__mode" in s for s in sources)
         return weak or all(shuffled(x) == shuffled(y) for x, y in ((a.out, b.out), (a.err, b.err)))
 
     def judge(self, variant, files, cpu=None):
         """Compares both sides on some files. Answers (verdict, a, b)."""
-        a = self.ref(variant, files, cpu)
+        slowed = {"BLUAU_VM_STRESS", "BLUAU_VM_SHUFFLE"} & set(self.settings(variant))
+        a = self.first_ref(variant, files, cpu)
         if timed_out(a) or a.status < 0 or a.status > 128:
             # nothing to compare with, but ours must not crash (check looks at the files of a batch one by one)
             b = self.ours(variant, files, cpu) if len(files) == 1 else a
@@ -359,7 +405,7 @@ class Bench:
                 return "crash without an answer", a, b
             return "upstream timeout" if timed_out(a) else "upstream crash", a, b
         # The stress mode is slower by design
-        allowed = max(4, int(a.cpu * 20) + 2) if not self.mode.env else self.mode.cpu * 3
+        allowed = max(4, int(a.cpu * 20) + 2) if not slowed else self.mode.cpu * 3
         b = self.ours(variant, files, allowed)
         if len(files) > 1 and self.name in ("analyze", "complete"):
             a, b = renamed(a), renamed(b)
@@ -367,15 +413,17 @@ class Bench:
             a, b = printable(a), printable(b)
         if self.name in ("analyze", "complete") and not same(a, b) and same(uncycled(a), uncycled(b)):
             return "same" if len(files) > 1 else "names", a, b
-        if same(a, b) or self.mode.env and self.alike(a, b, [self.read(f) for f in files]):
+        if same(a, b) or slowed and self.alike(variant, a, b, [self.read(f) for f in files]):
             if b.rss > a.rss * 4 + 150:
                 return "memory", a, b
-            if b.cpu > a.cpu * 15 + 1 and not self.mode.env:
+            if b.cpu > a.cpu * 15 + 1 and not slowed:
                 return "slow", a, b
+            return "same", a, b
+        if self.mode.run and not crashed(b) and any(TRIGONOMETRY.search(self.read(f)) for f in files) and same(rounded(a), rounded(b)):
             return "same", a, b
         if out_of_memory(a) or out_of_memory(b) and not crashed(b):
             return "out of memory", a, b
-        if self.mode.env and timed_out(b):
+        if slowed and timed_out(b):
             return "stress timeout", a, b
         return "different", a, b
 
@@ -451,7 +499,7 @@ def worker(number, args, queue):
                 sources[name] = source
             # every variant in turn, or all of them
             chosen = variants if args.all else [variants[(b // len(kinds) + j * 7) % len(variants)] for j in range(min(args.variants, len(variants)))]
-            for variant in dict.fromkeys(chosen):
+            for variant in sorted(dict.fromkeys(chosen), key=lambda v: v.partition("|")[0]):
                 counts["runs"] += len(files)
                 check(bench, args, variant, files, sources, kind, counts, queue)
             counts["programs"] += len(files)
@@ -511,28 +559,54 @@ def check_one(bench, args, variant, name, source, kind, counts, queue):
     base = save(args.out, bench.name, variant, sig, stem(name), source, a, b, {"seed": args.seed, "source": kind, "index": int(stem(name)[1:])})
     if base:
         if args.reduce and verdict in ("different", "upstream crash", "crash without an answer", "memory", "slow"):
-            small = shrink(bench, variant, source, sig, verdict, args.reduce)
+            small, small_variant = shrink(bench, variant, source, sig, verdict, args.reduce, name=name)
             with open(base + ".min.luau", "wb") as f:
                 f.write(small)
+            with open(base + ".json") as f:
+                info = json.load(f)
+            with open(base + ".json", "w") as f:
+                json.dump(dict(info, min_variant=small_variant), f, indent=1)
         queue.put(("found", sig, base))
     return True
 
 
-def shrink(bench, variant, source, sig, verdict, seconds, loose=False):
-    """The smallest program with the same signature that `seconds` of trying give."""
+def moments(variant):
+    """The same variant with other thresholds: when a function is compiled depends on all that ran before."""
+    found = re.search(r"THRESHOLD=(\d+)", variant)
+    if not found:
+        return [variant]
+    others = [n for n in ("0", "1", "2", "3", "5", "7", "10", "15", "20", "30", "50", "100") if n != found.group(1)]
+    return [variant] + [variant.replace(found.group(0), "THRESHOLD=" + n) for n in others]
+
+
+def shrink(bench, variant, source, sig, verdict, seconds, loose=False, name=None):
+    """The smallest program with the same signature that `seconds` of trying give, and the variant that shows it."""
+    name = name or bench.name_of(99999999)
+    options = moments(variant)
+
     def fails(candidate):
-        bench.write(bench.name_of(99999999), candidate)
-        v, a, b = bench.judge(variant, [bench.name_of(99999999)], 3)
+        bench.write(name, candidate)
+        for v in list(options):
+            if fails_with(v):
+                options.remove(v)
+                options.insert(0, v)  # likely the next one too
+                return True
+        return False
+
+    def fails_with(variant):
+        v, a, b = bench.judge(variant, [name], 3)
         if v != verdict:
             return False
         if v == "upstream crash":
             return True
         if v == "different" and not crashed(b) and not timed_out(b):
             # not the kind of difference that comes and goes
-            if not all(same(a, bench.ref(variant, [bench.name_of(99999999)], 3)) for _ in range(2)):
+            if not all(same(a, bench.ref(variant, [name], 3)) for _ in range(2)):
                 return False
         return v in ("memory", "slow") or loose or signature(a, b).split(" ")[0:3] == sig.split(" ")[0:3]
-    return reduce_source(source, fails, seconds)
+
+    small = reduce_source(source, fails, seconds)
+    return small, options[0]
 
 
 def digest(path):
@@ -630,10 +704,12 @@ def command_recheck(args):
                         shown = b"(%d files)" % len(sources)
                     else:
                         path = base + (".min.luau" if os.path.exists(base + ".min.luau") else ".luau")
+                        info["variant"] = info.get("min_variant", info["variant"]) if path.endswith(".min.luau") else info["variant"]
+                        where = bench.name_of(int(stem(name)[1:]))  # its length matters for when the collector runs
                         with open(path, "rb") as f:
                             shown = f.read()
-                        bench.write(bench.name_of(0), shown)
-                        verdict, a, b = bench.judge_one(info["variant"], bench.name_of(0))
+                        bench.write(where, shown)
+                        verdict, a, b = bench.judge_one(info["variant"], where)
                     if verdict in ("same", "unstable", "names"):
                         continue
                     gone = False
@@ -641,11 +717,15 @@ def command_recheck(args):
                     if args.shrink and "files" not in info and len(shown) > 60 and gone_through.setdefault(folder, 0) < 2:
                         gone_through[folder] += 1
                         sig = signature(a, b) if b else verdict
-                        shown = shrink(bench, info["variant"], shown, sig, verdict, args.shrink)
+                        shown, info["variant"] = shrink(bench, info["variant"], shown, sig, verdict, args.shrink, name=where)
                         with open(base + ".min.luau", "wb") as f:
                             f.write(shown)
-                        bench.write(bench.name_of(0), shown)
-                        verdict, a, b = bench.judge_one(info["variant"], bench.name_of(0))
+                        with open(base + ".json") as f:
+                            saved = json.load(f)
+                        with open(base + ".json", "w") as f:
+                            json.dump(dict(saved, min_variant=info["variant"]), f, indent=1)
+                        bench.write(where, shown)
+                        verdict, a, b = bench.judge_one(info["variant"], where)
                     print("==== %s %s [%s] %s: %s" % (os.path.join(mode, folder), name[:-5], info["variant"], verdict, signature(a, b) if b else a.status))
                     if args.verbose:
                         if len(shown) <= args.verbose:
@@ -674,14 +754,17 @@ def command_reduce(args):
     variant = args.variant if args.variant is not None else info.get("variant", MODES[mode].variants[0])
     with tempfile.TemporaryDirectory(prefix="bluau-fuzz-", dir=args.tmp) as top:
         bench = Bench(mode, top)
-        bench.write(bench.name_of(0), source)
-        verdict, a, b = bench.judge_one(variant, bench.name_of(0))
+        where = os.path.basename(args.file) if not bench.mode.folder else bench.name_of(0)
+        bench.write(where, source)
+        verdict, a, b = bench.judge_one(variant, where)
         if verdict in ("same", "unstable", "names"):
             print("fuzz: both sides agree on %s (%s)" % (args.file, verdict), file=sys.stderr)
             return 1
         sig = signature(a, b) if b else verdict
         print("fuzz: %s: %s" % (verdict, sig), file=sys.stderr)
-        sys.stdout.buffer.write(shrink(bench, variant, source, sig, verdict, args.time, args.loose))
+        small, variant = shrink(bench, variant, source, sig, verdict, args.time, args.loose, where)
+        print("fuzz: --variant=%r" % variant, file=sys.stderr)
+        sys.stdout.buffer.write(small)
     return 0
 
 
@@ -737,7 +820,7 @@ def main():
     q.add_argument("--count", type=int, default=1 << 40)
     q.add_argument("--time", type=float, default=60, help="seconds")
     q.add_argument("--jobs", type=int, default=2)
-    q.add_argument("--sources", help="comma-separated: grammar typed inferred runtime chaos scenario mutant mixed nested corpus")
+    q.add_argument("--sources", help="comma-separated: grammar typed inferred runtime chaos hot frames scenario mutant mixed nested corpus")
     q.add_argument("--variant", help="flags to use instead of all combinations, several with commas")
     q.add_argument("--variants", type=int, default=1, help="how many combinations of flags each program gets")
     q.add_argument("--all", action="store_true", help="every combination of flags for each program")

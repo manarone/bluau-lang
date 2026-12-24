@@ -1,0 +1,619 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// The library functions for short strings that programs call most, without a call frame and without the rest of the VM. The
+/// interpreter loop uses them for FASTCALL and CALL.
+///
+/// They don't run the collector, so the loop only calls them if it isn't due.
+namespace luau.vm
+
+/// `string.sub` with a result of up to 24 bytes, or the whole string. Returns `NONE` for a longer one.
+@inline(never) @overflow(wrap)
+fn quick_sub(mut strings: Vec<Str>, mut slots: Slots, mut table: StringTable, mut total: u64, mut memcats: Vec<u64>, currentwhite: u8, memcat: u8, s: u64, i: i32, j: i32) -> u32 {
+    let len = strings[s].len.to_u64()
+    let r = luau.vm.kernel.sub_range(i, j, len)
+    let n = r.to - r.from
+    if n == len { return s.to_u32() }
+    if n > FEW_BYTES { return NONE }
+    let (a, b, c) = if len <= 24 { load_few(strings[s].few, r.from, n) } else { load_few(strings[s].many, r.from, n) }
+    let q = find_quick(strings, mut slots.marks, table.quick, currentwhite, a, b, c, n)
+    if q != NONE { return q }
+    intern_few_slowly(mut strings, mut slots, mut table, mut total, mut memcats, a, b, c, n, currentwhite, memcat)
+}
+
+/// The byte that `string.char` makes of a number, 256 or more if it's not allowed.
+@inline(always) fn char_of(x: f64) -> u64 { num_to_int(x).to_u32().to_u64() }
+
+/// `string.char` with up to three arguments. Returns `NONE` if one of them isn't a byte.
+@inline(never) @overflow(wrap)
+fn quick_char(
+    mut strings: Vec<Str>, mut slots: Slots, mut table: StringTable, mut total: u64, mut memcats: Vec<u64>, currentwhite: u8, memcat: u8, x: f64, y: f64, z: f64, n: u64,
+) -> u32 {
+    let (a, b, c) = (char_of(x), char_of(y), char_of(z))
+    if a | b | c >= 256 { return NONE }
+    intern_few(mut strings, mut slots, mut table, mut total, mut memcats, a | (b << 8) | (c << 16), 0, 0, n, currentwhite, memcat)
+}
+
+/// `tostring` of a number.
+@inline(never)
+fn intern_number(mut strings: Vec<Str>, mut slots: Slots, mut table: StringTable, mut total: u64, mut memcats: Vec<u64>, currentwhite: u8, memcat: u8, x: f64) -> u32 {
+    let (a, b, c, n) = num_to_few(x)
+    intern_few(mut strings, mut slots, mut table, mut total, mut memcats, a, b, c, n, currentwhite, memcat)
+}
+
+/// `string.byte` with up to 64 results, which go to the stack from `res` on, below `limit`. Returns how many there are, or 0 if the
+/// function has to be called.
+@inline(never) @overflow(wrap)
+fn quick_bytes(strings: Vec<Str>, mut stack: Vec<Value>, res: u64, limit: u64, s: u64, i: i32, j: i32, nresults: i32) -> u64 {
+    let text: [u8] = strings[s].bytes()
+    let r = luau.vm.kernel.sub_range(i, j, text.len())
+    let n = r.to - r.from
+    let wanted = if nresults == LUA_MULTRET { n } else { nresults.to_u64() }
+    if n == 0 || n > 64 || wanted > 64 || res + wanted > limit { return 0 }
+    let bytes: [u8] = text[r.from..r.to]
+    let to: [Value] = stack.slice_mut(res, res + wanted)
+    for k in 0..wanted { to[k] = if k < bytes.len() { Value.num(bytes[k].to_f64()) } else { NIL } }
+    wanted
+}
+
+/// Whether `quick_string` may be able to run a library function.
+@inline(always) fn is_quick_string(f: u32) -> bool { f == FN_STR_SUB || f == FN_STR_BYTE || f == FN_STR_LEN }
+
+/// Runs a function of the string library that is at `ra` on the stack, followed by `n` arguments, and replaces it by its results.
+/// Returns how many there are, or 0 if the function has to be called.
+@inline(never) @overflow(wrap)
+fn quick_string(
+    mut strings: Vec<Str>, mut slots: Slots, mut table: StringTable, mut total: u64, mut memcats: Vec<u64>, currentwhite: u8, memcat: u8, mut stack: Vec<Value>, f: u32, ra: u64,
+    n: u64, nresults: i32, limit: u64,
+) -> u64 {
+    if n == 0 { return 0 }
+    let v = stack[ra + 1]
+    // the second and the third argument are integers for all of these functions
+    let i: i32 = 1
+    let j: i32 = -1
+    if n >= 2 {
+        if stack[ra + 2].tag != LUA_TNUMBER { return 0 }
+        i = num_to_int(stack[ra + 2].as_num())
+        if n >= 3 {
+            if stack[ra + 3].tag != LUA_TNUMBER { return 0 }
+            j = num_to_int(stack[ra + 3].as_num())
+        }
+    }
+    if v.tag != LUA_TSTRING { return 0 }
+    match f {
+        FN_STR_BYTE => quick_bytes(strings, mut stack, ra, limit, v.bits, i, if n >= 3 { j } else { luau.vm.kernel.byte_position(i, strings[v.bits].len.to_u64()) }, nresults),
+        FN_STR_SUB => {
+            if n < 2 || nresults > 1 { return 0 }
+            let r = quick_sub(mut strings, mut slots, mut table, mut total, mut memcats, currentwhite, memcat, v.bits, i, j)
+            if r == NONE { return 0 }
+            stack[ra] = Value.str(StrId { raw: r })
+            1
+        },
+        FN_STR_LEN => {
+            if nresults > 1 { return 0 }
+            stack[ra] = Value.num(strings[v.bits].len.to_f64())
+            1
+        },
+        _ => 0,
+    }
+}
+
+/// Whether `Vm.quick_library` may be able to run a library function: `table.concat` and those for strings, utf8 and buffers, which
+/// have their ids in a row.
+@inline(always) @overflow(wrap) fn is_quick_library(f: u32) -> bool { f - FN_STR_BYTE <= FN_BUF_WRITEVECTORF32X3 - FN_STR_BYTE || f == FN_TAB_CONCAT }
+
+/// Runs a library function that is at `ra` on the stack, followed by `n` arguments, and replaces it by its results. Returns how many
+/// there are, or -1 if the function has to be called.
+///
+/// This has the common cases of functions that are cheap compared to a call. It raises no error, calls nothing and doesn't run the
+/// collector; whatever needs that, like an argument of another type, is left to the function itself, which starts all over.
+@inline(never) @overflow(wrap)
+fn Vm.quick_library(mut vm: Vm, f: u32, ra: u64, n: u64, nresults: i32) -> i32 {
+    if n == 0 { return -1 }
+    let first = vm.cur.stack[ra + 1]
+    let count: i32 = if first.tag == LUA_TSTRING {
+        let s = first.as_str()
+        match f {
+            FN_STR_FIND => vm.quick_find(s, ra, n, true),
+            FN_STR_MATCH => vm.quick_find(s, ra, n, false),
+            FN_STR_GSUB => vm.quick_gsub(s, ra, n),
+            FN_STR_FORMAT => vm.quick_format(s, ra, n),
+            FN_STR_LOWER => vm.quick_case(s, ra, 'A'),
+            FN_STR_UPPER => vm.quick_case(s, ra, 'a'),
+            FN_STR_REVERSE => {
+                let out = vm.take_buffer()
+                luau.vm.kernel.push_reverse(vm.str_bytes(s), mut out)
+                vm.put_built(ra, move out)
+            },
+            FN_STR_REP => vm.quick_rep(s, ra, n),
+            FN_STR_SPLIT => vm.quick_split(s, ra, n),
+            FN_UTF_LEN => {
+                if n != 1 { return -1 }
+                let r = luau.vm.kernel.utf8_len(vm.str_bytes(s), 1, -1) ?? .Invalid { at: 0 }
+                let .Count { n: chars } = r else { return -1 }
+                vm.cur.stack[ra] = Value.num(chars.to_f64())
+                1
+            },
+            FN_BUF_FROMSTRING => {
+                let b = vm.heap.new_buffer(copy_bytes(vm.str_bytes(s)), vm.cur.activememcat)
+                vm.cur.stack[ra] = Value.buffer(b)
+                1
+            },
+            _ => -1,
+        }
+    } else if first.tag == LUA_TNUMBER {
+        match f {
+            FN_STR_CHAR => vm.quick_chars(ra, n),
+            FN_UTF_CHAR => vm.quick_utf8_char(ra, n),
+            _ => -1,
+        }
+    } else if first.tag == LUA_TBUFFER {
+        vm.quick_buffer(f, first.bits, ra, n)
+    } else if f == FN_TAB_CONCAT && first.tag == LUA_TTABLE {
+        vm.quick_concat(first.bits, ra, n)
+    } else {
+        -1
+    }
+    if count < 0 { return count }
+    if nresults >= 0 {
+        for i in count..nresults { vm.cur.stack[ra + i.to_u64()] = NIL }
+        return nresults
+    }
+    count
+}
+
+/// An optional integer argument, which is number `i` of `n`; `.None` if it has another type.
+@inline(always)
+fn Vm.quick_integer(vm: Vm, ra: u64, n: u64, i: u64, def: i32) -> Option<i32> {
+    if i > n { return .Some(def) }
+    let v = vm.cur.stack[ra + i]
+    if v.tag == LUA_TNUMBER { .Some(num_to_int(v.as_num())) } else if v.tag == LUA_TNIL { .Some(def) } else { .None }
+}
+
+/// Puts the string in a buffer from `take_buffer` on the stack as the only result. Gives -1 if it is too long.
+@inline(never)
+fn Vm.put_built(mut vm: Vm, at: u64, move out: std.bytes.Bytes) -> i32 {
+    if out.len() > MAXSSIZE { return -1 }
+    let s = vm.heap.new_str(out, vm.cur.activememcat)
+    vm.cur.stack[at] = Value.str(s)
+    if out.cap() <= MAX_SCRATCH {
+        out.clear()
+        vm.scratch = move out
+    }
+    1
+}
+
+/// `string.char` with more than one argument.
+@overflow(wrap)
+fn Vm.quick_chars(mut vm: Vm, ra: u64, n: u64) -> i32 {
+    if n > 24 { return -1 }
+    let w: [u64; 3] = [0; 3]
+    for i in 0..n {
+        let v = vm.cur.stack[ra + 1 + i]
+        let c = char_of(v.as_num())
+        if v.tag != LUA_TNUMBER || c >= 256 { return -1 }
+        w[i / 8] |= c << (i % 8 * 8)
+    }
+    let s = vm.heap.new_few(w[0], w[1], w[2], n, vm.cur.activememcat)
+    vm.cur.stack[ra] = Value.str(s)
+    1
+}
+
+fn Vm.quick_utf8_char(mut vm: Vm, ra: u64, n: u64) -> i32 {
+    let out = vm.take_buffer()
+    for i in 1..n + 1 {
+        let v = vm.cur.stack[ra + i]
+        let ok = v.tag == LUA_TNUMBER && try {
+            luau.vm.kernel.push_utf8_char(num_to_int(v.as_num()), 0, mut out)?
+            true
+        } catch { _ => false }
+        if !ok {
+            out.clear()
+            vm.scratch = move out
+            return -1
+        }
+    }
+    vm.put_built(ra, move out)
+}
+
+/// Changes the case of the ASCII letters from `from` on, `'a'` or `'A'`, in the eight bytes of a word.
+@inline(always) @overflow(wrap)
+fn swap_case(w: u64, from: u8) -> u64 {
+    let low = w & 0x7f7f7f7f7f7f7f7f
+    let at_least = low + (128 - from.to_u64()) * 0x0101010101010101
+    let above = low + (128 - from.to_u64() - 26) * 0x0101010101010101
+    w ^ (((at_least & ~above & ~w) & 0x8080808080808080) >> 2)
+}
+
+/// `string.lower` and `string.upper`: changes the letters from `from` on.
+fn Vm.quick_case(mut vm: Vm, s: StrId, ra: u64, from: u8) -> i32 {
+    let len = vm.heap.strings[s.raw].len.to_u64()
+    if len <= FEW_BYTES {
+        let few: [u8] = vm.heap.strings[s.raw].few
+        let (a, b, c) = (std.bytes.load_u64_le(few, 0), std.bytes.load_u64_le(few, 8), std.bytes.load_u64_le(few, 16))
+        let r = vm.heap.new_few(swap_case(a, from), swap_case(b, from), swap_case(c, from), len, vm.cur.activememcat)
+        vm.cur.stack[ra] = Value.str(r)
+        return 1
+    }
+    let out = vm.take_buffer()
+    if from == 'a' { luau.vm.kernel.push_upper(vm.str_bytes(s), mut out) } else { luau.vm.kernel.push_lower(vm.str_bytes(s), mut out) }
+    vm.put_built(ra, move out)
+}
+
+fn Vm.quick_rep(mut vm: Vm, s: StrId, ra: u64, n: u64) -> i32 {
+    if n < 2 || vm.cur.stack[ra + 2].tag != LUA_TNUMBER { return -1 }
+    let times = num_to_int(vm.cur.stack[ra + 2].as_num())
+    let ok = try {
+        luau.vm.kernel.check_repeat(vm.str_bytes(s).len(), times)?
+        true
+    } catch { _ => false }
+    if !ok { return -1 }
+    let out = vm.take_buffer()
+    luau.vm.kernel.push_repeat(vm.str_bytes(s), times, mut out)
+    vm.put_built(ra, move out)
+}
+
+/// Puts capture `i` of the last match, which was in `s`, on the stack.
+@inline(always)
+fn Vm.put_capture(mut vm: Vm, s: StrId, i: u64, at: u64) {
+    let v = match vm.matcher.capture_at(i) {
+        .Text { from, to } => Value.str(vm.heap.new_substr(s, from, to, vm.cur.activememcat)),
+        .Position { at: position } => Value.num(position.to_f64()),
+    }
+    vm.cur.stack[at] = v
+}
+
+/// `string.find` and `string.match`
+@overflow(wrap)
+fn Vm.quick_find(mut vm: Vm, s: StrId, ra: u64, n: u64, find: bool) -> i32 {
+    if n < 2 || vm.cur.stack[ra + 2].tag != LUA_TSTRING { return -1 }
+    let p = vm.cur.stack[ra + 2].as_str()
+    let .Some(init) = vm.quick_integer(ra, n, 3, 1) else { return -1 }
+    let text: [u8] = vm.heap.strings[s.raw].bytes()
+    let .Some(from) = luau.vm.kernel.find_start(init, text.len()) else {
+        // start after string's end? cannot find anything
+        vm.cur.stack[ra] = NIL
+        return 1
+    }
+    let known = vm.heap.patterns.prepare(p.raw, vm.heap.strings[p.raw].bytes())
+    if find && ((n >= 4 && !vm.cur.stack[ra + 4].is_false()) || (if known { vm.heap.patterns.program(p.raw).plain } else { luau.vm.kernel.is_plain_pattern(vm.heap.strings[p.raw].bytes()) })) {
+        let .Some(at) = luau.vm.kernel.find_plain(vm.heap.strings[s.raw].bytes(), vm.heap.strings[p.raw].bytes(), from) else {
+            vm.cur.stack[ra] = NIL
+            return 1
+        }
+        vm.cur.stack[ra] = Value.num((at + 1).to_f64())
+        vm.cur.stack[ra + 1] = Value.num((at + vm.heap.strings[p.raw].len.to_u64()).to_f64())
+        return 2
+    }
+    if !known || vm.hooks.interrupt || ra + 2 + vm.heap.patterns.program(p.raw).captures + EXTRA_STACK > vm.cur.stacksize { return -1 }
+    if !vm.heap.patterns.program(p.raw).search(mut vm.matcher, vm.heap.strings[s.raw].bytes(), from) {
+        vm.cur.stack[ra] = NIL
+        return 1
+    }
+    let k = ra
+    if find {
+        vm.cur.stack[ra] = Value.num((vm.matcher.start + 1).to_f64())
+        vm.cur.stack[ra + 1] = Value.num(vm.matcher.end.to_f64())
+        k += 2
+    }
+    let count = vm.matcher.capture_count(!find)
+    for i in 0..count { vm.put_capture(s, i, k + i) }
+    (k - ra + count).to_i32()
+}
+
+/// A step of a generic loop whose iterator is that of `string.gmatch` or `utf8.codes`, at `ra` on the stack with its state and
+/// control variable. Sets the `nvars` variables after them, the first one to nil at the end. Returns false if the iterator has to be
+/// called.
+fn Vm.quick_iterator(mut vm: Vm, ra: u64, nvars: u64) -> bool {
+    let v = vm.cur.stack[ra]
+    if v.tag != LUA_TFUNCTION || !vm.heap.closures[v.bits].is_c { return false }
+    match vm.heap.closures[v.bits].f {
+        FN_STR_GMATCH_NEXT => vm.quick_gmatch(v.bits, ra + 3, nvars),
+        FN_UTF_CODES_NEXT => vm.quick_codes(ra, nvars),
+        _ => false,
+    }
+}
+
+/// `string.gmatch`: the captures of the next match go to the slots from `at` on.
+fn Vm.quick_gmatch(mut vm: Vm, f: u64, at: u64, nvars: u64) -> bool {
+    if vm.hooks.interrupt || vm.heap.totalbytes >= vm.heap.gcthreshold { return false }
+    let s = vm.heap.closures[f].upvals[0].as_str()
+    let p = vm.heap.closures[f].upvals[1].as_str()
+    let from = vm.heap.closures[f].upvals[2].as_num().to_u64()
+    // a ^ at the start has no special meaning here
+    if !vm.heap.patterns.prepare(p.raw, vm.heap.strings[p.raw].bytes()) || vm.heap.patterns.program(p.raw).anchored { return false }
+    let count: u64 = 0
+    if from <= vm.heap.strings[s.raw].len && vm.heap.patterns.program(p.raw).search(mut vm.matcher, vm.heap.strings[s.raw].bytes(), from) {
+        vm.heap.closures[f].upvals[2] = Value.num(vm.matcher.next_start().to_f64())
+        count = std.num.min(vm.matcher.capture_count(true), nvars)
+        for i in 0..count { vm.put_capture(s, i, at + i) }
+    }
+    for i in count..nvars { vm.cur.stack[at + i] = NIL }
+    true
+}
+
+/// `utf8.codes`
+fn Vm.quick_codes(mut vm: Vm, ra: u64, nvars: u64) -> bool {
+    let s = vm.cur.stack[ra + 1]
+    let control = vm.cur.stack[ra + 2]
+    if s.tag != LUA_TSTRING || control.tag != LUA_TNUMBER { return false }
+    let next = luau.vm.kernel.utf8_codes_next(vm.str_bytes(s.as_str()), num_to_int(control.as_num())) catch { _ => return false }
+    for i in 0..nvars { vm.cur.stack[ra + 3 + i] = NIL }
+    if next is .Some(step) {
+        vm.cur.stack[ra + 3] = Value.num(step.position.to_f64())
+        if nvars > 1 { vm.cur.stack[ra + 4] = Value.num(step.code.to_f64()) }
+    }
+    true
+}
+
+/// `string.split` with a separator of one character: the number of parts is known then.
+@overflow(wrap)
+fn Vm.quick_split(mut vm: Vm, s: StrId, ra: u64, n: u64) -> i32 {
+    let separator: u8 = ','
+    if n >= 2 {
+        let v = vm.cur.stack[ra + 2]
+        if v.tag != LUA_TSTRING || vm.heap.strings[v.bits].len != 1 { return -1 }
+        separator = vm.heap.strings[v.bits].byte(0)
+    }
+    let len = vm.heap.strings[s.raw].len.to_u64()
+    let count = std.bytes.count_byte(vm.heap.strings[s.raw].bytes(), separator) + 1
+    if count > 65536 || vm.heap.alloc_limit < 65536 * 16 { return -1 }
+    let marked = vm.heap.white()
+    let memcat = vm.cur.activememcat
+    let t = make_table(mut vm.heap.tables, mut vm.heap.table_slots, mut vm.heap.spare, mut vm.heap.totalbytes, mut vm.heap.memcatbytes, marked, memcat, count, 0)
+    let from: u64 = 0
+    for i in 0..count {
+        let to = if i + 1 == count { len } else { std.bytes.find_byte(vm.heap.strings[s.raw].bytes(), from, len, separator) }
+        let part = vm.heap.new_substr(s, from, to, memcat)
+        vm.heap.tables[t].array[i] = Value.str(part)
+        from = to + 1
+    }
+    vm.cur.stack[ra] = Value.table(TableId { raw: t })
+    1
+}
+
+/// Makes sure that `size` bytes and a few words fit in after `at`.
+@inline(never)
+fn grow_text(mut text: Vec<u8>, at: u64, size: u64) { text.resize_u8(std.num.max(text.len() * 2, at + size + 1024), 0) }
+
+/// Writes three words, of which not all bytes have to be wanted.
+@inline(always)
+fn store_few(mut to: [u8], a: u64, b: u64, c: u64) {
+    std.bytes.store_u64_le_slice(mut to, 0, a)
+    std.bytes.store_u64_le_slice(mut to, 8, b)
+    std.bytes.store_u64_le_slice(mut to, 16, c)
+}
+
+/// `table.concat` of strings and numbers in the array part.
+@overflow(wrap)
+fn Vm.quick_concat(mut vm: Vm, t: u64, ra: u64, n: u64) -> i32 {
+    let (x, y, z, gap) = (0u64, 0u64, 0u64, 0u64)
+    if n >= 2 && !vm.cur.stack[ra + 2].is_nil() {
+        let v = vm.cur.stack[ra + 2]
+        if v.tag != LUA_TSTRING || vm.heap.strings[v.bits].len > 24 { return -1 }
+        x = std.bytes.load_u64_le(vm.heap.strings[v.bits].few, 0)
+        y = std.bytes.load_u64_le(vm.heap.strings[v.bits].few, 8)
+        z = std.bytes.load_u64_le(vm.heap.strings[v.bits].few, 16)
+        gap = vm.heap.strings[v.bits].len.to_u64()
+    }
+    let .Some(first) = vm.quick_integer(ra, n, 3, 1) else { return -1 }
+    let .Some(last) = vm.quick_integer(ra, n, 4, vm.heap.tables[t].length().to_i32()) else { return -1 }
+    if first < 1 || last < 0 || last.to_u64() > vm.heap.tables[t].array.len() { return -1 }
+    let text = std.mem.take(mut vm.text)
+    let at: u64 = 0
+    let end = last.to_u64()
+    let ok: bool = true
+    if first <= last {
+        for i in first.to_u64() - 1..end {
+            let v = vm.heap.tables[t].array[i]
+            if v.tag == LUA_TSTRING {
+                let e: view Str = vm.heap.strings[v.bits]
+                let len = e.len.to_u64()
+                if at + len + 64 > text.len() { grow_text(mut text, at, len) }
+                if len <= 24 {
+                    store_few(mut text.slice_mut(at, at + 24), std.bytes.load_u64_le(e.few, 0), std.bytes.load_u64_le(e.few, 8), std.bytes.load_u64_le(e.few, 16))
+                } else {
+                    let _ = std.slice.copy_bytes(mut text.slice_mut(at, at + len), e.many)
+                }
+                at += len
+            } else if v.tag == LUA_TNUMBER {
+                if at + 64 > text.len() { grow_text(mut text, at, 24) }
+                let (a, b, c, len) = num_to_few(v.as_num())
+                store_few(mut text.slice_mut(at, at + 24), a, b, c)
+                at += len
+            } else {
+                ok = false
+                break
+            }
+            if i + 1 < end {
+                store_few(mut text.slice_mut(at, at + 24), x, y, z)
+                at += gap
+            }
+            if at > MAXSSIZE {
+                ok = false
+                break
+            }
+        }
+    }
+    if ok {
+        let s = vm.heap.new_str(text.view_of()[..at], vm.cur.activememcat)
+        vm.cur.stack[ra] = Value.str(s)
+    }
+    if text.len() <= MAX_SCRATCH { vm.text = move text }
+    if ok { 1 } else { -1 }
+}
+
+/// `string.gsub` with a string or a plain table.
+@overflow(wrap)
+fn Vm.quick_gsub(mut vm: Vm, s: StrId, ra: u64, n: u64) -> i32 {
+    if n < 3 || vm.cur.stack[ra + 2].tag != LUA_TSTRING { return -1 }
+    let p = vm.cur.stack[ra + 2].as_str()
+    let news = vm.cur.stack[ra + 3]
+    let by_text = news.tag == LUA_TSTRING
+    if !by_text && !(news.tag == LUA_TTABLE && vm.heap.tables[news.bits].metatable.raw == NONE) { return -1 }
+    let .Some(limit) = vm.quick_integer(ra, n, 4, vm.heap.strings[s.raw].len.to_i32() + 1) else { return -1 }
+    let known = vm.heap.patterns.prepare(p.raw, vm.heap.strings[p.raw].bytes())
+    let g = luau.vm.kernel.Substitution.new(vm.str_bytes(p), limit)
+    let out = vm.take_buffer()
+    let simple = by_text && g.replace_text(vm.str_bytes(s), vm.str_bytes(p), vm.str_bytes(news.as_str()), MAXSSIZE, mut out)
+    let ok = simple || (known && !vm.hooks.interrupt)
+    while !simple && ok && g.goes_on() {
+        if !vm.heap.patterns.program(p.raw).search(mut vm.matcher, vm.heap.strings[s.raw].bytes(), g.next_start()) { break }
+        g.accept(vm.matcher, vm.heap.strings[s.raw].bytes(), mut out)
+        ok = if by_text {
+            try {
+                vm.matcher.push_template(vm.heap.strings[s.raw].bytes(), vm.heap.strings[news.bits].bytes(), mut out)?
+                true
+            } catch { _ => false }
+        } else {
+            vm.push_entry(s, news.bits, mut out)
+        }
+        if out.len() > MAXSSIZE { ok = false }
+    }
+    if !ok || g.count == 0 {
+        out.clear()
+        vm.scratch = move out
+        if !ok { return -1 }
+        vm.cur.stack[ra] = Value.str(s)
+    } else {
+        g.finish(vm.str_bytes(s), mut out)
+        if vm.put_built(ra, move out) < 0 { return -1 }
+    }
+    vm.cur.stack[ra + 1] = Value.num(g.count.to_f64()) // number of substitutions
+    2
+}
+
+/// Appends what table `t` has for the last match. Returns false if that's no string or number.
+fn Vm.push_entry(mut vm: Vm, s: StrId, t: u64, mut out: std.bytes.Bytes) -> bool {
+    let key = match vm.matcher.capture_at(0) {
+        .Text { from, to } => Value.str(vm.heap.new_substr(s, from, to, vm.cur.activememcat)),
+        .Position { at } => Value.num(at.to_f64()),
+    }
+    let v = vm.heap.tables[t].get(vm.heap.strings, key)
+    if v.is_false() {
+        out.push_bytes(vm.str_bytes(s)[vm.matcher.start..vm.matcher.end]) // keep original text
+    } else if v.tag == LUA_TSTRING {
+        out.push_bytes(vm.str_bytes(v.as_str()))
+    } else if v.tag == LUA_TNUMBER {
+        luau.vm.kernel.push_num(mut out, v.as_num())
+    } else {
+        return false
+    }
+    true
+}
+
+/// `string.format` with arguments that need no conversion.
+fn Vm.quick_format(mut vm: Vm, fmt: StrId, ra: u64, n: u64) -> i32 {
+    let out = vm.take_buffer()
+    if vm.push_formatted(fmt, ra, n, mut out) { return vm.put_built(ra, move out) }
+    out.clear()
+    vm.scratch = move out
+    -1
+}
+
+@overflow(wrap)
+fn Vm.push_formatted(mut vm: Vm, id: StrId, ra: u64, n: u64, mut out: std.bytes.Bytes) -> bool {
+    let fmt: [u8] = vm.heap.strings[id.raw].bytes()
+    let at: u64 = 0
+    let arg: u64 = 1
+    loop {
+        let step = luau.vm.kernel.next_format(fmt, mut at, mut out)
+        if step is .End { return true }
+        arg += 1
+        if arg > n { return false }
+        let v = vm.cur.stack[ra + arg]
+        if step is .Item {
+            let .Some(spec) = luau.vm.kernel.scan_plain(fmt, mut at) else { return false }
+            match spec.kind {
+                .Char | .Integer | .Float => {
+                    if v.tag != LUA_TNUMBER { return false }
+                    if spec.kind is .Integer { spec.push_integer(v.as_num(), mut out) } else if spec.kind is .Float { spec.push_float(v.as_num(), mut out) } else { spec.push_char(v.as_num(), mut out) }
+                },
+                .Quoted => {
+                    if v.tag != LUA_TSTRING { return false }
+                    spec.push_quoted(vm.heap.strings[v.bits].bytes(), mut out)
+                },
+                .Text => {
+                    if v.tag == LUA_TSTRING {
+                        spec.push_string(vm.heap.strings[v.bits].bytes(), mut out)
+                    } else if v.tag == LUA_TNUMBER {
+                        let buf: [u8; 48] = [0; 48]
+                        let len = luau.vm.kernel.num_to_buf(mut buf, v.as_num())
+                        spec.push_string(buf[..len], mut out)
+                    } else {
+                        return false
+                    }
+                },
+            }
+        } else {
+            match v.tag {
+                LUA_TSTRING => out.push_bytes(vm.heap.strings[v.bits].bytes()),
+                LUA_TNUMBER => luau.vm.kernel.push_num(mut out, v.as_num()),
+                LUA_TBOOLEAN => out.push_str(if v.as_bool() { "true" } else { "false" }),
+                LUA_TNIL => out.push_str("nil"),
+                _ => return false,
+            }
+        }
+        if out.len() > MAXSSIZE { return false }
+    }
+}
+
+/// The buffer functions that have no builtin.
+@overflow(wrap)
+fn Vm.quick_buffer(mut vm: Vm, f: u32, b: u64, ra: u64, n: u64) -> i32 {
+    if f == FN_BUF_LEN {
+        vm.cur.stack[ra] = Value.num(vm.heap.buffers[b].data.len().to_f64())
+        return 1
+    }
+    if f == FN_BUF_TOSTRING {
+        let s = vm.heap.new_str(vm.heap.buffers[b].data, vm.cur.activememcat)
+        vm.cur.stack[ra] = Value.str(s)
+        return 1
+    }
+    if n < 3 || vm.cur.stack[ra + 2].tag != LUA_TNUMBER { return -1 }
+    let offset = num_to_int(vm.cur.stack[ra + 2].as_num())
+    let v = vm.cur.stack[ra + 3]
+    let len = vm.heap.buffers[b].data.len()
+    let at = offset.to_u32().to_u64()
+    match f {
+        FN_BUF_READSTRING => {
+            if v.tag != LUA_TNUMBER { return -1 }
+            let size = num_to_int(v.as_num())
+            if size < 0 || at + size.to_u64() > len { return -1 }
+            let s = vm.heap.new_str(vm.heap.buffers[b].data.view_of()[at..at + size.to_u64()], vm.cur.activememcat)
+            vm.cur.stack[ra] = Value.str(s)
+            1
+        },
+        FN_BUF_WRITESTRING => {
+            if v.tag != LUA_TSTRING { return -1 }
+            let size = vm.heap.strings[v.bits].len.to_u64()
+            let .Some(count) = vm.quick_integer(ra, n, 4, size.to_i32()) else { return -1 }
+            if count.to_u32() > size || at + count.to_u64() > len { return -1 }
+            let _ = std.slice.copy_bytes(mut vm.heap.buffers[b].data.slice_mut(at, at + count.to_u64()), vm.heap.strings[v.bits].bytes()[..count.to_u64()])
+            0
+        },
+        FN_BUF_FILL => {
+            if v.tag != LUA_TNUMBER { return -1 }
+            let .Some(size) = vm.quick_integer(ra, n, 4, luau.vm.kernel.buffer_rest(len, offset)) else { return -1 }
+            if size < 0 || at + size.to_u64() > len { return -1 }
+            std.slice.fill(mut vm.heap.buffers[b].data.slice_mut(at, at + size.to_u64()), num_to_unsigned(v.as_num()).to_u8())
+            0
+        },
+        FN_BUF_COPY => {
+            // between two buffers one of them would have to leave the pool
+            if v.tag != LUA_TBUFFER { return -1 }
+            let source = v.bits
+            let .Some(from) = vm.quick_integer(ra, n, 4, 0) else { return -1 }
+            let .Some(size) = vm.quick_integer(ra, n, 5, luau.vm.kernel.buffer_rest(vm.heap.buffers[source].data.len(), from)) else { return -1 }
+            let start = from.to_u32().to_u64()
+            if size < 0 || at + size.to_u64() > len || start + size.to_u64() > vm.heap.buffers[source].data.len() { return -1 }
+            if source == b {
+                vm.heap.buffers[b].data.copy_within(at, start, size.to_u64())
+                return 0
+            }
+            let data = std.mem.take(mut vm.heap.buffers[source].data)
+            let _ = std.slice.copy_bytes(mut vm.heap.buffers[b].data.slice_mut(at, at + size.to_u64()), data.view_of()[start..start + size.to_u64()])
+            vm.heap.buffers[source].data = move data
+            0
+        },
+        _ => -1,
+    }
+}

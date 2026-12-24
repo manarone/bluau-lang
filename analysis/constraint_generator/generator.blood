@@ -7,13 +7,17 @@ priv const PRIMITIVE_INFERENCE_IN_TABLE_LIMIT: u64 = 500
 @derive(Copy)
 pub struct Inference { pub ty: TypeId, pub refinement: Option<RefinementId> = .None }
 
-pub struct InferencePack { pub tp: TypePackId, pub refinements: Vec<Option<RefinementId>> = [] }
+@derive(Copy)
+pub struct InferencePack { pub tp: TypePackId, pub refinement: Option<RefinementId> = .None }
 
 @derive(Copy, Eq)
 priv enum GeneratedFlow { Normal, Returns, Throws, Breaks, Continues }
 
 priv struct InteriorFreeTypes { types: Vec<TypeId> = [], packs: Vec<TypePackId> = [] }
-priv struct InferredBinding { scope: ScopeId, location: luau.ast.Location, types: TypeIds }
+priv struct InferredBinding { local: luau.ast.LocalId, scope: ScopeId, location: luau.ast.Location, types: FewTypes }
+
+/// What was assigned to a local that has no annotation. `ty` stands for it.
+priv struct LocalDomain { ty: TypeId, types: FewTypes }
 
 pub struct RequiredTypes {
     pub name: Name
@@ -42,6 +46,8 @@ pub struct ConstraintGenerator {
     pub refinement_arena: RefinementArena = RefinementArena {}
     pub errors: Vec<TypeError> = []
     pub recursion_limit_met: bool = false
+    /// Whether to fill `Scope.symbol_refinements`, for modules that outlive their check.
+    pub keep_symbol_refinements: bool = true
     pub ast_type_alias_defining_scopes: Map<luau.ast.StatId, ScopeId> = Map.new()
     pub ast_type_function_environment_scopes: Map<luau.ast.StatId, ScopeId> = Map.new()
     pub registered_functions: Vec<luau.ast.StatId> = []
@@ -53,10 +59,18 @@ pub struct ConstraintGenerator {
     priv interior: Vec<InteriorFreeTypes> = []
     priv unions_to_simplify: Vec<TypeId> = []
     priv uninitialized_globals: Set<Name> = Set.new()
-    priv inferred_bindings: Map<Symbol, InferredBinding> = Map.new()
-    priv local_types: Map<TypeId, TypeIds> = Map.new()
-    priv inferred_expr_cache: Map<luau.ast.ExprId, Inference> = Map.new()
-    priv prop_index_pairs_seen: Map<(TypeId, Name, bool), TypeId> = Map.new()
+    priv inferred_bindings: Vec<InferredBinding> = []
+    /// By local: the index in `inferred_bindings` plus one, or 0.
+    priv inferred_binding_of: Vec<u32> = []
+    /// Upstream's `localTypes`.
+    priv local_domains: Vec<LocalDomain> = []
+    /// By type, from `first_type` on: the index in `local_domains` plus one, or 0.
+    priv domain_of: Vec<u32> = []
+    priv first_type: u32 = 0
+    /// By expression. The type is NO_TYPE as long as there is none.
+    priv inferred_exprs: Vec<Inference> = []
+    /// The type of a property that was read before. The key has the type, the name, and in the lowest bit whether the access is private.
+    priv prop_index_pairs_seen: Map<u64, TypeId> = Map.new()
     priv duplicate_classes: Set<luau.ast.StatId> = Set.new()
 }
 
@@ -70,7 +84,7 @@ pub fn ConstraintGenerator.new(mut types: TypeStore, arena: ArenaId, module_id: 
 pub fn ConstraintGenerator.run(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, block: luau.ast.StatId) fails { InternalCompilerError } {
     let s = c.root_scope
     let loc = tree.stat(block).loc
-    c.module.ast_types = NodeMap.sized(tree.exprs.len())
+    cg_start(mut c, types, tree)
     c.scopes.push((loc, s))
     types.scopes[s.raw].location = loc
     types.scopes[c.type_function_root.raw].location = loc
@@ -79,7 +93,7 @@ pub fn ConstraintGenerator.run(mut c: ConstraintGenerator, mut types: TypeStore,
     let ret = cg_fresh_pack(mut c, mut types, s)
     types.scopes[s.raw].return_type = ret
     let signature = types.add_function(c.arena, FunctionType { arg_types: ANY_TYPE_PACK, ret_types: ret })
-    cg_prepopulate(mut c, mut types, tree, s, block)
+    cg_prepopulate(mut c, mut types, tree, s)
     let start = c.graph.constraints.len()
     if cg_block(mut c, mut types, tree, s, block)? is .Normal { cg_return(mut c, s, loc, EMPTY_TYPE_PACK, ret, false) }
     let end = c.graph.constraints.len()
@@ -92,7 +106,7 @@ pub fn ConstraintGenerator.run(mut c: ConstraintGenerator, mut types: TypeStore,
     cg_owner(mut types, result, id)
     cg_depend(mut c, start, end, id, false)
     cg_finish_interior(mut c, mut types, s)
-    cg_finish_bindings(mut c, mut types)?
+    cg_finish_bindings(mut c, mut types, tree)?
     for i in 0..c.unions_to_simplify.len() {
         let ty = c.unions_to_simplify[i]
         let _ = cg_add(mut c, s, loc, .Simplify(SimplifyConstraint { ty }))
@@ -107,11 +121,20 @@ pub fn ConstraintGenerator.run(mut c: ConstraintGenerator, mut types: TypeStore,
 pub fn ConstraintGenerator.run_on_fragment(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, resume: ScopeId, block: luau.ast.StatId) fails { InternalCompilerError } {
     c.root_scope = resume
     let environment = c.type_function_root
-    cg_prepopulate(mut c, mut types, tree, environment, block)
+    cg_start(mut c, types, tree)
+    cg_prepopulate(mut c, mut types, tree, environment)
     c.interior.push(InteriorFreeTypes {})
     let _ = cg_block(mut c, mut types, tree, resume, block)?
     let _ = c.interior.pop() ?? InteriorFreeTypes {}
-    cg_finish_bindings(mut c, mut types)?
+    cg_finish_bindings(mut c, mut types, tree)?
+}
+
+/// Makes the tables that have a place for each node of the syntax tree.
+priv fn cg_start(mut c: ConstraintGenerator, types: TypeStore, tree: luau.ast.Ast) {
+    c.module.ast_types = NodeMap.sized(tree.exprs.len())
+    c.inferred_exprs = Vec.filled(tree.exprs.len(), Inference { ty: NO_TYPE })
+    c.inferred_binding_of = Vec.filled(tree.locals.len(), 0)
+    c.first_type = types.nodes.len().to_u32()
 }
 
 priv fn cg_child(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, parent: ScopeId, node: luau.ast.NodeId) -> ScopeId {
@@ -155,8 +178,15 @@ priv fn cg_report(mut c: ConstraintGenerator, loc: luau.ast.Location, move data:
     c.errors.push(TypeError { location: loc, module_name: c.module_name, data: move data })
 }
 
-priv fn cg_limit(mut c: ConstraintGenerator, loc: luau.ast.Location) -> bool {
-    if c.recursion_count < GENERATOR_RECURSION_LIMIT { return false }
+@inline(always)
+priv fn cg_limit(mut c: ConstraintGenerator, tree: luau.ast.Ast, node: luau.ast.NodeId) -> bool {
+    c.recursion_count >= GENERATOR_RECURSION_LIMIT && cg_too_complex(mut c, tree, node)
+}
+
+@cold
+priv fn cg_too_complex(mut c: ConstraintGenerator, tree: luau.ast.Ast, node: luau.ast.NodeId) -> bool { cg_too_complex_at(mut c, tree.location(node)) }
+
+priv fn cg_too_complex_at(mut c: ConstraintGenerator, loc: luau.ast.Location) -> bool {
     cg_report(mut c, loc, .CodeTooComplex)
     c.recursion_limit_met = true
     true

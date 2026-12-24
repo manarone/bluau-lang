@@ -1,0 +1,499 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// `table.sort` (from upstream `ltablib.cpp`).
+///
+/// Upstream's functions call each other and the order function. Here the algorithm is a state machine that stops whenever it wants
+/// two elements compared: `SortState.step` gets the answer to the last question and gives the next one. So the interpreter loop can
+/// run an order function written in Luau itself, without a nested loop for each comparison, see `Vm.enter_sort`.
+///
+/// The comparisons and their order are those of upstream, because the order function can observe them.
+namespace luau.vm
+
+/// Elements that remain to be sorted, 0-based and inclusive, and how many more times they may be partitioned.
+@derive(Copy)
+struct SortRange { l: u64, u: u64, limit: u64 }
+
+/// Which question of the algorithm was asked last. `P` is the pivot.
+@derive(Copy, Eq) @repr(u8)
+enum SortPhase {
+    /// Quick sort, partitioning: is a[i] < P?
+    Up
+    /// Is P < a[j]?
+    Down
+    /// Sorting the first, middle and last element: is a[u] < a[l]?
+    Ends
+    /// Is a[m] < a[l]?
+    Low
+    /// Is a[u] < a[m]?
+    High
+    /// Heap sort: is the root less than its left child?
+    Left
+    /// Is the larger of these less than the right child?
+    Right
+    /// Is the root less than its only child?
+    Last
+}
+
+@derive(Copy, Eq) @repr(u8)
+enum SortStep { Compare, Done, Invalid }
+
+struct SortState {
+    /// The question: is the element at `x` less than the one at `y`?
+    x: u64 = 0,
+    y: u64 = 0,
+    /// The range that is being sorted.
+    l: u64,
+    u: u64,
+    /// When this gets to 0, quick sort is going over the permitted nlogn complexity, so we fall back to heap sort.
+    limit: u64,
+    i: u64 = 0,
+    j: u64 = 0,
+    /// Heap sort: the position in the heap, the larger child, and the last element of the heap.
+    root: u64 = 0,
+    next: u64 = 0,
+    end: u64 = 0,
+    /// How many of the ranges in the list belong to other sorts.
+    outer: u64,
+    phase: SortPhase = .Up,
+    /// Heap sort is still building the heap.
+    building: bool = false,
+}
+
+/// No barrier is required because both elements are in the array before and after the swap.
+@inline(always)
+fn swap_values(mut a: [Value], i: u64, j: u64) {
+    let v = a[i]
+    a[i] = a[j]
+    a[j] = v
+}
+
+@inline(always)
+fn SortState.ask(mut s: SortState, phase: SortPhase, x: u64, y: u64) -> SortStep {
+    s.phase = phase
+    s.x = x
+    s.y = y
+    .Compare
+}
+
+/// Starts to sort the current range, or the next one that is left if it has fewer than two elements.
+@overflow(wrap)
+fn SortState.begin(mut s: SortState, mut a: [Value], mut ranges: Vec<SortRange>) -> SortStep {
+    while s.l >= s.u {
+        let n = ranges.len()
+        if n == s.outer { return .Done }
+        let r = ranges[n - 1]
+        ranges.truncate(n - 1)
+        s.l = r.l
+        s.u = r.u
+        s.limit = r.limit
+    }
+    // sort elements a[l], a[(l+u)/2] and a[u]
+    // note: this simultaneously acts as a small sort and a median selector
+    if s.limit != 0 { return s.ask(.Ends, s.u, s.l) }
+    s.building = true
+    s.i = (s.u - s.l + 1) / 2 - 1
+    s.root = s.i
+    s.end = s.u
+    s.sift(mut a, mut ranges, false)
+}
+
+/// Asks for the children of the root, or goes on with the next step of heap sort if it is in its place.
+@overflow(wrap)
+fn SortState.sift(mut s: SortState, mut a: [Value], mut ranges: Vec<SortRange>, sifted: bool) -> SortStep {
+    let done = sifted
+    loop {
+        if !done {
+            let left = s.root * 2 + 1
+            let last = s.end - s.l
+            if left < last {
+                s.next = s.root
+                return s.ask(.Left, s.l + s.root, s.l + left)
+            }
+            // the last element has just one child
+            if left == last { return s.ask(.Last, s.l + s.root, s.l + left) }
+        }
+        done = false
+        if s.building && s.i > 0 {
+            s.i -= 1
+            s.root = s.i
+            continue
+        }
+        s.i = if s.building { s.u - s.l } else { s.i - 1 }
+        s.building = false
+        if s.i == 0 {
+            s.l = s.u
+            return s.begin(mut a, mut ranges)
+        }
+        swap_values(mut a, s.l, s.l + s.i)
+        s.end = s.l + s.i - 1
+        s.root = 0
+    }
+}
+
+/// Goes on with the answer to the last question.
+@overflow(wrap)
+fn SortState.step(mut s: SortState, mut a: [Value], mut ranges: Vec<SortRange>, less: bool) -> SortStep {
+    match s.phase {
+        .Up => {
+            // invariant: a[l..i] <= P <= a[j..u]
+            // repeat ++i until a[i] >= P
+            if less {
+                if s.i >= s.u { return .Invalid }
+                s.i += 1
+                s.x = s.i
+                return .Compare
+            }
+            s.j -= 1
+            s.ask(.Down, s.u - 1, s.j)
+        },
+        .Down => {
+            // repeat --j until a[j] <= P
+            if less {
+                if s.j <= s.l { return .Invalid }
+                s.j -= 1
+                s.y = s.j
+                return .Compare
+            }
+            if s.j >= s.i {
+                swap_values(mut a, s.i, s.j)
+                s.i += 1
+                return s.ask(.Up, s.i, s.u - 1)
+            }
+            // swap pivot with a[i], which is the new midpoint
+            swap_values(mut a, s.u - 1, s.i)
+            // adjust limit to allow 1.5 log2N recursive steps
+            s.limit = (s.limit >> 1) + (s.limit >> 2)
+            // a[l..i-1] <= a[i] == P <= a[i+1..u]
+            // sort smaller half first; the larger half is left for later
+            if s.i - s.l < s.u - s.i {
+                ranges.push(SortRange { l: s.i + 1, u: s.u, limit: s.limit })
+                s.u = s.i - 1
+            } else {
+                ranges.push(SortRange { l: s.l, u: s.i - 1, limit: s.limit })
+                s.l = s.i + 1
+            }
+            s.begin(mut a, mut ranges)
+        },
+        .Ends => {
+            if less { swap_values(mut a, s.u, s.l) }
+            if s.u - s.l == 1 {
+                // only 2 elements
+                s.l = s.u
+                return s.begin(mut a, mut ranges)
+            }
+            s.j = s.l + ((s.u - s.l) >> 1) // midpoint
+            s.ask(.Low, s.j, s.l)
+        },
+        .Low => {
+            if !less { return s.ask(.High, s.u, s.j) }
+            swap_values(mut a, s.j, s.l)
+            s.partition(mut a, mut ranges)
+        },
+        .High => {
+            if less { swap_values(mut a, s.j, s.u) }
+            s.partition(mut a, mut ranges)
+        },
+        .Left => {
+            if less { s.next = s.root * 2 + 1 }
+            s.ask(.Right, s.l + s.next, s.l + s.root * 2 + 2)
+        },
+        .Right => {
+            if less { s.next = s.root * 2 + 2 }
+            if s.next == s.root { return s.sift(mut a, mut ranges, true) }
+            swap_values(mut a, s.l + s.root, s.l + s.next)
+            s.root = s.next
+            s.sift(mut a, mut ranges, false)
+        },
+        .Last => {
+            if less { swap_values(mut a, s.l + s.root, s.l + s.root * 2 + 1) }
+            s.sift(mut a, mut ranges, true)
+        },
+    }
+}
+
+/// Starts to partition the range, whose first, middle and last element are ordered.
+@overflow(wrap)
+fn SortState.partition(mut s: SortState, mut a: [Value], mut ranges: Vec<SortRange>) -> SortStep {
+    if s.u - s.l == 2 {
+        // only 3 elements
+        s.l = s.u
+        return s.begin(mut a, mut ranges)
+    }
+    // the midpoint becomes the new pivot; it is now (and always) at u-1
+    swap_values(mut a, s.j, s.u - 1)
+    // a[l] <= P == a[u-1] <= a[u], only need to sort from l+1 to u-2
+    s.i = s.l + 1
+    s.j = s.u - 1
+    s.ask(.Up, s.i, s.u - 1)
+}
+
+/// A sort whose order function the interpreter loop runs.
+struct SortCall {
+    state: SortState,
+    /// The table, and the size of its array when the sort started.
+    table: u64,
+    size: u64,
+    /// The thread and the call frame of `table.sort`.
+    thread: u32,
+    ci: u64,
+    /// The order function, and its call frame, which every comparison uses again.
+    f: Value,
+    frame: CallInfo,
+    top: u64,
+    /// How many parameters it has besides the two elements.
+    missing: u64,
+}
+
+fn SortCall.none() -> SortCall {
+    SortCall { state: SortState { l: 0, u: 0, limit: 0, outer: 0 }, table: 0, size: 0, thread: NONE, ci: 0, f: NIL, frame: NO_CALL, top: 0, missing: 0 }
+}
+
+/// What `sort_table` returns after it entered the order function.
+const SORT_ENTERED: i32 = -2
+
+/// Whether the interpreter loop can run the order function `f`.
+fn Vm.can_enter_sort(vm: Vm, f: Value) -> bool needs { Host } {
+    !Host.has_machine_code() && vm.is_luau_function(f) && vm.cur.isactive && !vm.cur.singlestep && vm.cur.nccalls + 1 < LUAI_MAXCCALLS && vm.cur.ci + 1 < vm.cur.base_ci.len()
+}
+
+/// Calls the order function `f` from the interpreter loop.
+fn Vm.enter_sort(mut vm: Vm, t: u32, f: Value, move state: SortState) fails { LuaError } {
+    let ci = vm.cur.ci
+    let p = vm.heap.promote_proto(f.bits.to_u32())
+    let stacksize = vm.heap.closures[f.bits].stacksize.to_u64()
+    let numparams = vm.heap.protos[p.raw].numparams.to_u64()
+    let func = vm.cur.top
+    let top = func + 3 // safe because of LUA_MINSTACK guarantee
+    vm.cur.top = top
+    vm.reserve_stack(stacksize)?
+    vm.cur.nccalls += 1 // it can't yield, like a native call
+    let missing = if numparams > 2 { numparams - 2 } else { 0 }
+    vm.drop_sorts(ci - 1) // there are none, unless an embedder caught an error itself
+    if vm.sort.thread != NONE { vm.outer_sorts.push(std.mem.replace(mut vm.sort, SortCall.none())) }
+    vm.sort = SortCall {
+        state: move state, table: t.to_u64(), size: vm.heap.tables[t].array.len(), thread: vm.cur_id.raw, ci, f, missing,
+        frame: CallInfo { base: (func + 1).to_u32(), func: func.to_u32(), top: (top + stacksize).to_u32(), p, savedpc: 0, nresults: 1, flags: LUA_CALLINFO_SORT },
+        top: if vm.heap.protos[p.raw].is_vararg { top + missing } else { top + stacksize },
+    }
+    vm.call_order_function(func)
+}
+
+/// Sets up the call of the order function for the question that the current sort has.
+@inline(always) @overflow(wrap)
+fn Vm.call_order_function(mut vm: Vm, func: u64) {
+    let array: [Value] = vm.heap.tables[vm.sort.table].array
+    let args: [Value] = vm.cur.stack.slice_mut(func, func + 3)
+    args[0] = vm.sort.f
+    args[1] = array[vm.sort.state.x]
+    args[2] = array[vm.sort.state.y]
+    if vm.sort.missing != 0 { move_values(mut vm.cur.stack, func + 3, 0, 0, vm.sort.missing) }
+    let ci = vm.cur.ci + 1
+    vm.cur.base_ci[ci] = vm.sort.frame
+    vm.cur.ci = ci
+    vm.cur.base = func + 1
+    vm.cur.top = vm.sort.top
+}
+
+/// Goes on with a sort after its order function returned to the call frame of `table.sort`. Enters the function again for the next
+/// comparison, or finishes the call of `table.sort` and gives false.
+@inline(never) @overflow(wrap)
+fn Vm.next_comparison(mut vm: Vm) -> bool needs { Host } fails { LuaError } {
+    let func = vm.cur.base + 2
+    if vm.heap.totalbytes >= vm.heap.gcthreshold {
+        vm.cur.top = func + 1
+        vm.check_gc()
+    }
+    let less = !vm.cur.stack[func].is_false()
+    let t = vm.sort.table
+    // the order function may resize the table, which is invalid
+    if vm.heap.tables[t].array.len() != vm.sort.size { fail vm.sort_error("table modified during sorting") }
+    if less && vm.sort.state.phase == .Up && vm.sort.state.i < vm.sort.state.u {
+        // the usual cases of `step`
+        vm.sort.state.i += 1
+        vm.sort.state.x = vm.sort.state.i
+    } else if less && vm.sort.state.phase == .Down && vm.sort.state.j > vm.sort.state.l {
+        vm.sort.state.j -= 1
+        vm.sort.state.y = vm.sort.state.j
+    } else {
+        let step = vm.sort.state.step(mut vm.heap.tables[t].array, mut vm.sort_ranges, less)
+        if step == .Invalid { fail vm.sort_error("invalid order function for sorting") }
+        if step == .Done {
+            vm.sort = vm.outer_sorts.try_pop() ?? SortCall.none()
+            vm.cur.nccalls -= 1
+            let ci = vm.cur.ci
+            vm.finish_native(ci - 1, func - 3, 0, vm.cur.base_ci[ci].nresults)
+            return false
+        }
+    }
+    vm.call_order_function(func)
+    true
+}
+
+@cold
+fn Vm.sort_error(mut vm: Vm, msg: str) -> LuaError needs { Host } {
+    vm.cur.top = vm.cur.base + 2
+    vm.error(msg)
+}
+
+/// Forgets the sorts of the current thread in call frames after `ci`, which an error has left.
+fn Vm.drop_sorts(mut vm: Vm, ci: u64) {
+    while vm.sort.thread == vm.cur_id.raw && vm.sort.ci > ci {
+        vm.sort_ranges.truncate(vm.sort.state.outer)
+        vm.sort = vm.outer_sorts.try_pop() ?? SortCall.none()
+    }
+}
+
+/// Sorts the first argument by the function in the second one, if there is one. With `in_loop`, a function written in Luau is left to
+/// the interpreter loop, and the result is `SORT_ENTERED`.
+fn Vm.sort_table(mut vm: Vm, in_loop: bool) -> i32 needs { Host } fails { LuaError } {
+    vm.check_type(1, LUA_TTABLE)?
+    let t = vm.table_at(1).raw
+    let n = vm.heap.tables[t].length()
+    if vm.heap.tables[t].is_readonly() { fail vm.readonly_error() }
+    // is there a 2nd argument?
+    let pred = !vm.is_none_or_nil(2)
+    if pred { vm.check_type(2, LUA_TFUNCTION)? }
+    vm.set_top(2)? // make sure there are two arguments
+    if n < 2 { return 0 }
+    if !pred && n <= vm.heap.tables[t].array.len() && is_plain_array(vm.heap.tables[t].array, n) {
+        if !plain_sort(mut vm.heap.tables[t].array, vm.heap.strings, 0, n - 1, n) { fail vm.error("invalid order function for sorting") }
+        return 0
+    }
+    let outer = vm.sort_ranges.len()
+    let state = SortState { l: 0, u: n - 1, limit: n, outer }
+    state.begin(mut vm.heap.tables[t].array, mut vm.sort_ranges)
+    let f = vm.cur.stack[vm.cur.base + 1]
+    if in_loop && pred && vm.can_enter_sort(f) {
+        vm.enter_sort(t, f, move state)?
+        return SORT_ENTERED
+    }
+    let ranges: Vec<SortRange> = []
+    state.outer = 0
+    loop {
+        let less = vm.sort_less(t, state.x, state.y, pred)?
+        match state.step(mut vm.heap.tables[t].array, mut ranges, less) {
+            .Compare => {},
+            .Done => return 0,
+            .Invalid => fail vm.error("invalid order function for sorting"),
+        }
+    }
+}
+
+/// Whether element `i` of the table comes before element `j`, by the function in the second argument if there is one.
+fn Vm.sort_less(mut vm: Vm, t: u32, i: u64, j: u64, pred: bool) -> bool needs { Host } fails { LuaError } {
+    let n = vm.heap.tables[t].array.len()
+    let l = vm.heap.tables[t].array[i]
+    let r = vm.heap.tables[t].array[j]
+    let res = false
+    if pred {
+        let top = vm.cur.top
+        vm.cur.stack[top] = vm.cur.stack[vm.cur.base + 1]
+        vm.cur.stack[top + 1] = l
+        vm.cur.stack[top + 2] = r
+        vm.cur.top += 3 // safe because of LUA_MINSTACK guarantee
+        vm.call_at(top, 1)?
+        vm.cur.top -= 1 // maintain stack depth
+        res = !vm.cur.stack[vm.cur.top].is_false()
+    } else {
+        res = vm.val_less_than(l, r)?
+    }
+    // predicate call may resize the table, which is invalid
+    if vm.heap.tables[t].array.len() != n { fail vm.error("table modified during sorting") }
+    res
+}
+
+// The same algorithm for an array that has only numbers or only strings, without an order function. Nothing can go wrong with a
+// comparison then and no script can run, so it works on the array itself. Both versions have to do the same comparisons: the
+// order that a bad comparison (of NaN) leaves behind is visible.
+
+/// Whether one number or string comes before another of the same type.
+@inline(always)
+fn plain_less(strings: Vec<Str>, a: Value, b: Value) -> bool {
+    if a.tag == LUA_TNUMBER { a.as_num() < b.as_num() } else { std.bytes.cmp(strings[a.bits].bytes(), strings[b.bits].bytes()) is .Less }
+}
+
+fn plain_siftheap(mut a: [Value], strings: Vec<Str>, l: u64, u: u64, start: u64) {
+    let root = start
+    let count = u - l + 1
+    while root * 2 + 2 < count {
+        let left = root * 2 + 1
+        let right = root * 2 + 2
+        let next = root
+        if plain_less(strings, a[l + next], a[l + left]) { next = left }
+        if plain_less(strings, a[l + next], a[l + right]) { next = right }
+        if next == root { break }
+        swap_values(mut a, l + root, l + next)
+        root = next
+    }
+    let lastleft = root * 2 + 1
+    if lastleft == count - 1 && plain_less(strings, a[l + root], a[l + lastleft]) { swap_values(mut a, l + root, l + lastleft) }
+}
+
+fn plain_heapsort(mut a: [Value], strings: Vec<Str>, l: u64, u: u64) {
+    let count = u - l + 1
+    let i = count / 2
+    while i > 0 {
+        i -= 1
+        plain_siftheap(mut a, strings, l, u, i)
+    }
+    i = count - 1
+    while i > 0 {
+        swap_values(mut a, l, l + i)
+        plain_siftheap(mut a, strings, l, l + i - 1, 0)
+        i -= 1
+    }
+}
+
+/// Sorts the range [first..end]. Returns false if the order isn't one.
+fn plain_sort(mut a: [Value], strings: Vec<Str>, first: u64, end: u64, start: u64) -> bool {
+    let l = first
+    let u = end
+    let limit = start
+    while l < u {
+        if limit == 0 {
+            plain_heapsort(mut a, strings, l, u)
+            return true
+        }
+        if plain_less(strings, a[u], a[l]) { swap_values(mut a, u, l) }
+        if u - l == 1 { break }
+        let m = l + ((u - l) >> 1)
+        if plain_less(strings, a[m], a[l]) { swap_values(mut a, m, l) } else if plain_less(strings, a[u], a[m]) { swap_values(mut a, m, u) }
+        if u - l == 2 { break }
+        let p = u - 1
+        swap_values(mut a, m, u - 1)
+        let i = l
+        let j = u - 1
+        loop {
+            loop {
+                i += 1
+                if !plain_less(strings, a[i], a[p]) { break }
+                if i >= u { return false }
+            }
+            loop {
+                j -= 1
+                if !plain_less(strings, a[p], a[j]) { break }
+                if j <= l { return false }
+            }
+            if j < i { break }
+            swap_values(mut a, i, j)
+        }
+        swap_values(mut a, p, i)
+        limit = (limit >> 1) + (limit >> 2)
+        if i - l < u - i {
+            if i > l { if !plain_sort(mut a, strings, l, i - 1, limit) { return false } }
+            l = i + 1
+        } else {
+            if !plain_sort(mut a, strings, i + 1, u, limit) { return false }
+            if i == 0 { break }
+            u = i - 1
+        }
+    }
+    true
+}
+
+/// Whether the first `n` elements are all numbers or all strings.
+fn is_plain_array(a: [Value], n: u64) -> bool {
+    let tag = a[0].tag
+    if tag != LUA_TNUMBER && tag != LUA_TSTRING { return false }
+    for i in 1..n { if a[i].tag != tag { return false } }
+    true
+}

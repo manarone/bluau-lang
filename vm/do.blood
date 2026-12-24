@@ -247,13 +247,13 @@ fn Vm.push_unchecked(mut vm: Vm, v: Value) {
 /// Pushes the state for `run_finalizers`: the finalizers of `co`, how many there are and why they run:
 /// `luaD_preparefinalizestate`.
 pub fn Vm.prepare_finalize_state(mut vm: Vm, co: ThreadId, result: i32) {
-    let list = vm.thread(co).finalizers
+    let list = vm.heap.threads[co.raw].finalizers
     vm.push_unchecked(Value.table(list))
     let n = vm.heap.tables[list.raw].length()
     vm.push_unchecked(Value.num(n.to_f64()))
     vm.push_unchecked(Value.num(result.to_f64()))
     // we have taken the list for processing
-    if co.raw == vm.cur_id.raw { vm.cur.finalizers = NO_TABLE } else { vm.heap.threads[co.raw].state.finalizers = NO_TABLE }
+    vm.heap.threads[co.raw].finalizers = NO_TABLE
 }
 
 /// The same, followed by the results of `co`: `luaD_preparefinalize`.
@@ -417,6 +417,7 @@ fn Vm.resume_handle(mut vm: Vm, handler: u64) needs { Host } fails { LuaError } 
     vm.cur.ci = handler
     // close eventual pending closures; this means it's now safe to restore stack
     vm.close_upvals(vm.cur.base_ci[handler].base.to_u64())
+    vm.drop_sorts(handler)
     // adjust the stack frame for ci to prepare for cont call
     vm.cur.base = vm.cur.base_ci[handler].base.to_u64()
     vm.cur.base_ci[handler].top = vm.cur.top.to_u32()
@@ -450,6 +451,7 @@ fn Vm.resume_start(mut vm: Vm, ccalls: u32, nargs: u64) -> u8 {
     vm.cur.nccalls += 1
     vm.cur.baseccalls = vm.cur.nccalls
     vm.cur.isactive = true
+    vm.heap.threads[vm.cur_id.raw].waits = false
     vm.thread_barrier()
     LUA_OK
 }
@@ -485,6 +487,7 @@ fn Vm.resume_finish(mut vm: Vm, from: u8, oldccalls: u32) -> u8 needs { Host } {
     vm.cur.baseccalls = vm.cur.nccalls
     vm.cur.isactive = false
     if status != LUA_OK {
+        vm.drop_sorts(0)
         vm.cur.status = status
         vm.set_error_object(status, vm.cur.top)
         vm.cur.base_ci[vm.cur.ci].top = vm.cur.top.to_u32()
@@ -524,28 +527,175 @@ pub fn Vm.resume(mut vm: Vm, co: ThreadId, nested: bool, nargs: u64) -> u8 needs
     result
 }
 
-/// Makes this suspended thread ready to run by returning the arguments from the `coroutine.yield` that it waits in. Gives false
-/// if it waits for something else, or if there may not be enough space. `ccalls` is the number of native calls so far.
-@overflow(wrap)
-fn Thread.finish_yield(mut th: Thread, closures: Vec<Closure>, args: [Value], ccalls: u32) -> bool {
-    let n = args.len()
+// Coroutines that a script resumes run in the same loop of the interpreter as the thread that resumes them: `op_resume` makes the
+// coroutine the current thread, and the loop goes on in its topmost call frame. `op_yield` does the opposite. Upstream runs
+// `luau_execute` again for each coroutine. The state of every thread looks the same as there, with the frame of `coroutine.resume` or
+// of the wrapping function on top of the stack of the thread that waits. So whatever isn't covered here takes the way through
+// `Vm.resume` and `Vm.yield_results`, or ends in `leave_coroutine`.
+
+/// How many values are passed without checking for more space.
+const MAX_PASSED: u64 = LUA_MINSTACK - 1
+
+/// Whether this thread waits in `op_yield`, or is a Luau function that hasn't started, and can take `n` values without a larger stack.
+@inline(always) @overflow(wrap)
+fn ThreadSlot.is_ready(slot: ThreadSlot, closures: Vec<Closure>, n: u64) -> bool {
+    if n > MAX_PASSED || slot.state.limit_reached(n) { return false }
+    if slot.waits { return slot.state.status == LUA_YIELD }
+    let f = slot.state.stack[slot.state.base]
+    slot.state.status == LUA_OK && slot.state.ci == 0 && slot.state.top == slot.state.base + 1 && f.tag == LUA_TFUNCTION && !closures[f.bits].is_c
+}
+
+/// The registers of a function that goes on.
+@derive(Copy) struct Position { ci: u64, base: u64, top: u64 }
+
+/// Returns values from the native function of the topmost call frame, after `true` if `success` is set: `luau_poscall`. There is
+/// enough space for `MAX_PASSED` of them.
+@inline(always) @overflow(wrap)
+fn Thread.return_values(mut th: Thread, values: [Value], success: bool) -> Position {
     let ci = th.ci
-    if th.status != LUA_YIELD || ci == 0 || ccalls + 1 >= LUAI_MAXCCALLS || n > LUA_MINSTACK || th.top != th.base || th.limit_reached(n) { return false }
-    let frames: [CallInfo] = th.base_ci.view_of()[ci - 1..ci + 1]
-    let res = frames[1].func.to_u64()
-    let nresults = frames[1].nresults
-    if frames[1].is_lua() || closures[th.stack[res].bits].cont != 0 { return false }
-    // the frame of the call has more slots than arguments, except when a caller wants many results: `poscall`
-    let wanted = if nresults == LUA_MULTRET { n } else { nresults.to_u64() }
-    for i in 0..wanted { th.stack[res + i] = if i < n { args[i] } else { NIL } }
-    th.base = frames[0].base.to_u64()
-    th.top = if nresults == LUA_MULTRET { res + n } else { frames[0].top.to_u64() }
-    th.ci = ci - 1
-    th.status = LUA_OK
-    th.nccalls = ccalls + 1
-    th.baseccalls = ccalls + 1
-    th.isactive = true
+    let res = th.base_ci[ci].func.to_u64()
+    let nresults = th.base_ci[ci].nresults
+    let count = values.len() + (if success { 1 } else { 0 })
+    if count == 1 && nresults == 1 && !success { th.stack[res] = values[0].by_parts() }
+    else if count != 0 || nresults > 0 { copy_results(mut th.stack, res, values, success, if nresults == LUA_MULTRET { count } else { nresults.to_u64() }) }
+    let caller = th.base_ci[ci - 1]
+    Position { ci: ci - 1, base: caller.base.to_u64(), top: if nresults == LUA_MULTRET { res + count } else { caller.top.to_u64() } }
+}
+
+@inline(never) @overflow(wrap)
+fn copy_results(mut stack: Vec<Value>, res: u64, values: [Value], success: bool, wanted: u64) {
+    let to: [Value] = stack.slice_mut(res, res + wanted)
+    let at: u64 = 0
+    if success && wanted > 0 {
+        to[0] = Value.boolean(true)
+        at = 1
+    }
+    let n = std.num.min(values.len(), to.len() - at)
+    for i in 0..n { to[at + i] = values[i].by_parts() }
+    for i in at + n..to.len() { to[i] = NIL }
+}
+
+/// Puts the state of the current thread to its place in the pool and that of another one here.
+@inline(always)
+fn Thread.trade(mut th: Thread, mut pool: [ThreadSlot], old: u32, saved: Position, new: u32, next: Position) {
+    let stack = std.mem.take(mut pool[new].state.stack)
+    let frames = std.mem.take(mut pool[new].state.base_ci)
+    pool[old].state.stack = std.mem.replace(mut th.stack, move stack)
+    pool[old].state.base_ci = std.mem.replace(mut th.base_ci, move frames)
+    pool[old].state.ci = saved.ci
+    pool[old].state.base = saved.base
+    pool[old].state.top = saved.top
+    pool[old].state.copy_settings(th)
+    th.copy_settings(pool[new].state)
+    th.ci = next.ci
+    th.base = next.base
+    th.top = next.top
+}
+
+/// Pushes the call frame of a native function that is called with the values up to `argtop`, if it has enough space.
+@inline(always) @overflow(wrap)
+fn Thread.enter_native(mut th: Thread, ra: u64, argtop: u64, nresults: i32, pc: u64) -> bool {
+    let ci = th.ci.to_u32().to_u64()
+    let top = argtop + LUA_MINSTACK
+    if top + EXTRA_STACK >= th.stacksize || ci + 2 > th.base_ci.len() { return false }
+    let frames: [CallInfo] = th.base_ci.slice_mut(ci, ci + 2)
+    frames[0].savedpc = pc.to_u32()
+    frames[1] = CallInfo { base: (ra + 1).to_u32(), func: ra.to_u32(), top: top.to_u32(), p: NO_PROTO, savedpc: 0, nresults, flags: 0 }
     true
+}
+
+/// CALL of `coroutine.resume` or of a function that `coroutine.wrap` made. The values from `first` to `argtop` are for `co`. If
+/// that is in one of the usual states, it is the current thread afterwards, ready to be executed. Gives false if nothing happened.
+@inline(never) @overflow(wrap)
+fn Vm.op_resume(mut vm: Vm, co: ThreadId, first: u64, ra: u64, argtop: u64, nresults: i32, pc: u64) -> bool needs { Host } fails { LuaError } {
+    let old = vm.cur_id
+    let ccalls = vm.cur.nccalls + 1
+    if co.raw == old.raw || ccalls >= LUAI_MAXCCALLS || vm.hooks.preresume || vm.hooks.postresume || vm.cur.singlestep { return false }
+    let pool: [ThreadSlot] = vm.heap.threads.slice_mut(0, vm.heap.threads.len())
+    if !pool[co.raw].is_ready(vm.heap.closures, argtop - first) || !vm.cur.enter_native(ra, argtop, nresults, pc) { return false }
+    let started = pool[co.raw].waits
+    pool[co.raw].waits = false
+    let values: [Value] = vm.cur.stack.view_of()[first..argtop]
+    // the values are what the call of `coroutine.yield` returns, or arguments
+    let next = if started { pool[co.raw].state.return_values(values, false) } else { pool[co.raw].state.push_arguments(values) }
+    pool[co.raw].resumer = old
+    pool[co.raw].wrapped = first == ra + 1
+    pool[old.raw].state.nccalls = vm.cur.nccalls
+    pool[old.raw].state.baseccalls = vm.cur.baseccalls
+    pool[old.raw].state.status = LUA_OK
+    pool[old.raw].state.isactive = vm.cur.isactive
+    vm.cur.trade(mut pool, old.raw, Position { ci: vm.cur.ci + 1, base: ra + 1, top: first }, co.raw, next)
+    vm.cur.nccalls = ccalls
+    vm.cur.baseccalls = ccalls
+    vm.cur.isactive = true
+    vm.cur.singlestep = false
+    vm.cur_id = co
+    vm.thread_barrier()
+    if !started {
+        // an error belongs to the coroutine from here on
+        let called = vm.precall(next.base, LUA_MULTRET)?
+        assert called == PCRLUA
+        // mark to not return past the current Luau function frame
+        vm.cur.base_ci[vm.cur.ci].flags |= LUA_CALLINFO_RETURN
+    }
+    true
+}
+
+@overflow(wrap)
+fn Thread.push_arguments(mut th: Thread, values: [Value]) -> Position {
+    let args: [Value] = th.stack.slice_mut(th.top, th.top + values.len())
+    for i in 0..args.len() { args[i] = values[i] }
+    Position { ci: 0, base: th.base, top: th.top + values.len() }
+}
+
+/// CALL of `coroutine.yield`. If the current thread was resumed by `op_resume` in this loop of the interpreter, the thread that did
+/// it is the current one afterwards, ready to be executed. Gives false if nothing happened.
+@inline(never) @overflow(wrap)
+fn Vm.op_yield(mut vm: Vm, ra: u64, argtop: u64, nresults: i32, pc: u64) -> bool {
+    let co = vm.cur_id
+    if co.raw == vm.loop_thread.raw || vm.cur.nccalls > vm.cur.baseccalls || argtop - ra - 1 > MAX_PASSED || !vm.cur.enter_native(ra, argtop, nresults, pc) { return false }
+    let ccalls = vm.cur.nccalls - 1
+    let pool: [ThreadSlot] = vm.heap.threads.slice_mut(0, vm.heap.threads.len())
+    let old = pool[co.raw].resumer
+    let next = pool[old.raw].state.return_values(vm.cur.stack.view_of()[ra + 1..argtop], !pool[co.raw].wrapped)
+    pool[co.raw].state.nccalls = ccalls
+    pool[co.raw].state.baseccalls = ccalls
+    pool[co.raw].waits = true
+    pool[co.raw].state.status = LUA_YIELD
+    pool[co.raw].state.isactive = false
+    vm.cur.trade(mut pool, co.raw, Position { ci: vm.cur.ci + 1, base: ra + 1, top: ra + 1 }, old.raw, next)
+    vm.cur.nccalls = ccalls
+    vm.cur.baseccalls = pool[old.raw].state.baseccalls
+    vm.cur.isactive = pool[old.raw].state.isactive
+    vm.cur_id = old
+    vm.thread_barrier()
+    true
+}
+
+/// Finishes the resumption of the current thread, which `op_resume` started, after the loop stopped with `failure`: it returned,
+/// failed, yielded in another way or has to run a continuation. The thread that resumed it is the current one afterwards. Returns the
+/// status that its loop stops with, if it is an error, or else it can go on if its own status is `LUA_OK`.
+fn Vm.leave_coroutine(mut vm: Vm, failure: u8) -> u8 needs { Host } {
+    let co = vm.cur_id
+    let old = vm.heap.threads[co.raw].resumer
+    let oldccalls = vm.heap.threads[old.raw].state.nccalls + 1
+    let status = failure
+    if status == LUA_OK {
+        status = try {
+            vm.resume_continue(0)?
+            LUA_OK
+        } catch { LuaError { status: s } => s }
+    }
+    let result = vm.resume_finish(status, oldccalls)
+    vm.enter_thread(old)
+    let ci = vm.cur.ci
+    let frame = vm.cur.base_ci[ci]
+    let wrap = vm.heap.closures[vm.current_function().raw].f == FN_CO_WRAPPED
+    try {
+        let n = vm.aux_resume_finish(co, result, wrap)?
+        if n >= 0 { vm.finish_native(ci - 1, frame.func.to_u64(), n.to_u64(), frame.nresults) }
+        LUA_OK
+    } catch { LuaError { status: s } => s }
 }
 
 /// Whether `n` more values fit the current call frame.
@@ -668,6 +818,7 @@ pub fn Vm.recover(mut vm: Vm, saved: SavePoint, failure: u8, oldtop: u64, errfun
     vm.close_upvals(oldtop) // close eventual pending closures
     vm.set_error_object(errstatus, oldtop)
     vm.cur.ci = saved.ci
+    vm.drop_sorts(saved.ci)
     vm.cur.base = vm.cur.base_ci[saved.ci].base.to_u64()
     vm.restore_stack_limit()
     status

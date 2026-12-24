@@ -1,0 +1,120 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+priv const EDITED_TEXT: str = """
+    --!strict
+    local a, b = 1, "x" -- two of them
+    local function f(x: number, ...): number
+        local y = x
+        for i = 1, 3 do y += i end
+        while y > 9 do y -= 1; if y == 4 then break end end
+        return y
+    end
+    function g(t)
+        --[[ a comment ]] local q = `{t.a} and {f(1)}`
+        do local r = q end
+        repeat local z = t until z
+        f(1)f(2)
+        return function() return q end
+    end
+    type T = (number) -> (string, number)
+    local M = { f = function() local k = a; return k end, [b] = 2 };
+    if a then g(M) elseif b then f(2) else a = 3 end
+    return M
+    """
+
+/// What `parse_fragment_of` found out, in words.
+priv fn fragment_summary(p: FragmentParseResult) -> str {
+    let loc = p.tree.stat(p.nearest_statement).loc
+    let out = "${std.text.from_utf8_lossy(p.fragment_to_parse)}|${fragment_node_kind(p.tree, .Stat(p.nearest_statement))} ${loc.begin.line},${loc.begin.column}-${loc.end.line},${loc.end.column}"
+    out.push(" in ${p.scope_pos.line},${p.scope_pos.column}")
+    for n in p.ancestry {
+        let at = p.tree.location(n)
+        out.push(" ${fragment_node_kind(p.tree, n)} ${at.begin.line},${at.begin.column}-${at.end.line},${at.end.column}")
+        if n is .Stat(id) && p.tree.stat_kind(id) is .Block { body, has_end } { out.push("(${body.len()} $has_end)") }
+    }
+    out
+}
+
+/// Compares with a full parse of the new text. Answers how many statements were left out.
+priv fn check_edit(stale: luau.ast.ParseResult<luau.ast.StatId>, root: luau.ast.StatId, before: [u8], after: [u8], cursor: luau.ast.Position) -> u64 {
+    let part = parse_edited(stale.ast, after, false, find_unchanged(stale, root, before, after, cursor))
+    if part.depends_on_locals { return 0 }
+    let full = parse_edited(stale.ast, after, false, luau.ast.Unchanged {})
+    assert part.errors.len() == full.errors.len() && part.root.is_some() == full.root.is_some()
+    assert is_within_comment(part.comment_locations, cursor) == is_within_comment(full.comment_locations, cursor)
+    assert is_within_hot_comment(part.hotcomments, cursor) == is_within_hot_comment(full.hotcomments, cursor)
+    let count = part.reused.len()
+    let a = parse_fragment_of(stale.ast, root, move full, after, cursor, .None, luau.ast.ERROR_LIMIT, false)
+    let b = parse_fragment_of(stale.ast, root, move part, after, cursor, .None, luau.ast.ERROR_LIMIT, false)
+    assert a.is_some() == b.is_some()
+    if a is .Some(x) && b is .Some(y) { assert fragment_summary(x) == fragment_summary(y) }
+    count
+}
+
+priv fn insert_text(text: [u8], at: u64, typed: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(text[..at])
+    out.push_str(typed)
+    out.push_bytes(text[at..])
+    out
+}
+
+/// Types something at every position, with the cursor behind it.
+priv fn check_edits(before: [u8], typed: [str]) -> u64 {
+    let stale = luau.ast.parse(before, luau.ast.ParseOptions { capture_comments: true })
+    let .Some(root) = stale.root else { return 0 }
+    let count: u64 = 0
+    for at in 0..=before.len() {
+        for t in typed {
+            let after = insert_text(before, at, t)
+            count += check_edit(stale, root, before, after, position_of(after, at + t.len()))
+        }
+    }
+    count
+}
+
+test "leaving out unchanged statements changes nothing" { assert check_edits(EDITED_TEXT, ["a", ".", "(", " ", "\"", "\n", "{"]) > 1000 }
+test "leaving out unchanged statements changes nothing around keywords" { assert check_edits(EDITED_TEXT, [" end ", " do ", " function h() ", " else ", " return ", "--", "`{"]) > 1000 }
+
+test "leaving out unchanged statements changes nothing in a text with errors" {
+    for at in [30u64, 95, 210, 330, 480] {
+        assert check_edits(insert_text(EDITED_TEXT, at, " then ( "), ["a", ".", " end "]) > 100
+    }
+}
+
+test "the cursor can be away from the change" {
+    let before: Vec<u8> = std.bytes.of_str(EDITED_TEXT)
+    let stale = luau.ast.parse(before, luau.ast.ParseOptions { capture_comments: true })
+    let .Some(root) = stale.root else { assert false; return }
+    let after = insert_text(before, 40, "2")
+    for at in 0..after.len() {
+        let _ = check_edit(stale, root, before, after, position_of(after, at))
+        let _ = check_edit(stale, root, before, before, position_of(before, std.num.min(at, before.len())))
+    }
+}
+
+test "the cursor between two statements belongs to the first" {
+    let text: Vec<u8> = std.bytes.of_str("f(1)g(2)")
+    let stale = luau.ast.parse(text, luau.ast.ParseOptions {})
+    let .Some(root) = stale.root else { assert false; return }
+    let cursor = luau.ast.Position { column: 4 }
+    assert find_ancestry_at_position_for_autocomplete(stale.ast, root, cursor).len() > 2
+    assert check_edit(stale, root, text, text, cursor) == 0
+}
+
+test "a constant above a statement can make an error in it" {
+    let before = "local x = 1\nprint(x)\nx = 2\n"
+    let stale = luau.ast.parse(before, luau.ast.ParseOptions {})
+    let .Some(root) = stale.root else { assert false; return }
+    let after = "const x = 1\nprint(x)\nx = 2\n"
+    let part = parse_edited(stale.ast, after, false, find_unchanged(stale, root, before, after, luau.ast.Position { column: 5 }))
+    assert !part.reused.is_empty() && part.errors.is_empty() && part.depends_on_locals
+}
+
+test "a change begins with the word it is in" {
+    let .Some(c) = text_change("a = 1\nlocal fo = 2\nb = 3", "a = 1\nlocal foo = 2\nb = 3") else { assert false; return }
+    assert c.start == (luau.ast.Position { line: 1, column: 6 })
+    assert c.old_end == (luau.ast.Position { line: 1, column: 8 }) && c.new_end == (luau.ast.Position { line: 1, column: 9 })
+    assert text_change("same", "same").is_none()
+}

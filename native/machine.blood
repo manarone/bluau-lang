@@ -2,18 +2,19 @@
 /// Memory for machine code, and the call that enters it. Everything unsafe is in this file.
 namespace luau.native
 
+const PROT_NONE: i32 = 0
 const PROT_READ: i32 = 1
 const PROT_WRITE: i32 = 2
 const PROT_EXEC: i32 = 4
-/// MAP_PRIVATE | MAP_ANONYMOUS
-const MAP_FLAGS: i32 = 0x22
+/// MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+const MAP_FLAGS: i32 = 0x4022
 const PAGE: u64 = 4096
 
 /// What the operating system and the processor do for this package. This is all of the unsafe code: Blood can't check that the
 /// addresses are right.
 ///
-/// * `mmap`, `mprotect` and `munmap` make memory for machine code, make it executable, and give it back. The standard library has
-///   no executable memory.
+/// * `mmap`, `mprotect` and `munmap` reserve addresses for machine code, make the memory there writable or executable, and give it
+///   back. The standard library has no executable memory.
 /// * `copy` writes machine code there, which isn't memory that Blood has a value for.
 /// * `enter` jumps to machine code.
 pub extern service Machine {
@@ -24,9 +25,6 @@ pub extern service Machine {
     @indirect priv fn enter(gate: u64, mut state: luau.vm.MachineState, mut frame: luau.vm.MachineFrame) -> u32;
 }
 
-/// Memory that holds machine code and can't be written to any more.
-@derive(Copy)
-pub struct CodeBlock { pub address: u64, pub bytes: u64 }
 
 /// What the rest of this package and its users need of `Machine`. A program that wants machine code provides it in `main`:
 ///
@@ -34,36 +32,42 @@ pub struct CodeBlock { pub address: u64, pub bytes: u64 }
 ///
 /// Nobody else has to name the first two.
 pub service Engine {
-    /// Copies `code`, with `data` directly in front of it, to memory of its own, and makes that executable. Returns where the code
-    /// starts, or nothing if the system refuses.
-    fn place(data: [u8], code: [u8]) -> Option<(CodeBlock, u64)>
-    /// Gives memory back that no function uses any more.
-    fn release(block: CodeBlock)
+    /// Takes a range of addresses, without memory. Returns where it starts, or nothing if the system refuses.
+    fn reserve(bytes: u64) -> Option<u64>
+    /// Copies machine code to `at` bytes behind the start of such a range, and makes the memory there executable. Nothing in the range
+    /// may be running. Returns false if the system refuses.
+    fn write(arena: luau.vm.CodeArena, at: u64, code: [u8]) -> bool
+    /// Gives the whole range back.
+    fn release(arena: luau.vm.CodeArena)
     /// Runs machine code from `vm.machine.resume` on until it makes a request.
     fn enter(mut vm: luau.vm.Vm, mut frame: luau.vm.MachineFrame) -> u32
 }
 
 pub layer Engine.X64: Engine needs { Machine } {
-    fn place(data: [u8], code: [u8]) -> Option<(CodeBlock, u64)> { place_code(data, code) }
-    fn release(block: CodeBlock) { let _ = Machine.munmap(block.address, block.bytes) }
+    fn reserve(bytes: u64) -> Option<u64> {
+        assert bytes % PAGE == 0
+        let address = Machine.mmap(0, bytes, PROT_NONE, MAP_FLAGS, -1, 0)
+        if address == std.u64.MAX || address == 0 { .None } else { .Some(address) } // MAP_FAILED
+    }
+    fn write(arena: luau.vm.CodeArena, at: u64, code: [u8]) -> bool { write_code(arena, at, code) }
+    fn release(arena: luau.vm.CodeArena) { let _ = Machine.munmap(arena.address, arena.bytes) }
     fn enter(mut vm: luau.vm.Vm, mut frame: luau.vm.MachineFrame) -> u32 { enter_code(mut vm, mut frame) }
 }
 
-/// The memory is never writable and executable at the same time.
-priv fn place_code(data: [u8], code: [u8]) -> Option<(CodeBlock, u64)> needs { Machine } {
-    // code starts at a multiple of 64
-    let start = (data.len() + 63) / 64 * 64
-    let bytes = (start + code.len() + PAGE - 1) / PAGE * PAGE
-    let address = Machine.mmap(0, bytes, PROT_READ | PROT_WRITE, MAP_FLAGS, -1, 0)
-    if address == std.u64.MAX || address == 0 { return .None } // MAP_FAILED
-    // both ends are inside of what was asked for, and nothing else knows the new memory yet
-    if data.len() > 0 { let _ = Machine.copy(address + start - data.len(), data, data.len()) }
-    if code.len() > 0 { let _ = Machine.copy(address + start, code, code.len()) }
-    if Machine.mprotect(address, bytes, PROT_READ | PROT_EXEC) != 0 {
-        let _ = Machine.munmap(address, bytes)
-        return .None
-    }
-    .Some((CodeBlock { address, bytes }, address + start))
+/// No page is ever writable and executable at the same time. Machine code only runs inside of `Machine.enter`, so no other function
+/// that has its code in the same page can be running now.
+priv fn write_code(arena: luau.vm.CodeArena, at: u64, code: [u8]) -> bool needs { Machine } {
+    if code.is_empty() { return true }
+    assert at <= arena.bytes && code.len() <= arena.bytes - at
+    let first = at / PAGE * PAGE
+    let bytes = (at + code.len() + PAGE - 1) / PAGE * PAGE - first
+    // the range is whole pages, and what is written lies in the part that was just made writable
+    if Machine.mprotect(arena.address + first, bytes, PROT_READ | PROT_WRITE) != 0 { return false }
+    let _ = Machine.copy(arena.address + at, code, code.len())
+    // other functions have their code there too, so there is no way on without this
+    let executable = Machine.mprotect(arena.address + first, bytes, PROT_READ | PROT_EXEC)
+    assert executable == 0
+    true
 }
 
 /// This jumps to an address, and what is there reads and writes the VM through the address of `vm.machine`, its first field.

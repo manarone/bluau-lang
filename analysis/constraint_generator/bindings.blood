@@ -1,51 +1,56 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
 namespace luau.analysis
 
-priv fn cg_prepopulate(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, root: luau.ast.StatId) {
-    tree.visit(.Stat(root)) { node =>
-        match node {
-            .Expr(e) => {
-                if tree.expr_kind(e) is .Global(name) {
-                    let sym = types.symbol_of_global(tree, name)
-                    if s.lookup(types, sym) is .Some(ty) && c.dfg.get_def_optional(e) is .Some(def) {
-                        types.scopes[s.raw].lvalue_types.insert(def, ty)
-                    }
-                }
-                true
-            }
-            .Stat(id) => match tree.stat_kind(id) {
-                .Assign { vars, .. } => {
-                    for var in tree.list(vars) { cg_global(mut c, mut types, tree, s, var, true) }
-                    true
-                }
-                .Function { name, .. } => {
-                    cg_global(mut c, mut types, tree, s, name, false)
-                    true
-                }
-                .Class { expr_name: .Some(name), decl_modifier: .None, .. } => {
-                    cg_global(mut c, mut types, tree, s, name, false)
-                    true
-                }
-                // A type function has its own frozen environment.
-                .TypeFunction { .. } => false
-                _ => true
-            }
-            _ => true
+/// The type that a statement of the module gave to a global, for the uses that come after it.
+@derive(Copy) priv struct GlobalVersion { begin: luau.ast.Position, ty: TypeId, before: u32 }
+
+/// `GlobalPrepopulator`: gives each global that the module makes a type, and each use of a global the type that it has there.
+/// Upstream goes through the whole tree for this. Here the data flow graph has found the uses.
+priv fn cg_prepopulate(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId) {
+    // By name: what it is before the module changes it, once somebody asks, and the last of its versions plus one.
+    let outer: Vec<Option<Option<TypeId>>> = Vec.filled(tree.names.len(), .None)
+    let last: Vec<u32> = Vec.filled(tree.names.len(), 0)
+    let versions: Vec<GlobalVersion> = []
+    let made: Vec<GlobalUse> = []
+    for use in c.dfg.globals { if use.kind != .Refer { made.push(use) } }
+    made.sort_by { a, b => a.begin.cmp(b.begin) }
+    for use in made {
+        let .Global(n) = tree.expr_kind(use.expr) else { continue }
+        let sym = c.module.names.global(mut types, tree, n)
+        if outer[n.raw].is_none() { outer[n.raw] = .Some(s.lookup(types, sym)) }
+        if cg_global(mut c, mut types, tree, s, use.expr, use.kind == .Assign) is .Some(ty) {
+            versions.push(GlobalVersion { begin: use.begin, ty, before: last[n.raw] })
+            last[n.raw] = versions.len().to_u32()
         }
+    }
+    for i in 0..c.dfg.globals.len() {
+        let use = c.dfg.globals[i]
+        if use.kind != .Refer { continue }
+        let .Global(n) = tree.expr_kind(use.expr) else { continue }
+        let v = last[n.raw]
+        while v != 0 && versions[v - 1].begin > use.begin { v = versions[v - 1].before }
+        if outer[n.raw].is_none() {
+            let sym = c.module.names.global(mut types, tree, n)
+            outer[n.raw] = .Some(s.lookup(types, sym))
+        }
+        let ty = if v != 0 { Option.Some(versions[v - 1].ty) } else { outer[n.raw] ?? .None }
+        if ty is .Some(t) && c.dfg.get_def_optional(use.expr) is .Some(def) { s.set_lvalue_type(mut types, def, t) }
     }
 }
 
-priv fn cg_global(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, expr: luau.ast.ExprId, assignment: bool) {
-    let .Global(n) = tree.expr_kind(expr) else { return }
-    let sym = types.symbol_of_global(tree, n)
+/// Makes the binding of a global, unless an assignment finds one. Answers its new type.
+priv fn cg_global(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, expr: luau.ast.ExprId, assignment: bool) -> Option<TypeId> {
+    let .Global(n) = tree.expr_kind(expr) else { return .None }
+    let sym = c.module.names.global(mut types, tree, n)
     if assignment {
-        if s.lookup(types, sym).is_none() { let _ = types.scopes[s.raw].globals_to_warn.insert(sym.name) }
-        if types.scopes[s.raw].bindings.contains(sym) { return }
+        if s.lookup(types, sym).is_none() { types.scopes[s.raw].globals_to_warn.insert(sym.name, ()) }
+        if types.scopes[s.raw].bindings.contains(sym) { return .None }
     }
     let type_id = cg_blocked(mut types, c.arena)
     let _ = c.uninitialized_globals.insert(sym.name)
     let location = if assignment { tree.expr(expr).loc } else { luau.ast.Location {} }
     types.scopes[s.raw].bindings.insert(sym, Binding { type_id, location })
+    .Some(type_id)
 }
 
 priv fn cg_initialize_global(mut c: ConstraintGenerator, mut types: TypeStore, name: Name, existing: TypeId, ty: TypeId) {
@@ -55,15 +60,16 @@ priv fn cg_initialize_global(mut c: ConstraintGenerator, mut types: TypeStore, n
     }
 }
 
-priv fn cg_update(c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, def: DefId, ty: TypeId) {
-    types.scopes[s.raw].rvalue_refinements.insert(def, ty)
+priv fn cg_update(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast, s: ScopeId, def: DefId, ty: TypeId) {
+    s.set_rvalue_refinement(mut types, def, ty)
+    if !c.keep_symbol_refinements { return }
     let .Some(sym) = c.dfg.get_symbol_from_def(def) else { return }
     let base = match sym {
-        .Local(id) => types.symbol_of_local(tree, id)
-        .Global(name) => types.symbol_of_global(tree, name)
+        .Local(id) => c.module.names.local(mut types, tree, id)
+        .Global(name) => c.module.names.global(mut types, tree, name)
         .None => return
     }
-    types.scopes[s.raw].refinements.insert(LValue { base }, ty)
+    types.scopes[s.raw].symbol_refinements.insert(base, ty)
 }
 
 priv fn cg_local_def(c: ConstraintGenerator, tree: luau.ast.Ast, local: luau.ast.LocalId) -> DefId fails { InternalCompilerError } {
@@ -78,25 +84,24 @@ priv fn cg_def(c: ConstraintGenerator, tree: luau.ast.Ast, expr: luau.ast.ExprId
 
 priv fn cg_lookup(mut c: ConstraintGenerator, mut types: TypeStore, s: ScopeId, def: DefId, prototype: bool) -> Option<TypeId> fails { InternalCompilerError } {
     if s.lookup_def(types, def) is .Some(ty) { return .Some(ty) }
-    let .Phi(operands) = c.dfg.arena.get(def).kind else { return .None }
-    let count = operands.len()
+    if !c.dfg.arena.is_phi(def) { return .None }
+    let count = c.dfg.arena.operands_of(def).len()
     if !prototype && count != 1 { return .None }
     let result = NEVER_TYPE
     for i in 0..count {
-        let .Phi(entries) = c.dfg.arena.get(def).kind else { return .None }
-        let operand = entries[i]
+        let operand = c.dfg.arena.operands_of(def)[i]
         let found = cg_lookup(mut c, mut types, s, operand, false)?
         if !prototype { return found }
         // A capture can refer to a version we haven't visited yet.
         let ty = if found is .Some(t) { t } else {
             let placeholder = cg_blocked(mut types, c.arena)
-            c.local_types.insert(placeholder, TypeIds {})
-            types.scopes[c.root_scope.raw].lvalue_types.insert(operand, placeholder)
+            cg_add_domain(mut c, placeholder, FewTypes {})
+            c.root_scope.set_lvalue_type(mut types, operand, placeholder)
             placeholder
         }
         result = cg_union(mut c, mut types, result, ty)?
     }
-    types.scopes[s.raw].lvalue_types.insert(def, result)
+    s.set_lvalue_type(mut types, def, result)
     .Some(result)
 }
 
@@ -108,28 +113,47 @@ priv fn cg_union(mut c: ConstraintGenerator, mut types: TypeStore, left: TypeId,
     ty
 }
 
-priv fn cg_record(mut c: ConstraintGenerator, types: TypeStore, sym: Symbol, ty: TypeId) {
-    let _ = c.inferred_bindings.modify(sym) { b => b.types.insert(types, ty) }
+/// Adds a type to those that the binding of a local gets in the end.
+priv fn cg_record(mut c: ConstraintGenerator, types: TypeStore, local: luau.ast.LocalId, ty: TypeId) {
+    let i = c.inferred_binding_of[local.raw]
+    if i != 0 { c.inferred_bindings[i - 1].types.insert(types, ty) }
 }
 
-priv fn cg_finish_bindings(mut c: ConstraintGenerator, mut types: TypeStore) fails { InternalCompilerError } {
+priv fn cg_add_domain(mut c: ConstraintGenerator, ty: TypeId, move types: FewTypes) {
+    let place = ty.raw - c.first_type
+    while c.domain_of.len() <= place { c.domain_of.push(0) }
+    c.local_domains.push(LocalDomain { ty, types: move types })
+    c.domain_of[place] = c.local_domains.len().to_u32()
+}
+
+/// The index of what the type stands for in `local_domains`, if it stands for a local.
+@inline(always)
+priv fn cg_domain(c: ConstraintGenerator, ty: TypeId) -> Option<u64> {
+    if ty.raw < c.first_type || ty.raw - c.first_type >= c.domain_of.len() { return .None }
+    let i = c.domain_of[ty.raw - c.first_type]
+    if i == 0 { .None } else { .Some(i.to_u64() - 1) }
+}
+
+priv fn cg_finish_bindings(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.ast.Ast) fails { InternalCompilerError } {
     // Upstream hashes symbols by address. Visit locals in insertion order so
     // the final Simplify constraints for their lifetime unions are stable.
     for i in 0..c.inferred_bindings.len() {
-        let sym = c.inferred_bindings.keys_view()[i]
-        let b = c.inferred_bindings.values_view()[i]
-        let type_id = if b.types.len() == 1 { b.types.front() } else {
-            let ty = types.union_of(c.arena, b.types.items())
-            if types.get(ty) is .Union(_) { c.unions_to_simplify.push(ty) }
-            ty
+        let sym = c.module.names.local(mut types, tree, c.inferred_bindings[i].local)
+        let type_id = c.inferred_bindings[i].types.first
+        if c.inferred_bindings[i].types.len() != 1 {
+            let options: Vec<TypeId> = []
+            for k in 0..c.inferred_bindings[i].types.len() { options.push(c.inferred_bindings[i].types.at(k)) }
+            type_id = types.union_of(c.arena, options)
+            if types.get(type_id) is .Union(_) { c.unions_to_simplify.push(type_id) }
         }
-        types.scopes[b.scope.raw].bindings.insert(sym, Binding { type_id, location: b.location })
+        let scope = c.inferred_bindings[i].scope
+        types.scopes[scope.raw].bindings.insert(sym, Binding { type_id, location: c.inferred_bindings[i].location })
     }
-    for i in 0..c.local_types.len() {
-        let ty = c.local_types.keys_view()[i]
+    for i in 0..c.local_domains.len() {
+        let ty = c.local_domains[i].ty
         let result = NEVER_TYPE
-        for d in c.local_types.values_view()[i].items() {
-            let t = types.follow(d)
+        for k in 0..c.local_domains[i].types.len() {
+            let t = types.follow(c.local_domains[i].types.at(k))
             if t != ty { result = types.simplify_union(c.arena, result, t)?.result }
         }
         types.bind(ty, result)
@@ -137,6 +161,16 @@ priv fn cg_finish_bindings(mut c: ConstraintGenerator, mut types: TypeStore) fai
 }
 
 priv fn cg_record_property(c: ConstraintGenerator, mut types: TypeStore, ty: TypeId) -> bool {
+    let first = types.follow(ty)
+    match types.get(first) {
+        .Table(id) => {
+            if !(types.tables[id.raw].state is .Unsealed) { return false }
+            types.tables[id.raw].remaining_props += 1
+            return true
+        }
+        .Metatable(_) | .Union(_) => ()
+        _ => if cg_domain(c, first).is_none() { return false }
+    }
     let queue: Vec<TypeId> = [ty]
     let seen: Set<TypeId> = Set.new()
     let incremented = false
@@ -149,7 +183,7 @@ priv fn cg_record_property(c: ConstraintGenerator, mut types: TypeStore, ty: Typ
             types.tables[id.raw].remaining_props += 1
             incremented = true
         } else if types.get(t) is .Metatable(mt) { queue.push(mt.table) }
-        else if c.local_types.get_view(t) is .Some(domain) { for option in domain.items() { queue.push(option) } }
+        else if cg_domain(c, t) is .Some(d) { for k in 0..c.local_domains[d].types.len() { queue.push(c.local_domains[d].types.at(k)) } }
         else if types.get(t) is .Union(u) { queue.append_copy(types.union_options(u)) }
     }
     incremented
@@ -170,30 +204,32 @@ priv fn cg_lvalue(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.a
     let loc = tree.expr(id).loc
     match tree.expr_kind(id) {
         .Local { local, upvalue } => {
-            let sym = types.symbol_of_local(tree, local)
+            let sym = c.module.names.local(mut types, tree, local)
             let annotation = s.lookup(types, sym)
             let def = cg_def(c, tree, id)?
             let ty = if s.lookup_unrefined_type(types, def) is .Some(previous) {
-                if !upvalue { let _ = c.local_types.modify(previous) { d => d.insert(types, rhs) } }
+                if !upvalue && cg_domain(c, previous) is .Some(d) { c.local_domains[d].types.insert(types, rhs) }
                 previous
             } else {
                 let fresh = cg_blocked(mut types, c.arena)
-                c.local_types.insert(fresh, TypeIds.of(types, [rhs]))
+                let domain = FewTypes {}
+                domain.insert(types, rhs)
+                cg_add_domain(mut c, fresh, move domain)
                 let annotation_loc = if tree.local(local).annotation is .Some(a) { tree.ty(a).loc } else { loc }
                 if annotation is .Some(ann) && cg_suppresses(mut c, mut types, annotation_loc, ann)? {
                     fresh = types.simplify_union(c.arena, fresh, ERROR_TYPE)?.result
                 }
-                types.scopes[s.raw].lvalue_types.insert(def, fresh)
+                s.set_lvalue_type(mut types, def, fresh)
                 fresh
             }
-            cg_record(mut c, types, sym, ty)
+            cg_record(mut c, types, local, ty)
             if annotation is .Some(ann) { cg_subtype(mut c, s, loc, rhs, ann) }
         }
         .Global(name) => {
-            let sym = types.symbol_of_global(tree, name)
+            let sym = c.module.names.global(mut types, tree, name)
             if s.lookup(types, sym) is .Some(annotation) {
                 let def = cg_def(c, tree, id)?
-                types.scopes[c.root_scope.raw].lvalue_types.insert(def, rhs)
+                c.root_scope.set_lvalue_type(mut types, def, rhs)
                 if annotation == types.follow(rhs) { return }
                 cg_initialize_global(mut c, mut types, sym.name, annotation, rhs)
                 cg_subtype(mut c, s, loc, rhs, annotation)
@@ -201,7 +237,7 @@ priv fn cg_lvalue(mut c: ConstraintGenerator, mut types: TypeStore, tree: luau.a
         }
         .IndexName { expr, index, private_access, .. } => {
             let index_location = tree.index_location(id)
-            let prop = types.name_of(tree, index)
+            let prop = c.module.names.name(mut types, tree, index)
             cg_assign_prop(mut c, mut types, tree, s, id, expr, prop, index_location, rhs, private_access)?
         }
         .IndexExpr { expr, index } => {

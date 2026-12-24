@@ -496,19 +496,40 @@ priv const ANGLE_STEP: Pair = Pair { hi: std.f64.from_bits(0x3f9921fb54442d18), 
 /// What `ANGLE_STEP` is off by.
 priv const ANGLE_STEP_REST: f64 = std.f64.from_bits(0xb8bf1976b7ed8fbc)
 
+/// The sines of the multiples of `pi / 128` for a full turn, and for another quarter so that a cosine is 64 entries further on.
+priv const TURN: [u64; 640] = full_turn()
+
+priv fn full_turn() -> [u64; 640] {
+    let t: [u64; 640] = [0; 640]
+    for i in 0..320u64 {
+        let j: u64 = i & 63
+        let from: u64 = if i & 64 == 0 { j } else { 64 - j }
+        let sign: u64 = if i & 128 == 0 { 0 } else { 1 << 63 }
+        t[2 * i] = SIN_TABLE[2 * from] ^ sign
+        t[2 * i + 1] = SIN_TABLE[2 * from + 1] ^ sign
+    }
+    t
+}
+
 /// An angle as `steps * pi / 128 + rest`, with `|rest| <= pi / 256` and `steps` modulo 256.
 @derive(Copy) priv struct Angle { steps: u64, rest: Pair }
 
-/// Reduces `x >= 0`.
-@inline
+/// Whether `reduce_angle` works for a number: it is less than 2^20 in size, and not -0, whose sign would get lost.
+@inline(always)
+@overflow(wrap)
+priv fn is_near(x: f64) -> bool { (x.to_bits().rotate_left(1) ^ 1) - 1 < 2 * 0x4130_0000_0000_0000 - 1 }
+
+/// Reduces an angle that `is_near`. All of this is odd in `x`, so a negative angle needs no other treatment.
+@inline(always)
 priv fn reduce_angle(x: f64) -> Angle {
-    if x >= 1048576.0 { return reduce_large_angle(x) }
-    let n: f64 = nearest_integer(x * 40.74366543152521)
+    // adding this moves the integer to the low bits, also a negative one
+    let shifted: f64 = x * 40.74366543152521 + EXP_SHIFT
+    let n: f64 = shifted - EXP_SHIFT
     // this has no rounding error: both sides are multiples of 2^-59 and close to each other
     let r: f64 = fma(-n, ANGLE_STEP.hi, x)
     let p: f64 = n * ANGLE_STEP.lo
     let d = sum_exact(r, -p)
-    Angle { steps: n.to_u64(), rest: sum_ordered(d.hi, d.lo - fma(n, ANGLE_STEP.lo, -p) - n * ANGLE_STEP_REST) }
+    Angle { steps: shifted.to_bits(), rest: sum_ordered(d.hi, d.lo - fma(n, ANGLE_STEP.lo, -p) - n * ANGLE_STEP_REST) }
 }
 
 /// Reduces `x >= 2^-64`: multiplies it by the bits of `1 / (2 * pi)` that matter and drops whole turns.
@@ -571,16 +592,12 @@ priv fn reduce_large_angle(x: f64) -> Angle {
 }
 
 /// The sine of `steps * pi / 128 + r`.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn sine(steps: u64, r: Pair) -> Pair {
-    let j: u64 = steps & 63
-    let quarter: u64 = (steps >> 6) & 3
-    let s = table_pair(SIN_TABLE, if quarter & 1 == 0 { j } else { 64 - j })
-    let c = table_pair(SIN_TABLE, if quarter & 1 == 0 { 64 - j } else { j })
-    // the cosine is negative in the second and third quarter, the sine in the third and fourth
-    if quarter >= 2 { s = Pair { hi: -s.hi, lo: -s.lo } }
-    if quarter == 1 || quarter == 2 { c = Pair { hi: -c.hi, lo: -c.lo } }
+    let i: u64 = steps & 255
+    let s = table_pair(TURN, i)
+    let c = table_pair(TURN, i + 64)
 
     let r2: f64 = r.hi * r.hi
     // sin(r) - r and cos(r) - 1 + r^2/2
@@ -597,38 +614,57 @@ priv fn sine(steps: u64, r: Pair) -> Pair {
     sum_ordered(sum2.hi, sum2.lo + (sum.lo + lo))
 }
 
-/// What a trigonometric function gives for infinities and NaN.
-@cold
-priv fn not_an_angle(x: f64) -> f64 { if x.is_nan() { x + x } else { INVALID } }
+/// Any angle, and what it gives if it is none.
+@inline(never)
+priv fn reduce_any(x: f64) -> Result<Angle, f64> {
+    let ax: f64 = x.abs()
+    if !(ax < std.f64.INFINITY) { return .Err(if x.is_nan() { x + x } else { INVALID }) }
+    if ax < 1048576.0 { return .Ok(reduce_angle(ax)) } // only for -0
+    let a = reduce_large_angle(ax)
+    .Ok(if x < 0.0 { Angle { steps: 0u64.wrapping_sub(a.steps), rest: Pair { hi: -a.rest.hi, lo: -a.rest.lo } } } else { a })
+}
+
+/// `math.sin(x + quarters * pi / 2)` for most numbers, and false for those that take longer. An interpreter can have this in its loop.
+@inline(always)
+@overflow(wrap)
+pub fn quick_sin(x: f64, quarters: u64) -> (f64, bool) {
+    if !is_near(x) { return (x, false) }
+    let a = reduce_angle(x)
+    (sine(a.steps + 64 * quarters, a.rest).hi, true)
+}
 
 /// `math.sin(x)`
 pub fn sin(x: f64) -> f64 {
-    let ax: f64 = x.abs()
-    if ax < std.f64.from_bits(0x3e40000000000000) { return x }
-    if !(ax < std.f64.INFINITY) { return not_an_angle(x) }
-    let a = reduce_angle(ax)
-    let r = sine(a.steps, a.rest)
-    if x < 0.0 { -r.hi } else { r.hi }
+    let (r, done) = quick_sin(x, 0)
+    if done { return r }
+    if x == 0.0 { return x }
+    match reduce_any(x) {
+        .Ok(a) => sine(a.steps, a.rest).hi
+        .Err(r) => r
+    }
 }
 
 /// `math.cos(x)`
+@overflow(wrap)
 pub fn cos(x: f64) -> f64 {
-    let ax: f64 = x.abs()
-    if ax < std.f64.from_bits(0x3e40000000000000) { return 1.0 }
-    if !(ax < std.f64.INFINITY) { return not_an_angle(x) }
-    let a = reduce_angle(ax)
-    sine(a.steps + 64, a.rest).hi
+    let (r, done) = quick_sin(x, 1)
+    if done { return r }
+    match reduce_any(x) {
+        .Ok(a) => sine(a.steps + 64, a.rest).hi
+        .Err(r) => r
+    }
 }
 
 /// `math.tan(x)`
+@overflow(wrap)
 pub fn tan(x: f64) -> f64 {
-    let ax: f64 = x.abs()
-    if ax < std.f64.from_bits(0x3e40000000000000) { return x }
-    if !(ax < std.f64.INFINITY) { return not_an_angle(x) }
-    let a = reduce_angle(ax)
+    if x.abs() < std.f64.from_bits(0x3e40000000000000) { return x }
+    let a = if is_near(x) { reduce_angle(x) } else { match reduce_any(x) {
+        .Ok(a) => a
+        .Err(r) => return r
+    } }
     let q = sine(a.steps, a.rest).over(sine(a.steps + 64, a.rest))
-    let r: f64 = q.hi + q.lo
-    if x < 0.0 { -r } else { r }
+    q.hi + q.lo
 }
 
 // asin, acos, atan, atan2
