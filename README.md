@@ -10,7 +10,7 @@ that you don't trust.
 
 ![A film about bluau: a drop of blood turns the moon red, then what is faster, what is bigger, and where the two differ](assets/bluau-film.webp)
 
-[Download it with sound](https://github.com/manarone/bluau-lang/raw/main/assets/bluau.mp4) (34 seconds, 9 MB). A Blood program drew every
+[Download it with sound](https://github.com/manarone/bluau-lang/raw/main/assets/bluau.mp4) (35 seconds, 9 MB). A Blood program drew every
 frame; the moon is from the maps of NASA's Scientific Visualization Studio.
 
 ## Why use it
