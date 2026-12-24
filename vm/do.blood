@@ -33,10 +33,10 @@ fn Vm.add_slack(mut vm: Vm) { vm.cur.reallocate(vm.cur.stacksize + STACK_SLACK) 
 /// Gives the memory of these slots back.
 fn Thread.drop_slack(mut th: Thread) { th.reallocate(th.stacksize) }
 
-/// Moves the stack to a new allocation of another size.
+/// Moves the stack to a new allocation of another size. What is behind `stacksize` doesn't matter.
 fn Thread.reallocate(mut th: Thread, size: u64) {
     let stack = Vec.filled(size, NIL)
-    let kept = if size < th.stack.len() { size } else { th.stack.len() }
+    let kept = std.num.min(size, th.stacksize)
     let copied = std.slice.copy_from(mut stack.slice_mut(0, kept), th.stack.view_of()[..kept])
     assert copied == kept
     th.stack = move stack
@@ -49,8 +49,8 @@ pub fn Vm.resize_stack(mut vm: Vm, newsize: u64) {
     vm.heap.discharge(vm.cur.stacksize * 16, memcat)
     vm.heap.charge(realsize * 16, memcat)
     let size = realsize + (vm.cur.stack.len() - vm.cur.stacksize)
-    vm.cur.stacksize = realsize
     vm.cur.reallocate(size)
+    vm.cur.stacksize = realsize
 }
 
 /// Reallocates the call frames: `luaD_reallocCI`.
@@ -633,11 +633,30 @@ fn Vm.op_resume(mut vm: Vm, co: ThreadId, first: u64, ra: u64, argtop: u64, nres
     vm.thread_barrier()
     if !started {
         // an error belongs to the coroutine from here on
-        let called = vm.precall(next.base, LUA_MULTRET)?
-        assert called == PCRLUA
-        // mark to not return past the current Luau function frame
-        vm.cur.base_ci[vm.cur.ci].flags |= LUA_CALLINFO_RETURN
+        if !vm.cur.start_function(vm.heap.closures[vm.cur.stack[next.base].bits], vm.heap.protos) {
+            let called = vm.precall(next.base, LUA_MULTRET)?
+            assert called == PCRLUA
+            // mark to not return past the current Luau function frame
+            vm.cur.base_ci[vm.cur.ci].flags |= LUA_CALLINFO_RETURN
+        }
     }
+    true
+}
+
+/// Makes the first call frame of a coroutine for the Luau function `f` at its base, if there is enough space for the function.
+@inline(always) @overflow(wrap)
+fn Thread.start_function(mut th: Thread, f: Closure, protos: Vec<Proto>) -> bool {
+    let func = th.base
+    let argtop = th.top
+    let top = argtop + f.stacksize.to_u64()
+    if top + EXTRA_STACK >= th.stacksize || !protos[f.p.raw].optimized.is_none() { return false }
+    th.base_ci[1] = CallInfo { base: (func + 1).to_u32(), func: func.to_u32(), top: top.to_u32(), p: f.p, savedpc: 0, nresults: LUA_MULTRET, flags: LUA_CALLINFO_RETURN }
+    th.ci = 1
+    th.base = func + 1
+    let first = func + 1 + protos[f.p.raw].numparams.to_u64()
+    if argtop < first { std.slice.fill(mut th.stack.slice_mut(argtop, first), NIL) }
+    // the top of a function with variable arguments is behind these
+    th.top = if protos[f.p.raw].is_vararg { std.num.max(argtop, first) } else { top }
     true
 }
 
@@ -664,6 +683,34 @@ fn Vm.op_yield(mut vm: Vm, ra: u64, argtop: u64, nresults: i32, pc: u64) -> bool
     pool[co.raw].state.status = LUA_YIELD
     pool[co.raw].state.isactive = false
     vm.cur.trade(mut pool, co.raw, Position { ci: vm.cur.ci + 1, base: ra + 1, top: ra + 1 }, old.raw, next)
+    vm.cur.nccalls = ccalls
+    vm.cur.baseccalls = pool[old.raw].state.baseccalls
+    vm.cur.isactive = pool[old.raw].state.isactive
+    vm.cur_id = old
+    vm.thread_barrier()
+    true
+}
+
+/// The function of the current thread returned. If `op_resume` started it in this loop, the thread that did is the current one
+/// afterwards, with these results. Gives false if nothing happened, because there is more to do than `leave_coroutine` does for most.
+@inline(never) @overflow(wrap)
+fn Vm.finish_coroutine(mut vm: Vm) -> bool {
+    let co = vm.cur_id
+    if co.raw == vm.loop_thread.raw || vm.cur.ci != 0 || vm.cur.status != LUA_OK { return false }
+    let base = vm.cur.base
+    let top = vm.cur.top
+    if top - base > MAX_PASSED { return false }
+    let pool: [ThreadSlot] = vm.heap.threads.slice_mut(0, vm.heap.threads.len())
+    if !pool[co.raw].finalizers.is_none() { return false }
+    let old = pool[co.raw].resumer
+    let next = pool[old.raw].state.return_values(vm.cur.stack.view_of()[base..top], !pool[co.raw].wrapped)
+    let ccalls = pool[old.raw].state.nccalls
+    pool[co.raw].state.nccalls = ccalls
+    pool[co.raw].state.baseccalls = ccalls
+    pool[co.raw].state.status = LUA_OK
+    pool[co.raw].state.isactive = false
+    if vm.cur.base_ci[0].top.to_u64() < top { vm.cur.base_ci[0].top = top.to_u32() }
+    vm.cur.trade(mut pool, co.raw, Position { ci: 0, base, top: base }, old.raw, next)
     vm.cur.nccalls = ccalls
     vm.cur.baseccalls = pool[old.raw].state.baseccalls
     vm.cur.isactive = pool[old.raw].state.isactive

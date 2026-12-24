@@ -225,7 +225,7 @@ class Hot:
         n = self.fresh("w")
         options = ["note(9, true, debug.info(1, \"sln\"))\n", "note(9, true, debug.info(2, \"l\"))\n", "if %s then error(\"e\" .. count) end\n" % self.cond(), "if %s then error({ code = count }) end\n" % self.cond(), "if %s then error(\"level2\", 2) end\n" % self.cond(),
                    "assert(%s, \"assertion\")\n" % self.cond(), "local %s = function(a) shared += 1 return %s, a end\nnote(9, false, %s(%s))\n" % (n, x, n, self.num()), "local %s = debug.traceback()\nif count %% 7 == 0 then note(9, true, %s) end\n" % (n, n),
-                   "note(9, false, getfenv(1) == getfenv(0))\n", "if %s then collectgarbage() end\n" % self.cond(), "switch = %s\n" % x, "if type(switch) == \"function\" then note(9, false, pcall(switch, 1)) end\n",
+                   "note(9, false, getfenv(1) == getfenv(0))\n", "if %s then collectgarbage() end\n" % self.cond(), "switch = %s\n" % x, "if type(switch) == \"function\" then\nlocal other = switch\nswitch = nil\nnote(9, false, pcall(other, 1))\nend\n",
                    "local %s = {}\nfor q = 1, 3 do %s[q] = function() q += 1 return q + shared end end\nnote(9, false, %s[1](), %s[2](), %s[1]())\n" % (n, n, n, n, n),
                    "local a%s, b%s = %s, %s\na%s, b%s = b%s, a%s\nnote(9, false, a%s, b%s)\n" % (n, n, self.num(), self.value("k"), n, n, n, n, n, n), "string.gsub(\"abc\", \"%%w\", function(c) count += 1 return %s end)\n" % self.value("s"),
                    "for q in string.gmatch(\"a1b2\", \"%d\") do shared = (tonumber(q) :: number) end\n"]

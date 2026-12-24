@@ -121,6 +121,8 @@ pub struct CfgInfo {
     /// VM registers defined in any block
     /// Lowest variadic sequence start is stored to mark variadic writes
     pub written: RegisterSet = RegisterSet {}
+    /// How many words of the sets have registers of this function
+    set_words: u32 = 1
 }
 
 pub fn update_use_counts(mut f: IrFunction) {
@@ -153,7 +155,9 @@ pub fn update_last_use_locations(mut f: IrFunction, sorted_blocks: [u32]) {
         }
         for inst_idx in block.start..=block.finish {
             insts[inst_idx].last_use = 0
-            for i in 0..insts[inst_idx].arg_count() {
+            // What a substitution stands for isn't used by it. Removed instructions have no operands, and marks name only registers
+            let arg_count: u8 = if insts[inst_idx].cmd == .SUBSTITUTE { 0 } else { insts[inst_idx].op_count }
+            for i in 0..arg_count {
                 let op = insts[inst_idx].ops[i]
                 if op.kind() == .Inst {
                     if first_arg == end_arg || !contains_op(f.vm_exit_args.view_of()[first_arg..end_arg], op) { insts[op.index()].last_use = inst_idx }
@@ -194,19 +198,52 @@ pub fn is_used_in_vm_exit_sync(f: IrFunction, inst_idx: u32, target_inst_idx: u3
 /// The instruction after `start_inst_idx` that uses `target_inst_idx` next, and whether it only does so through an exit sync
 /// block it can jump to.
 pub fn get_next_inst_use(f: IrFunction, target_inst_idx: u32, start_inst_idx: u32) -> (u32, bool) {
-    assert start_inst_idx < f.instructions.len()
-    for i in start_inst_idx..=f.instructions[target_inst_idx].last_use {
-        for op in f.instructions[i].args() {
-            if op.kind() == .Inst && op.index() == target_inst_idx { return (i, false) }
-            if op.kind() == .Block && f.blocks[op.index()].kind == .ExitSync && is_used_in_vm_exit_sync(f, i, target_inst_idx) {
-                return (i, true)
+    let target = IrOp.new(.Inst, target_inst_idx)
+    let last_use = f.instructions[target_inst_idx].last_use
+    let insts = f.instructions.view_of()[..last_use + 1]
+    let has_exits = !f.vm_exit_args.is_empty()
+    let i = start_inst_idx
+    while i <= last_use {
+        // Most instructions have nothing to do with the value, which one comparison of all operands shows
+        if names_op(insts[i].ops, target) || (has_exits && has_block_ops(insts[i].cmd)) {
+            for k in 0..insts[i].arg_count() {
+                let op = insts[i].ops[k]
+                if op == target { return (i, false) }
+                if op.kind() == .Block && f.blocks[op.index()].kind == .ExitSync && is_used_in_vm_exit_sync(f, i, target_inst_idx) {
+                    return (i, true)
+                }
             }
         }
+        i += 1
     }
 
     // There must be a next use since there is the last use location
     assert false // Failed to find next use
-    (f.instructions[target_inst_idx].last_use, false)
+    (last_use, false)
+}
+
+/// Whether `op` is one of `ops`, without a branch for each.
+@inline(always) priv fn names_op(ops: view [IrOp; 7], op: IrOp) -> bool {
+    let found: u32 = 0
+    for i in 0u64..7 { found |= if ops[i] == op { 1 } else { 0 } }
+    found != 0
+}
+
+@derive(Copy)
+priv struct NextUse { target: u32 = INVALID_INST_IDX, asked_at: u32 = 0, used_at: u32 = 0, only_at_exit: bool = false }
+
+/// Where the values in registers are used next, by the unit of the register. When registers run out, this is asked about each of
+/// them, again and again. Instructions don't change while they are lowered, so an answer is right until the use it names.
+struct NextUses { known: [NextUse; 64] = [NextUse {}; 64] }
+
+/// `get_next_inst_use` for the value of `target_inst_idx` in register `unit`.
+fn NextUses.find(mut n: NextUses, f: IrFunction, unit: u32, target_inst_idx: u32, start_inst_idx: u32) -> (u32, bool) {
+    if n.known[unit].target == target_inst_idx && n.known[unit].asked_at <= start_inst_idx && start_inst_idx <= n.known[unit].used_at {
+        return (n.known[unit].used_at, n.known[unit].only_at_exit)
+    }
+    let (used_at, only_at_exit) = get_next_inst_use(f, target_inst_idx, start_inst_idx)
+    n.known[unit] = NextUse { target: target_inst_idx, asked_at: start_inst_idx, used_at, only_at_exit }
+    (used_at, only_at_exit)
 }
 
 /// Returns how many values are coming into the block (live in) and how many are coming out of the block (live out)
@@ -278,67 +315,60 @@ pub fn require_variadic_sequence(mut source_rs: RegisterSet, def_rs: RegisterSet
     }
 }
 
-/// Collects what a block needs in VM registers on entry (`in_rs`) and what it defines.
-priv struct BlockVmRegLiveInComputation {
-    def_rs: RegisterSet = RegisterSet {}
-    captured_regs: RegBits
-    in_rs: RegisterSet = RegisterSet {}
+/// Collects what a block needs in VM registers on entry (`in_regs`) and what it defines (`def_regs`), right in the lists: sets
+/// that are built somewhere else would be read back in larger pieces than they were written in, which stalls.
+priv struct BlockVmRegLiveInComputation { block_idx: u32 }
+
+/// Remembers how large the sets have to be for the registers of the function.
+@inline(always) priv fn note_reg(mut f: IrFunction, reg: u32) {
+    if reg >> 6 >= f.cfg.set_words { f.cfg.set_words = (reg >> 6) + 1 }
 }
 
-priv fn def_varargs_of(mut x: BlockVmRegLiveInComputation, vararg_start: u8) {
-    x.def_rs.vararg_seq = true
-    x.def_rs.vararg_start = vararg_start
+@inline(always) priv fn define_reg(mut f: IrFunction, block_idx: u32, reg: u32) {
+    note_reg(mut f, reg)
+    f.cfg.def_regs[block_idx].regs.set(reg)
 }
-
-priv fn use_varargs_of(mut x: BlockVmRegLiveInComputation, vararg_start: u8) {
-    require_variadic_sequence(mut x.in_rs, x.def_rs, vararg_start)
-    // Variadic sequence has been consumed
-    x.def_rs.vararg_seq = false
-    x.def_rs.vararg_start = 0
+@inline(always) priv fn need_reg(mut f: IrFunction, block_idx: u32, reg: u32) {
+    note_reg(mut f, reg)
+    if !f.cfg.def_regs[block_idx].regs.test(reg) { f.cfg.in_regs[block_idx].regs.set(reg) }
 }
 
 impl VmRegVisitor for BlockVmRegLiveInComputation {
-    fn use_varargs(mut x: Self, mut _: IrFunction, start: u8) -> () { use_varargs_of(mut x, start) }
-
-    fn def_reg(mut x: Self, mut _: IrFunction, op: IrOp, offset: u32) -> () {
-        x.def_rs.regs.set(op.index() + offset)
+    fn use_varargs(mut x: Self, mut f: IrFunction, start: u8) -> () {
+        note_reg(mut f, start.to_u32())
+        require_variadic_sequence(mut f.cfg.in_regs[x.block_idx], f.cfg.def_regs[x.block_idx], start)
+        // Variadic sequence has been consumed
+        f.cfg.def_regs[x.block_idx].vararg_seq = false
+        f.cfg.def_regs[x.block_idx].vararg_start = 0
     }
 
-    fn use_reg(mut x: Self, mut _: IrFunction, op: IrOp, offset: u32) -> () {
-        if !x.def_rs.regs.test(op.index() + offset) {
-            x.in_rs.regs.set(op.index() + offset)
+    fn def_reg(mut x: Self, mut f: IrFunction, op: IrOp, offset: u32) -> () { define_reg(mut f, x.block_idx, op.index() + offset) }
+    fn use_reg(mut x: Self, mut f: IrFunction, op: IrOp, offset: u32) -> () { need_reg(mut f, x.block_idx, op.index() + offset) }
+    fn maybe_def(mut x: Self, mut f: IrFunction, op: IrOp) -> () {
+        if op.kind() == .VmReg { define_reg(mut f, x.block_idx, op.index()) }
+    }
+    fn maybe_use(mut x: Self, mut f: IrFunction, op: IrOp) -> () {
+        if op.kind() == .VmReg { need_reg(mut f, x.block_idx, op.index()) }
+    }
+
+    fn def_range(mut x: Self, mut f: IrFunction, start: i32, count: i32) -> () {
+        if count == -1 {
+            note_reg(mut f, start.to_u32())
+            f.cfg.def_regs[x.block_idx].vararg_seq = true
+            f.cfg.def_regs[x.block_idx].vararg_start = start.to_u8()
+        } else {
+            for i in start..start + count { define_reg(mut f, x.block_idx, i.to_u32()) }
         }
     }
 
-    fn maybe_def(mut x: Self, mut _: IrFunction, op: IrOp) -> () {
-        if op.kind() == .VmReg { x.def_rs.regs.set(op.index()) }
-    }
-
-    fn maybe_use(mut x: Self, mut _: IrFunction, op: IrOp) -> () {
-        if op.kind() == .VmReg {
-            if !x.def_rs.regs.test(op.index()) { x.in_rs.regs.set(op.index()) }
-        }
-    }
-
-    fn def_range(mut x: Self, mut _: IrFunction, start: i32, count: i32) -> () {
-        if count == -1 { def_varargs_of(mut x, start.to_u8()) }
+    fn use_range(mut x: Self, mut f: IrFunction, start: i32, count: i32) -> () {
+        if count == -1 { x.use_varargs(mut f, start.to_u8()) }
         else {
-            for i in start..start + count { x.def_rs.regs.set(i.to_u32()) }
+            for i in start..start + count { need_reg(mut f, x.block_idx, i.to_u32()) }
         }
     }
 
-    fn use_range(mut x: Self, mut _: IrFunction, start: i32, count: i32) -> () {
-        if count == -1 { use_varargs_of(mut x, start.to_u8()) }
-        else {
-            for i in start..start + count {
-                if !x.def_rs.regs.test(i.to_u32()) { x.in_rs.regs.set(i.to_u32()) }
-            }
-        }
-    }
-
-    fn capture(mut x: Self, mut _: IrFunction, reg: i32) -> () {
-        x.captured_regs.set(reg.to_u32())
-    }
+    fn capture(mut x: Self, mut f: IrFunction, reg: i32) -> () { f.cfg.captured.regs.set(reg.to_u32()) }
 }
 
 // The algorithm used here is commonly known as backwards data-flow analysis.
@@ -360,25 +390,22 @@ priv fn compute_cfg_edges_and_live_regs(mut f: IrFunction) {
     refill(mut f.cfg.out_regs, f.blocks.len(), RegisterSet {})
     // Captured registers are tracked for the whole function
     // It should be possible to have a more precise analysis for them in the future
-    let captured_regs = RegBits {}
+    f.cfg.captured.regs = RegBits {}
+    f.cfg.set_words = 1
     // First we compute live-in set of each block
     let edges = BlockEdgeWriter.start(mut f)
     for block_idx in 0..f.blocks.len().to_u32() {
         f.cfg.successors_offsets.push(f.cfg.successors.len().to_u32())
         let block = f.blocks[block_idx]
         if block.kind == .Dead { continue }
-        let visitor = BlockVmRegLiveInComputation { captured_regs }
+        let visitor = BlockVmRegLiveInComputation { block_idx }
         for inst_idx in block.start..=block.finish {
             let cmd = f.instructions[inst_idx].cmd
             if !can_visit_registers_or_has_blocks(cmd) { continue }
             if can_visit_registers(cmd) { visit_vm_reg_defs_uses(mut visitor, mut f, f.instructions[inst_idx]) }
             if has_block_ops(cmd) { edges.add_edges(mut f, block_idx, inst_idx) }
         }
-        f.cfg.in_regs[block_idx] = visitor.in_rs
-        f.cfg.def_regs[block_idx] = visitor.def_rs
-        captured_regs = visitor.captured_regs
     }
-    f.cfg.captured.regs = captured_regs
     // With live-in sets ready, we can arrive at a fixed point for both in/out registers by requesting required registers from predecessors
     let worklist: Vec<u32> = []
     let in_worklist = Vec.filled(f.blocks.len(), false)
@@ -388,40 +415,52 @@ priv fn compute_cfg_edges_and_live_regs(mut f: IrFunction) {
         worklist.push(block_idx)
         in_worklist[block_idx] = true
     }
+    // A variadic sequence can lead to one more register than there are in it
+    let words = std.num.min(f.cfg.set_words + 1, 4)
     while worklist.try_pop() is .Some(block_idx) {
         in_worklist[block_idx] = false
-        let def_rs = f.cfg.def_regs[block_idx]
         // Current block has to provide all registers in successor blocks
-        let out_rs = f.cfg.out_regs[block_idx]
-        let successors_it = successors(f.cfg, block_idx)
-        for succ_idx in successors_it {
+        let is_fallback = f.blocks[block_idx].kind == .Fallback
+        let first = f.cfg.successors_offsets[block_idx].to_u64()
+        let end = if block_idx + 1 < f.cfg.successors_offsets.len() { f.cfg.successors_offsets[block_idx + 1].to_u64() } else { f.cfg.successors.len() }
+        for i in first..end {
+            let succ_idx = f.cfg.successors[i]
             // This is a step away from the usual definition of live range flow through CFG
             // Exit from a regular block to a fallback block is not considered a block terminator
             // This is because fallback blocks define an alternative implementation of the same operations
             // This can cause the current block to define more registers that actually were available at fallback entry
-            if f.blocks[block_idx].kind != .Fallback && f.blocks[succ_idx].kind == .Fallback {
+            if !is_fallback && f.blocks[succ_idx].kind == .Fallback {
                 // If this is the only successor, this skip will not be valid
-                assert successors_it.len() != 1
+                assert end - first != 1
                 continue
             }
-            let succ_rs = f.cfg.in_regs[succ_idx]
-            out_rs.regs.union_with(succ_rs.regs)
-            if succ_rs.vararg_seq {
-                assert !out_rs.vararg_seq || out_rs.vararg_start == succ_rs.vararg_start
-                out_rs.vararg_seq = true
-                out_rs.vararg_start = succ_rs.vararg_start
+            for w in 0..words { f.cfg.out_regs[block_idx].regs.words[w] |= f.cfg.in_regs[succ_idx].regs.words[w] }
+            if f.cfg.in_regs[succ_idx].vararg_seq {
+                let vararg_start = f.cfg.in_regs[succ_idx].vararg_start
+                assert !f.cfg.out_regs[block_idx].vararg_seq || f.cfg.out_regs[block_idx].vararg_start == vararg_start
+                f.cfg.out_regs[block_idx].vararg_seq = true
+                f.cfg.out_regs[block_idx].vararg_start = vararg_start
             }
         }
-        f.cfg.out_regs[block_idx] = out_rs
-        let old_in_rs = f.cfg.in_regs[block_idx]
+
         // If current block didn't define a live-out, it has to be live-in
-        f.cfg.in_regs[block_idx].regs.union_with(f.cfg.out_regs[block_idx].regs.without(def_rs.regs))
+        let changed = false
+        for w in 0..words {
+            let before = f.cfg.in_regs[block_idx].regs.words[w]
+            let after = before | (f.cfg.out_regs[block_idx].regs.words[w] & ~f.cfg.def_regs[block_idx].regs.words[w])
+            if after != before {
+                f.cfg.in_regs[block_idx].regs.words[w] = after
+                changed = true
+            }
+        }
         if f.cfg.out_regs[block_idx].vararg_seq {
-            require_variadic_sequence(mut f.cfg.in_regs[block_idx], def_rs, f.cfg.out_regs[block_idx].vararg_start)
+            let before = f.cfg.in_regs[block_idx]
+            require_variadic_sequence(mut f.cfg.in_regs[block_idx], f.cfg.def_regs[block_idx], f.cfg.out_regs[block_idx].vararg_start)
+            // We don't allow changes to the start of the variadic sequence, so we skip checking that member
+            if f.cfg.in_regs[block_idx].regs != before.regs || f.cfg.in_regs[block_idx].vararg_seq != before.vararg_seq { changed = true }
         }
         // If we have new live-ins, we have to notify all predecessors
-        // We don't allow changes to the start of the variadic sequence, so we skip checking that member
-        if f.cfg.in_regs[block_idx].regs != old_in_rs.regs || f.cfg.in_regs[block_idx].vararg_seq != old_in_rs.vararg_seq {
+        if changed {
             for pred_idx in predecessors(f.cfg, block_idx) {
                 if !in_worklist[pred_idx] {
                     worklist.push(pred_idx)
@@ -447,7 +486,7 @@ priv fn compute_cfg_edges_and_live_regs(mut f: IrFunction) {
     if f.has_proto {
         let entry_in = f.cfg.in_regs[0]
         assert !entry_in.vararg_seq
-        for i in 0..256u32 { assert !entry_in.regs.test(i) || i < f.proto.numparams }
+        assert entry_in.regs.next(f.proto.numparams) == 256
     }
 }
 

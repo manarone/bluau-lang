@@ -29,9 +29,14 @@ run() {
 sources=("$here"/scripts/*.luau)
 [ -z "${PGO_SOURCES:-}" ] || read -ra more <<<"$PGO_SOURCES"
 for f in "${sources[@]}"; do
-    run interpret 0 bluau "$f"
+    run interpret 0 bluau --no-codegen "$f"
     run machine-code 0 bluau --codegen "$f"
+    run machine-code 0 bluau "$f" # compiles what turns out to be hot
 done
+# bluau is built without LTO, so it can't use what the other commands count in the parser and the compiler. This makes it load all
+# scripts without running them.
+for f in "${sources[@]}"; do printf 'local function _()\n%s\nend\n' "$(<"$f")"; done >"$raw/load.luau"
+for _ in 1 2 3; do run load 0 bluau --no-codegen "$raw/load.luau"; done
 for f in "${sources[@]}" ${more[@]+"${more[@]}"}; do
     run compile 0 bluau-compile --null --only-parse "$f"
     for flags in "--null -O1" "--null -O2" "--binary -O2 -g2" "--text -O1"; do

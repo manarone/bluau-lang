@@ -1,0 +1,391 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// Table accesses of the interpreter that its fast paths don't cover, but that need no metamethod call: keys that aren't in the
+/// expected slot, tables behind `__index` and `__newindex`, and new keys.
+///
+/// These take what they need in registers and do all of it in one function. The ones that only read let the interpreter loop go on
+/// with its views of the code and the constants.
+namespace luau.vm
+
+/// A string to look up: its handle, and its hash in the upper half. Constants have the hash in `extra`, see `Heap.constant_str`;
+/// strings in registers don't.
+@inline(always) fn str_key(id: u64, hash: u32) -> u64 { id | (hash.to_u64() << 32) }
+@inline(always) fn Value.str_key(k: Value) -> u64 { k.bits | (k.extra.to_u64() << 32) }
+
+/// A string constant of a function, which has its hash.
+@inline(always)
+fn Heap.constant_str(h: Heap, id: StrId) -> Value { Value { bits: id.raw.to_u64(), extra: h.strings[id.raw].hash, tag: LUA_TSTRING } }
+
+/// What the functions that write give if a metamethod has to be called, if its absence isn't cached yet, or if there is an error to
+/// raise. The lower half is the table whose metatable has it, `NONE` if the chain is too long. All slots are below.
+pub const ASK: u64 = 4611686018427387904
+
+/// The half of a value that isn't `bits`. Two halves go to a function in registers, a value goes through memory.
+@inline(always) fn Value.rest(v: Value) -> u64 { v.extra.to_u64() | (v.tag.to_u64() << 32) }
+@inline(always) fn Value.of_parts(bits: u64, rest: u64) -> Value { Value { bits, extra: rest.to_u32(), tag: (rest >> 32).to_u32() } }
+
+/// The index of the node with a key of a type whose values are equal exactly if their bits are, or `NO_SLOT`.
+@inline(always) @overflow(wrap)
+fn find_node(nodes: [Node], hash: u64, bits: u64, tag: u32) -> u64 {
+    if nodes.len() == 0 { return NO_SLOT }
+    let i = hash & (nodes.len() - 1)
+    loop {
+        let kn = nodes[i].kn
+        if nodes[i].kbits == bits && kn & 15 == tag { return i }
+        let next = kn.to_i32() >> 4
+        if next == 0 { return NO_SLOT }
+        i += next.to_i64().to_u64()
+    }
+}
+
+/// The table to go on with if `t` doesn't have a key: the one that the metamethod `event` leads to, `NO_SLOT` if there is no such
+/// metamethod, and `ASK` if it isn't a table. `bit` is the one of the metamethod in `Table.tmcache`.
+@inline(always)
+fn table_after(tables: Vec<Table>, t: u64, event: u64, bit: u8) -> u64 {
+    let mt = tables[t].metatable.raw
+    if mt == NONE || tables[mt].tmcache & bit != 0 { return NO_SLOT }
+    let nodes: [Node] = tables[mt].node
+    let i = find_node(nodes, event >> 32, event & 0xffffffff, LUA_TSTRING)
+    if i == NO_SLOT || nodes[i].val.tag != LUA_TTABLE { return ASK }
+    nodes[i].val.bits
+}
+
+const INDEX_BIT: u8 = 1
+const NEWINDEX_BIT: u8 = 2
+
+/// The functions that read give a value in two halves, with something in the free bits of the second one: the low 8 bits of the slot
+/// for the instruction to remember, from bit 40 on. If a metamethod has to be called, `TAG_ASK` takes the place of the type and the
+/// first half is the table whose metatable has it.
+const TAG_ASK: u32 = 255
+const ASK_REST: u64 = 0xff00000000
+
+@inline(always) fn found_at(v: Value, slot: u64) -> (u64, u64) { (v.bits, v.extra.to_u64() | (v.tag.to_u64() << 32) | ((slot & 0xff) << 40)) }
+@inline(always) fn tag_found(rest: u64) -> u32 { (rest >> 32).to_u32() & 0xff }
+@inline(always) fn value_found(bits: u64, rest: u64) -> Value { Value { bits, extra: rest.to_u32(), tag: tag_found(rest) } }
+@inline(always) fn is_live_str(n: Node, id: u64) -> bool { n.kbits == id && n.val.tag != LUA_TNIL && n.kn & 15 == LUA_TSTRING }
+
+/// The value of a string key, which has to come with its hash. The upper half of `from` counts the tables that were searched.
+///
+/// This looks where keys mostly are: at their main position. It calls nothing that it returns from, so it needs no stack;
+/// `field_search` handles all the rest.
+@inline(never) @overflow(wrap)
+fn field_get(tables: Vec<Table>, index: u64, from: u64, key: u64) -> (u64, u64) {
+    let at = from
+    loop {
+        let t = at & 0xffffffff
+        let nodes: [Node] = tables[t].node
+        if nodes.len() != 0 {
+            let i = (key >> 32) & (nodes.len() - 1)
+            if is_live_str(nodes[i], key & 0xffffffff) { return found_at(nodes[i].val, i) }
+            if nodes[i].kn >= 16 { break }
+        }
+        let mt = tables[t].metatable.raw
+        if mt == NONE { return (0, 0) }
+        if tables[mt].tmcache & INDEX_BIT != 0 { return (0, 0) }
+        let meta: [Node] = tables[mt].node
+        if meta.len() == 0 { break }
+        let j = (index >> 32) & (meta.len() - 1)
+        if meta[j].kbits != index & 0xffffffff || meta[j].kn & 15 != LUA_TSTRING { break }
+        if meta[j].val.tag != LUA_TTABLE { return (t, ASK_REST) }
+        at = (at & 0xffffffff00000000) + 4294967296 + meta[j].val.bits
+        if at >> 32 == MAXTAGLOOP.to_u64() { break }
+    }
+    field_search(tables, index, at, key)
+}
+
+@inline(never) @overflow(wrap)
+fn field_search(tables: Vec<Table>, index: u64, from: u64, key: u64) -> (u64, u64) {
+    let t = from & 0xffffffff
+    for _ in from >> 32..MAXTAGLOOP.to_u64() {
+        let nodes: [Node] = tables[t].node
+        let i = find_node(nodes, key >> 32, key & 0xffffffff, LUA_TSTRING)
+        if i != NO_SLOT && nodes[i].val.tag != LUA_TNIL { return found_at(nodes[i].val, i) }
+        let next = table_after(tables, t, index, INDEX_BIT)
+        if next == NO_SLOT { return (0, 0) }
+        if next == ASK { return (t, ASK_REST) }
+        t = next
+    }
+    (NONE.to_u64(), ASK_REST)
+}
+
+/// The value of a number as a key.
+@inline(never) @overflow(wrap)
+fn number_get(tables: Vec<Table>, index: u64, from: u64, key: u64) -> (u64, u64) {
+    let n = std.f64.from_bits(key)
+    let at = index_of(n)
+    let whole = is_index(n)
+    let t = from
+    for _ in 0..MAXTAGLOOP {
+        if whole && at < tables[t].array.len() {
+            if tables[t].array[at].tag != LUA_TNIL { return found_at(tables[t].array[at], 0) }
+        } else if tables[t].node.len() != 0 {
+            let i = tables[t].find_number(key)
+            if i != NO_SLOT && tables[t].node[i].val.tag != LUA_TNIL { return found_at(tables[t].node[i].val, 0) }
+        }
+        let next = table_after(tables, t, index, INDEX_BIT)
+        if next == NO_SLOT { return (0, 0) }
+        if next == ASK { return (t, ASK_REST) }
+        t = next
+    }
+    (NONE.to_u64(), ASK_REST)
+}
+
+/// The index of the node for a number that isn't in the array part.
+@inline(always)
+fn Table.find_number(t: Table, key: u64) -> u64 {
+    let n = std.f64.from_bits(key)
+    // 0 and -0 are equal
+    if n == 0.0 { t.find_unusual(key, LUA_TNUMBER.to_u64() << 32) } else { find_node(t.node, hash_num(n).to_u64(), key, LUA_TNUMBER) }
+}
+
+/// The index of the node for a key that can be equal to one with other bits.
+@inline(never)
+fn Table.find_unusual(t: Table, bits: u64, rest: u64) -> u64 {
+    let key = Value.of_parts(bits, rest)
+    let slot = t.chain_search(key, hash_key(key))
+    if slot == NO_SLOT { slot } else { slot - NODE_SLOT }
+}
+
+/// The index of the node for a key that is neither a string nor a number.
+@inline(always)
+fn Table.find_other(t: Table, bits: u64, rest: u64) -> u64 {
+    let tag = (rest >> 32).to_u32()
+    if tag == LUA_TNIL { return NO_SLOT }
+    if tag == LUA_TVECTOR || tag == LUA_TLIGHTUSERDATA { return t.find_unusual(bits, rest) }
+    find_node(t.node, hash_key(Value.of_parts(bits, rest)).to_u64(), bits, tag)
+}
+
+/// The value of a key that is neither a string nor a number, in two halves.
+@inline(never) @overflow(wrap)
+fn other_get(tables: Vec<Table>, index: u64, from: u64, bits: u64, rest: u64) -> (u64, u64) {
+    let t = from
+    for _ in 0..MAXTAGLOOP {
+        let i = tables[t].find_other(bits, rest)
+        if i != NO_SLOT && tables[t].node[i].val.tag != LUA_TNIL { return found_at(tables[t].node[i].val, 0) }
+        let next = table_after(tables, t, index, INDEX_BIT)
+        if next == NO_SLOT { return (0, 0) }
+        if next == ASK { return (t, ASK_REST) }
+        t = next
+    }
+    (NONE.to_u64(), ASK_REST)
+}
+
+/// The value of any key, which is given in two halves. This is one call for the interpreter loop: three of them made array reads slower.
+@inline(never)
+fn Heap.value_get(h: Heap, index: u64, from: u64, bits: u64, rest: u64) -> (u64, u64) {
+    let tag = (rest >> 32).to_u32()
+    if tag == LUA_TSTRING { return field_get(h.tables, index, from, str_key(bits, h.strings[bits].hash)) }
+    if tag == LUA_TNUMBER { return number_get(h.tables, index, from, bits) }
+    other_get(h.tables, index, from, bits, rest)
+}
+
+/// A table that was traversed has to be traversed again after an assignment to it: `luaC_barriert`.
+@inline(always)
+fn Heap.table_written(mut h: Heap, t: u64, rest: u64) {
+    if rest >= LUA_TSTRING.to_u64() << 32 && is_black(h.table_slots.marks[t]) { mark_table_again(mut h.table_slots, mut h.grayagain, t) }
+}
+
+/// Assigns to a number that a table has as a key, or that it has room for. Where it takes a metamethod or a larger table, or is an error,
+/// this gives false and has changed nothing. The caller applies the write barrier.
+@inline(never) @overflow(wrap)
+fn set_number(mut tables: Vec<Table>, t: u64, key: u64, bits: u64, rest: u64) -> bool {
+    let n = std.f64.from_bits(key)
+    let at = index_of(n)
+    if at <= tables[t].array.len() && is_index(n) {
+        // (the key after the last one goes into the array, which has to grow for it)
+        if at == tables[t].array.len() || (tables[t].array[at].tag == LUA_TNIL && !can_set(tables, t, NO_SLOT)) || tables[t].readonly != 0 { return false }
+        tables[t].array[at] = Value.of_parts(bits, rest)
+        return true
+    }
+    let hash = hash_num(n).to_u64()
+    let i = if n == 0.0 { tables[t].find_number(key) } else { find_node(tables[t].node, hash, key, LUA_TNUMBER) }
+    if !can_set(tables, t, i) { return false }
+    if i == NO_SLOT {
+        if n.is_nan() { return false }
+        i = tables[t].place(hash)
+        if i == NO_SLOT { return false }
+        tables[t].set_node_key(i, key, LUA_TNUMBER.to_u64() << 32)
+    }
+    tables[t].node[i].val = Value.of_parts(bits, rest)
+    true
+}
+
+/// Whether an assignment to the node `i` of a table, `NO_SLOT` for a new key, needs no metamethod and is allowed.
+@inline(always)
+fn can_set(tables: [Table], t: u64, i: u64) -> bool {
+    if i == NO_SLOT || tables[t].node[i].val.tag == LUA_TNIL {
+        let mt = tables[t].metatable.raw
+        if mt != NONE && tables[mt].tmcache & NEWINDEX_BIT == 0 { return false }
+    }
+    tables[t].readonly == 0
+}
+
+/// Assigns to a string key. Gives the index of the node, or `ASK`, which also stands for a table that is read-only or can't grow.
+@inline(never) @overflow(wrap)
+fn Heap.field_set(mut h: Heap, newindex: u64, from: u64, key: u64, bits: u64, rest: u64) -> u64 {
+    let id = key & 0xffffffff
+    let hash = key >> 32
+    let t = from
+    for _ in 0..MAXTAGLOOP {
+        let i = find_node(h.tables[t].node, hash, id, LUA_TSTRING)
+        if i == NO_SLOT || h.tables[t].node[i].val.tag == LUA_TNIL {
+            let next = table_after(h.tables, t, newindex, NEWINDEX_BIT)
+            if next < ASK {
+                t = next
+                continue
+            }
+            if next != NO_SLOT { return ASK | t }
+        }
+        if h.tables[t].readonly != 0 { return ASK | t }
+        if i == NO_SLOT {
+            i = h.insert_node(t, id, hash | (LUA_TSTRING.to_u64() << 32), hash)
+            if i == NO_SLOT { return ASK | t }
+            h.table_written(t, std.u64.MAX) // for the key
+        }
+        h.tables[t].tmcache = 0
+        h.tables[t].node[i].val = Value.of_parts(bits, rest)
+        h.table_written(t, rest)
+        return i
+    }
+    ASK | NONE.to_u64()
+}
+
+/// Assigns to a number. Gives something below `ASK` or `ASK`, likewise.
+@inline(never) @overflow(wrap)
+fn Heap.number_set(mut h: Heap, newindex: u64, from: u64, key: u64, bits: u64, rest: u64) -> u64 {
+    let n = std.f64.from_bits(key)
+    let at = index_of(n)
+    let whole = is_index(n)
+    let t = from
+    for _ in 0..MAXTAGLOOP {
+        let in_array = whole && at < h.tables[t].array.len()
+        let i = if in_array { at } else { h.tables[t].find_number(key) }
+        let tag = if in_array { h.tables[t].array[at].tag } else if i == NO_SLOT { LUA_TNIL } else { h.tables[t].node[i].val.tag }
+        if tag == LUA_TNIL {
+            let next = table_after(h.tables, t, newindex, NEWINDEX_BIT)
+            if next < ASK {
+                t = next
+                continue
+            }
+            if next != NO_SLOT { return ASK | t }
+        }
+        if h.tables[t].readonly != 0 { return ASK | t }
+        if i == NO_SLOT {
+            if whole && at == h.tables[t].array.len() {
+                // the boundary invariant: this one goes into the array
+                if !h.grow_array(t) { return ASK | t }
+                i = at
+                in_array = true
+            } else {
+                if n.is_nan() { return ASK | t }
+                i = h.insert_node(t, key, LUA_TNUMBER.to_u64() << 32, hash_num(n).to_u64())
+                if i == NO_SLOT { return ASK | t }
+            }
+        }
+        if in_array { h.tables[t].array[i] = Value.of_parts(bits, rest) } else { h.tables[t].node[i].val = Value.of_parts(bits, rest) }
+        h.table_written(t, rest)
+        return i
+    }
+    ASK | NONE.to_u64()
+}
+
+/// Assigns the stack slot `value` to any other key, which is in the slot `at`.
+@inline(never) @overflow(wrap)
+fn Heap.other_set(mut h: Heap, stack: Vec<Value>, newindex: u64, from: u64, at: u64, value: u64) -> u64 {
+    let key = stack[at]
+    let t = from
+    for _ in 0..MAXTAGLOOP {
+        let i = h.tables[t].find_other(key.bits, key.rest())
+        if i == NO_SLOT || h.tables[t].node[i].val.tag == LUA_TNIL {
+            let next = table_after(h.tables, t, newindex, NEWINDEX_BIT)
+            if next < ASK {
+                t = next
+                continue
+            }
+            if next != NO_SLOT { return ASK | t }
+        }
+        // vectors can contain NaN
+        if h.tables[t].readonly != 0 || key.tag == LUA_TNIL { return ASK | t }
+        if i == NO_SLOT {
+            if key.tag == LUA_TVECTOR { return ASK | t }
+            i = h.insert_node(t, key.bits, key.rest(), hash_key(key).to_u64())
+            if i == NO_SLOT { return ASK | t }
+            h.table_written(t, key.rest())
+        }
+        h.tables[t].node[i].val = stack[value]
+        h.table_written(t, stack[value].rest())
+        return i
+    }
+    ASK | NONE.to_u64()
+}
+
+/// SETTABLE for registers that hold a table and any key.
+@inline(never) @overflow(wrap)
+fn Heap.table_set(mut h: Heap, stack: Vec<Value>, newindex: u64, from: u64, base: u64, insn: u32) -> u64 {
+    let at = base + insn_c(insn)
+    let value = base + insn_a(insn)
+    let tag = stack[at].tag
+    if tag == LUA_TSTRING { return h.field_set(newindex, from, str_key(stack[at].bits, h.strings[stack[at].bits].hash), stack[value].bits, stack[value].rest()) }
+    if tag == LUA_TNUMBER {
+        if set_number(mut h.tables, from, stack[at].bits, stack[value].bits, stack[value].rest()) {
+            h.table_written(from, stack[value].rest())
+            return 0
+        }
+        return h.number_set(newindex, from, stack[at].bits, stack[value].bits, stack[value].rest())
+    }
+    h.other_set(stack, newindex, from, at, value)
+}
+
+/// Makes the array part larger if that is all it takes to add the key after its last one, see `Table.grow_full_array`.
+@inline(never) @overflow(wrap)
+fn Heap.grow_array(mut h: Heap, t: u64) -> bool {
+    let len = h.tables[t].array.len()
+    let grown = h.tables[t].grow_full_array(mut h.spare, h.alloc_limit) catch { TableOverflow { .. } => return false }
+    if grown { h.charge((h.tables[t].array.len() - len) * 16, h.tables[t].memcat) }
+    grown
+}
+
+/// Inserts a key that is not in the table and gives its slot, or `NO_SLOT` for keys that aren't allowed and where `insert_node` does.
+fn Heap.insert_key(mut h: Heap, t: u64, key: Value) -> u64 {
+    if key.tag == LUA_TNIL || key.tag == LUA_TVECTOR { return NO_SLOT }
+    if key.tag == LUA_TNUMBER {
+        let n = key.as_num()
+        if n.is_nan() { return NO_SLOT }
+        // the boundary invariant: this one goes into the array
+        let at = index_of(n)
+        if at == h.tables[t].array.len() && is_index(n) { return if h.grow_array(t) { at } else { NO_SLOT } }
+    }
+    let k = key.hashed(h.strings)
+    let i = h.insert_node(t, k.bits, k.rest(), hash_key(k).to_u64())
+    if i == NO_SLOT { i } else { NODE_SLOT + i }
+}
+
+/// Inserts a key that is not in the table like `Table.new_key`, and accounts for the memory. `rest` has the hash of a string.
+/// Gives the index of its node, or `NO_SLOT` if the table can't grow, or if a number may move elements between the parts of the table.
+/// The caller applies the write barrier for the key.
+@inline(never) @overflow(wrap)
+fn Heap.insert_node(mut h: Heap, t: u64, bits: u64, rest: u64, hash: u64) -> u64 {
+    loop {
+        let len = h.tables[t].node.len()
+        if len != 0 {
+            let i = h.tables[t].place(hash)
+            if i != NO_SLOT {
+                h.tables[t].set_node_key(i, bits, rest)
+                return i
+            }
+        }
+        if (rest >> 32).to_u32() == LUA_TNUMBER { return NO_SLOT }
+        h.tables[t].grow_nodes(mut h.spare, h.alloc_limit) catch { TableOverflow { .. } => return NO_SLOT }
+        h.charge((h.tables[t].node.len() - len) * 32, h.tables[t].memcat)
+    }
+}
+
+/// Assigns to any key of a table, or of one that `__newindex` leads to. Gives `ASK` like the functions above.
+fn Vm.set_quickly(mut vm: Vm, from: u64, key: Value, v: Value) -> u64 {
+    let newindex = vm.tmkey[TM_NEWINDEX]
+    if key.tag == LUA_TSTRING { return vm.heap.field_set(newindex, from, str_key(key.bits, vm.heap.strings[key.bits].hash), v.bits, v.rest()) }
+    if key.tag == LUA_TNUMBER { return vm.heap.number_set(newindex, from, key.bits, v.bits, v.rest()) }
+    let top = vm.cur.top
+    vm.cur.stack[top] = key
+    vm.cur.stack[top + 1] = v
+    vm.heap.other_set(vm.cur.stack, newindex, from, top, top + 1)
+}

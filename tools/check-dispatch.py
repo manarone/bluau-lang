@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""Checks where the interpreter loop's dispatch block lies in memory: it has to fit into one 64-byte line.
+"""Checks the interpreter loop's dispatch block: it has to fit into one 64-byte line of memory, and to keep off the stack.
 
   tools/check-dispatch.py [BINARY...]     default: build/bluau
   tools/check-dispatch.py -v [BINARY...]  also prints the code of each block
 
-Every opcode goes through this block. When it crosses a 64-byte line, the same instructions take about 10% more cycles (measured on
-a Ryzen 9 7900X with copies of one binary that differ only in the position of the block). Any change to `Vm.run` in vm/execute.blood,
-in whatever arm, can move it. So a difference in cycles between two builds says something about a change only if both pass, or
-both don't. See docs/performance/interpreter.md.
+Every opcode goes through this block. When it crosses a 64-byte line, the same instructions take more cycles, the more so the less of
+the block is in the first line: 1 to 3% with 40 bytes there, 3 to 9% with 24, 9 to 11% with 9 (measured on a Ryzen 9 7900X with
+copies of three binaries that differ only in the position of the block). Any change to `Vm.run` in vm/execute.blood, in whatever arm,
+can move it. It moves the arms too, which this tool doesn't look at and which matters as well. See docs/performance/interpreter.md.
+
+A load or store on the stack in this block means that the loop has run out of registers: some arm needs too many. Builds with such a
+block were 6 to 15% slower than one without, compared at the same place in memory. It is a sign, not a measure: one access alone
+has also been found to cost nothing. See docs/performance/interpreter.md.
 
 The binary needs no symbols. Each copy of the loop (there is one for each host) is found by its shape: an instruction word is loaded,
 its low byte selects an entry of a table, and dozens of jumps lead back there. Which copy the command uses is found by running a
-script for a moment. Only that one decides: exits 1 if its block crosses a line, 0 if not, and 2 if there is nothing to check or
-the copy isn't found. Only for x86-64 Linux.
+script for a moment. Only that one decides: exits 1 if its block crosses a line early or uses the stack, 0 if not, and 2 if there is
+nothing to check or the copy isn't found. Only for x86-64 Linux.
 """
 import bisect
 import os
@@ -27,6 +31,7 @@ import time
 MIN_FUNCTION = 16 * 1024  # the loop is far larger
 MIN_WAYS_IN = 30  # jumps to the dispatch block; other large matches have a few
 LINE = 64
+ENOUGH = 36  # a block that has this many bytes in its first line loses next to nothing by crossing into the second
 
 
 def sections(raw):
@@ -123,7 +128,7 @@ def main():
     args = sys.argv[1:]
     verbose = "-v" in args
     paths = [a for a in args if a != "-v"] or ["build/bluau"]
-    bad = False
+    crossing = spilling = False
     for path in paths:
         try:
             raw = open(path, "rb").read()
@@ -153,12 +158,16 @@ def main():
         used = {max(votes, key=votes.get)} if votes else set()
         for first, end_of_block, ways, text in found:
             lines = (end_of_block - 1) // LINE - first // LINE + 1
-            state = "ok" if lines == 1 else "crosses a line"
+            stack = sum("[rbp" in row or "[rsp" in row for row in text)
+            before = LINE - first % LINE
+            early = lines != 1 and before < ENOUGH
+            state = " and ".join([f"crosses a line after {before} bytes" + ("" if early else ", which costs little")] * (lines != 1) + [f"uses the stack {stack} times"] * (stack > 0)) or "ok"
             mark = "  <- runs" if first in used else ""
             print(f"{path}: block at {first:x}: {state} ({end_of_block - first} bytes from offset {first % LINE}, {ways} ways in){mark}")
             if verbose:
                 print("\n".join(text))
-            bad = bad or (lines != 1 and first in used)
+            crossing = crossing or (early and first in used)
+            spilling = spilling or (stack > 0 and first in used)
         if found and len(used) != 1:
             print(f"check-dispatch: NOT CHECKED: can't tell which of the loops {path} runs", file=sys.stderr)
             sys.exit(2)
@@ -166,10 +175,13 @@ def main():
             print(f"check-dispatch: NOT CHECKED: {path} has no dispatch block that this tool recognizes. That doesn't mean that its "
                   "layout is fine.", file=sys.stderr)
             sys.exit(2)
-    if bad:
-        print("check-dispatch: this build is up to 10% slower than its code. Don't compare its cycles with those of a build that passes.",
-              file=sys.stderr)
-    sys.exit(1 if bad else 0)
+    if crossing:
+        print("check-dispatch: the block crosses a line early, so this build is 3 to 11% slower than its code. That is luck, not somebody's "
+              "change. Don't compare its cycles with those of a build without it.", file=sys.stderr)
+    if spilling:
+        print("check-dispatch: the dispatch uses the stack: the loop has run out of registers. That comes from the code: look at the arms of "
+              "Vm.run that changed since the last build without it.", file=sys.stderr)
+    sys.exit(1 if crossing or spilling else 0)
 
 
 main()

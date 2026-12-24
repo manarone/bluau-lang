@@ -1,0 +1,629 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// Sorting without calling the order function.
+///
+/// Most order functions compare a field or two of their arguments. Calling one for each of n log n comparisons costs far more than
+/// the comparison. So the function is read as a formula first: the *terms* that depend on a single argument, like `a.name`, and a
+/// tree of *decisions* about them, like "are the terms equal?". The terms are evaluated once for each element, and the sort then
+/// asks the decisions. The comparisons and their order are those of upstream, which decides where equal elements end up.
+///
+/// All of this only reads. A function with a loop, a call or an assignment has no such formula. Where evaluating it would need a
+/// metamethod or fail, the result is `MUST_CALL`: everything so far is forgotten, and the sort starts again with real calls.
+namespace luau.vm
+
+/// Something that an instruction works on while the function is being read.
+@derive(Copy, Eq) @repr(u8)
+enum OperandKind {
+    /// Term `index` of the first or the second argument, or one that depends on neither.
+    First
+    Second
+    Shared
+    /// A constant of the function, an upvalue, or a value from an instruction.
+    Constant
+    Upvalue
+    Number
+    Boolean
+    Nil
+}
+
+@derive(Copy, Eq) struct Operand { kind: OperandKind, index: i32 }
+
+const NOTHING_YET: Operand = Operand { kind: .Nil, index: 0 }
+
+@inline(always) fn Operand.is_term(o: Operand) -> bool { o.kind == .First || o.kind == .Second || o.kind == .Shared }
+
+@derive(Copy, Eq) @repr(u8)
+enum TermOp { Argument, Field, Index, Length, Or, And, Not, Minus, Add, Sub, Mul, Div }
+
+/// `op(left, right)`. Terms in the operands have smaller numbers; term 0 is the argument itself.
+@derive(Copy, Eq) struct Term { op: TermOp, left: Operand, right: Operand }
+
+@derive(Copy, Eq) @repr(u8)
+enum DecisionOp { Less, LessEqual, Equal, True }
+
+/// Where to go on after a decision: another one, or the result of the function.
+@derive(Copy) struct Decision { op: DecisionOp, left: Operand, right: Operand, yes: u8, no: u8 }
+
+const MAX_TERMS: u64 = 8
+const MAX_DECISIONS: u64 = 16
+const ANSWER_NO: u8 = 254
+const ANSWER_YES: u8 = 255
+/// The function has no formula.
+const NO_ANSWER: u8 = 253
+
+/// How many registers a function can have, and how many words of code.
+const ORDER_REGISTERS: u64 = 16
+const ORDER_CODE: u64 = 128
+
+/// What an order function does.
+struct Order {
+    /// The function and its `Proto.funid`, 0 for none. Neither is enough: an optimized version has the same `funid`, and another
+    /// function can get the slot of one that was freed.
+    proto: u32 = 0,
+    funid: u32 = 0,
+    /// The first decision, or an answer.
+    start: u8 = 253,
+    terms: Vec<Term> = [],
+    decisions: Vec<Decision> = [],
+    /// How many more instructions may be read. Code after a branch counts twice.
+    budget: u32 = 0,
+}
+
+/// The number of a term, which is added if necessary.
+fn Order.term(mut o: Order, op: TermOp, left: Operand, right: Operand) -> Option<Operand> {
+    // the terms of both arguments are the same functions; one that mixes the arguments isn't a term
+    let kind: OperandKind = .Shared
+    for x in [left, right] {
+        if x.kind == .First || x.kind == .Second {
+            if kind != .Shared && kind != x.kind { return .None }
+            kind = x.kind
+        }
+    }
+    let term = Term { op, left: left.of_first(), right: right.of_first() }
+    for i in 1..o.terms.len() { if o.terms[i] == term { return .Some(Operand { kind, index: i.to_i32() }) } }
+    if o.terms.len() >= MAX_TERMS { return .None }
+    o.terms.push(term)
+    .Some(Operand { kind, index: (o.terms.len() - 1).to_i32() })
+}
+
+@inline(always) fn Operand.of_first(o: Operand) -> Operand { if o.kind == .Second { Operand { kind: .First, index: o.index } } else { o } }
+
+/// Adds a decision, whose two continuations start at `yes` and `no` in the code.
+fn Order.decide(mut o: Order, code: Vec<u32>, regs: [Operand; 16], op: DecisionOp, left: Operand, right: Operand, yes: u64, no: u64) -> u8 {
+    if o.decisions.len() >= MAX_DECISIONS { return NO_ANSWER }
+    let at = o.decisions.len()
+    o.decisions.push(Decision { op, left, right, yes: NO_ANSWER, no: NO_ANSWER })
+    let after_yes = o.read(code, regs, yes)
+    let after_no = o.read(code, regs, no)
+    if after_yes == NO_ANSWER || after_no == NO_ANSWER { return NO_ANSWER }
+    o.decisions[at].yes = after_yes
+    o.decisions[at].no = after_no
+    at.to_u8()
+}
+
+/// Reads the function from `from` on. Returns its first decision there, or its answer.
+@overflow(wrap)
+fn Order.read(mut o: Order, code: Vec<u32>, before: [Operand; 16], from: u64) -> u8 {
+    let regs = before
+    let pc = from
+    while pc < code.len() && o.budget > 0 {
+        o.budget -= 1
+        let insn = code[pc]
+        let op = insn & 0xff
+        pc += 1
+        let aux = if has_aux(op) && pc < code.len() { code[pc] } else { 0 }
+        let a = insn_a(insn) & 15
+        let b = regs[insn_b(insn) & 15]
+        let c = regs[insn_c(insn) & 15]
+        let constant = Operand { kind: .Constant, index: (insn >> 24).to_i32() }
+        let target = pc + insn_d(insn).to_i64().to_u64()
+        match op {
+            luau.bytecode.LOP_NOP => {},
+            luau.bytecode.LOP_LOADNIL => { regs[a] = NOTHING_YET },
+            luau.bytecode.LOP_LOADB => {
+                regs[a] = Operand { kind: .Boolean, index: insn_b(insn).to_i32() }
+                pc += insn_c(insn)
+            },
+            luau.bytecode.LOP_LOADN => { regs[a] = Operand { kind: .Number, index: insn_d(insn) } },
+            luau.bytecode.LOP_LOADK => { regs[a] = Operand { kind: .Constant, index: insn_d(insn) } },
+            luau.bytecode.LOP_MOVE => { regs[a] = b },
+            luau.bytecode.LOP_GETUPVAL => { regs[a] = Operand { kind: .Upvalue, index: insn_b(insn).to_i32() } },
+            luau.bytecode.LOP_JUMP => {
+                if target < pc { return NO_ANSWER }
+                pc = target
+            },
+            luau.bytecode.LOP_JUMPIF | luau.bytecode.LOP_JUMPIFNOT => {
+                if target < pc { return NO_ANSWER }
+                let (yes, no) = if op == luau.bytecode.LOP_JUMPIF { (target, pc) } else { (pc, target) }
+                return o.decide(code, regs, .True, regs[a], NOTHING_YET, yes, no)
+            },
+            luau.bytecode.LOP_JUMPIFEQ | luau.bytecode.LOP_JUMPIFLT | luau.bytecode.LOP_JUMPIFLE | luau.bytecode.LOP_JUMPIFNOTEQ | luau.bytecode.LOP_JUMPIFNOTLT
+                | luau.bytecode.LOP_JUMPIFNOTLE => {
+                if target < pc { return NO_ANSWER }
+                let what: DecisionOp = match op {
+                    luau.bytecode.LOP_JUMPIFEQ | luau.bytecode.LOP_JUMPIFNOTEQ => .Equal,
+                    luau.bytecode.LOP_JUMPIFLT | luau.bytecode.LOP_JUMPIFNOTLT => .Less,
+                    _ => .LessEqual,
+                }
+                let jumps = op == luau.bytecode.LOP_JUMPIFEQ || op == luau.bytecode.LOP_JUMPIFLT || op == luau.bytecode.LOP_JUMPIFLE
+                let (yes, no) = if jumps { (target, pc + 1) } else { (pc + 1, target) }
+                return o.decide(code, regs, what, regs[a], regs[aux & 15], yes, no)
+            },
+            luau.bytecode.LOP_JUMPXEQKNIL | luau.bytecode.LOP_JUMPXEQKB | luau.bytecode.LOP_JUMPXEQKN | luau.bytecode.LOP_JUMPXEQKS => {
+                if target < pc { return NO_ANSWER }
+                let with = match op {
+                    luau.bytecode.LOP_JUMPXEQKNIL => NOTHING_YET,
+                    luau.bytecode.LOP_JUMPXEQKB => Operand { kind: .Boolean, index: (aux & 1).to_i32() },
+                    _ => Operand { kind: .Constant, index: (aux & 0xffffff).to_i32() },
+                }
+                let (yes, no) = if aux >> 31 == 0 { (target, pc + 1) } else { (pc + 1, target) }
+                return o.decide(code, regs, .Equal, regs[a], with, yes, no)
+            },
+            luau.bytecode.LOP_RETURN => {
+                // `return f()` has 0 there
+                if insn_b(insn) == 0 { return NO_ANSWER }
+                if insn_b(insn) == 1 { return ANSWER_NO }
+                let v = regs[a]
+                match v.kind {
+                    .Nil => return ANSWER_NO,
+                    .Boolean => return if v.index != 0 { ANSWER_YES } else { ANSWER_NO },
+                    .Number => return ANSWER_YES,
+                    _ => {},
+                }
+                if o.decisions.len() >= MAX_DECISIONS { return NO_ANSWER }
+                o.decisions.push(Decision { op: .True, left: v, right: NOTHING_YET, yes: ANSWER_YES, no: ANSWER_NO })
+                return (o.decisions.len() - 1).to_u8()
+            },
+            _ => {
+                // everything else gives a value to a register
+                let (what, left, right) = match op {
+                    luau.bytecode.LOP_GETTABLEKS => (TermOp.Field, b, Operand { kind: .Constant, index: aux.to_i32() }),
+                    luau.bytecode.LOP_GETTABLEN => (TermOp.Index, b, Operand { kind: .Number, index: insn_c(insn).to_i32() + 1 }),
+                    luau.bytecode.LOP_GETTABLE => (TermOp.Index, b, c),
+                    luau.bytecode.LOP_LENGTH => (TermOp.Length, b, NOTHING_YET),
+                    luau.bytecode.LOP_NOT => (TermOp.Not, b, NOTHING_YET),
+                    luau.bytecode.LOP_MINUS => (TermOp.Minus, b, NOTHING_YET),
+                    luau.bytecode.LOP_OR => (TermOp.Or, b, c),
+                    luau.bytecode.LOP_AND => (TermOp.And, b, c),
+                    luau.bytecode.LOP_ORK => (TermOp.Or, b, constant),
+                    luau.bytecode.LOP_ANDK => (TermOp.And, b, constant),
+                    luau.bytecode.LOP_ADD => (TermOp.Add, b, c),
+                    luau.bytecode.LOP_SUB => (TermOp.Sub, b, c),
+                    luau.bytecode.LOP_MUL => (TermOp.Mul, b, c),
+                    luau.bytecode.LOP_DIV => (TermOp.Div, b, c),
+                    luau.bytecode.LOP_ADDK => (TermOp.Add, b, constant),
+                    luau.bytecode.LOP_SUBK => (TermOp.Sub, b, constant),
+                    luau.bytecode.LOP_MULK => (TermOp.Mul, b, constant),
+                    luau.bytecode.LOP_DIVK => (TermOp.Div, b, constant),
+                    luau.bytecode.LOP_SUBRK => (TermOp.Sub, Operand { kind: .Constant, index: insn_b(insn).to_i32() }, c),
+                    luau.bytecode.LOP_DIVRK => (TermOp.Div, Operand { kind: .Constant, index: insn_b(insn).to_i32() }, c),
+                    _ => return NO_ANSWER,
+                }
+                if op == luau.bytecode.LOP_GETTABLEKS { pc += 1 }
+                let .Some(v) = o.term(what, left, right) else { return NO_ANSWER }
+                regs[a] = v
+            },
+        }
+    }
+    NO_ANSWER
+}
+
+/// The formula of a function, whose `start` is `NO_ANSWER` if it has none.
+fn Proto.order(p: Proto, id: u32) -> Order {
+    let o = Order { proto: id, funid: p.funid, budget: ORDER_CODE.to_u32() * 2 }
+    if p.is_vararg || p.numparams > 2 || p.maxstacksize.to_u64() > ORDER_REGISTERS || p.code.len() > ORDER_CODE { return o }
+    o.terms.push(Term { op: .Argument, left: NOTHING_YET, right: NOTHING_YET })
+    let regs: [Operand; 16] = [NOTHING_YET; 16]
+    // (a function with fewer parameters ignores the other arguments)
+    if p.numparams > 0 { regs[0] = Operand { kind: .First, index: 0 } }
+    if p.numparams > 1 { regs[1] = Operand { kind: .Second, index: 0 } }
+    o.start = o.read(p.code, regs, 0)
+    o
+}
+
+/// Whether every call evaluates a term, because the first decision asks for it.
+@inline(always)
+fn Order.always(o: Order, term: u64) -> bool {
+    if o.decisions.len() == 0 { return false }
+    let d = o.decisions[0]
+    (d.left.is_term() && d.left.index.to_u64() == term) || (d.right.is_term() && d.right.index.to_u64() == term)
+}
+
+/// The type of a term that can't be evaluated without calling something.
+const TAG_UNKNOWN: u32 = 255
+const UNKNOWN: Value = Value { bits: 0, extra: 0, tag: 255 }
+
+/// The value of an operand that isn't a term.
+fn Vm.fixed_operand(vm: Vm, cl: u64, o: Operand) -> Value {
+    match o.kind {
+        .Constant => vm.heap.protos[vm.heap.closures[cl].p.raw].k[o.index.to_u64()],
+        .Upvalue => {
+            let v = vm.heap.closures[cl].upvals[o.index.to_u64()]
+            if v.tag == LUA_TUPVAL { vm.upval_value(v.as_upval()) } else { v }
+        },
+        .Number => Value.num(o.index.to_f64()),
+        .Boolean => Value.boolean(o.index != 0),
+        _ => NIL,
+    }
+}
+
+/// `op(l, r)`. `guess` is the node where a field was in the last table, and `always` tells whether every call evaluates this term.
+@inline(always) @overflow(wrap)
+fn term_value(mut tables: Vec<Table>, strings: Vec<Str>, index: u64, op: TermOp, l: Value, r: Value, mut guess: u64, always: bool) -> Value {
+    if l.tag == TAG_UNKNOWN || r.tag == TAG_UNKNOWN { return UNKNOWN }
+    match op {
+        .Argument => l,
+        .Field => {
+            if l.tag != LUA_TTABLE { return UNKNOWN }
+            if guess < tables[l.bits].node.len() && is_live_str(tables[l.bits].node[guess], r.bits) { return tables[l.bits].node[guess].val }
+            let (bits, rest) = field_get(tables, index, l.bits, r.str_key())
+            if tag_found(rest) == TAG_ASK { return UNKNOWN }
+            guess = rest >> 40
+            value_found(bits, rest)
+        },
+        .Index => {
+            if l.tag != LUA_TTABLE { return UNKNOWN }
+            let (bits, rest) = match r.tag {
+                LUA_TSTRING => field_get(tables, index, l.bits, str_key(r.bits, strings[r.bits].hash)),
+                LUA_TNUMBER => number_get(tables, index, l.bits, r.bits),
+                _ => other_get(tables, index, l.bits, r.bits, r.rest()),
+            }
+            if tag_found(rest) == TAG_ASK { UNKNOWN } else { value_found(bits, rest) }
+        },
+        .Length => {
+            if l.tag == LUA_TSTRING { return Value.num(strings[l.bits].len.to_f64()) }
+            if l.tag != LUA_TTABLE || tables[l.bits].metatable.raw != NONE { return UNKNOWN }
+            // finding a length moves the boundary that a table remembers, which matters for later lengths if it has holes
+            let n = if always { tables[l.bits].length() } else { tables[l.bits].plain_length() }
+            if n == NO_SLOT { UNKNOWN } else { Value.num(n.to_i64().to_f64()) }
+        },
+        .Or => if l.is_false() { r } else { l },
+        .And => if l.is_false() { l } else { r },
+        .Not => Value.boolean(l.is_false()),
+        .Minus => if l.tag == LUA_TNUMBER { Value.num(-l.as_num()) } else { UNKNOWN },
+        _ => {
+            if l.tag != LUA_TNUMBER || r.tag != LUA_TNUMBER { return UNKNOWN }
+            Value.num(match op {
+                .Add => l.as_num() + r.as_num(),
+                .Sub => l.as_num() - r.as_num(),
+                .Mul => l.as_num() * r.as_num(),
+                _ => l.as_num() / r.as_num(),
+            })
+        },
+    }
+}
+
+/// Buffers for sorting. Their contents are left over from the last time.
+struct SortBuffers {
+    /// The elements while they are being sorted: a key in `bits` and `extra`, and in `tag` the index that the element had.
+    items: Vec<Value> = [],
+    /// The terms of each element.
+    keys: Vec<Value> = [],
+}
+
+/// Buffers for more elements aren't kept.
+const MAX_SORT_BUFFER: u64 = 4096
+
+/// How `item_less` compares.
+const BY_NUMBER: u32 = 0
+const BY_STRING: u32 = 1
+const BY_STRING_DOWN: u32 = 2
+const BY_DECISIONS: u32 = 3
+
+/// The function has to be called.
+const MUST_CALL: u32 = 2
+
+/// Whether one string comes before another.
+@inline(always) @overflow(wrap)
+fn string_less(strings: Vec<Str>, a: u64, b: u64) -> bool {
+    if strings[a].len <= 24 && strings[b].len <= 24 {
+        // the zeros after a short string come before every other byte
+        let x = std.bytes.load_u64_be(strings[a].few, 0)
+        let y = std.bytes.load_u64_be(strings[b].few, 0)
+        if x != y { return x < y }
+        x = std.bytes.load_u64_be(strings[a].few, 8)
+        y = std.bytes.load_u64_be(strings[b].few, 8)
+        if x != y { return x < y }
+        x = std.bytes.load_u64_be(strings[a].few, 16)
+        y = std.bytes.load_u64_be(strings[b].few, 16)
+        if x != y { return x < y }
+        return strings[a].len < strings[b].len
+    }
+    std.bytes.cmp(strings[a].bytes(), strings[b].bytes()) is .Less
+}
+
+/// Eight bytes of a string as a number, and zeros after its end. The position is at most 16.
+@inline(always)
+fn Str.word_at(s: Str, at: u64) -> u64 { if s.len <= 24 { std.bytes.load_u64_be(s.few, at) } else { std.bytes.load_u64_be(s.many, at) } }
+
+/// Answers the decisions for two elements.
+@inline(never) @overflow(wrap)
+fn Order.answer(o: Order, tables: Vec<Table>, strings: Vec<Str>, keys: [Value], fixed: [Value; 32], x: u64, y: u64) -> u32 {
+    let m = o.terms.len()
+    let at = o.start
+    while at < NO_ANSWER {
+        let d = o.decisions[at]
+        let i = at.to_u64()
+        let l = match d.left.kind {
+            .First | .Shared => keys[x * m + d.left.index.to_u64()],
+            .Second => keys[y * m + d.left.index.to_u64()],
+            _ => fixed[(i * 2) & 31],
+        }
+        let r = match d.right.kind {
+            .First | .Shared => keys[x * m + d.right.index.to_u64()],
+            .Second => keys[y * m + d.right.index.to_u64()],
+            _ => fixed[(i * 2 + 1) & 31],
+        }
+        if l.tag == TAG_UNKNOWN || r.tag == TAG_UNKNOWN { return MUST_CALL }
+        let yes = false
+        match d.op {
+            .Less => {
+                if l.tag == LUA_TNUMBER && r.tag == LUA_TNUMBER { yes = l.as_num() < r.as_num() }
+                else if l.tag == LUA_TSTRING && r.tag == LUA_TSTRING { yes = string_less(strings, l.bits, r.bits) }
+                else { return MUST_CALL }
+            },
+            .LessEqual => {
+                if l.tag == LUA_TNUMBER && r.tag == LUA_TNUMBER { yes = l.as_num() <= r.as_num() }
+                else if l.tag == LUA_TSTRING && r.tag == LUA_TSTRING { yes = !string_less(strings, r.bits, l.bits) }
+                else { return MUST_CALL }
+            },
+            .Equal => {
+                let eq = quick_equal(tables, l, r)
+                if eq == .Ask { return MUST_CALL }
+                yes = eq == .Yes
+            },
+            .True => { yes = !l.is_false() },
+        }
+        at = if yes { d.yes } else { d.no }
+    }
+    if at == ANSWER_YES { 1 } else { 0 }
+}
+
+/// What sorting items needs to compare them.
+struct Comparison { order: Order, keys: Vec<Value>, fixed: [Value; 32] }
+
+/// Whether an item comes before another: 0, 1 or `MUST_CALL`.
+@inline(always)
+fn item_less(kind: u32, c: Comparison, tables: Vec<Table>, strings: Vec<Str>, a: Value, b: Value) -> u32 {
+    match kind {
+        BY_NUMBER => if a.as_num() < b.as_num() { 1 } else { 0 },
+        BY_STRING => if (if a.bits != b.bits { a.bits < b.bits } else { string_less(strings, a.extra.to_u64(), b.extra.to_u64()) }) { 1 } else { 0 },
+        BY_STRING_DOWN => if (if a.bits != b.bits { b.bits < a.bits } else { string_less(strings, b.extra.to_u64(), a.extra.to_u64()) }) { 1 } else { 0 },
+        _ => c.order.answer(tables, strings, c.keys, c.fixed, a.tag.to_u64(), b.tag.to_u64()),
+    }
+}
+
+/// How a sort of items ended.
+@derive(Copy, Eq) @repr(u8)
+enum ItemsEnd { Sorted, Invalid, MustCall }
+
+/// Quick sort with upstream's comparisons, see `SortState`, for one way to compare.
+@inline(always) @overflow(wrap)
+fn sort_items(kind: u32, mut a: [Value], c: Comparison, tables: Vec<Table>, strings: Vec<Str>) -> ItemsEnd {
+    let pending: [SortRange; 32] = [SortRange { l: 0, u: 0, limit: 0 }; 32]
+    let waiting: u64 = 0
+    let l: u64 = 0
+    let u = a.len() - 1
+    let limit = a.len()
+    loop {
+        if l >= u {
+            if waiting == 0 { return .Sorted }
+            waiting -= 1
+            let r = pending[waiting & 31]
+            l = r.l
+            u = r.u
+            limit = r.limit
+            continue
+        }
+        if limit == 0 {
+            let end = heap_sort_items(kind, mut a, c, tables, strings, l, u)
+            if end != .Sorted { return end }
+            l = u
+            continue
+        }
+        // sort elements a[l], a[(l+u)/2] and a[u]
+        let first = item_less(kind, c, tables, strings, a[u], a[l])
+        if first == MUST_CALL { return .MustCall }
+        if first == 1 { swap_values(mut a, u, l) }
+        if u - l == 1 {
+            l = u
+            continue
+        }
+        let m = l + ((u - l) >> 1)
+        let low = item_less(kind, c, tables, strings, a[m], a[l])
+        if low == MUST_CALL { return .MustCall }
+        if low == 1 {
+            swap_values(mut a, m, l)
+        } else {
+            let high = item_less(kind, c, tables, strings, a[u], a[m])
+            if high == MUST_CALL { return .MustCall }
+            if high == 1 { swap_values(mut a, m, u) }
+        }
+        if u - l == 2 {
+            l = u
+            continue
+        }
+        // the pivot is at u-1
+        let pivot = a[m]
+        a[m] = a[u - 1]
+        a[u - 1] = pivot
+        let i = l
+        let j = u - 1
+        loop {
+            loop {
+                i += 1
+                let less = item_less(kind, c, tables, strings, a[i], pivot)
+                if less == 0 { break }
+                if less == MUST_CALL { return .MustCall }
+                if i >= u { return .Invalid }
+            }
+            loop {
+                j -= 1
+                let less = item_less(kind, c, tables, strings, pivot, a[j])
+                if less == 0 { break }
+                if less == MUST_CALL { return .MustCall }
+                if j <= l { return .Invalid }
+            }
+            if j < i { break }
+            swap_values(mut a, i, j)
+        }
+        swap_values(mut a, u - 1, i)
+        limit = (limit >> 1) + (limit >> 2)
+        // the larger half waits, so there are never more than log2(n) of them
+        if i - l < u - i {
+            pending[waiting & 31] = SortRange { l: i + 1, u, limit }
+            u = i - 1
+        } else {
+            pending[waiting & 31] = SortRange { l, u: i - 1, limit }
+            l = i + 1
+        }
+        waiting += 1
+    }
+}
+
+@overflow(wrap)
+fn sift_items(kind: u32, mut a: [Value], c: Comparison, tables: Vec<Table>, strings: Vec<Str>, l: u64, u: u64, start: u64) -> bool {
+    let root = start
+    let last = u - l
+    while root * 2 + 1 <= last {
+        let left = root * 2 + 1
+        let less = item_less(kind, c, tables, strings, a[l + root], a[l + left])
+        if less == MUST_CALL { return false }
+        let next = if less == 1 { left } else { root }
+        if left < last {
+            less = item_less(kind, c, tables, strings, a[l + next], a[l + left + 1])
+            if less == MUST_CALL { return false }
+            if less == 1 { next = left + 1 }
+        }
+        if next == root { break }
+        swap_values(mut a, l + root, l + next)
+        root = next
+    }
+    true
+}
+
+@overflow(wrap)
+fn heap_sort_items(kind: u32, mut a: [Value], c: Comparison, tables: Vec<Table>, strings: Vec<Str>, l: u64, u: u64) -> ItemsEnd {
+    let i = (u - l + 1) / 2
+    while i > 0 {
+        i -= 1
+        if !sift_items(kind, mut a, c, tables, strings, l, u, i) { return .MustCall }
+    }
+    i = u - l
+    while i > 0 {
+        swap_values(mut a, l, l + i)
+        if !sift_items(kind, mut a, c, tables, strings, l, l + i - 1, 0) { return .MustCall }
+        i -= 1
+    }
+    .Sorted
+}
+
+@inline(never)
+fn sort_by_number(mut a: [Value], c: Comparison, tables: Vec<Table>, strings: Vec<Str>) -> ItemsEnd { sort_items(BY_NUMBER, mut a, c, tables, strings) }
+@inline(never)
+fn sort_by_string(mut a: [Value], c: Comparison, tables: Vec<Table>, strings: Vec<Str>) -> ItemsEnd { sort_items(BY_STRING, mut a, c, tables, strings) }
+@inline(never)
+fn sort_by_string_down(mut a: [Value], c: Comparison, tables: Vec<Table>, strings: Vec<Str>) -> ItemsEnd { sort_items(BY_STRING_DOWN, mut a, c, tables, strings) }
+@inline(never)
+fn sort_by_decisions(mut a: [Value], c: Comparison, tables: Vec<Table>, strings: Vec<Str>) -> ItemsEnd { sort_items(BY_DECISIONS, mut a, c, tables, strings) }
+
+/// Sorts the first `n` elements of a table by the Luau function `f` without calling it. The table only changes if this gives `.Sorted`:
+/// an invalid order is found again, and complained about, with real calls.
+@overflow(wrap)
+fn Vm.sort_by_formula(mut vm: Vm, t: u32, n: u64, f: Value) -> ItemsEnd {
+    // whoever watches instructions wants to see calls
+    if vm.cur.singlestep || vm.hooks.interrupt || vm.cur.nccalls + 1 >= LUAI_MAXCCALLS || vm.cur.ci + 1 >= vm.cur.base_ci.len() { return .MustCall }
+    let p = vm.heap.promote_proto(f.bits.to_u32()).raw
+    if vm.heap.protos[p].lazychunk != NONE { return .MustCall }
+    if vm.order.proto != p || vm.order.funid != vm.heap.protos[p].funid { vm.order = vm.heap.protos[p].order(p) }
+    if vm.order.start == NO_ANSWER { return .MustCall }
+    let c = Comparison { order: std.mem.replace(mut vm.order, Order {}), keys: std.mem.take(mut vm.sort_buffers.keys), fixed: [NIL; 32] }
+    let end = vm.sort_with(t, n, f, mut c)
+    vm.order = move c.order
+    if c.keys.len() <= MAX_SORT_BUFFER { vm.sort_buffers.keys = move c.keys }
+    end
+}
+
+/// `sort_by_formula` with the formula and the buffers at hand.
+@overflow(wrap)
+fn Vm.sort_with(mut vm: Vm, t: u32, n: u64, f: Value, mut c: Comparison) -> ItemsEnd {
+    let m = c.order.terms.len()
+    // the operands that are the same for all elements
+    let fixed: [Value; 16] = [NIL; 16]
+    for i in 1..m {
+        fixed[i * 2 & 15] = vm.fixed_operand(f.bits, c.order.terms[i].left)
+        fixed[(i * 2 + 1) & 15] = vm.fixed_operand(f.bits, c.order.terms[i].right)
+    }
+    for i in 0..c.order.decisions.len() {
+        c.fixed[i * 2 & 31] = vm.fixed_operand(f.bits, c.order.decisions[i].left)
+        c.fixed[(i * 2 + 1) & 31] = vm.fixed_operand(f.bits, c.order.decisions[i].right)
+    }
+    // the terms of all elements
+    if c.keys.len() < n * m { c.keys = Vec.filled(n * m, NIL) }
+    let guesses: [u64; 8] = [0; 8]
+    let index = vm.tmkey[TM_INDEX]
+    {
+        let keys: [Value] = c.keys.slice_mut(0, n * m)
+        for i in 0..n {
+            let row = i * m
+            keys[row] = vm.heap.tables[t].array[i]
+            for j in 1..m {
+                let term = c.order.terms[j]
+                let l = if term.left.is_term() { keys[row + term.left.index.to_u64()] } else { fixed[j * 2 & 15] }
+                let r = if term.right.is_term() { keys[row + term.right.index.to_u64()] } else { fixed[(j * 2 + 1) & 15] }
+                keys[row + j] = term_value(mut vm.heap.tables, vm.heap.strings, index, term.op, l, r, mut guesses[j & 7], c.order.always(j))
+            }
+        }
+    }
+    let items = std.mem.take(mut vm.sort_buffers.items)
+    if items.len() < n { items = Vec.filled(n, NIL) }
+    let kind = c.order.make_items(mut items.slice_mut(0, n), c.keys, vm.heap.strings)
+    let end = match kind {
+        BY_NUMBER => sort_by_number(mut items.slice_mut(0, n), c, vm.heap.tables, vm.heap.strings),
+        BY_STRING => sort_by_string(mut items.slice_mut(0, n), c, vm.heap.tables, vm.heap.strings),
+        BY_STRING_DOWN => sort_by_string_down(mut items.slice_mut(0, n), c, vm.heap.tables, vm.heap.strings),
+        _ => sort_by_decisions(mut items.slice_mut(0, n), c, vm.heap.tables, vm.heap.strings),
+    }
+    if end == .Sorted {
+        let old: [Value] = c.keys
+        let array: [Value] = vm.heap.tables[t].array.slice_mut(0, n)
+        for i in 0..n { array[i] = old[items[i].tag.to_u64() * m] }
+    }
+    if items.len() <= MAX_SORT_BUFFER { vm.sort_buffers.items = move items }
+    end
+}
+
+/// Makes the items for sorting. If the function just compares one term of both elements, and that is a number for all of them, or a
+/// string, the items have it as their key. Returns how to compare them.
+@overflow(wrap)
+fn Order.make_items(o: Order, mut items: [Value], keys: [Value], strings: Vec<Str>) -> u32 {
+    let m = o.terms.len()
+    let d = o.decisions
+    let simple = d.len() == 1 && o.start == 0 && d[0].op == .Less && d[0].yes == ANSWER_YES && d[0].no == ANSWER_NO && d[0].left.index == d[0].right.index
+        && ((d[0].left.kind == .First && d[0].right.kind == .Second) || (d[0].left.kind == .Second && d[0].right.kind == .First))
+    if simple {
+        let down = d[0].left.kind == .Second
+        let term = d[0].left.index.to_u64()
+        let tag = keys[term].tag
+        let same = tag == LUA_TNUMBER || tag == LUA_TSTRING
+        for i in 0..items.len() { same = same && keys[i * m + term].tag == tag }
+        if same && tag == LUA_TNUMBER {
+            // a > b is the same as -a < -b
+            for i in 0..items.len() {
+                let bits = keys[i * m + term].bits
+                items[i] = Value { bits: if down { bits ^ 0x8000_0000_0000_0000 } else { bits }, extra: 0, tag: i.to_u32() }
+            }
+            return BY_NUMBER
+        }
+        if same {
+            for i in 0..items.len() { items[i] = keys[i * m + term] }
+            let skipped = common_prefix(items, strings)
+            for i in 0..items.len() {
+                let s = items[i].bits
+                items[i] = Value { bits: strings[s].word_at(skipped), extra: s.to_u32(), tag: i.to_u32() }
+            }
+            return if down { BY_STRING_DOWN } else { BY_STRING }
+        }
+    }
+    for i in 0..items.len() { items[i] = Value { bits: 0, extra: 0, tag: i.to_u32() } }
+    BY_DECISIONS
+}

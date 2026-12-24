@@ -21,9 +21,6 @@ const OP_RESUME: u32 = 255
 /// A numeric loop with more iterations than this can be worth compiling before it starts.
 const LONG_LOOP: f64 = 256.0
 
-/// Whether a node has a string key and a value.
-@inline(always) fn is_hit(n: Node, key: u64) -> bool { n.kn & 15 == LUA_TSTRING && n.kbits == key && n.val.tag != LUA_TNIL }
-
 /// How two values compare without metamethods: equal, not equal, or undecided.
 @derive(Copy, Eq) @repr(u8) enum Equality { No, Yes, Ask }
 
@@ -84,7 +81,6 @@ fn Vm.run_isolated(mut vm: Vm) -> u8 needs { Host } {
 @overflow(wrap)
 fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
     loop {
-        if vm.cur.stack.len() < vm.cur.stacksize + STACK_SLACK { vm.add_slack() }
         if Host.has_machine_code() {
             let start = vm.machine_code_start()
             if start != 0 {
@@ -93,6 +89,8 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                 if exit == .Switched { continue }
             }
         }
+        // machine code runs without the slack, and can have switched to another thread
+        if vm.cur.stack.len() < vm.cur.stacksize + STACK_SLACK { vm.add_slack() }
         let frame = vm.cur.base_ci[vm.cur.ci]
         let p = frame.p.raw
         let pc: u64 = frame.savedpc.to_u64()
@@ -133,26 +131,22 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                     continue
                 },
                 luau.bytecode.LOP_GETGLOBAL => {
-                    let key = k[code[pc]].bits
+                    let aux = code[pc]
                     pc += 1
                     let env = vm.heap.closures[cl].env.raw.to_u64()
                     // fast-path: value is in expected slot
                     let guess = insn_c(insn)
-                    if guess < vm.heap.tables[env].node.len() && is_hit(vm.heap.tables[env].node[guess], key) {
+                    if guess < vm.heap.tables[env].node.len() && is_live_str(vm.heap.tables[env].node[guess], k[aux].bits) {
                         regs[a] = vm.heap.tables[env].node[guess].val
                         continue
                     }
                     // fast-path: value is somewhere else in the table, or in one that __index leads to
-                    let (owner, slot) = index_chain_str(vm.heap.tables, vm.heap.strings, vm.tmname[TM_INDEX], env, key, insn_c(insn))
-                    if slot == NO_SLOT {
-                        regs[a] = NIL
-                        continue
-                    }
-                    if slot != ASK_SLOT {
-                        regs[a] = vm.heap.tables[owner].node[slot - NODE_SLOT].val
+                    let (bits, rest) = field_get(vm.heap.tables, vm.tmkey[TM_INDEX], env, k[aux].str_key())
+                    if tag_found(rest) != TAG_ASK {
+                        regs[a] = value_found(bits, rest)
                         // save cachedslot to accelerate future lookups
-                        if node_of_slot(slot).to_u32() & 0xff != insn >> 24 {
-                            vm.heap.protos[p].code[pc - 2] = (insn & 0x00ffffff) | (node_of_slot(slot).to_u32() << 24)
+                        if rest >> 40 != insn_c(insn) && tag_found(rest) != LUA_TNIL {
+                            vm.heap.protos[p].code[pc - 2] = (insn & 0x00ffffff) | ((rest >> 40).to_u32() << 24)
                             code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
                         }
                         continue
@@ -161,21 +155,23 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                     vm.op_get_global(insn, pc, cl)?
                 },
                 luau.bytecode.LOP_SETGLOBAL => {
-                    let key = k[code[pc]]
+                    let aux = code[pc]
                     pc += 1
-                    let env = vm.heap.closures[cl].env
-                    let v = regs[a]
+                    let env = vm.heap.closures[cl].env.raw.to_u64()
                     // fast-path: value is in expected slot
-                    let slot = (insn >> 24) & vm.heap.tables[env.raw].nodemask8.to_u32()
-                    if slot < vm.heap.tables[env.raw].node.len() && vm.heap.tables[env.raw].readonly == 0 && is_hit(vm.heap.tables[env.raw].node[slot], key.bits) {
-                        vm.heap.tables[env.raw].node[slot].val = v
-                        if v.tag >= LUA_TSTRING && is_black(vm.heap.table_slots.marks[env.raw]) {
-                            mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, env.raw.to_u64())
-                        }
+                    let guess = insn_c(insn)
+                    if guess < vm.heap.tables[env].node.len() && vm.heap.tables[env].readonly == 0 && is_live_str(vm.heap.tables[env].node[guess], k[aux].bits) {
+                        vm.heap.tables[env].node[guess].val = regs[a].by_parts()
+                        if regs[a].tag >= LUA_TSTRING && is_black(vm.heap.table_slots.marks[env]) { mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, env) }
                         continue
                     }
-                    // slow-path, may invoke Lua calls via __newindex metamethod
-                    vm.op_set_global(insn, pc, cl)?
+                    let slot = vm.heap.field_set(vm.tmkey[TM_NEWINDEX], env, k[aux].str_key(), regs[a].bits, regs[a].rest())
+                    if slot < ASK {
+                        if slot & 0xff != insn_c(insn) { vm.heap.protos[p].code[pc - 2] = (insn & 0x00ffffff) | (slot.to_u32() << 24) }
+                    } else {
+                        // slow-path, may invoke Lua calls via __newindex metamethod
+                        vm.op_set_global(insn, pc, cl)?
+                    }
                 },
                 luau.bytecode.LOP_GETUPVAL => {
                     let ur = vm.heap.closures[cl].upvals[insn_b(insn)]
@@ -236,30 +232,26 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                         // fast-path: value is in expected slot
                         let t = regs[ib].bits
                         let guess = insn_c(insn)
-                        if guess < vm.heap.tables[t].node.len() && is_hit(vm.heap.tables[t].node[guess], key) {
+                        if guess < vm.heap.tables[t].node.len() && is_live_str(vm.heap.tables[t].node[guess], key) {
                             regs[a] = vm.heap.tables[t].node[guess].val
                             continue
                         }
                         // fast-path: value is somewhere else in the table, or in one that __index leads to
-                        let (last, slot) = index_chain_str(vm.heap.tables, vm.heap.strings, vm.tmname[TM_INDEX], t, key, insn_c(insn))
-                        owner = last
-                        if slot == NO_SLOT {
-                            regs[a] = NIL
-                            continue
-                        }
-                        if slot != ASK_SLOT {
-                            regs[a] = vm.heap.tables[owner].node[slot - NODE_SLOT].val
+                        let (bits, rest) = field_get(vm.heap.tables, vm.tmkey[TM_INDEX], t, k[code[pc - 1]].str_key())
+                        if tag_found(rest) != TAG_ASK {
+                            regs[a] = value_found(bits, rest)
                             // save cachedslot to accelerate future lookups
-                            if node_of_slot(slot).to_u32() & 0xff != insn >> 24 {
-                                vm.heap.protos[p].code[pc - 2] = (insn & 0x00ffffff) | (node_of_slot(slot).to_u32() << 24)
+                            if rest >> 40 != insn_c(insn) && tag_found(rest) != LUA_TNIL {
+                                vm.heap.protos[p].code[pc - 2] = (insn & 0x00ffffff) | ((rest >> 40).to_u32() << 24)
                                 code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
                             }
                             continue
                         }
+                        owner = bits
                     } else if std.u32.black_box(regs[ib].tag) == LUA_TVECTOR && vm.heap.strings[key].len == 1 {
                         // (`black_box` keeps the compiler from testing for the rarer vectors first)
                         // fast-path: quick case-insensitive comparison with "X"/"Y"/"Z"
-                        let ic = (vm.heap.strings[key].byte(0) | 32) - 'x'
+                        let ic = (vm.heap.strings[key].few[0] | 32) - 'x'
                         if ic < 3 {
                             let v = regs[ib]
                             regs[a] = Value.num((if ic == 0 { v.vec_x() } else if ic == 1 { v.vec_y() } else { v.vec_z() }).to_f64())
@@ -270,38 +262,26 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                 },
                 luau.bytecode.LOP_SETTABLEKS => {
                     let ib = insn_b(insn)
-                    let key = k[code[pc]].bits
+                    let aux = code[pc]
                     pc += 1
-                    let owner = NONE.to_u64()
+                    let slot = ASK | NONE.to_u64()
                     if regs[ib].tag == LUA_TTABLE {
                         // fast-path: value is in expected slot
                         let t = regs[ib].bits
                         let guess = insn_c(insn)
-                        if guess < vm.heap.tables[t].node.len() && vm.heap.tables[t].readonly == 0 && is_hit(vm.heap.tables[t].node[guess], key) {
+                        if guess < vm.heap.tables[t].node.len() && vm.heap.tables[t].readonly == 0 && is_live_str(vm.heap.tables[t].node[guess], k[aux].bits) {
                             vm.heap.tables[t].node[guess].val = regs[a].by_parts()
                             if regs[a].tag >= LUA_TSTRING && is_black(vm.heap.table_slots.marks[t]) { mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, t) }
                             continue
                         }
                         // fast-path: a table has the key or room for it, and no metamethod has to be called
-                        let (last, slot) = newindex_chain(vm.heap.tables, vm.heap.strings, vm.tmname[TM_NEWINDEX], t, k[code[pc - 1]])
-                        owner = last
-                        t = last
-                        if slot == NO_SLOT {
-                            slot = vm.heap.tables[t].insert_key(mut vm.heap.spare, mut vm.heap.totalbytes, mut vm.heap.memcatbytes, vm.heap.strings, vm.heap.alloc_limit, k[code[pc - 1]])
-                            if is_black(vm.heap.table_slots.marks[t]) { mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, t) }
-                        }
-                        if slot < ASK_SLOT {
-                            vm.heap.tables[t].tmcache = 0
-                            vm.heap.tables[t].set_slot_value(slot, regs[a])
-                            if regs[a].tag >= LUA_TSTRING && is_black(vm.heap.table_slots.marks[t]) { mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, t) }
-                            if node_of_slot(slot).to_u32() & 0xff != insn >> 24 {
-                                vm.heap.protos[p].code[pc - 2] = (insn & 0x00ffffff) | (node_of_slot(slot).to_u32() << 24)
-                                code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
-                            }
-                            continue
-                        }
+                        slot = vm.heap.field_set(vm.tmkey[TM_NEWINDEX], t, k[aux].str_key(), regs[a].bits, regs[a].rest())
                     }
-                    if vm.op_set_field(insn, pc, owner)? { break }
+                    if slot < ASK {
+                        if slot & 0xff != insn_c(insn) { vm.heap.protos[p].code[pc - 2] = (insn & 0x00ffffff) | (slot.to_u32() << 24) }
+                    } else if vm.op_set_field(insn, pc, slot & 0xffffffff)? {
+                        break
+                    }
                 },
                 luau.bytecode.LOP_GETTABLE => {
                     let ib = insn_b(insn)
@@ -320,48 +300,37 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                             }
                         }
                         // fast-path: no metamethods to call
-                        let (last, slot) = index_chain(vm.heap.tables, vm.heap.strings, vm.tmname[TM_INDEX], t, regs[ic])
-                        owner = last
-                        if slot != ASK_SLOT {
-                            regs[a] = if slot == NO_SLOT { NIL } else { vm.heap.tables[owner].slot_value(slot) }
+                        let (bits, rest) = vm.heap.value_get(vm.tmkey[TM_INDEX], t, regs[ic].bits, regs[ic].rest())
+                        if tag_found(rest) != TAG_ASK {
+                            regs[a] = value_found(bits, rest)
                             continue
                         }
+                        owner = bits
                     }
                     if vm.op_get_table(insn, pc, owner)? { break }
                 },
                 luau.bytecode.LOP_SETTABLE => {
                     let ib = insn_b(insn)
                     let ic = insn_c(insn)
-                    let owner = NONE.to_u64()
+                    let slot = ASK | NONE.to_u64()
                     if regs[ib].tag == LUA_TTABLE {
                         let t = regs[ib].bits
                         if regs[ic].tag == LUA_TNUMBER {
                             // fast-path: array assign
                             let n = regs[ic].as_num()
                             let i = fast_index(n)
-                            if i - 1 < vm.heap.tables[t].array.len() && i.to_f64() == n && vm.heap.tables[t].metatable.raw == NONE && vm.heap.tables[t].readonly == 0 {
+                            let mt = vm.heap.tables[t].metatable.raw
+                            if i - 1 < vm.heap.tables[t].array.len() && i.to_f64() == n && vm.heap.tables[t].readonly == 0 && (mt == NONE || vm.heap.tables[mt].tmcache & NEWINDEX_BIT != 0) {
                                 vm.heap.tables[t].array[i - 1] = regs[a].by_parts()
                                 if regs[a].tag >= LUA_TSTRING && is_black(vm.heap.table_slots.marks[t]) { mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, t) }
                                 continue
                             }
                         }
                         // fast-path: a table has the key or room for it, and no metamethod has to be called
-                        let (last, slot) = newindex_chain(vm.heap.tables, vm.heap.strings, vm.tmname[TM_NEWINDEX], t, regs[ic])
-                        owner = last
-                        t = last
-                        if slot == NO_SLOT {
-                            slot = vm.heap.tables[t].insert_key(mut vm.heap.spare, mut vm.heap.totalbytes, mut vm.heap.memcatbytes, vm.heap.strings, vm.heap.alloc_limit, regs[ic])
-                            if regs[ic].tag >= LUA_TSTRING && is_black(vm.heap.table_slots.marks[t]) { mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, t) }
-                        }
-                        if slot < ASK_SLOT {
-                            vm.heap.tables[t].tmcache = 0
-                            vm.heap.tables[t].set_slot_value(slot, regs[a])
-                            if regs[a].tag >= LUA_TSTRING && is_black(vm.heap.table_slots.marks[t]) { mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, t) }
-                            continue
-                        }
+                        slot = vm.heap.table_set(vm.cur.stack, vm.tmkey[TM_NEWINDEX], t, vm.cur.base, insn)
                     }
                     // slow-path: handles tables that have to grow, keys that aren't allowed and __newindex MT calls
-                    if vm.op_set_table(insn, pc, owner)? { break }
+                    if slot >= ASK { if vm.op_set_table(insn, pc, slot & 0xffffffff)? { break } }
                 },
                 luau.bytecode.LOP_GETTABLEN => {
                     let ib = insn_b(insn)
@@ -374,9 +343,9 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                             continue
                         }
                         // fast-path: no metamethods to call
-                        let (owner, slot) = index_chain(vm.heap.tables, vm.heap.strings, vm.tmname[TM_INDEX], t, Value.num((i + 1).to_f64()))
-                        if slot != ASK_SLOT {
-                            regs[a] = if slot == NO_SLOT { NIL } else { vm.heap.tables[owner].slot_value(slot) }
+                        let (bits, rest) = number_get(vm.heap.tables, vm.tmkey[TM_INDEX], t, (i + 1).to_f64().to_bits())
+                        if tag_found(rest) != TAG_ASK {
+                            regs[a] = value_found(bits, rest)
                             continue
                         }
                     }
@@ -384,12 +353,12 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                 },
                 luau.bytecode.LOP_SETTABLEN => {
                     let ib = insn_b(insn)
-                    let i = insn_c(insn)
                     // fast-path: array assign
                     if regs[ib].tag == LUA_TTABLE && vm.heap.tables[regs[ib].bits].readonly == 0 {
                         let t = regs[ib].bits
+                        let i = insn_c(insn)
                         let mt = vm.heap.tables[t].metatable.raw
-                        if i < vm.heap.tables[t].array.len() && (mt == NONE || vm.heap.tables[mt].tmcache & 2 != 0) {
+                        if i < vm.heap.tables[t].array.len() && (mt == NONE || vm.heap.tables[mt].tmcache & NEWINDEX_BIT != 0) {
                             vm.heap.tables[t].array[i] = regs[a].by_parts()
                             if regs[a].tag >= LUA_TSTRING && is_black(vm.heap.table_slots.marks[t]) { mark_table_again(mut vm.heap.table_slots, mut vm.heap.grayagain, t) }
                             continue
@@ -403,21 +372,20 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                 },
                 luau.bytecode.LOP_NAMECALL => {
                     let ib = insn_b(insn)
-                    let key = k[code[pc]].bits
+                    let aux = code[pc]
                     pc += 1
                     if regs[ib].tag == LUA_TTABLE {
                         let t = regs[ib].bits
                         // fast-path: the key can't be in the table, and its __index table has it in the expected slot
                         let mt = vm.heap.tables[t].metatable.raw
-                        if mt != NONE && vm.heap.tables[mt].tmcache & 1 == 0 {
+                        if mt != NONE && vm.heap.tables[mt].tmcache & INDEX_BIT == 0 {
                             let nodes: [Node] = vm.heap.tables[t].node
-                            let i = vm.heap.strings[key].hash.to_u64() & (nodes.len() - 1)
-                            if nodes.len() == 0 || (nodes[i].kn >> 4 == 0 && !(nodes[i].kbits == key && nodes[i].kn & 15 == LUA_TSTRING)) {
-                                let name = vm.tmname[TM_INDEX]
-                                let tm = vm.heap.tables[mt].get_str(name, vm.heap.strings[name.raw].hash)
+                            let i = k[aux].extra.to_u64() & (nodes.len() - 1)
+                            if nodes.len() == 0 || (nodes[i].kn < 16 && nodes[i].kbits != k[aux].bits) {
+                                let tm = vm.heap.tables[mt].get_tm(vm.tmkey[TM_INDEX])
                                 if tm.tag == LUA_TTABLE {
                                     let guess = insn_c(insn)
-                                    if guess < vm.heap.tables[tm.bits].node.len() && is_hit(vm.heap.tables[tm.bits].node[guess], key) {
+                                    if guess < vm.heap.tables[tm.bits].node.len() && is_live_str(vm.heap.tables[tm.bits].node[guess], k[aux].bits) {
                                         // note: order of copies allows us to handle when ra+1 is the object register
                                         regs[a + 1] = regs[ib]
                                         regs[a] = vm.heap.tables[tm.bits].node[guess].val
@@ -427,12 +395,12 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                             }
                         }
                         // fast-path: the method is in the table or in one that __index leads to
-                        let (owner, slot) = index_chain_str(vm.heap.tables, vm.heap.strings, vm.tmname[TM_INDEX], t, key, insn_c(insn))
-                        if slot < ASK_SLOT {
+                        let (bits, rest) = field_get(vm.heap.tables, vm.tmkey[TM_INDEX], regs[ib].bits, k[aux].str_key())
+                        if tag_found(rest) != TAG_ASK && tag_found(rest) != LUA_TNIL {
                             regs[a + 1] = regs[ib]
-                            regs[a] = vm.heap.tables[owner].node[slot - NODE_SLOT].val
-                            if node_of_slot(slot).to_u32() & 0xff != insn >> 24 {
-                                vm.heap.protos[p].code[pc - 2] = (insn & 0x00ffffff) | (node_of_slot(slot).to_u32() << 24)
+                            regs[a] = value_found(bits, rest)
+                            if rest >> 40 != insn_c(insn) {
+                                vm.heap.protos[p].code[pc - 2] = (insn & 0x00ffffff) | ((rest >> 40).to_u32() << 24)
                                 code = if vm.cur.singlestep { vm.debug_code } else { vm.heap.protos[p].code }
                             }
                             continue
@@ -440,10 +408,10 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                     } else if regs[ib].tag == LUA_TSTRING && vm.mt[LUA_TSTRING].raw != NONE {
                         // fast-path: strings have a metatable with nothing but __index, which has the method in the expected slot
                         let mt = vm.mt[LUA_TSTRING].raw
-                        if vm.heap.tables[mt].node.len() == 1 && is_hit(vm.heap.tables[mt].node[0], vm.tmname[TM_INDEX].raw.to_u64()) && vm.heap.tables[mt].node[0].val.tag == LUA_TTABLE {
+                        if vm.heap.tables[mt].node.len() == 1 && is_live_str(vm.heap.tables[mt].node[0], vm.tmname[TM_INDEX].raw.to_u64()) && vm.heap.tables[mt].node[0].val.tag == LUA_TTABLE {
                             let methods = vm.heap.tables[mt].node[0].val.bits
                             let guess = insn_c(insn) & vm.heap.tables[methods].nodemask8.to_u64()
-                            if guess < vm.heap.tables[methods].node.len() && is_hit(vm.heap.tables[methods].node[guess], key) {
+                            if guess < vm.heap.tables[methods].node.len() && is_live_str(vm.heap.tables[methods].node[guess], k[aux].bits) {
                                 regs[a + 1] = regs[ib]
                                 regs[a] = vm.heap.tables[methods].node[guess].val
                                 continue
@@ -470,6 +438,7 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                     let nresults = (insn >> 24).to_i32() - 1
                     let argtop = if b == 0 { vm.cur.top } else { ra + b }
                     let ci = vm.cur.ci
+                    let done = false
                     if regs[a].tag == LUA_TFUNCTION && !feedback {
                         let c = regs[a].bits
                         if !vm.heap.closures[c].is_c {
@@ -520,12 +489,16 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                                 if nresults == LUA_MULTRET { vm.cur.top = ra + n } else if b == 0 { vm.cur.top = vm.cur.base_ci[ci].top.to_u64() }
                                 continue
                             }
+                        } else if is_quick_table(vm.heap.closures[c].f) {
+                            done = vm.quick_table(vm.heap.closures[c].f, ra, argtop - ra - 1, nresults)
                         }
                     }
-                    if feedback { vm.record_hit(cl, p, vm.cur.stack[ra], vm.heap.protos[p].code[pc - 1], pc - 1) }
-                    let how = vm.op_call(ra, argtop, nresults, pc)?
-                    if how == CALL_ENTERED { break }
-                    if how == CALL_STOPPED { return }
+                    if !done {
+                        if feedback { vm.record_hit(cl, p, vm.cur.stack[ra], vm.heap.protos[p].code[pc - 1], pc - 1) }
+                        let how = vm.op_call(ra, argtop, nresults, pc)?
+                        if how == CALL_ENTERED { break }
+                        if how == CALL_STOPPED { return }
+                    }
                 },
                 luau.bytecode.LOP_RETURN => {
                     if vm.hooks.interrupt {
@@ -582,7 +555,10 @@ fn Vm.run(mut vm: Vm) needs { Host } fails { LuaError } {
                             continue
                         }
                         // we're done!
-                        if flags & LUA_CALLINFO_PROTECTED == 0 { return }
+                        if flags & LUA_CALLINFO_PROTECTED == 0 {
+                            if vm.finish_coroutine() { break }
+                            return
+                        }
                         // the frame below belongs to a fast protected call that succeeded
                         vm.poscall_success()
                         break

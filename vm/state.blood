@@ -148,7 +148,8 @@ pub const SIZEOF_CALLINFO: u64 = 48
 /// The bytes of upstream's main thread and global state.
 pub const SIZEOF_LG: u64 = 22048
 
-/// A thread in the pool. The state of the running thread is in `Vm.cur` instead.
+/// A thread in the pool. The state of the running thread is in `Vm.cur` instead. Machine code uses this too.
+@repr(C)
 pub struct ThreadSlot {
     pub marked: u8,
     pub memcat: u8,
@@ -193,6 +194,11 @@ pub struct Vm {
     pub cur: Thread,
     pub cur_id: ThreadId,
     pub mainthread: ThreadId,
+    /// The thread that the innermost loop of the interpreter was started for. If another one runs, that loop has resumed it.
+    pub loop_thread: ThreadId = NO_THREAD,
+    /// Cached closures for fast protected calls.
+    pub builtin_pcall: ClosureId,
+    pub builtin_xpcall: ClosureId,
     pub hooks: Hooks,
     /// Metatables for basic types.
     pub mt: [TableId; 13],
@@ -202,8 +208,6 @@ pub struct Vm {
     pub tmname: [StrId; 21],
     pub heap: Heap,
     jit_inliner: bool = false,
-    /// The thread that the innermost loop of the interpreter was started for. If another one runs, that loop has resumed it.
-    loop_thread: ThreadId = NO_THREAD,
     /// Table used by `make_ref` and `LUA_REGISTRYINDEX`.
     pub registry: TableId,
     /// Next free slot in the registry.
@@ -219,6 +223,8 @@ pub struct Vm {
     pub ptrenckey: [u64; 8],
     pub ptrencactive: bool,
     pub udatadirect: Vec<DirectAccess>,
+    /// No tag from this one on has direct access.
+    udatadirect_end: u64 = 0,
     /// Destructor ids by userdata tag, 0 for none.
     pub udatagc: Vec<u32>,
     /// Mark function ids by userdata tag, 0 for none.
@@ -229,9 +235,6 @@ pub struct Vm {
     pub lightuserdataname: Vec<StrId>,
     /// Per-tag direct field dispatch tables, `NO_TABLE` until the first field is registered.
     pub udatadirectfields: Vec<TableId>,
-    /// Cached closures for fast protected calls.
-    pub builtin_pcall: ClosureId,
-    pub builtin_xpcall: ClosureId,
     pub lastprotoid: u32,
     pub lastclassid: u32,
     /// The code of `debug_proto` with only one instruction left, see `Vm.isolate`.
@@ -247,12 +250,17 @@ pub struct Vm {
     pub matcher: luau.vm.kernel.Matcher,
     /// The local time zone, once `os.date` needed it.
     pub time_zone: Option<luau.vm.kernel.TimeZone>,
+    /// `tmname` with the hashes of the names, for lookups: see `str_key`.
+    pub tmkey: [u64; 21],
     /// For the embedder.
     pub guest: GuestMemory = GuestMemory {},
     /// The innermost sort whose order function the interpreter loop runs, the other ones, and what they have left to do.
     sort: SortCall = SortCall.none(),
     outer_sorts: Vec<SortCall> = [],
     sort_ranges: Vec<SortRange> = [],
+    /// The formula of the last order function that wasn't called.
+    order: Order = Order {},
+    sort_buffers: SortBuffers = SortBuffers {},
 }
 
 /// Creates a state without any library: `lua_newstate`.
@@ -269,12 +277,13 @@ pub fn Vm.new() -> Vm {
         lightuserdataname: Vec.filled(LUA_LUTAG_LIMIT.to_u64(), NO_STR),
         udatadirectfields: Vec.filled(UTAG_INTERNAL_LIMIT.to_u64(), NO_TABLE),
         builtin_pcall: NO_CLOSURE, builtin_xpcall: NO_CLOSURE,
-        lastprotoid: 1, lastclassid: 1, debug_code: [], debug_proto: NONE, output: [], scratch: std.bytes.Bytes.new(), matcher: luau.vm.kernel.Matcher.new(), time_zone: .None,
+        lastprotoid: 1, lastclassid: 1, debug_code: [], debug_proto: NONE, output: [], scratch: std.bytes.Bytes.new(), matcher: luau.vm.kernel.Matcher.new(), time_zone: .None, tmkey: [0u64; 21],
     }
     vm.heap.charge(SIZEOF_LG, 0)
     // the main thread is never collected
     vm.heap.threads.push(ThreadSlot { marked: WHITE0BIT | FIXEDBIT, memcat: 0, gt: NO_TABLE, state: Thread.vacant() })
-    vm.cur = vm.heap.stack_init(0)
+    vm.heap.charge(NEW_STACKS_BYTES, 0)
+    vm.cur.start(0, false)
     let globals = vm.heap.new_table(0)
     vm.set_globals(globals)
     vm.table_reserve(globals, 0, 2)
@@ -297,7 +306,7 @@ pub fn Vm.new() -> Vm {
 /// Preallocates the parts of a new table. The sizes are small, so this can't overflow.
 fn Vm.table_reserve(mut vm: Vm, t: TableId, narray: u64, nhash: u64) {
     let memcat = vm.heap.tables[t.raw].memcat
-    vm.heap.tables[t.raw].resize(mut vm.heap.spare, vm.heap.strings, std.u64.MAX, narray, nhash) ?? {}
+    vm.heap.tables[t.raw].resize(mut vm.heap.spare, std.u64.MAX, narray, nhash) ?? {}
     vm.heap.charge(vm.heap.tables[t.raw].mem_bytes(), memcat)
 }
 
@@ -308,42 +317,57 @@ fn Vm.weaken_values(mut vm: Vm, wt: TableId) {
     vm.heap.tables[wt.raw].metatable = mt
 }
 
-/// The stacks of a new thread: `stack_init`.
-fn Heap.stack_init(mut h: Heap, memcat: u8) -> Thread {
-    let th = Thread.vacant()
+/// The bytes of upstream's stacks for a new thread
+const NEW_STACKS_BYTES: u64 = BASIC_CI_SIZE * SIZEOF_CALLINFO + (BASIC_STACK_SIZE + EXTRA_STACK) * 16
+
+/// Makes this a new thread, which takes over the stacks of the dead one that was here if there are any: `stack_init`.
+fn Thread.start(mut th: Thread, memcat: u8, singlestep: bool) {
     let size = BASIC_STACK_SIZE + EXTRA_STACK
-    h.charge(BASIC_CI_SIZE * SIZEOF_CALLINFO + size * 16, memcat)
-    th.base_ci = if h.spare_frames.try_pop() is .Some(frames) { move frames } else { Vec.filled(BASIC_CI_SIZE, NO_CALL) }
+    if th.base_ci.len() == 0 { th.base_ci = Vec.filled(BASIC_CI_SIZE, NO_CALL) }
     // most threads execute Luau code soon
-    if h.spare_stacks.try_pop() is .Some(stack) {
-        th.stack = move stack
-        std.slice.fill(mut th.stack.slice_mut(0, size), NIL)
-    } else {
-        th.stack = Vec.filled(size + STACK_SLACK, NIL)
-    }
+    if th.stack.len() == 0 { th.stack = Vec.filled(size + STACK_SLACK, NIL) } else { std.slice.fill(mut th.stack.slice_mut(0, size), NIL) }
     th.stacksize = size
     // initialize first ci; the first slot is the `function' entry for this `ci'
     th.base_ci[0] = CallInfo { base: 1, func: 0, top: 1 + LUA_MINSTACK.to_u32(), ..NO_CALL }
+    th.ci = 0
     th.top = 1
     th.base = 1
-    th
+    th.status = LUA_OK
+    th.activememcat = memcat // inherit the active memory category
+    th.isactive = false
+    th.singlestep = singlestep
+    th.cachedslot = 0
+    th.nccalls = 0
+    th.baseccalls = 0
+    th.openupval = NO_UPVAL
+    th.namecall = NO_STR
+}
+
+fn ThreadSlot.start(mut slot: ThreadSlot, marked: u8, memcat: u8, gt: TableId, singlestep: bool) {
+    slot.marked = marked
+    slot.memcat = memcat
+    slot.wrapped = false
+    slot.waits = false
+    slot.resumer = NO_THREAD
+    slot.gt = gt
+    slot.finalizers = NO_TABLE
+    slot.userdata = 0
+    slot.state.start(memcat, singlestep)
 }
 
 /// Creates a thread that shares the table of globals: `luaE_newthread`.
 pub fn Vm.create_thread(mut vm: Vm) -> ThreadId {
     let memcat = vm.cur.activememcat
-    vm.heap.charge(SIZEOF_THREAD, memcat)
-    let th = vm.heap.stack_init(memcat)
-    th.activememcat = memcat // inherit the active memory category
-    th.singlestep = vm.cur.singlestep
-    let slot = ThreadSlot { marked: vm.heap.white(), memcat, gt: vm.globals(), state: move th }
-    if vm.heap.free_threads.try_pop() is .Some(i) {
-        vm.heap.threads[i] = move slot
-        ThreadId { raw: i }
-    } else {
-        vm.heap.threads.push(move slot)
-        ThreadId { raw: (vm.heap.threads.len() - 1).to_u32() }
+    vm.heap.charge(SIZEOF_THREAD + NEW_STACKS_BYTES, memcat)
+    let i = if vm.heap.free_threads.try_pop() is .Some(free) { free } else {
+        vm.heap.threads.push(ThreadSlot { marked: FREEBIT, memcat: 0, gt: NO_TABLE, state: Thread.vacant() })
+        (vm.heap.threads.len() - 1).to_u32()
     }
+    if vm.heap.threads[i].state.stack.len() != 0 { vm.heap.kept_stacks -= 1 }
+    let marked = vm.heap.white()
+    let gt = vm.globals()
+    vm.heap.threads[i].start(marked, memcat, gt, vm.cur.singlestep)
+    ThreadId { raw: i }
 }
 
 /// The table of globals of the current thread.

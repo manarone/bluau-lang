@@ -1,0 +1,160 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+/// `Instantiation` for a function whose signature is a small tree of types, as nearly all are. Those need no search for
+/// cycles, and one copy of the function instead of two.
+///
+/// It makes the same types as `Instantiation` does, in the same order: children before what they are in, and each once.
+priv struct SmallInstance {
+    arena: ArenaId
+    level: TypeLevel
+    scope: Option<ScopeId>
+    /// Its generics are replaced by free types.
+    function: FunctionId
+    /// Everything with children that was looked at, and what stands in for it now: the raw ids, for packs with PACK_BIT.
+    seen: Vec<(u32, u32)> = []
+}
+
+priv const PACK_BIT: u32 = 0x8000_0000
+
+/// Answers nothing if the type isn't such a function. Then nothing has changed.
+pub fn TypeStore.instantiate_small(mut types: TypeStore, arena: ArenaId, level: TypeLevel, scope: Option<ScopeId>, ty: TypeId) -> Option<TypeId> {
+    let .Function(function) = types.get(ty) else { return .None }
+    if types.functions[function.raw].has_no_free_or_generic_types { return .Some(ty) }
+    let args = types.functions[function.raw].arg_types
+    let rets = types.functions[function.raw].ret_types
+    let budget = SCAN_BUDGET
+    // Whatever the scan gets through is a tree, and of the kinds that `copy_type` knows.
+    if !pack_lacks(types, args, NOTHING, mut budget) || !pack_lacks(types, rets, NOTHING, mut budget) { return .None }
+
+    let m = SmallInstance { arena, level, scope, function }
+    let new_args = m.copy_pack(mut types, args)
+    let new_rets = m.copy_pack(mut types, rets)
+    // `Instantiation` keeps the packs as they are if there is nothing to replace.
+    let changed = new_args != types.follow_pack(args) || new_rets != types.follow_pack(rets)
+    let old: view FunctionType = types.functions[function.raw]
+    let copy = FunctionType {
+        definition: old.definition, generics: [], generic_packs: [], arg_names: old.arg_names.clone(), tags: old.tags, level
+        arg_types: if changed { new_args } else { args }, ret_types: if changed { new_rets } else { rets }
+        magic: old.magic, has_self: old.has_self, has_no_free_or_generic_types: false, is_checked_function: false
+        is_deprecated_function: old.is_deprecated_function, deprecated_info: old.deprecated_info
+    }
+    let result = types.add_function(arena, move copy)
+    types.nodes[result.raw].documentation_symbol = types.nodes[ty.raw].documentation_symbol
+    .Some(result)
+}
+
+/// `ReplaceGenerics.ignore_children` for a function in the signature of another.
+priv fn is_left_alone(types: TypeStore, outer: FunctionId, inner: FunctionId) -> bool {
+    let a: view FunctionType = types.functions[outer.raw]
+    let b: view FunctionType = types.functions[inner.raw]
+    b.has_no_free_or_generic_types || ((!a.generics.is_empty() || !a.generic_packs.is_empty()) && b.generics == a.generics && b.generic_packs == a.generic_packs)
+}
+
+priv fn SmallInstance.find(m: SmallInstance, key: u32) -> Option<u32> {
+    for (old, new) in m.seen { if old == key { return .Some(new) } }
+    .None
+}
+
+impl TypeMapper for SmallInstance {
+    fn map_type(mut m: Self, mut types: TypeStore, ty: TypeId) -> TypeId {
+        let followed = types.follow(ty)
+        if m.find(followed.raw) is .Some(raw) { TypeId { raw } } else { followed }
+    }
+    fn map_pack(mut m: Self, mut types: TypeStore, tp: TypePackId) -> TypePackId {
+        let followed = types.follow_pack(tp)
+        if m.find(followed.raw | PACK_BIT) is .Some(raw) { TypePackId { raw } } else { followed }
+    }
+}
+
+/// Whether something else stands in for the type now.
+priv fn SmallInstance.replaces(mut m: SmallInstance, mut types: TypeStore, ty: TypeId) -> bool { m.copy_type(mut types, ty) != types.follow(ty) }
+priv fn SmallInstance.replaces_pack(mut m: SmallInstance, mut types: TypeStore, tp: TypePackId) -> bool { m.copy_pack(mut types, tp) != types.follow_pack(tp) }
+
+/// What stands in for the type, which is the type itself, followed, if there is nothing to replace in it.
+priv fn SmallInstance.copy_type(mut m: SmallInstance, mut types: TypeStore, start: TypeId) -> TypeId {
+    let ty = types.follow(start)
+    let kind = types.get(ty)
+    if !(kind is .Generic(_) | .Function(_) | .Table(_) | .Metatable(_) | .Union(_) | .Intersection(_)) { return ty }
+    if m.find(ty.raw) is .Some(raw) { return TypeId { raw } }
+    let changed = false
+    match kind {
+        .Function(g) if !is_left_alone(types, m.function, g) => {
+            for i in 0..types.functions[g.raw].generics.len() { if m.replaces(mut types, types.functions[g.raw].generics[i]) { changed = true } }
+            for i in 0..types.functions[g.raw].generic_packs.len() { if m.replaces_pack(mut types, types.functions[g.raw].generic_packs[i]) { changed = true } }
+            if m.replaces_pack(mut types, types.functions[g.raw].arg_types) { changed = true }
+            if m.replaces_pack(mut types, types.functions[g.raw].ret_types) { changed = true }
+        }
+        .Table(t) => {
+            changed = types.tables[t.raw].state == .Generic
+            for i in 0..types.tables[t.raw].props.len() {
+                let prop = types.tables[t.raw].props.entries[i].prop
+                if prop.read_ty is .Some(x) && m.replaces(mut types, x) { changed = true }
+                if prop.write_ty is .Some(x) && m.replaces(mut types, x) { changed = true }
+            }
+            if types.tables[t.raw].indexer is .Some(i) {
+                if m.replaces(mut types, i.index_type) { changed = true }
+                if m.replaces(mut types, i.index_result_type) { changed = true }
+            }
+            for i in 0..types.tables[t.raw].instantiated_type_params.len() { if m.replaces(mut types, types.tables[t.raw].instantiated_type_params[i]) { changed = true } }
+            for i in 0..types.tables[t.raw].instantiated_type_pack_params.len() { if m.replaces_pack(mut types, types.tables[t.raw].instantiated_type_pack_params[i]) { changed = true } }
+        }
+        .Metatable(x) => {
+            if m.replaces(mut types, x.table) { changed = true }
+            if m.replaces(mut types, x.metatable) { changed = true }
+        }
+        .Union(u) => { for i in 0..types.unions[u.raw].options.len() { if m.replaces(mut types, types.unions[u.raw].options[i]) { changed = true } } }
+        .Intersection(n) => { for i in 0..types.intersections[n.raw].parts.len() { if m.replaces(mut types, types.intersections[n.raw].parts[i]) { changed = true } } }
+        _ => ()
+    }
+    let new = if kind is .Generic(_) {
+        if types.functions[m.function.raw].generics.contains(ty) { types.fresh_type_at(m.arena, m.scope, m.level) } else { ty }
+    } else if changed { m.make_copy(mut types, ty) } else { ty }
+    m.seen.push((ty.raw, new.raw))
+    new
+}
+
+priv fn SmallInstance.copy_pack(mut m: SmallInstance, mut types: TypeStore, start: TypePackId) -> TypePackId {
+    let tp = types.follow_pack(start)
+    let kind = types.get_pack(tp)
+    if !(kind is .Pack(_) | .Variadic(_) | .Generic(_)) { return tp }
+    if m.find(tp.raw | PACK_BIT) is .Some(raw) { return TypePackId { raw } }
+    let changed = false
+    match kind {
+        .Pack(p) => {
+            for i in 0..types.packs[p.raw].head.len() { if m.replaces(mut types, types.packs[p.raw].head[i]) { changed = true } }
+            if types.packs[p.raw].tail is .Some(tail) && m.replaces_pack(mut types, tail) { changed = true }
+        }
+        .Variadic(v) => changed = m.replaces(mut types, v.ty)
+        _ => ()
+    }
+    let new = tp
+    if kind is .Generic(_) {
+        if types.functions[m.function.raw].generic_packs.contains(tp) { new = types.add_pack(m.arena, types.make_free_pack(m.scope, m.level, Polarity.UNKNOWN)) }
+    } else if changed {
+        new = types.add_pack(m.arena, types.copy_pack(kind))
+        types.map_pack_children(new, mut m)
+    }
+    m.seen.push((tp.raw | PACK_BIT, new.raw))
+    new
+}
+
+/// `ReplaceGenerics.clean` for a generic table and `Substitution.clone_type` for the rest, with the children replaced.
+priv fn SmallInstance.make_copy(mut m: SmallInstance, mut types: TypeStore, ty: TypeId) -> TypeId {
+    let kind = types.get(ty)
+    let is_generic_table = kind is .Table(t) && types.tables[t.raw].state == .Generic
+    let copy = match kind {
+        .Table(t) => if is_generic_table {
+            types.make_table(TableType {
+                props: types.tables[t.raw].props.clone(), indexer: types.tables[t.raw].indexer, level: m.level, scope: m.scope, state: .Free
+                definition_module_name: types.tables[t.raw].definition_module_name, definition_location: types.tables[t.raw].definition_location
+            })
+        } else { types.make_table(TableType { remaining_props: 0, ..types.tables[t.raw].clone() }) }
+        .Function(g) => types.make_function(FunctionType { has_no_free_or_generic_types: false, ..types.functions[g.raw].clone() })
+        other => types.copy_type(other)
+    }
+    let result = types.add_type(m.arena, copy)
+    if !is_generic_table { types.nodes[result.raw].documentation_symbol = types.nodes[ty.raw].documentation_symbol }
+    types.map_children(result, mut m)
+    result
+}

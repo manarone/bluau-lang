@@ -1,0 +1,845 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.analysis
+
+// Every frontend starts with the same builtin types and globals, which upstream makes each time from their definitions in
+// Luau. We make them when this program is written, and what is left at run time is to read the finished store from an array
+// of numbers: the image. tools/builtin_image.sh writes builtin_image_data.blood, and has to run again when the definitions
+// change, or a struct of the store. builtin_image_tests.blood compares the image with new builtins, number by number.
+//
+// The compiler could do this as well: all of it runs in a `const`. But that takes a minute and gigabytes of memory for each
+// build of the type checker.
+//
+// The functions named `tape_*` go through a part of the store in a fixed order. A tape that records writes it down, and one
+// that plays replaces it by what was written. So the two can't disagree. A field that is added to one of these
+// structs has to be added here as well: builtin_image_tests.blood doesn't compile until its list of fields is complete.
+
+/// A store with the builtins, and the two global environments in it.
+pub struct BuiltinState { pub types: TypeStore, pub globals: GlobalTypes, pub globals_for_autocomplete: GlobalTypes }
+
+/// Does all of the work: `GlobalTypes.new` for both environments, and `register_builtin_globals`.
+pub fn BuiltinState.register(solver: SolverMode) -> BuiltinState fails { InternalCompilerError } {
+    let types = TypeStore.new()
+    let globals = GlobalTypes.new(mut types, solver)
+    let globals_for_autocomplete = GlobalTypes.new(mut types, solver)
+    register_builtin_globals(mut types, globals, solver)?
+    let state = BuiltinState { types: move types, globals, globals_for_autocomplete }
+    forget_leftovers(mut state)
+    state
+}
+
+/// Takes out what only the work on the definitions needed, as every thread that checks modules has a copy of this store. The
+/// ids of types, packs and scopes stay: types are sorted by age in places.
+priv fn forget_leftovers(mut state: BuiltinState) {
+    let kept: Vec<ArenaId> = [BUILTIN_ARENA, state.globals.arena, state.globals_for_autocomplete.arena]
+    for i in 0..state.types.arenas.len() {
+        let arena = ArenaId { raw: i.to_u32() }
+        if !kept.contains(arena) { state.types.clear_arena(arena) }
+    }
+    let roots: Vec<ScopeId> = [
+        state.globals.global_scope, state.globals.global_type_function_scope,
+        state.globals_for_autocomplete.global_scope, state.globals_for_autocomplete.global_type_function_scope
+    ]
+    for i in 0..state.types.scopes.len() {
+        if roots.contains(ScopeId { raw: i.to_u32() }) {
+            assert state.types.scopes[i].def_entries.is_empty()
+            continue
+        }
+        // A type can name one of these as its scope, and then only what is around it matters.
+        let parent = state.types.scopes[i].parent
+        let level = state.types.scopes[i].level
+        state.types.scopes[i] = Scope { parent, level, return_type: EMPTY_TYPE_PACK }
+    }
+    state.types.def_types.lists.clear()
+    state.types.def_types.entries.clear()
+    state.types.def_types.many.clear()
+    // These only keep their memory for the next time.
+    assert state.types.live_logs == 0
+    state.types.logs = []
+    state.types.tree_names = []
+    compact_payloads(mut state.types)
+}
+
+/// Drops the payloads that no type has any more, which binding a type and clearing an arena leave behind. A payload belongs
+/// to one type, so its place in the pool matters to nobody else.
+priv fn compact_payloads(mut types: TypeStore) {
+    let frees = std.mem.take(mut types.frees)
+    let generics = std.mem.take(mut types.generics)
+    let functions = std.mem.take(mut types.functions)
+    let tables = std.mem.take(mut types.tables)
+    let externs = std.mem.take(mut types.externs)
+    let unions = std.mem.take(mut types.unions)
+    let intersections = std.mem.take(mut types.intersections)
+    let instances = std.mem.take(mut types.instances)
+    for i in 0..types.nodes.len() {
+        let ty = match types.nodes[i].ty {
+            .Free(x) => { types.frees.push(frees[x.raw]); Type.Free(FreeId { raw: types.frees.len().to_u32() - 1 }) }
+            .Generic(x) => { types.generics.push(generics[x.raw]); Type.Generic(GenericId { raw: types.generics.len().to_u32() - 1 }) }
+            .Function(x) => types.make_function(std.mem.replace(mut functions[x.raw], FunctionType { arg_types: NO_TYPE_PACK, ret_types: NO_TYPE_PACK }))
+            .Table(x) => types.make_table(std.mem.replace(mut tables[x.raw], TableType {}))
+            .Extern(x) => types.make_extern(std.mem.replace(mut externs[x.raw], ExternType { name: EMPTY_NAME }))
+            .Union(x) => types.make_union(std.mem.take(mut unions[x.raw].options))
+            .Intersection(x) => types.make_intersection(std.mem.take(mut intersections[x.raw].parts))
+            .TypeFunctionInstance(x) => types.make_instance(std.mem.replace(mut instances[x.raw], TypeFunctionInstanceType { function: .User }))
+            other => other
+        }
+        types.nodes[i].ty = ty
+    }
+    let free_packs = std.mem.take(mut types.free_packs)
+    let generic_packs = std.mem.take(mut types.generic_packs)
+    let packs = std.mem.take(mut types.packs)
+    for i in 0..types.pack_nodes.len() {
+        let tp = match types.pack_nodes[i].tp {
+            .Free(x) => { types.free_packs.push(free_packs[x.raw]); TypePackVar.Free(FreePackId { raw: types.free_packs.len().to_u32() - 1 }) }
+            .Generic(x) => { types.generic_packs.push(generic_packs[x.raw]); TypePackVar.Generic(GenericPackId { raw: types.generic_packs.len().to_u32() - 1 }) }
+            .Pack(x) => types.make_pack(std.mem.take(mut packs[x.raw].head), packs[x.raw].tail)
+            other => other
+        }
+        types.pack_nodes[i].tp = tp
+    }
+}
+
+/// The same state, from the image.
+pub fn BuiltinState.load(solver: SolverMode) -> BuiltinState {
+    match solver {
+        .New => play_state(NEW_BUILTINS)
+        .Old => play_state(OLD_BUILTINS)
+    }
+}
+
+/// The image for a solver, made anew.
+pub fn builtin_image(solver: SolverMode) -> Vec<u32> fails { InternalCompilerError } {
+    let state = BuiltinState.register(solver)?
+    record_state(mut state)
+}
+
+/// Leaves the state as it is.
+priv fn record_state(mut state: BuiltinState) -> Vec<u32> {
+    let t = Tape { recording: true }
+    tape_state(mut t, mut state)
+    move t.words
+}
+
+priv fn play_state(words: [u32]) -> BuiltinState {
+    let nothing = GlobalTypes { arena: BUILTIN_ARENA, global_scope: ScopeId { raw: 0 }, global_type_function_scope: ScopeId { raw: 0 } }
+    let state = BuiltinState { types: TypeStore { names: NameTable {} }, globals: nothing, globals_for_autocomplete: nothing }
+    let t = Tape { recording: false, words: words.to_vec() }
+    tape_state(mut t, mut state)
+    assert t.at == words.len()
+    state
+}
+
+// Tapes
+
+priv struct Tape { recording: bool, words: Vec<u32> = [], at: u64 = 0 }
+
+@inline(always)
+priv fn Tape.word(mut t: Tape, mut x: u32) {
+    if t.recording {
+        t.words.push(x)
+    } else {
+        x = t.words[t.at]
+        t.at += 1
+    }
+}
+
+/// What a list on a tape can have as its items.
+priv trait Taped {
+    /// Something for `tape` to fill in.
+    fn blank() -> Self
+    fn tape(mut x: Self, mut t: Tape)
+}
+
+@inline(always)
+priv fn tape_flag(mut t: Tape, mut x: bool) {
+    let w = if x { 1u32 } else { 0 }
+    t.word(mut w)
+    x = w != 0
+}
+
+@inline(always)
+priv fn tape_u64(mut t: Tape, mut x: u64) {
+    let low = (x & 0xffff_ffff).to_u32()
+    let high = (x >> 32).to_u32()
+    t.word(mut low)
+    t.word(mut high)
+    x = low.to_u64() | (high.to_u64() << 32)
+}
+
+/// Writes the length, or answers the one that was written.
+@inline(always)
+priv fn tape_length(mut t: Tape, length: u64) -> u64 {
+    let w = length.to_u32()
+    t.word(mut w)
+    w.to_u64()
+}
+
+priv fn tape_optional<X: Taped + Copy>(mut t: Tape, mut x: Option<X>) {
+    let there = x.is_some()
+    tape_flag(mut t, mut there)
+    if !there { return }
+    let value: X = x ?? Taped.blank()
+    Taped.tape(mut value, mut t)
+    x = .Some(value)
+}
+
+priv fn tape_list<X: Taped>(mut t: Tape, mut list: Vec<X>) {
+    let n = tape_length(mut t, list.len())
+    if n == 0 { return }
+    if !t.recording {
+        list = Vec.with_capacity(n)
+        for _ in 0..n { list.push(Taped.blank()) }
+    }
+    for i in 0..n { Taped.tape(mut list[i], mut t) }
+}
+
+/// The position of a value among all values of its enum.
+priv fn tape_choice<X: Clone + Eq>(mut t: Tape, mut x: X, all: [X]) {
+    let w: u32 = 0
+    if t.recording { while all[w] != x { w += 1 } }
+    t.word(mut w)
+    x = all[w].clone()
+}
+
+// The parts of the store
+
+priv const PRIMITIVES: [Primitive; 8] = [.Nil, .Boolean, .Number, .String, .Thread, .Function, .Table, .Buffer]
+priv const TABLE_STATES: [TableState; 4] = [.Sealed, .Unsealed, .Free, .Generic]
+priv const MAGIC_FUNCTIONS: [MagicFunction; 13] = [.Select, .SetMetatable, .Assert, .Pack, .Clone, .Freeze, .Format, .Match, .Gmatch, .Find, .Pcall, .Require, .IsA]
+priv const INSTANCE_STATES: [TypeFunctionInstanceState; 3] = [.Unsolved, .Solved, .Stuck]
+priv const TYPE_FUNCTIONS: [TypeFunction; 32] = [
+    .User, .Not, .Len, .Unm, .Add, .Sub, .Mul, .Div, .Idiv, .Pow, .Mod, .Concat, .And, .Or, .Lt, .Le, .Eq, .Refine, .Singleton, .Union,
+    .Intersect, .Keyof, .Rawkeyof, .Index, .Rawget, .Setmetatable, .Getmetatable, .Objectof, .Weakoptional, .Swap, .User, .User
+]
+
+impl Taped for TypeNode {
+    fn blank() -> Self { TypeNode { ty: .Any, arena: BUILTIN_ARENA } }
+    fn tape(mut x: Self, mut t: Tape) { tape_node(mut t, mut x) }
+}
+impl Taped for TypePackNode {
+    fn blank() -> Self { TypePackNode { tp: .Bound(NO_TYPE_PACK), arena: BUILTIN_ARENA } }
+    fn tape(mut x: Self, mut t: Tape) { tape_pack_node(mut t, mut x) }
+}
+impl Taped for FreeType {
+    fn blank() -> Self { FreeType { index: 0, lower_bound: NO_TYPE, upper_bound: NO_TYPE } }
+    fn tape(mut x: Self, mut t: Tape) { tape_free(mut t, mut x) }
+}
+impl Taped for GenericType {
+    fn blank() -> Self { GenericType { index: 0 } }
+    fn tape(mut x: Self, mut t: Tape) { tape_generic(mut t, mut x) }
+}
+impl Taped for FunctionType {
+    fn blank() -> Self { FunctionType { arg_types: NO_TYPE_PACK, ret_types: NO_TYPE_PACK } }
+    fn tape(mut x: Self, mut t: Tape) { tape_function(mut t, mut x) }
+}
+impl Taped for TableType {
+    fn blank() -> Self { TableType {} }
+    fn tape(mut x: Self, mut t: Tape) { tape_table(mut t, mut x) }
+}
+impl Taped for ExternType {
+    fn blank() -> Self { ExternType { name: EMPTY_NAME } }
+    fn tape(mut x: Self, mut t: Tape) { tape_extern(mut t, mut x) }
+}
+impl Taped for TypeFunctionInstanceType {
+    fn blank() -> Self { TypeFunctionInstanceType { function: .User } }
+    fn tape(mut x: Self, mut t: Tape) { tape_instance(mut t, mut x) }
+}
+impl Taped for FreeTypePack {
+    fn blank() -> Self { FreeTypePack { index: 0 } }
+    fn tape(mut x: Self, mut t: Tape) { tape_free_pack(mut t, mut x) }
+}
+impl Taped for GenericTypePack {
+    fn blank() -> Self { GenericTypePack { index: 0 } }
+    fn tape(mut x: Self, mut t: Tape) { tape_generic_pack(mut t, mut x) }
+}
+impl Taped for TypeArena {
+    fn blank() -> Self { TypeArena {} }
+    fn tape(mut x: Self, mut t: Tape) { tape_arena(mut t, mut x) }
+}
+impl Taped for Scope {
+    fn blank() -> Self { Scope { return_type: NO_TYPE_PACK } }
+    fn tape(mut x: Self, mut t: Tape) { tape_scope(mut t, mut x) }
+}
+impl Taped for TypeFun {
+    fn blank() -> Self { TypeFun { ty: NO_TYPE } }
+    fn tape(mut x: Self, mut t: Tape) { tape_type_fun(mut t, mut x) }
+}
+impl Taped for luau.ast.Location {
+    fn blank() -> Self { luau.ast.Location {} }
+    fn tape(mut x: Self, mut t: Tape) { tape_location(mut t, mut x) }
+}
+impl Taped for Prop {
+    fn blank() -> Self { Prop { name: EMPTY_NAME, prop: Property {} } }
+    fn tape(mut x: Self, mut t: Tape) { tape_prop(mut t, mut x) }
+}
+impl Taped for Binding {
+    fn blank() -> Self { Binding { type_id: NO_TYPE } }
+    fn tape(mut x: Self, mut t: Tape) { tape_binding(mut t, mut x) }
+}
+impl Taped for UnionType {
+    fn blank() -> Self { UnionType {} }
+    fn tape(mut x: Self, mut t: Tape) { tape_list(mut t, mut x.options) }
+}
+impl Taped for IntersectionType {
+    fn blank() -> Self { IntersectionType {} }
+    fn tape(mut x: Self, mut t: Tape) { tape_list(mut t, mut x.parts) }
+}
+impl Taped for TypePack {
+    fn blank() -> Self { TypePack {} }
+    fn tape(mut x: Self, mut t: Tape) {
+        tape_list(mut t, mut x.head)
+        tape_optional(mut t, mut x.tail)
+    }
+}
+impl Taped for GenericTypeDefinition {
+    fn blank() -> Self { GenericTypeDefinition { ty: NO_TYPE } }
+    fn tape(mut x: Self, mut t: Tape) {
+        t.word(mut x.ty.raw)
+        tape_optional(mut t, mut x.default_value)
+    }
+}
+impl Taped for GenericTypePackDefinition {
+    fn blank() -> Self { GenericTypePackDefinition { tp: NO_TYPE_PACK } }
+    fn tape(mut x: Self, mut t: Tape) {
+        t.word(mut x.tp.raw)
+        tape_optional(mut t, mut x.default_value)
+    }
+}
+impl Taped for DefTypeEntry {
+    fn blank() -> Self { DefTypeEntry { def: DefId { raw: 0 }, scope: ScopeId { raw: 0 } } }
+    fn tape(mut x: Self, mut t: Tape) {
+        t.word(mut x.def.raw)
+        t.word(mut x.scope.raw)
+        t.word(mut x.lvalue.raw)
+        t.word(mut x.rvalue.raw)
+        t.word(mut x.next)
+    }
+}
+/// The definitions declare globals only.
+impl Taped for Symbol {
+    fn blank() -> Self { Symbol { name: EMPTY_NAME } }
+    fn tape(mut x: Self, mut t: Tape) {
+        assert x.local.is_none()
+        t.word(mut x.name.raw)
+    }
+}
+impl Taped for Name {
+    fn blank() -> Self { EMPTY_NAME }
+    fn tape(mut x: Self, mut t: Tape) { t.word(mut x.raw) }
+}
+impl Taped for () {
+    fn blank() -> Self { () }
+    fn tape(mut x: Self, mut t: Tape) {}
+}
+impl Taped for TypeId {
+    fn blank() -> Self { NO_TYPE }
+    fn tape(mut x: Self, mut t: Tape) { t.word(mut x.raw) }
+}
+impl Taped for ScopeId {
+    fn blank() -> Self { ScopeId { raw: 0 } }
+    fn tape(mut x: Self, mut t: Tape) { t.word(mut x.raw) }
+}
+impl Taped for TypePackId {
+    fn blank() -> Self { NO_TYPE_PACK }
+    fn tape(mut x: Self, mut t: Tape) { t.word(mut x.raw) }
+}
+
+priv fn tape_state(mut t: Tape, mut state: BuiltinState) {
+    tape_globals(mut t, mut state.globals)
+    tape_globals(mut t, mut state.globals_for_autocomplete)
+    tape_store(mut t, mut state.types)
+}
+
+priv fn tape_globals(mut t: Tape, mut g: GlobalTypes) {
+    t.word(mut g.arena.raw)
+    t.word(mut g.global_scope.raw)
+    t.word(mut g.global_type_function_scope.raw)
+}
+
+priv fn tape_store(mut t: Tape, mut types: TypeStore) {
+    tape_names(mut t, mut types.names)
+    tape_u64(mut t, mut types.max_table_length)
+    t.word(mut types.visit_recursion_limit)
+    tape_list(mut t, mut types.nodes)
+    tape_list(mut t, mut types.pack_nodes)
+
+    tape_list(mut t, mut types.frees)
+    tape_list(mut t, mut types.generics)
+    tape_list(mut t, mut types.functions)
+    tape_list(mut t, mut types.tables)
+    tape_list(mut t, mut types.externs)
+    tape_list(mut t, mut types.unions)
+    tape_list(mut t, mut types.intersections)
+    tape_list(mut t, mut types.instances)
+    tape_list(mut t, mut types.free_packs)
+    tape_list(mut t, mut types.generic_packs)
+    tape_list(mut t, mut types.packs)
+    // The definitions leave none of these.
+    assert types.pending_expansions.is_empty() && types.instance_packs.is_empty() && types.type_funs.is_empty()
+    assert types.user_funcs.is_empty() && types.logs.is_empty() && types.imports.is_empty()
+
+    tape_list(mut t, mut types.arenas)
+    tape_list(mut t, mut types.scopes)
+    tape_def_types(mut t, mut types.def_types)
+    tape_field_paths(mut t, mut types.field_paths)
+    tape_flag(mut t, mut types.has_deprecated_functions)
+    tape_list(mut t, mut types.deprecated_properties)
+    tape_u64(mut t, mut types.changes)
+    let tag_lists = tape_length(mut t, types.tag_lists.len())
+    types.tag_lists.reserve(tag_lists)
+    while types.tag_lists.len() < tag_lists { types.tag_lists.push([]) }
+    for i in 0..tag_lists { tape_list(mut t, mut types.tag_lists[i]) }
+    t.word(mut types.last_index)
+    t.word(mut types.last_error_index)
+    t.word(mut types.last_error_pack_index)
+    t.word(mut types.last_blocked_pack_index)
+    t.word(mut types.last_pending_expansion_index)
+}
+
+priv fn tape_names(mut t: Tape, mut names: NameTable) {
+    let n = tape_length(mut t, names.text.len())
+    let at: u64 = 0
+    if t.recording {
+        while at < n {
+            let w: u32 = 0
+            for k in 0..std.num.min(4u64, n - at) { w |= names.text[at + k].to_u32() << (8 * k.to_u32()) }
+            t.word(mut w)
+            at += 4
+        }
+    } else {
+        names.text = Vec.with_capacity(n + 4)
+        while at < n {
+            let w: u32 = 0
+            t.word(mut w)
+            names.text.push_u32_le(w)
+            at += 4
+        }
+        names.text.truncate(n)
+    }
+    let starts = tape_length(mut t, names.starts.len())
+    if !t.recording { names.starts = Vec.filled(starts, 0) }
+    for i in 0..starts { t.word(mut names.starts[i]) }
+    tape_numbers(mut t, mut names.slots)
+}
+
+// In front of the content of a node: which variant it is, and from here on whether it has some rare properties.
+priv const NODE_PERSISTENT: u32 = 0x100
+priv const NODE_DOCUMENTED: u32 = 0x200
+/// A table with `bound_to`.
+priv const NODE_BOUND: u32 = 0x400
+priv const NODE_ARENA: u32 = 16
+
+/// A type in up to four numbers, the first of which says how many there are and what they mean.
+priv fn type_words(ty: Type) -> [u32; 4] {
+    match ty {
+        .Any => [0, 0, 0, 0]
+        .Unknown => [1, 0, 0, 0]
+        .Never => [2, 0, 0, 0]
+        .NoRefine => [3, 0, 0, 0]
+        .Bound(x) => [4, x.raw, 0, 0]
+        .Free(x) => [5, x.raw, 0, 0]
+        .Generic(x) => [6, x.raw, 0, 0]
+        .Singleton(.Bool(x)) => [7, if x { 1 } else { 0 }, 0, 0]
+        .Singleton(.String(x)) => [8, x.raw, 0, 0]
+        .PendingExpansion(x) => [9, x.raw, 0, 0]
+        .Function(x) => [10, x.raw, 0, 0]
+        .Table(x) => [11, x.raw, 0, 0]
+        .Extern(x) => [12, x.raw, 0, 0]
+        .Union(x) => [13, x.raw, 0, 0]
+        .Intersection(x) => [14, x.raw, 0, 0]
+        .Negation(x) => [15, x.raw, 0, 0]
+        .TypeFunctionInstance(x) => [16, x.raw, 0, 0]
+        .Error(e) => [17, e.index, optional_raw(e.synthetic), 0]
+        .Primitive(p) => [18, primitive_number(p.kind), optional_raw(p.metatable), 0]
+        .Blocked(b) => [19, b.index, if b.owner is .Some(c) { c.raw } else { std.u32.MAX }, 0]
+        .Metatable(m) => [20, m.table.raw, m.metatable.raw, if m.synthetic_name is .Some(n) { n.raw } else { std.u32.MAX }]
+    }
+}
+
+priv fn primitive_number(kind: Primitive) -> u32 {
+    let i: u32 = 0
+    while PRIMITIVES[i] != kind { i += 1 }
+    i
+}
+
+priv fn optional_raw(ty: Option<TypeId>) -> u32 { if ty is .Some(x) { x.raw } else { std.u32.MAX } }
+priv fn optional_type(raw: u32) -> Option<TypeId> { if raw == std.u32.MAX { .None } else { .Some(TypeId { raw }) } }
+
+priv fn type_of_words(kind: u32, a: u32, b: u32, c: u32) -> Type {
+    match kind {
+        0 => .Any
+        1 => .Unknown
+        2 => .Never
+        3 => .NoRefine
+        4 => .Bound(TypeId { raw: a })
+        5 => .Free(FreeId { raw: a })
+        6 => .Generic(GenericId { raw: a })
+        7 => .Singleton(.Bool(a != 0))
+        8 => .Singleton(.String(Name { raw: a }))
+        9 => .PendingExpansion(PendingExpansionId { raw: a })
+        10 => .Function(FunctionId { raw: a })
+        11 => .Table(TableId { raw: a })
+        12 => .Extern(ExternId { raw: a })
+        13 => .Union(UnionId { raw: a })
+        14 => .Intersection(IntersectionId { raw: a })
+        15 => .Negation(TypeId { raw: a })
+        16 => .TypeFunctionInstance(InstanceId { raw: a })
+        17 => .Error(ErrorType { index: a, synthetic: optional_type(b) })
+        18 => .Primitive(PrimitiveType { kind: PRIMITIVES[a], metatable: optional_type(b) })
+        19 => .Blocked(BlockedType { index: a, owner: if b == std.u32.MAX { .None } else { .Some(ConstraintId { raw: b }) } })
+        _ => .Metatable(MetatableType {
+            table: TypeId { raw: a }, metatable: TypeId { raw: b }, synthetic_name: if c == std.u32.MAX { .None } else { .Some(Name { raw: c }) }
+        })
+    }
+}
+
+priv fn tape_node(mut t: Tape, mut n: TypeNode) {
+    let words: [u32; 4] = if t.recording { type_words(n.ty) } else { [0, 0, 0, 0] }
+    let head = words[0] | (n.arena.raw << NODE_ARENA)
+    if n.persistent { head |= NODE_PERSISTENT }
+    if n.documentation_symbol.is_some() { head |= NODE_DOCUMENTED }
+    let is_bound_table = !(n.ty is .Bound(_)) && n.bound_to != NO_TYPE
+    if is_bound_table { head |= NODE_BOUND }
+    t.word(mut head)
+    let kind = head & 0xff
+    let (a, b, c) = (words[1], words[2], words[3])
+    if kind >= 4 { t.word(mut a) }
+    if kind >= 17 { t.word(mut b) }
+    if kind >= 20 { t.word(mut c) }
+    if head & NODE_BOUND != 0 { t.word(mut n.bound_to.raw) }
+    if head & NODE_DOCUMENTED != 0 { tape_optional(mut t, mut n.documentation_symbol) }
+    if t.recording { return }
+    n.ty = type_of_words(kind, a, b, c)
+    if kind == 4 { n.bound_to = TypeId { raw: a } }
+    n.arena = ArenaId { raw: head >> NODE_ARENA }
+    n.persistent = head & NODE_PERSISTENT != 0
+}
+
+priv fn tape_pack_node(mut t: Tape, mut n: TypePackNode) {
+    let none = std.u32.MAX
+    let words: [u32; 3] = match n.tp {
+        .Bound(x) => [0, x.raw, 0]
+        .Free(x) => [1, x.raw, 0]
+        .Generic(x) => [2, x.raw, 0]
+        .Pack(x) => [3, x.raw, 0]
+        .TypeFunctionInstance(x) => [4, x.raw, 0]
+        .Variadic(v) => [if v.hidden { 6 } else { 5 }, v.ty.raw, 0]
+        .Error(e) => [7, e.index, if e.synthetic is .Some(x) { x.raw } else { none }]
+        .Blocked(b) => [8, b.index, if b.owner is .Some(x) { x.raw } else { none }]
+    }
+    let head = words[0] | (n.arena.raw << NODE_ARENA) | (if n.persistent { NODE_PERSISTENT } else { 0 })
+    t.word(mut head)
+    let kind = head & 0xff
+    let (a, b) = (words[1], words[2])
+    t.word(mut a)
+    if kind >= 7 { t.word(mut b) }
+    if t.recording { return }
+    n.tp = match kind {
+        0 => .Bound(TypePackId { raw: a })
+        1 => .Free(FreePackId { raw: a })
+        2 => .Generic(GenericPackId { raw: a })
+        3 => .Pack(PackId { raw: a })
+        4 => .TypeFunctionInstance(InstancePackId { raw: a })
+        5 => .Variadic(VariadicTypePack { ty: TypeId { raw: a }, hidden: false })
+        6 => .Variadic(VariadicTypePack { ty: TypeId { raw: a }, hidden: true })
+        7 => .Error(ErrorTypePack { index: a, synthetic: if b == none { .None } else { .Some(TypePackId { raw: b }) } })
+        _ => .Blocked(BlockedTypePack { index: a, owner: if b == none { .None } else { .Some(ConstraintId { raw: b }) } })
+    }
+    n.arena = ArenaId { raw: head >> NODE_ARENA }
+    n.persistent = head & NODE_PERSISTENT != 0
+}
+
+priv fn tape_level(mut t: Tape, mut level: TypeLevel) {
+    let w = level.level.to_u32()
+    t.word(mut w)
+    level.level = w.to_i32()
+    let sub = level.sub_level.to_u32()
+    t.word(mut sub)
+    level.sub_level = sub.to_i32()
+}
+
+priv fn tape_polarity(mut t: Tape, mut p: Polarity) {
+    let w = p.bits.to_u32()
+    t.word(mut w)
+    p.bits = w.to_u8()
+}
+
+priv fn tape_location(mut t: Tape, mut l: luau.ast.Location) {
+    t.word(mut l.begin.line)
+    t.word(mut l.begin.column)
+    t.word(mut l.end.line)
+    t.word(mut l.end.column)
+}
+
+priv fn tape_free(mut t: Tape, mut f: FreeType) {
+    t.word(mut f.index)
+    tape_level(mut t, mut f.level)
+    tape_optional(mut t, mut f.scope)
+    tape_flag(mut t, mut f.forwarded_type_alias)
+    t.word(mut f.lower_bound.raw)
+    t.word(mut f.upper_bound.raw)
+    tape_polarity(mut t, mut f.polarity)
+    tape_optional(mut t, mut f.primitive_type)
+}
+
+priv fn tape_generic(mut t: Tape, mut g: GenericType) {
+    t.word(mut g.index)
+    tape_level(mut t, mut g.level)
+    tape_optional(mut t, mut g.scope)
+    t.word(mut g.name.raw)
+    tape_flag(mut t, mut g.explicit_name)
+    tape_polarity(mut t, mut g.polarity)
+}
+
+priv fn tape_free_pack(mut t: Tape, mut f: FreeTypePack) {
+    t.word(mut f.index)
+    tape_level(mut t, mut f.level)
+    tape_optional(mut t, mut f.scope)
+    tape_polarity(mut t, mut f.polarity)
+}
+
+priv fn tape_generic_pack(mut t: Tape, mut g: GenericTypePack) {
+    t.word(mut g.index)
+    tape_level(mut t, mut g.level)
+    tape_optional(mut t, mut g.scope)
+    t.word(mut g.name.raw)
+    tape_flag(mut t, mut g.explicit_name)
+    tape_polarity(mut t, mut g.polarity)
+}
+
+priv fn tape_definition(mut t: Tape, mut d: Option<FunctionDefinition>) {
+    let there = d.is_some()
+    tape_flag(mut t, mut there)
+    if !there { return }
+    let x = d ?? FunctionDefinition {}
+    tape_optional(mut t, mut x.definition_module_name)
+    tape_location(mut t, mut x.definition_location)
+    tape_optional(mut t, mut x.vararg_location)
+    tape_location(mut t, mut x.original_name_location)
+    d = .Some(x)
+}
+
+priv fn tape_argument(mut t: Tape, mut argument: Option<FunctionArgument>) {
+    let there = argument.is_some()
+    tape_flag(mut t, mut there)
+    if !there { return }
+    let x = argument ?? FunctionArgument { name: EMPTY_NAME }
+    t.word(mut x.name.raw)
+    tape_location(mut t, mut x.location)
+    argument = .Some(x)
+}
+
+priv fn tape_function(mut t: Tape, mut f: FunctionType) {
+    tape_definition(mut t, mut f.definition)
+    tape_list(mut t, mut f.generics)
+    tape_list(mut t, mut f.generic_packs)
+    let arguments = tape_length(mut t, f.arg_names.len())
+    if !t.recording && arguments > 0 { f.arg_names = Vec.filled(arguments, .None) }
+    for i in 0..arguments { tape_argument(mut t, mut f.arg_names[i]) }
+    t.word(mut f.tags.raw)
+    tape_level(mut t, mut f.level)
+    t.word(mut f.arg_types.raw)
+    t.word(mut f.ret_types.raw)
+    let has_magic = f.magic.is_some()
+    tape_flag(mut t, mut has_magic)
+    if has_magic {
+        let magic = f.magic ?? .Select
+        tape_choice(mut t, mut magic, MAGIC_FUNCTIONS)
+        f.magic = .Some(magic)
+    }
+    tape_flag(mut t, mut f.has_self)
+    tape_flag(mut t, mut f.has_no_free_or_generic_types)
+    tape_flag(mut t, mut f.is_checked_function)
+    tape_flag(mut t, mut f.is_deprecated_function)
+    let has_info = f.deprecated_info.is_some()
+    tape_flag(mut t, mut has_info)
+    if has_info {
+        let info = f.deprecated_info ?? DeprecatedInfo {}
+        tape_flag(mut t, mut info.deprecated)
+        tape_optional(mut t, mut info.use)
+        tape_optional(mut t, mut info.reason)
+        f.deprecated_info = .Some(info)
+    }
+}
+
+priv fn tape_indexer(mut t: Tape, mut indexer: Option<TableIndexer>) {
+    let there = indexer.is_some()
+    tape_flag(mut t, mut there)
+    if !there { return }
+    let x = indexer ?? TableIndexer { index_type: NO_TYPE, index_result_type: NO_TYPE }
+    t.word(mut x.index_type.raw)
+    t.word(mut x.index_result_type.raw)
+    tape_flag(mut t, mut x.is_read_only)
+    indexer = .Some(x)
+}
+
+priv fn tape_prop(mut t: Tape, mut p: Prop) {
+    t.word(mut p.name.raw)
+    tape_flag(mut t, mut p.prop.deprecated)
+    t.word(mut p.prop.deprecated_suggestion.raw)
+    tape_optional(mut t, mut p.prop.location)
+    tape_optional(mut t, mut p.prop.type_location)
+    t.word(mut p.prop.tags.raw)
+    tape_optional(mut t, mut p.prop.documentation_symbol)
+    tape_optional(mut t, mut p.prop.read_ty)
+    tape_optional(mut t, mut p.prop.write_ty)
+}
+
+priv fn tape_table(mut t: Tape, mut table: TableType) {
+    tape_list(mut t, mut table.props.entries)
+    tape_indexer(mut t, mut table.indexer)
+    tape_choice(mut t, mut table.state, TABLE_STATES)
+    tape_level(mut t, mut table.level)
+    tape_optional(mut t, mut table.scope)
+    tape_optional(mut t, mut table.name)
+    tape_optional(mut t, mut table.synthetic_name)
+    tape_list(mut t, mut table.instantiated_type_params)
+    tape_list(mut t, mut table.instantiated_type_pack_params)
+    t.word(mut table.definition_module_name.raw)
+    tape_location(mut t, mut table.definition_location)
+    t.word(mut table.tags.raw)
+    tape_u64(mut t, mut table.remaining_props)
+}
+
+priv fn tape_extern(mut t: Tape, mut e: ExternType) {
+    t.word(mut e.name.raw)
+    tape_list(mut t, mut e.props.entries)
+    tape_optional(mut t, mut e.parent)
+    tape_optional(mut t, mut e.metatable)
+    t.word(mut e.tags.raw)
+    t.word(mut e.definition_module_name.raw)
+    tape_optional(mut t, mut e.definition_location)
+    tape_flag(mut t, mut e.is_open)
+    tape_indexer(mut t, mut e.indexer)
+    // Only classes have these.
+    assert e.relation.is_none() && e.private_props.is_empty() && e.private_prop_locations.is_empty()
+}
+
+priv fn tape_instance(mut t: Tape, mut i: TypeFunctionInstanceType) {
+    tape_choice(mut t, mut i.function, TYPE_FUNCTIONS)
+    tape_list(mut t, mut i.type_arguments)
+    tape_list(mut t, mut i.pack_arguments)
+    tape_optional(mut t, mut i.user_func_name)
+    assert i.user_func_data.is_none()
+    tape_choice(mut t, mut i.state, INSTANCE_STATES)
+}
+
+priv fn tape_runs(mut t: Tape, mut r: NodeRuns) {
+    let n = tape_length(mut t, r.finished.len())
+    if !t.recording && n > 0 { r.finished = Vec.filled(n, (0, 0)) }
+    for i in 0..n {
+        t.word(mut r.finished[i].0)
+        t.word(mut r.finished[i].1)
+    }
+    t.word(mut r.first)
+    t.word(mut r.end)
+}
+
+priv fn tape_arena(mut t: Tape, mut a: TypeArena) {
+    tape_flag(mut t, mut a.frozen)
+    assert a.owning_module.is_none()
+    tape_u64(mut t, mut a.type_count)
+    tape_u64(mut t, mut a.pack_count)
+    tape_runs(mut t, mut a.types)
+    tape_runs(mut t, mut a.packs)
+}
+
+priv fn tape_field_paths(mut t: Tape, mut paths: FieldPaths) {
+    let n = tape_length(mut t, paths.ids.len())
+    for i in 0..n {
+        let key: u64 = if t.recording { paths.ids.keys_view()[i] } else { 0 }
+        tape_u64(mut t, mut key)
+        if !t.recording { paths.ids.insert(key, ()) }
+    }
+}
+
+// Scopes
+
+priv fn tape_type_fun(mut t: Tape, mut f: TypeFun) {
+    tape_list(mut t, mut f.type_params)
+    tape_list(mut t, mut f.type_pack_params)
+    t.word(mut f.ty.raw)
+    tape_optional(mut t, mut f.definition_location)
+}
+
+priv fn tape_binding(mut t: Tape, mut b: Binding) {
+    t.word(mut b.type_id.raw)
+    tape_location(mut t, mut b.location)
+    tape_flag(mut t, mut b.deprecated)
+    t.word(mut b.deprecated_suggestion.raw)
+    tape_optional(mut t, mut b.documentation_symbol)
+}
+
+priv fn tape_numbers(mut t: Tape, mut list: Vec<u64>) {
+    let n = tape_length(mut t, list.len())
+    if !t.recording && n > 0 { list = Vec.filled(n, 0) }
+    for i in 0..n { tape_u64(mut t, mut list[i]) }
+}
+
+priv fn tape_map<K: Taped, V: Taped>(mut t: Tape, mut map: SmallMap<K, V>) {
+    tape_list(mut t, mut map.keys)
+    tape_list(mut t, mut map.values)
+    tape_numbers(mut t, mut map.slots)
+}
+
+priv fn tape_rare<K: Taped, V: Taped>(mut t: Tape, mut map: RareMap<K, V>) {
+    let there = !map.map.is_empty()
+    tape_flag(mut t, mut there)
+    if !there { return }
+    if !t.recording { map.map.push(SmallMap.new()) }
+    tape_map(mut t, mut map.map[0])
+}
+
+priv fn tape_scope(mut t: Tape, mut s: Scope) {
+    tape_optional(mut t, mut s.parent)
+    tape_list(mut t, mut s.children)
+    tape_map(mut t, mut s.bindings)
+    t.word(mut s.return_type.raw)
+    tape_optional(mut t, mut s.vararg_pack)
+    tape_level(mut t, mut s.level)
+    tape_location(mut t, mut s.location)
+    tape_rare(mut t, mut s.exported_type_bindings)
+    tape_rare(mut t, mut s.private_type_bindings)
+    tape_rare(mut t, mut s.type_alias_locations)
+    tape_rare(mut t, mut s.type_alias_name_locations)
+    tape_rare(mut t, mut s.builtin_type_names)
+    tape_rare(mut t, mut s.private_type_pack_bindings)
+    tape_map(mut t, mut s.symbol_refinements)
+    let entries = tape_length(mut t, s.def_entries.len())
+    if !t.recording && entries > 0 { s.def_entries = Vec.filled(entries, 0) }
+    for i in 0..entries { t.word(mut s.def_entries[i]) }
+    tape_rare(mut t, mut s.globals_to_warn)
+    tape_rare(mut t, mut s.type_alias_type_parameters)
+    tape_rare(mut t, mut s.type_alias_type_pack_parameters)
+    tape_rare(mut t, mut s.invalid_type_aliases)
+    // Definitions import nothing and refine nothing.
+    assert s.imported_modules.is_empty() && s.imported_type_bindings.is_empty() && s.refinements.is_empty()
+
+    let has_free_types = s.interior_free_types.is_some()
+    tape_flag(mut t, mut has_free_types)
+    if has_free_types {
+        let list = std.mem.replace(mut s.interior_free_types, .None) ?? []
+        tape_list(mut t, mut list)
+        s.interior_free_types = .Some(move list)
+    }
+    let has_free_packs = s.interior_free_type_packs.is_some()
+    tape_flag(mut t, mut has_free_packs)
+    if has_free_packs {
+        let list = std.mem.replace(mut s.interior_free_type_packs, .None) ?? []
+        tape_list(mut t, mut list)
+        s.interior_free_type_packs = .Some(move list)
+    }
+}
+
+priv fn tape_def_types(mut t: Tape, mut d: DefTypes) {
+    let lists = tape_length(mut t, d.lists.len())
+    if !t.recording { d.lists = Vec.filled(lists, DefTypeList {}) }
+    for i in 0..lists {
+        t.word(mut d.lists[i].first)
+        t.word(mut d.lists[i].count)
+    }
+    tape_list(mut t, mut d.entries)
+    assert d.many.is_empty()
+    let parents = tape_length(mut t, d.parents.len())
+    if !t.recording { d.parents = Vec.filled(parents, 0) }
+    for i in 0..parents { t.word(mut d.parents[i]) }
+}

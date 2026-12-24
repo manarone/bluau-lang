@@ -21,7 +21,8 @@ A program depends only on its source, its seed and its number, so `--seed` and `
 | `ast` | `bluau-ast` | |
 | `binary`, `text` | `bluau-compile --binary`, `--text` | all of `-O0..2`, `-g0..2`, `-t0..1` in turn |
 | `codegen` | `bluau-compile --codegenasm`, `--codegenir`, `--codegenverbose` | the four targets in turn |
-| `run` | `bluau` | stdout, stderr and status |
+| `run` | `bluau` | as without a flag: what runs a lot is compiled while it runs |
+| `interpret` | `bluau --no-codegen` | |
 | `stress` | `bluau-vm` with `BLUAU_VM_STRESS=1`, which checks the heap at every safe point | tables may list their entries in another order |
 | `native`, `lazy` | `bluau --codegen-cold`, `--codegen-lazy` | every function in machine code, or those that run a lot |
 | `shuffle`, `native-stress` | `bluau-vm --codegen` with `BLUAU_VM_SHUFFLE=1` | the memory of the VM moves whenever machine code calls a helper; the second also checks the heap |
@@ -39,12 +40,19 @@ environment variables behind a `|` are for our command alone: `--variant="-O2 | 
 | Source | File | What it makes |
 |---|---|---|
 | `grammar` | `grammar.py` | random syntax after upstream's `fuzz/luau.proto`, with scopes, so that most names are bound |
+| `broken` | `broken.py` | short programs of lists in lists with one to three broken tokens, for the recovery of the parser |
 | `inferred` | `inferred.py` | programs with few names and annotations that change types from other scopes, and show what was inferred |
 | `typed` | `typed.py` | programs in which most expressions have the type that is wanted, for the type checker |
 | `runtime` | `runtime.py` | programs that run: shared tables, functions and coroutines that interfere with each other |
 | `chaos` | `chaos.py` | any operator, metamethod, closure and loop on a few shared variables, each statement in a `pcall` |
 | `hot` | `hot.py` | functions that get hot, and then an odd argument, a new metatable, another environment or a collection |
 | `frames` | `frames.py` | functions that enter each other through calls, pcall, coroutines and metamethods, several levels deep |
+| `calls` | `calls.py` | small functions that call each other with too few or many arguments and results, while the function behind a call site changes |
+| `switches` | `switches.py` | coroutines that are resumed again and again and protected calls, with something unusual at some of the rounds |
+| `crowds` | `crowds.py` | large numbers of coroutines that are created, end, fail, wait and are collected, while others run |
+| `fields` | `fields.py` | objects of a few classes, and tables from library functions, whose fields come, go and move while the same instructions access them |
+| `missing` | `missing.py` | every library function with too few arguments, after code that leaves values in the registers |
+| `tables` | `tables.py` | tables from every source that grow, shrink and are copied, with every key read back in several ways |
 | `scenario` | `scenarios.py` | templates aimed at risky places, with random parameters |
 | `nested` | `mutate.py` | very deep and very long programs, around the limits |
 | `corpus` | | upstream's scripts and the snippets in its unit tests, unchanged |

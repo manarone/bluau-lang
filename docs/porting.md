@@ -145,10 +145,31 @@ pub struct Vm { pub cur: Thread, pub cur_id: ThreadId, pub heap: Heap, /* global
 - **Passing state.** A pass is a struct of its own state, and takes the store and the tree as separate parameters:
   `fn check_expr(mut c: TypeChecker2, mut types: TypeStore, tree: luau.ast.Ast, id: luau.ast.ExprId)`. Put what
   upstream keeps in `NotNull<...>` members there too, instead of hiding it behind a global.
+- **Builtins.** Upstream type checks the definitions of the builtin globals each time it starts. We store the result in the source:
+  `Frontend.with_builtins` reads it from `builtin_image_data.blood`. After a change to the definitions, to how they are
+  registered, or to a struct that the store keeps, run `tools/builtin_image.sh`. A test says when that is needed. On a merge
+  conflict in the image, take either side and run it. Nothing else may write to that file.
 - **Order.** Upstream iterates sets of pointers, so its order isn't meaningful where the output doesn't sort. Iterate in
   insertion order. Where upstream sorts or uses an ordered container, do the same.
+- **Threads.** Modules are checked in several stores at once, and a store has other modules in it from run to run, so the same
+  type gets another id. The output must not depend on that, byte for byte. `tools/threads.sh` checks it; parity can't, as
+  upstream itself varies there. For everything in the type checker this means:
+  - Never sort or choose by a raw `TypeId` or `TypePackId`. Ask `TypeStore.cmp_age` or `cmp_pack_age`, which go by module.
+  - Never hash a raw id in a table whose order shows. As a key it is fine if nobody iterates the table, or if it keeps
+    insertion order, as `Map` and `Set` do.
+  - Never change a type that isn't from the module being checked. A worker's next module would see it.
+  - What is remembered about ids lives no longer than the check of one module. After it the store is cut back
+    (`TypeStore.rewind`), and the same ids stand for other types. New state in `TypeStore` has to be cut back there too.
+  - A new field with an id or a name, in a type, an error or `Module`, also goes into analysis/frontend/relocate.blood, which
+    translates everything that moves between stores. The compiler only notices a new variant of an error.
+- **Changing a type in place.** Whoever changes a type that exists already, during a check, adds one to `TypeStore.changes`. Answers
+  that were remembered (which types are related, whether one is inhabited) only hold as long as that number stays the same, and
+  the compiler doesn't notice when it is forgotten. The methods of `TypeStore` that change types do it.
 - **Recursion and limits.** Keep every recursion and iteration limit (`LuauTarjanChildLimit` and friends) at its default,
   with upstream's error.
+- **Many modules.** One thread checks them one by one in the frontend's store. With more, each worker has a copy of that store,
+  and types travel between stores as a `ModuleImage` (analysis/frontend/image.blood), where every id is translated. One thread
+  is the reference for what comes out, and "Threads" above says what the type checker has to do for it to stay the same.
 - **Solvers.** The new solver is the default and comes first. The old one (`TypeInfer.cpp`, `Unifier.cpp`) follows, and
   shares the store, errors and printing.
 

@@ -17,12 +17,31 @@ const PAGE: u64 = 4096
 ///   back. The standard library has no executable memory.
 /// * `copy` writes machine code there, which isn't memory that Blood has a value for.
 /// * `enter` jumps to machine code.
+/// * The others are the addresses of the functions in math.blood, for machine code to call them.
 pub extern service Machine {
     priv fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, offset: u64) -> u64 = "mmap";
     priv fn mprotect(address: u64, bytes: u64, prot: i32) -> i32 = "mprotect";
     priv fn munmap(address: u64, bytes: u64) -> i32 = "munmap";
     priv fn copy(to: u64, @ptr from: [u8], bytes: u64) -> u64 = "memcpy";
-    @indirect priv fn enter(gate: u64, mut state: luau.vm.MachineState, mut frame: luau.vm.MachineFrame) -> u32;
+    @indirect priv fn enter(gate: u64, mut state: luau.vm.MachineState) -> u32;
+    @c_symbol("bluau_math_acos") priv fn acos() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("bluau_math_asin") priv fn asin() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("bluau_math_atan") priv fn atan() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("bluau_math_atan2") priv fn atan2() -> std.ffi.CFn<fn(f64, f64) -> f64>;
+    @c_symbol("bluau_math_cos") priv fn cos() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("bluau_math_cosh") priv fn cosh() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("bluau_math_exp") priv fn exp() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("bluau_math_fmod") priv fn fmod() -> std.ffi.CFn<fn(f64, f64) -> f64>;
+    @c_symbol("bluau_math_ldexp") priv fn ldexp() -> std.ffi.CFn<fn(f64, i32) -> f64>;
+    @c_symbol("bluau_math_log") priv fn log() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("bluau_math_log10") priv fn log10() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("bluau_math_log2") priv fn log2() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("bluau_math_pow") priv fn pow() -> std.ffi.CFn<fn(f64, f64) -> f64>;
+    @c_symbol("bluau_math_round") priv fn round() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("bluau_math_sin") priv fn sin() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("bluau_math_sinh") priv fn sinh() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("bluau_math_tan") priv fn tan() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("bluau_math_tanh") priv fn tanh() -> std.ffi.CFn<fn(f64) -> f64>;
 }
 
 
@@ -32,7 +51,8 @@ pub extern service Machine {
 ///
 /// Nobody else has to name the first two.
 pub service Engine {
-    /// Takes a range of addresses, without memory. Returns where it starts, or nothing if the system refuses.
+    /// Takes a range of addresses, without memory. `bytes` is a power of two, up to 4 GiB, and the range starts at a multiple of that,
+    /// so the upper half of all addresses in it is the same. Returns where it starts, or nothing if the system refuses.
     fn reserve(bytes: u64) -> Option<u64>
     /// Copies machine code to `at` bytes behind the start of such a range, and makes the memory there executable. Nothing in the range
     /// may be running. Returns false if the system refuses.
@@ -40,18 +60,26 @@ pub service Engine {
     /// Gives the whole range back.
     fn release(arena: luau.vm.CodeArena)
     /// Runs machine code from `vm.machine.resume` on until it makes a request.
-    fn enter(mut vm: luau.vm.Vm, mut frame: luau.vm.MachineFrame) -> u32
+    fn enter(mut vm: luau.vm.Vm) -> u32
+    /// The addresses of math functions, for `MachineState.math`
+    fn math() -> [u64; 18]
 }
 
 pub layer Engine.X64: Engine needs { Machine } {
     fn reserve(bytes: u64) -> Option<u64> {
-        assert bytes % PAGE == 0
-        let address = Machine.mmap(0, bytes, PROT_NONE, MAP_FLAGS, -1, 0)
-        if address == std.u64.MAX || address == 0 { .None } else { .Some(address) } // MAP_FAILED
+        // twice as many, to have one part that starts at a multiple of its size, and give the rest back
+        assert bytes & (bytes - 1) == 0 && bytes >= PAGE && bytes <= 1 << 32
+        let all = Machine.mmap(0, 2 * bytes, PROT_NONE, MAP_FLAGS, -1, 0)
+        if all == std.u64.MAX || all == 0 { return .None } // MAP_FAILED
+        let address = (all + bytes - 1) / bytes * bytes
+        if address != all { let _ = Machine.munmap(all, address - all) }
+        if address - all != bytes { let _ = Machine.munmap(address + bytes, bytes - (address - all)) }
+        .Some(address)
     }
     fn write(arena: luau.vm.CodeArena, at: u64, code: [u8]) -> bool { write_code(arena, at, code) }
     fn release(arena: luau.vm.CodeArena) { let _ = Machine.munmap(arena.address, arena.bytes) }
-    fn enter(mut vm: luau.vm.Vm, mut frame: luau.vm.MachineFrame) -> u32 { enter_code(mut vm, mut frame) }
+    fn enter(mut vm: luau.vm.Vm) -> u32 { enter_code(mut vm) }
+    fn math() -> [u64; 18] { math_functions() }
 }
 
 /// No page is ever writable and executable at the same time. Machine code only runs inside of `Machine.enter`, so no other function
@@ -71,10 +99,8 @@ priv fn write_code(arena: luau.vm.CodeArena, at: u64, code: [u8]) -> bool needs 
 }
 
 /// This jumps to an address, and what is there reads and writes the VM through the address of `vm.machine`, its first field.
-/// Both addresses come from `luau.native.compile` and `create`, the code only goes to places that `luau.codegen` generated it for,
+/// The addresses come from `luau.native.compile` and `create`, the code only goes to places that `luau.codegen` generated it for,
 /// and `verify_layout` has made sure that the fields are where it expects them. The whole VM is borrowed meanwhile, so nothing else
 /// looks at it, and this function is never inlined, so that its callers read everything again afterwards.
 @inline(never)
-priv fn enter_code(mut vm: luau.vm.Vm, mut frame: luau.vm.MachineFrame) -> u32 needs { Machine } {
-    Machine.enter(vm.machine.gate, mut vm.machine, mut frame)
-}
+priv fn enter_code(mut vm: luau.vm.Vm) -> u32 needs { Machine } { Machine.enter(vm.machine.gate, mut vm.machine) }

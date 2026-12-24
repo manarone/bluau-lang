@@ -1,0 +1,400 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+namespace luau.codegen
+
+// Reading and writing elements of tables with keys of every type, where the code of an instruction didn't find them by itself. The
+// machine code of all functions shares these routines. They do what `index_chain`, `Table.insert_key` and `Heap.set_in_chain` do in
+// luau.vm, as long as no metamethod has to be called, no table has to grow, and the collector doesn't have to know about it.
+
+/// Goes from a node, whose key's tag and distance to the next one are in edx, to the next node of its chain. Uses rdx.
+priv fn emit_next_node(mut build: AssemblyBuilderX64, node: RegisterX64, mut absent: Label) {
+    // the distance is a signed number in the upper bits
+    build.shl(RDX, 32i32)
+    build.sar(RDX, 32i32 + TKEY_TAG_BITS)
+    build.jcc(.Zero, mut absent)
+    build.shl(RDX, LUA_NODE_SIZE_LOG2)
+    build.add(node, RDX)
+}
+
+/// The node at the main position of a key with the hash in r10d, in rax. rsi: the address of the table
+priv fn emit_main_node(mut build: AssemblyBuilderX64, mut no_nodes: Label) {
+    build.mov(EAX, dword(RSI, TABLE_NODE + VEC_LEN))
+    build.sub(EAX, 1i32)
+    build.jcc(.Below, mut no_nodes)
+    build.and_(EAX, R10D)
+    build.shl(RAX, LUA_NODE_SIZE_LOG2)
+    build.add(RAX, qword(RSI, TABLE_NODE + VEC_DATA))
+}
+
+/// `hash_num` of the number at rdi. Leaves it in r10d and uses rax and rdx.
+priv fn emit_hash_number(mut build: AssemblyBuilderX64) {
+    let m: i32 = 0x5bd1e995
+    build.mov(EAX, dword(RDI, TVALUE_VALUE))
+    build.mov(R10D, dword(RDI, TVALUE_VALUE + 4))
+    build.and_(R10D, 0x7fffffffi32)
+    for (from, to, shift) in [(R10D, EAX, 18i32), (EAX, R10D, 22), (R10D, EAX, 17), (EAX, R10D, 19)] {
+        build.mov(EDX, from)
+        build.shr(EDX, shift)
+        build.xor_(to, EDX)
+        build.imul_imm(to, to, m)
+    }
+}
+
+/// `hash_pointer` of r10d. Uses rdx.
+priv fn emit_hash_handle(mut build: AssemblyBuilderX64) {
+    for (shift, factor) in [(16i32, 0x85ebca6bu32), (13, 0xc2b2ae35), (16, 0)] {
+        build.mov(EDX, R10D)
+        build.shr(EDX, shift)
+        build.xor_(R10D, EDX)
+        if factor != 0 { build.imul_imm(R10D, R10D, factor.cast_signed()) }
+    }
+}
+
+/// `Table.find`. rsi: the address of the table, rdi: the address of the key. Returns the address of the value in rax, also if it is nil,
+/// 0 if the table doesn't have the key, and a negative number for a key that this can't do. r10d has the hash unless the key is an
+/// index of the array. Uses rcx, rdx, r8, xmm0 and xmm1.
+priv fn emit_find_key(mut build: AssemblyBuilderX64, mut find_key: Label) {
+    let is_number = Label {}
+    let is_string = Label {}
+    let in_nodes = Label {}
+    let not_index = Label {}
+    let found = Label {}
+    let absent = Label {}
+    let ask = Label {}
+    build.align(FUNCTION_ALIGNMENT_X64, .Ud2)
+    build.set_label(mut find_key)
+    build.mov(ECX, dword(RDI, TVALUE_TT))
+    build.cmp(ECX, LUA_TNUMBER.to_i32())
+    build.jcc(.Equal, mut is_number)
+    build.cmp(ECX, LUA_TSTRING.to_i32())
+    build.jcc(.Equal, mut is_string)
+    for tag in [LUA_TNIL, LUA_TVECTOR, LUA_TLIGHTUSERDATA] {
+        build.cmp(ECX, tag.to_i32())
+        build.jcc(.Equal, mut ask)
+    }
+    build.mov(R10D, dword(RDI, TVALUE_VALUE))
+    build.cmp(ECX, LUA_TBOOLEAN.to_i32())
+    build.jcc(.Equal, mut in_nodes)
+    build.mov(EDX, ECX)
+    build.shl(EDX, 28i32)
+    build.or_(R10D, EDX)
+    emit_hash_handle(mut build)
+    build.jmp(mut in_nodes)
+    build.set_label(mut is_string)
+    build.mov(EAX, dword(RDI, TVALUE_VALUE))
+    emit_object_address(mut build, RAX, RAX, .Str)
+    build.mov(R10D, dword(RAX, STR_HASH))
+
+    // the same bits and the same type, which is in ecx
+    build.set_label(mut in_nodes)
+    emit_main_node(mut build, mut absent)
+    build.mov(R8, qword(RDI, TVALUE_VALUE))
+    let next = build.new_label()
+    let other = Label {}
+    build.mov(EDX, luau_node_key_tag(RAX))
+    build.cmp(luau_node_key_value(RAX), R8)
+    build.jcc(.NotEqual, mut other)
+    build.xor_(EDX, ECX)
+    build.test_(EDX, TKEY_TAG_MASK)
+    build.jcc(.Zero, mut found)
+    build.xor_(EDX, ECX)
+    build.set_label(mut other)
+    emit_next_node(mut build, RAX, mut absent)
+    build.jmp(mut next)
+
+    build.set_label(mut is_number)
+    build.vmovsd(XMM0, qword(RDI, TVALUE_VALUE))
+    build.vcvttsd2si(EAX, XMM0)
+    build.vcvtsi2sd(XMM1, XMM1, EAX)
+    build.vucomisd(XMM1, XMM0)
+    build.jcc(.NotEqual, mut not_index)
+    build.jcc(.Parity, mut not_index)
+    build.dec(EAX)
+    build.cmp(EAX, dword(RSI, TABLE_ARRAY + VEC_LEN))
+    build.jcc(.AboveEqual, mut not_index)
+    build.shl(RAX, TVALUE_SIZE_LOG2)
+    build.add(RAX, qword(RSI, TABLE_ARRAY + VEC_DATA))
+    build.set_label(mut found)
+    build.ret()
+    build.set_label(mut not_index)
+    emit_hash_number(mut build)
+    emit_main_node(mut build, mut absent)
+    let next_number = build.new_label()
+    let other_number = Label {}
+    build.mov(EDX, luau_node_key_tag(RAX))
+    build.mov(ECX, EDX)
+    build.and_(ECX, TKEY_TAG_MASK)
+    build.cmp(ECX, LUA_TNUMBER.to_i32())
+    build.jcc(.NotEqual, mut other_number)
+    build.vucomisd(XMM0, luau_node_key_value(RAX))
+    build.jcc(.NotEqual, mut other_number)
+    build.jcc(.NotParity, mut found)
+    build.set_label(mut other_number)
+    emit_next_node(mut build, RAX, mut absent)
+    build.jmp(mut next_number)
+
+    build.set_label(mut absent)
+    build.xor_(EAX, EAX)
+    build.ret()
+    build.set_label(mut ask)
+    build.mov(RAX, -1i32)
+    build.ret()
+}
+
+/// Reads `t[k]`, like `index_chain`.
+priv fn emit_get_index(mut build: AssemblyBuilderX64, mut helpers: BluauHelpers, mut find_key: Label) {
+    let ask = Label {}
+    let absent = Label {}
+    let nothing = Label {}
+    let found = Label {}
+    let found_index = Label {}
+    build.align(FUNCTION_ALIGNMENT_X64, .Ud2)
+    build.set_label(mut helpers.get_index)
+    build.cmp(dword(RSI, TVALUE_TT), LUA_TTABLE.to_i32())
+    build.jcc(.NotEqual, mut ask)
+    build.mov(ESI, dword(RSI, TVALUE_VALUE))
+    build.mov(R9D, luau.vm.MAXTAGLOOP.to_i32())
+    let next_table = build.new_label()
+    emit_object_address(mut build, RSI, RSI, .Table)
+    build.call_label(mut find_key)
+    build.test_(RAX, RAX)
+    build.jcc(.Less, mut ask)
+    build.jcc(.Equal, mut absent)
+    build.cmp(dword(RAX, TVALUE_TT), LUA_TNIL.to_i32())
+    build.jcc(.NotEqual, mut found)
+
+    build.set_label(mut absent)
+    build.mov(ECX, dword(RSI, TABLE_METATABLE))
+    build.cmp(ECX, -1i32)
+    build.jcc(.Equal, mut nothing)
+    emit_object_address(mut build, RSI, RCX, .Table)
+    build.test_(byte_ptr(RSI, TABLE_TMCACHE), 1i32 << luau.vm.TM_INDEX.to_i32())
+    build.jcc(.NotZero, mut nothing)
+    build.mov(R11D, machine_dword(VM_TMNAME + luau.vm.TM_INDEX.to_i32() * 4))
+    emit_string_hash(mut build, RDX, R11)
+    emit_find_string(mut build, RSI, R11, EDX, mut found_index, mut ask)
+    build.set_label(mut found_index)
+    build.cmp(dword(RAX, LUA_NODE_VAL + TVALUE_TT), LUA_TTABLE.to_i32())
+    build.jcc(.NotEqual, mut ask)
+    build.mov(ESI, dword(RAX, LUA_NODE_VAL + TVALUE_VALUE))
+    build.dec(R9D)
+    build.jcc(.NotZero, mut next_table)
+    build.set_label(mut ask)
+    build.xor_(EAX, EAX)
+    build.set_label(mut found)
+    build.ret()
+    build.set_label(mut nothing)
+    build.lea(RAX, addr(R_MACHINE_X64, MACHINE_NO_NODE))
+    build.ret()
+}
+
+/// Goes on if the table at rsi has no metamethod for keys without a value. Uses rcx.
+priv fn emit_check_newindex(mut build: AssemblyBuilderX64, mut ask: Label) {
+    let none = Label {}
+    build.mov(ECX, dword(RSI, TABLE_METATABLE))
+    build.cmp(ECX, -1i32)
+    build.jcc(.Equal, mut none)
+    emit_object_address(mut build, RCX, RCX, .Table)
+    build.test_(byte_ptr(RCX, TABLE_TMCACHE), 1i32 << luau.vm.TM_NEWINDEX.to_i32())
+    build.jcc(.Zero, mut ask)
+    build.set_label(mut none)
+}
+
+/// Puts the key at rdi into its main position, if that has no value and the table doesn't have to grow for it. rsi: the address of the
+/// table, r11: its number, r10d: the hash. The address of the value, which is nil, is in rax. Uses rcx, rdx, xmm0 and xmm1.
+priv fn emit_insert_key(mut build: AssemblyBuilderX64, mut ask: Label) {
+    let not_number = Label {}
+    let not_next = Label {}
+    build.cmp(dword(RDI, TVALUE_TT), LUA_TNUMBER.to_i32())
+    build.jcc(.NotEqual, mut not_number)
+    build.vmovsd(XMM0, qword(RDI, TVALUE_VALUE))
+    build.vucomisd(XMM0, XMM0)
+    build.jcc(.Parity, mut ask) // an error
+    build.mov(EAX, dword(RSI, TABLE_ARRAY + VEC_LEN))
+    build.inc(EAX)
+    build.vcvtsi2sd(XMM1, XMM1, EAX)
+    build.vucomisd(XMM0, XMM1)
+    build.jcc(.NotEqual, mut not_next)
+    build.jmp(mut ask) // the array has to grow for this one
+    build.set_label(mut not_number)
+    // a black table would need a barrier for the key
+    build.mov(RCX, machine_qword(VM_TABLE_MARKS))
+    build.test_(byte_ptr(RCX, 0, R11), BLACK_MARK)
+    build.jcc(.NotZero, mut ask)
+    build.set_label(mut not_next)
+    emit_main_node(mut build, mut ask)
+    build.cmp(dword(RAX, LUA_NODE_VAL + TVALUE_TT), LUA_TNIL.to_i32())
+    build.jcc(.NotEqual, mut ask)
+    // the node stays in the chain that it is in
+    build.mov(RCX, qword(RDI, TVALUE_VALUE))
+    build.mov(luau_node_key_value(RAX), RCX)
+    // a string has its hash there: the table looks for it when it grows
+    build.mov(ECX, dword(RDI, TVALUE_EXTRA))
+    build.cmp(dword(RDI, TVALUE_TT), LUA_TSTRING.to_i32())
+    build.cmov(.Equal, ECX, R10D)
+    build.mov(dword(RAX, LUA_NODE_KEY + TVALUE_EXTRA), ECX)
+    build.mov(EDX, luau_node_key_tag(RAX))
+    build.and_(EDX, ~TKEY_TAG_MASK)
+    build.or_(EDX, dword(RDI, TVALUE_TT))
+    build.mov(luau_node_key_tag(RAX), EDX)
+}
+
+/// Writes `t[k]`, like `Heap.set_in_chain`.
+priv fn emit_set_index(mut build: AssemblyBuilderX64, mut helpers: BluauHelpers, mut find_key: Label) {
+    let ask = Label {}
+    let insert = Label {}
+    let store = Label {}
+    let plain = Label {}
+    let done = Label {}
+    let have_table = Label {}
+    build.align(FUNCTION_ALIGNMENT_X64, .Ud2)
+    build.set_label(mut helpers.set_global)
+    emit_running_closure(mut build, R11)
+    build.mov(R11D, dword(R11, BLUAU_CLOSURE_ENV))
+    build.jmp(mut have_table)
+    build.set_label(mut helpers.set_index)
+    build.cmp(dword(RSI, TVALUE_TT), LUA_TTABLE.to_i32())
+    build.jcc(.NotEqual, mut ask)
+    build.mov(R11D, dword(RSI, TVALUE_VALUE))
+    build.set_label(mut have_table)
+    emit_object_address(mut build, RSI, R11, .Table)
+    build.cmp(byte_ptr(RSI, TABLE_READONLY), 0i32)
+    build.jcc(.NotEqual, mut ask)
+    build.call_label(mut find_key)
+    build.test_(RAX, RAX)
+    build.jcc(.Less, mut ask)
+    build.jcc(.Equal, mut insert)
+    build.cmp(dword(RAX, TVALUE_TT), LUA_TNIL.to_i32())
+    build.jcc(.NotEqual, mut store)
+    emit_check_newindex(mut build, mut ask)
+
+    build.set_label(mut store)
+    build.mov(R10D, dword(R9, TVALUE_TT))
+    build.cmp(R10D, LUA_TSTRING.to_i32())
+    build.jcc(.Less, mut plain)
+    build.mov(RCX, machine_qword(VM_TABLE_MARKS))
+    build.test_(byte_ptr(RCX, 0, R11), BLACK_MARK)
+    build.jcc(.NotZero, mut ask) // needs a barrier
+    build.set_label(mut plain)
+    build.mov(byte_ptr(RSI, TABLE_TMCACHE), 0i32)
+    // in three parts, because that's how it may have been stored
+    build.mov(RCX, qword(R9, TVALUE_VALUE))
+    build.mov(EDX, dword(R9, TVALUE_EXTRA))
+    build.mov(qword(RAX, TVALUE_VALUE), RCX)
+    build.mov(dword(RAX, TVALUE_EXTRA), EDX)
+    build.mov(dword(RAX, TVALUE_TT), R10D)
+    build.test_(RBX, RBX)
+    build.jcc(.Zero, mut done)
+    build.mov(R8, qword(RSI, TABLE_NODE + VEC_DATA))
+    emit_patch_slot(mut build)
+    build.set_label(mut done)
+    build.ret()
+
+    build.set_label(mut insert)
+    emit_check_newindex(mut build, mut ask)
+    emit_insert_key(mut build, mut ask)
+    build.jmp(mut store)
+    build.set_label(mut ask)
+    build.xor_(EAX, EAX)
+    build.ret()
+}
+
+/// TABLE_SETNUM: the place of an element whose key is an integer, for a value that the caller stores. The key's place can be new.
+priv fn emit_table_slot(mut build: AssemblyBuilderX64, mut helpers: BluauHelpers, mut find_key: Label) {
+    let ask = Label {}
+    let done = Label {}
+    build.align(FUNCTION_ALIGNMENT_X64, .Ud2)
+    build.set_label(mut helpers.table_slot)
+    build.vcvtsi2sd(XMM0, XMM0, ECX)
+    build.vmovsd(machine_qword(MACHINE_X + TVALUE_VALUE), XMM0)
+    build.mov(machine_dword(MACHINE_X + TVALUE_EXTRA), 0i32)
+    build.mov(machine_dword(MACHINE_X + TVALUE_TT), LUA_TNUMBER.to_i32())
+    build.lea(RDI, addr(R_MACHINE_X64, MACHINE_X))
+    emit_object_address(mut build, RSI, R11, .Table)
+    build.call_label(mut find_key)
+    build.test_(RAX, RAX)
+    build.jcc(.NotEqual, mut done)
+    emit_insert_key(mut build, mut ask)
+    build.set_label(mut done)
+    build.ret()
+    build.set_label(mut ask)
+    build.xor_(EAX, EAX)
+    build.ret()
+}
+
+/// SETLIST of `count` values from the register `from` on, to the elements from `start` on of the table with the number in rcx. Uses all
+/// registers.
+fn emit_set_list(mut build: AssemblyBuilderX64, from: i32, count: i32, start: u32, mut ask: Label) {
+    let first = start.to_i32() - 1
+    emit_object_address(mut build, RSI, RCX, .Table)
+    build.cmp(dword(RSI, TABLE_ARRAY + VEC_LEN), first + count)
+    build.jcc(.Below, mut ask)
+    build.mov(RDX, machine_qword(VM_TABLE_MARKS))
+    build.test_(byte_ptr(RDX, 0, RCX), BLACK_MARK)
+    build.jcc(.NotZero, mut ask) // needs a barrier
+    build.mov(RDI, qword(RSI, TABLE_ARRAY + VEC_DATA))
+    for i in 0..count {
+        // in three parts, because that's how they were stored: a load of all 16 bytes would have to wait
+        let to = (first + i) * SIZEOF_TVALUE
+        build.mov(RAX, luau_reg_value(from + i))
+        build.mov(ECX, luau_reg_extra(from + i))
+        build.mov(EDX, luau_reg_tag(from + i))
+        build.mov(qword(RDI, to + TVALUE_VALUE), RAX)
+        build.mov(dword(RDI, to + TVALUE_EXTRA), ECX)
+        build.mov(dword(RDI, to + TVALUE_TT), EDX)
+    }
+}
+
+/// Compares two strings, whose values are at rsi and rdi. Returns 0 in eax if the first one is less, 1 if they are the same, 2 if it is
+/// greater, or -1 for a request: strings whose bytes aren't next to their length.
+priv fn emit_compare_strings(mut build: AssemblyBuilderX64, mut helpers: BluauHelpers) {
+    let ask = Label {}
+    let different = Label {}
+    build.align(FUNCTION_ALIGNMENT_X64, .Ud2)
+    build.set_label(mut helpers.compare_strings)
+    build.mov(ESI, dword(RSI, TVALUE_VALUE))
+    build.mov(EDI, dword(RDI, TVALUE_VALUE))
+    emit_object_address(mut build, RSI, RSI, .Str)
+    emit_object_address(mut build, RDI, RDI, .Str)
+    build.cmp(dword(RSI, STR_LEN), STR_FEW_BYTES)
+    build.jcc(.Above, mut ask)
+    build.cmp(dword(RDI, STR_LEN), STR_FEW_BYTES)
+    build.jcc(.Above, mut ask)
+    // there are zeros behind the bytes, so three words decide, unless only the lengths differ
+    for i in 0i32..3 {
+        build.mov(RAX, qword(RSI, STR_FEW + i * 8))
+        build.mov(RCX, qword(RDI, STR_FEW + i * 8))
+        build.cmp(RAX, RCX)
+        build.jcc(.NotEqual, mut different)
+    }
+    build.mov(EAX, dword(RSI, STR_LEN))
+    build.mov(ECX, dword(RDI, STR_LEN))
+    build.xor_(EDX, EDX)
+    build.cmp(EAX, ECX)
+    build.setcc(.AboveEqual, byte_reg(RDX))
+    build.setcc(.Above, byte_reg(RAX))
+    build.movzx(EAX, byte_reg(RAX))
+    build.add(EAX, EDX)
+    build.ret()
+    build.set_label(mut different)
+    // the first byte that differs decides, so it has to be the highest one
+    build.bswap(RAX)
+    build.bswap(RCX)
+    build.xor_(EDX, EDX)
+    build.cmp(RAX, RCX)
+    build.setcc(.Above, byte_reg(RDX))
+    build.add(EDX, EDX)
+    build.mov(EAX, EDX)
+    build.ret()
+    build.set_label(mut ask)
+    build.mov(EAX, -1i32)
+    build.ret()
+}
+
+fn assemble_bluau_index_x64(mut build: AssemblyBuilderX64, mut helpers: BluauHelpers) {
+    let find_key = Label {}
+    emit_find_key(mut build, mut find_key)
+    emit_get_index(mut build, mut helpers, mut find_key)
+    emit_set_index(mut build, mut helpers, mut find_key)
+    emit_table_slot(mut build, mut helpers, mut find_key)
+    emit_compare_strings(mut build, mut helpers)
+}

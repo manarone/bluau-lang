@@ -18,6 +18,8 @@ One file per area in this folder records what was measured, what helped and what
    saves instructions but costs cycles (cache misses, mispredicted branches, stores that a load has to wait for) is no win.
    Two builds of the interpreter can differ by 10% in cycles only because of where its dispatch block lies: run
    `tools/check-dispatch.py` on both before comparing, see interpreter.md.
+   Measure only what `tools/build.sh` built: it aligns the interpreter's code, which makes about 6%, and a plain `blood build`
+   doesn't. A build from before e083cd4 can't be compared with one from after it. See build.md.
 3. **Look at the whole.** Keep a change only if the benchmarks of its area get at least 0.5% better in the mean and none of
    the others gets worse. Complexity has to earn its place: 3% for ten lines is good, 0.5% for three hundred is not.
 4. **Change nothing visible.** Output, errors, the order of `pairs`, memory accounting that scripts can see and limits stay as
@@ -46,7 +48,27 @@ See "What an interpreter loop pays for" in [blood-issues.md](../blood-issues.md)
 - Each write to an element of a `Vec` tests for shared storage. Take `slice_mut` once outside the loop.
 - A `match` on an enum with payload copies the payload unless you match on a view of it.
 - Small functions: `@inline` helps when it removes a memory round trip, and hurts when it adds a spill to a hot function.
-- Storing a struct field by field and loading it whole right after stalls. Keep the widths the same.
+- **Copying a value that was just written in parts stalls.** The CPU can't take a load out of two waiting stores, so it waits
+  until both are in the cache, which takes many cycles. An enum with a payload is written as a tag and a payload, and a struct field by
+  field, but both are copied as a whole: into a list, out of it, or as an argument in memory. Work lists do this for every
+  entry. Keep such values in one `u32` or `u64` (`NodeKey` is a type or a pack in one number), and flags in the same number as
+  what is read together with them. On AMD, `perf record -e ls_bad_status2.stli_other:u` shows where it happens, a few
+  instructions late. The type checker did this 1.4 to 4 times as often as upstream, depending on the file. Work lists of numbers
+  and inlined accessors together saved it 2.9% of its cycles.
+- `Map` and `Set` make four allocations for their first entry, and an empty one takes 128 bytes. For many small ones, see below.
+
+### Collections for few entries
+
+In `analysis/`, for any package that depends on it. Both allocate little or nothing while they are small, which most are.
+
+- **`NodeSet`** ([type_or_pack.blood](../../analysis/type_or_pack.blood)): a set of types and packs, for what a walk has seen. The
+  first eight are in the set itself, where one vector comparison finds them. A larger set has one hash table.
+- **`SmallMap<K, V>`** ([small_map.blood](../../analysis/small_map.blood)): a map from ids that keeps the order of insertion, with
+  the methods of `Map` except for removing one entry. It compares up to eight keys one by one, and has one hash table for more.
+  A key needs `DenseId` ([node_map.blood](../../analysis/node_map.blood)), a trait of two short functions.
+
+If walks can share memory, a list of marks with the number of the last walk is cheaper still: see `InstanceWalk` in
+[type_function_instances.blood](../../analysis/type_function_instances.blood).
 
 ## Where things stand (2026-12-23, before this phase)
 

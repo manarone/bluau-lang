@@ -134,6 +134,9 @@ pub fn TypeStore.rewind(mut types: TypeStore, m: StoreMark) {
     types.arenas.truncate(m.arenas.to_u64())
     types.truncate_scopes(m.scopes.to_u64())
     types.logs.truncate(m.logs.to_u64())
+    types.live_logs = std.num.min(types.live_logs, m.logs)
+    // The ids are going to stand for other types.
+    types.changes += 1
     types.tag_lists.truncate(m.tag_lists.to_u64())
     types.set_counters(m.counters)
 }
@@ -424,7 +427,7 @@ priv fn export_names(types: TypeStore, mut e: Exporter, mut image: ModuleImage) 
 /// then have the ids of the image. `base` is what all stores begin with, and `start` where the item's own things do.
 priv fn export_image(mut types: TypeStore, runtime: TypeFunctionRuntime, base: StoreMark, start: StoreMark, base_names: u32,
     interfaces: [NodeRange], errors: NodeRange, mut slots: Vec<u32>, mut checked: Vec<CheckedModule>, owners: [ModuleId]) -> ModuleImage {
-    while slots.len() < types.names.len() { slots.push(NO_SLOT) }
+    while slots.len() < types.names.len() - base_names.to_u64() { slots.push(NO_SLOT) }
     let imports = std.mem.take(mut types.imports)
     let e = Exporter { base: base.ids, own: start.ids, use_of: Vec.filled(imports.len(), NO_SLOT), imports: move imports, next_use: base.ids,
         base_names, slots: std.mem.take(mut slots), base_tags: base.tag_lists, base_scopes: base.scopes }
@@ -479,7 +482,7 @@ priv fn export_image(mut types: TypeStore, runtime: TypeFunctionRuntime, base: S
 
 /// What `finish_group` leaves in a module, apart from its errors.
 priv fn move_module<M: IdMap>(mut m: M, mut module: Module) {
-    module.name = m.name(module.name)
+    module.name = m.module_name(module.name)
     module.return_type = moved_pack(mut m, module.return_type)
     module.exported_type_bindings = moved_type_funs(mut m, std.mem.replace(mut module.exported_type_bindings, Map.new()))
     module.types.declared_globals = moved_name_map(mut m, module.types.declared_globals)
@@ -532,15 +535,15 @@ pub fn Renumber.apply(r: Renumber, kind: u64, i: u32) -> u32 {
 priv const NUMBERED: [(str, u64); 3] = [("*blocked-tp-", BLOCKED_PACK_INDEX), ("*blocked-", INDEX), ("*pending-expansion-", PENDING_INDEX)]
 
 /// Does the same for the numbers in a message that was put together during a check, such as `*blocked-4396*`.
-priv fn renumber_message(mut text: Vec<u8>, r: Renumber) {
-    if r.ranges.stride == 0 || !text.contains('*') { return }
+priv fn renumber_message(mut text: Vec<u8>, number: (u64, u32) -> u32) {
+    if !text.contains('*') { return }
     let out: Vec<u8> = []
     let i: u64 = 0
     while i < text.len() {
         if text[i] == '*' && numbered_type(text, i) is .Some(found) {
-            let (kind, start, end, number) = found
+            let (kind, start, end, shown) = found
             out.push_bytes(text[i..start])
-            out.push_str("${r.apply(kind, number)}")
+            out.push_str("${number(kind, shown)}")
             i = end
         } else {
             out.push(text[i])
@@ -575,12 +578,12 @@ impl IdMap for Importer {
     fn type_fun(mut m: Self, id: TypeFunId) -> TypeFunId { TypeFunId { raw: m.moved(TYPE_FUN, id.raw) } }
     fn user_func(mut m: Self, id: UserFuncId) -> UserFuncId { UserFuncId { raw: m.moved(USER_FUNC, id.raw) } }
     fn number(mut m: Self, kind: u64, i: u32) -> u32 { m.renumber.apply(kind, i) }
-    fn message(mut m: Self, mut text: Vec<u8>) { renumber_message(mut text, m.renumber) }
+    fn message(mut m: Self, mut text: Vec<u8>) { renumber_message(mut text) { kind, i => m.renumber.apply(kind, i) } }
 }
 
 /// Puts an image into a store, with or without what only its errors mention. `placed` says where each item is in that store;
-/// those in `uses` must be there.
-priv fn import_image(mut types: TypeStore, mut runtime: TypeFunctionRuntime, image: ModuleImage, placed: [Option<IdStart>], whole: bool, move renumber: Renumber = Renumber {}) -> Importer {
+/// those in `uses` must be there. A whole image is used up, as nobody needs it after that.
+priv fn import_image(mut types: TypeStore, mut runtime: TypeFunctionRuntime, mut image: ModuleImage, placed: [Option<IdStart>], whole: bool, move renumber: Renumber = Renumber {}) -> Importer {
     let target = types.mark().ids
     let name_count = if whole { image.names.len() } else { image.interface.names }
     let names: Vec<Name> = Vec.with_capacity(name_count)
@@ -610,7 +613,7 @@ priv fn import_image(mut types: TypeStore, mut runtime: TypeFunctionRuntime, ima
     let type_count = if whole { image.nodes.len() } else { image.interface.types }
     for i in 0..type_count {
         let node = image.nodes[i]
-        let ty = import_type(mut types, mut m, image, node.ty)
+        let ty = import_type(mut types, mut m, mut image, node.ty, whole)
         let id = types.add_type(arenas[node.arena.raw], ty)
         types.nodes[id.raw].bound_to = m.ty(node.bound_to)
         types.nodes[id.raw].persistent = node.persistent
@@ -619,7 +622,7 @@ priv fn import_image(mut types: TypeStore, mut runtime: TypeFunctionRuntime, ima
     let pack_count = if whole { image.pack_nodes.len() } else { image.interface.packs }
     for i in 0..pack_count {
         let node = image.pack_nodes[i]
-        let tp = import_pack(mut types, mut m, image, node.tp)
+        let tp = import_pack(mut types, mut m, mut image, node.tp, whole)
         let id = types.add_pack(arenas[node.arena.raw], tp)
         types.pack_nodes[id.raw].persistent = node.persistent
     }
@@ -636,7 +639,13 @@ priv fn import_image(mut types: TypeStore, mut runtime: TypeFunctionRuntime, ima
     m
 }
 
-priv fn import_type(mut types: TypeStore, mut m: Importer, image: ModuleImage, ty: Type) -> Type {
+/// The payload of a type, out of an image that is used up or copied from one that others need too.
+@inline
+priv fn given<T: std.Clone + std.Storable>(mut place: T, move nothing: T, take: bool) -> T {
+    if take { std.mem.replace(mut place, move nothing) } else { place.clone() }
+}
+
+priv fn import_type(mut types: TypeStore, mut m: Importer, mut image: ModuleImage, ty: Type, take: bool) -> Type {
     match ty {
         .Free(f) => {
             let copy = image.frees[f.raw]
@@ -651,38 +660,38 @@ priv fn import_type(mut types: TypeStore, mut m: Importer, image: ModuleImage, t
             .Generic(GenericId { raw: types.generics.len().to_u32() - 1 })
         }
         .PendingExpansion(p) => {
-            let copy = image.pending_expansions[p.raw].clone()
+            let copy = given(mut image.pending_expansions[p.raw], PendingExpansionType { name: EMPTY_NAME }, take)
             move_pending(mut m, mut copy)
             types.pending_expansions.push(move copy)
             .PendingExpansion(PendingExpansionId { raw: types.pending_expansions.len().to_u32() - 1 })
         }
         .Function(f) => {
-            let copy = image.functions[f.raw].clone()
+            let copy = given(mut image.functions[f.raw], FunctionType { arg_types: NO_TYPE_PACK, ret_types: NO_TYPE_PACK }, take)
             move_function(mut m, mut copy)
             types.make_function(move copy)
         }
         .Table(t) => {
-            let copy = image.tables[t.raw].clone()
+            let copy = given(mut image.tables[t.raw], TableType {}, take)
             move_table(mut m, mut copy)
             types.make_table(move copy)
         }
         .Extern(e) => {
-            let copy = image.externs[e.raw].clone()
+            let copy = given(mut image.externs[e.raw], ExternType { name: EMPTY_NAME }, take)
             move_extern(mut m, mut copy)
             types.make_extern(move copy)
         }
         .Union(u) => {
-            let copy = image.unions[u.raw].options.clone()
+            let copy = given(mut image.unions[u.raw].options, [], take)
             move_tys(mut m, mut copy)
             types.make_union(move copy)
         }
         .Intersection(i) => {
-            let copy = image.intersections[i.raw].parts.clone()
+            let copy = given(mut image.intersections[i.raw].parts, [], take)
             move_tys(mut m, mut copy)
             types.make_intersection(move copy)
         }
         .TypeFunctionInstance(t) => {
-            let copy = image.instances[t.raw].clone()
+            let copy = given(mut image.instances[t.raw], TypeFunctionInstanceType { function: .User }, take)
             move_instance(mut m, mut copy)
             types.make_instance(move copy)
         }
@@ -690,7 +699,7 @@ priv fn import_type(mut types: TypeStore, mut m: Importer, image: ModuleImage, t
     }
 }
 
-priv fn import_pack(mut types: TypeStore, mut m: Importer, image: ModuleImage, tp: TypePackVar) -> TypePackVar {
+priv fn import_pack(mut types: TypeStore, mut m: Importer, mut image: ModuleImage, tp: TypePackVar, take: bool) -> TypePackVar {
     match tp {
         .Free(f) => {
             let copy = image.free_packs[f.raw]
@@ -705,16 +714,67 @@ priv fn import_pack(mut types: TypeStore, mut m: Importer, image: ModuleImage, t
             .Generic(GenericPackId { raw: types.generic_packs.len().to_u32() - 1 })
         }
         .Pack(p) => {
-            let copy = image.packs[p.raw].clone()
+            let copy = given(mut image.packs[p.raw], TypePack {}, take)
             move_type_pack(mut m, mut copy)
             types.make_pack(move copy.head, copy.tail)
         }
         .TypeFunctionInstance(t) => {
-            let copy = image.instance_packs[t.raw].clone()
+            let copy = given(mut image.instance_packs[t.raw], TypeFunctionInstanceTypePack { function: .User }, take)
             move_tys(mut m, mut copy.type_arguments)
             move_packs(mut m, mut copy.pack_arguments)
             types.make_instance_pack(move copy)
         }
         small => moved_pack_var(mut m, small)
     }
+}
+
+// For another module
+
+/// Turns the results of a module into those of another with the same source, configuration and requires.
+priv struct Renamer {
+    from: Name
+    to: Name
+    /// The numbers that the check used up go to the other item's range.
+    old: Counters
+    counted: Counters
+    new: Counters
+}
+
+priv fn Renamer.renumbered(m: Renamer, kind: u64, i: u32) -> u32 {
+    if i > m.old.at[kind] && i - m.old.at[kind] <= m.counted.at[kind] { i - m.old.at[kind] + m.new.at[kind] } else { i }
+}
+
+impl IdMap for Renamer {
+    fn ty(mut m: Self, id: TypeId) -> TypeId { id }
+    fn pack(mut m: Self, id: TypePackId) -> TypePackId { id }
+    fn name(mut m: Self, id: Name) -> Name { id }
+    fn module_name(mut m: Self, id: Name) -> Name { if id == m.from { m.to } else { id } }
+    fn tags(mut m: Self, id: Tags) -> Tags { id }
+    fn scope(mut m: Self, id: ScopeId) -> Option<ScopeId> { .Some(id) }
+    fn type_fun(mut m: Self, id: TypeFunId) -> TypeFunId { id }
+    fn user_func(mut m: Self, id: UserFuncId) -> UserFuncId { id }
+    fn number(mut m: Self, kind: u64, i: u32) -> u32 { m.renumbered(kind, i) }
+    fn message(mut m: Self, mut text: Vec<u8>) { renumber_message(mut text) { kind, i => m.renumbered(kind, i) } }
+}
+
+/// `image` for the module `owner`, whose name is `m.to`.
+priv fn renamed_image(image: ModuleImage, mut m: Renamer, owner: ModuleId, human_readable_name: str) -> ModuleImage {
+    let copy = image.clone()
+    for arena in mut copy.arenas { arena = .Some(owner) }
+    for node in mut copy.nodes { node.ty = moved_type(mut m, node.ty) }
+    for node in mut copy.pack_nodes { node.tp = moved_pack_var(mut m, node.tp) }
+    for x in mut copy.frees { move_free(mut m, mut x) }
+    for x in mut copy.generics { move_generic(mut m, mut x) }
+    for x in mut copy.functions { move_function(mut m, mut x) }
+    for x in mut copy.tables { move_table(mut m, mut x) }
+    for x in mut copy.externs { move_extern(mut m, mut x) }
+    for x in mut copy.free_packs { move_free_pack(mut m, mut x) }
+    for x in mut copy.generic_packs { move_generic_pack(mut m, mut x) }
+    for x in mut copy.user_funcs { x.owner = owner }
+    for x in mut copy.codes { x.0 = owner }
+    for x in mut copy.members {
+        x.name = m.to
+        x.human_readable_name = human_readable_name.clone()
+    }
+    copy
 }

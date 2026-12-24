@@ -90,6 +90,71 @@ struct BufferLoadStoreInfo {
     offset: i32
 }
 
+/// Values that are known to be in tables, by where in a table they are: at the constant index or key with this number. A store
+/// changes that place in any table, because two pointers can be to the same one, but no other place. Upstream looks through all
+/// values for each store, which takes quadratic time for large table constructors.
+struct TableValues {
+    /// The last value at each place
+    places: Vec<TablePlace> = []
+    values: Vec<TableValue> = []
+    /// Places with an older stamp have no values
+    stamp: u32 = 1
+}
+
+@derive(Copy)
+struct TablePlace { stamp: u32 = 0, last: u32 = 0 }
+
+@derive(Copy)
+struct TableValue {
+    /// The instruction with the address
+    pointer: u32
+    /// The load or store of the value
+    inst_idx: u32
+    /// The value before this one at the same place
+    previous: u32
+}
+
+const NO_TABLE_VALUE: u32 = std.u32.MAX
+
+@inline(always) fn TableValues.is_empty(t: TableValues) -> bool { t.values.is_empty() }
+
+fn TableValues.clear(mut t: TableValues) {
+    if t.values.is_empty() { return }
+    t.values.clear()
+    t.stamp += 1
+}
+
+@inline priv fn TableValues.last_at(t: TableValues, place: u32) -> u32 {
+    if place < t.places.len() && t.places[place].stamp == t.stamp { t.places[place].last } else { NO_TABLE_VALUE }
+}
+
+/// The instruction that loaded or stored the value at `place` through `pointer`.
+fn TableValues.find(t: TableValues, place: u32, pointer: u32) -> Option<u32> {
+    let i = t.last_at(place)
+    while i != NO_TABLE_VALUE {
+        if t.values[i].pointer == pointer { return .Some(t.values[i].inst_idx) }
+        i = t.values[i].previous
+    }
+    .None
+}
+
+/// Adds a value. There must be none yet for this place and pointer.
+fn TableValues.add(mut t: TableValues, place: u32, pointer: u32, inst_idx: u32) {
+    if place >= t.places.len() {
+        let places = Vec.filled(place.to_u64() * 2 + 64, TablePlace {})
+        for i in 0..t.places.len() { places[i] = t.places[i] }
+        t.places = move places
+    }
+    t.values.push(TableValue { pointer, inst_idx, previous: t.last_at(place) })
+    t.places[place] = TablePlace { stamp: t.stamp, last: t.values.len().to_u32() - 1 }
+}
+
+/// Forgets the values at `place` in all tables.
+fn TableValues.forget(mut t: TableValues, place: u32) {
+    if place < t.places.len() { t.places[place].last = NO_TABLE_VALUE }
+}
+
+/// A value at an index that isn't known, of which there are few: any store to an array forgets them
 @derive(Copy)
 struct ArrayValueEntry {
     pointer: u32
@@ -137,6 +202,9 @@ pub struct ConstPropState {
     /// for properties of tables
     heap_since: u32 = 1
 
+    /// Whether there can be something in the caches below that calls make invalid. Chains are short, and most have nothing
+    has_cached: bool = false
+
     /// Facts about each instruction
     facts: Vec<ValueFacts> = []
     /// Values by register and kind of load
@@ -148,7 +216,10 @@ pub struct ConstPropState {
     upvalues: [UpvalueLoad; 256] = [UpvalueLoad {}; 256]
 
     /// For load-store optimizations of table elements, separate maps for hash and array parts as writes to one do not affect the other
-    hash_value_cache: Map<u32, u32> = Map.new()
+    /// By the number of the key among the VM constants
+    hash_values: TableValues = TableValues {}
+    /// By the number of the offset among the constants
+    array_values: TableValues = TableValues {}
     array_value_cache: Vec<ArrayValueEntry> = []
 
     // Some instruction re-uses can't be stored in value_map because of extra requirements
@@ -175,7 +246,6 @@ pub struct ConstPropState {
     inst_array_size: Map<u32, i32> = Map.new()
 
     marked_dead: RegBits = RegBits {}
-    range_end_temp: Vec<u32> = []
     /// Tags of the arguments that nothing in the function changes
     argument_tags: Vec<ArgumentTag> = []
 }
@@ -213,12 +283,9 @@ fn argument_guards(f: IrFunction) -> Vec<u32> {
 
 fn ConstPropState.drop_large_tables(mut s: ConstPropState) { if s.facts.len() > MAX_KEPT_TABLE { s.facts = [] } }
 
-/// Makes room for facts about all instructions, and some that are added later.
-fn ConstPropState.cover(mut s: ConstPropState, inst_count: u64) {
-    if s.facts.len() >= inst_count { return }
-    let facts = Vec.filled(inst_count + inst_count / 4, ValueFacts {})
-    for i in 0..s.facts.len() { facts[i] = s.facts[i] }
-    s.facts = move facts
+/// Makes room for facts about `inst_count` instructions, and some more. Can forget what is known.
+fn ConstPropState.start_facts(mut s: ConstPropState, inst_count: u64) {
+    if s.facts.len() < inst_count { s.facts = Vec.filled(inst_count + inst_count / 2, ValueFacts {}) }
 }
 
 @inline fn ConstPropState.note_register(mut s: ConstPropState, reg: u8) {
@@ -402,10 +469,12 @@ fn ConstPropState.invalidate_captured_registers(mut s: ConstPropState, mut build
 // As an example, when Luau call is performed, both volatile registers and stack slots might be overwritten
 fn ConstPropState.invalidate_value_propagation(mut s: ConstPropState) {
     s.values_since = s.tick()
+    if !s.has_cached { return }
     if !s.value_map.is_empty() { s.value_map.clear() }
     s.try_num_to_index_cache.clear()
     s.buffer_load_store_info.clear()
-    if !s.hash_value_cache.is_empty() { s.hash_value_cache.clear() }
+    s.hash_values.clear()
+    s.array_values.clear()
     s.array_value_cache.clear()
     s.load_env_idx = INVALID_INST_IDX
 }
@@ -413,11 +482,13 @@ fn ConstPropState.invalidate_value_propagation(mut s: ConstPropState) {
 // If table memory has changed, we can't reuse previously computed and validated table slot lookups
 // Same goes for table array elements as well
 fn ConstPropState.invalidate_heap_table_data(mut s: ConstPropState) {
+    if !s.has_cached { return }
     s.get_slot_node_cache.clear()
     s.check_slot_match_cache.clear()
     s.get_arr_addr_cache.clear()
     s.check_array_size_cache.clear()
-    if !s.hash_value_cache.is_empty() { s.hash_value_cache.clear() }
+    s.hash_values.clear()
+    s.array_values.clear()
     s.array_value_cache.clear()
 }
 
@@ -429,6 +500,7 @@ fn ConstPropState.invalidate_heap_buffer_data(mut s: ConstPropState) {
 fn ConstPropState.invalidate_userdata_data(mut s: ConstPropState) { s.useradata_tag_cache.clear() }
 fn ConstPropState.invalidate_heap(mut s: ConstPropState) {
     s.heap_since = s.tick()
+    if !s.has_cached { return }
     if !s.inst_array_size.is_empty() { s.inst_array_size.clear() }
     s.invalidate_heap_table_data()
 
@@ -444,6 +516,7 @@ fn ConstPropState.invalidate_user_call(mut s: ConstPropState, mut build: IrBuild
     // To prevent earlier values from being propagated to after operation which might call, we have to clear the maps
     // TODO: remove only the values that don't have a guaranteed restore location
     s.invalidate_value_propagation()
+    s.has_cached = false
     s.in_safe_env = false
 }
 
@@ -1184,8 +1257,7 @@ fn ConstPropState.invalidate_table_store_location(
         // This means that a value for a key 'A' has been found at the expected location in the table
         // This means that writing to a key 'B' which also did a CHECK_SLOT_MATCH check cannot affect 'A' in any table
         // Writes through other means like SET_TABLE are marked as 'user call' and invalidate all table heap knowledge
-        let f: view IrFunction = build.function
-        s.hash_value_cache.retain { pointer_idx, _ => f.instructions[pointer_idx].ops[2] != target_addr.ops[2] }
+        s.hash_values.forget(vm_const_op(target_addr.ops[2]).to_u32())
         // If we don't know what tag was written or it is nil, on the next access we will need to recheck that it's not nil
         if tag == UNKNOWN_TAG || tag == LUA_TNIL {
             for el_i in 0..s.check_slot_match_cache.len() {
@@ -1200,26 +1272,40 @@ fn ConstPropState.invalidate_table_store_location(
         }
     } else if target_addr.cmd == .GET_ARR_ADDR {
         let offset_op = get_combined_array_load_offset_op(mut build, target_addr_idx, write_offset_op)
-        if build.function.as_int_op(offset_op) is .Some(offset) {
-            let i: u64 = 0
-            while i < s.array_value_cache.len() {
-                // Clear cached results at unknown positions and matching known position
-                if s.array_value_cache[i].offset.kind() != .Constant || build.function.int_op(s.array_value_cache[i].offset) == offset {
-                    swap_remove(mut s.array_value_cache, i)
-                } else {
-                    i += 1
-                }
-            }
+        if offset_op.kind() == .Constant {
+            // Clear cached results at unknown positions and matching known position
+            s.array_values.forget(offset_op.index())
+            s.array_value_cache.clear()
         } else {
             // This store is at unknown position, clear all data
+            s.array_values.clear()
             s.array_value_cache.clear()
         }
     } else if target_addr.cmd == .TABLE_SETNUM {
         // Double-check that TABLE_SETNUM invalidated the table array data
-        assert s.array_value_cache.is_empty()
+        assert s.array_value_cache.is_empty() && s.array_values.is_empty()
     } else {
         assert target_addr.cmd == .GET_CLOSURE_UPVAL_ADDR
     }
+}
+
+fn ConstPropState.find_array_value(s: ConstPropState, pointer: u32, offset: IrOp) -> Option<u32> {
+    if offset.kind() == .Constant { return s.array_values.find(offset.index(), pointer) }
+    for i in 0..s.array_value_cache.len() {
+        if s.array_value_cache[i].pointer == pointer && s.array_value_cache[i].offset == offset { return .Some(s.array_value_cache[i].value) }
+    }
+    .None
+}
+
+fn ConstPropState.add_hash_value(mut s: ConstPropState, pointer: u32, key: IrOp, inst_idx: u32) {
+    s.has_cached = true
+    s.hash_values.add(vm_const_op(key).to_u32(), pointer, inst_idx)
+}
+
+fn ConstPropState.add_array_value(mut s: ConstPropState, pointer: u32, offset: IrOp, inst_idx: u32) {
+    s.has_cached = true
+    if offset.kind() == .Constant { s.array_values.add(offset.index(), pointer, inst_idx) }
+    else { s.array_value_cache.push(ArrayValueEntry { pointer, offset, value: inst_idx }) }
 }
 
 // Record that a future load from this GET_SLOT_NODE_ADDR/GET_ARR_ADDR can find values in this store instruction
@@ -1233,60 +1319,46 @@ fn ConstPropState.forward_table_store_to_load(
     let target_addr = build.function.instructions[target_addr_idx]
     if target_addr.cmd == .GET_SLOT_NODE_ADDR {
         assert build.function.int_op(write_offset_op) == 0
-        s.hash_value_cache.insert(target_addr_idx, inst_idx)
+        s.add_hash_value(target_addr_idx, target_addr.ops[2], inst_idx)
     } else if target_addr.cmd == .GET_ARR_ADDR {
         let offset_op = get_combined_array_load_offset_op(mut build, target_addr_idx, write_offset_op)
-        s.array_value_cache.push(ArrayValueEntry { pointer: target_addr_idx, offset: offset_op, value: inst_idx })
+        s.add_array_value(target_addr_idx, offset_op, inst_idx)
     } else {
         assert target_addr.cmd == .TABLE_SETNUM || target_addr.cmd == .GET_CLOSURE_UPVAL_ADDR
     }
 }
 
 // Used to compute the pressure of the cached value 'set' on the spill registers
-// We want to find out the maximum live range intersection count between the cached value at 'slot' and current instruction
+// We want to find out if the maximum live range intersection count between the cached value at 'slot' and current instruction is above `limit`
 // Note that this pressure is approximate, as some values that might have been live at one point could have been marked dead later
-fn ConstPropState.get_max_internal_overlap(mut s: ConstPropState, slot: u64) -> i32 {
-    // Start with one live range for the slot we want to reuse
-    let curr: i32 = 1
+fn ConstPropState.overlaps_more_than(s: ConstPropState, limit: i32, slot: u64) -> bool {
+    let ranges = s.get_slot_node_cache.view_of()
+    let start = ranges[slot].start_pos
 
-    // For any slots where lifetime began before the slot of interest, mark as live if lifetime end is still active
-    // This saves us from processing slots [0; slot] in the range sweep later, which requires sorting the lifetime end points
-    for i in 0..slot { if s.get_slot_node_cache[i].finish_pos >= s.get_slot_node_cache[slot].start_pos { curr += 1 } }
-    let max = curr
+    // The range of the slot we want to reuse goes on until now, and so do those that were still active when it began
+    let active: i32 = 1
+    for r in ranges[..slot] { if r.finish_pos >= start { active += 1 } }
+    let later = ranges[slot + 1..]
+    let reused: i32 = 0
+    for r in later { if r.finish_pos > r.start_pos { reused += 1 } }
+    if active > limit { return true }
+    if active + reused <= limit { return false }
 
-    // Collect lifetime end points and sort them
-    s.range_end_temp.clear()
-    for i in slot + 1..s.get_slot_node_cache.len() { s.range_end_temp.push(s.get_slot_node_cache[i].finish_pos) }
-    s.range_end_temp.sort_by { a, b => a.cmp(b) }
-    // Go over the lifetime begin/end ranges that we store as separate array and walk based on the smallest of values
-    let i1 = slot + 1
-    let i2: u64 = 0
-    while i1 < s.get_slot_node_cache.len() && i2 < s.range_end_temp.len() {
-        if s.range_end_temp[i2] == s.get_slot_node_cache[i1].start_pos {
-            i1 += 1
-            i2 += 1
-        } else if s.range_end_temp[i2] < s.get_slot_node_cache[i1].start_pos {
-            assert curr > 0
-            curr -= 1
-            i2 += 1
-        } else {
-            curr += 1
-            i1 += 1
-            if curr > max { max = curr }
-        }
+    // The most ranges are active at the start of one: those that began before and end after it, and the range itself.
+    // A slot that wasn't used again ends where it starts and is never active. No range ends where another one starts
+    for i in 0..later.len() {
+        let count = active
+        for r in later[..i + 1] { if r.finish_pos > later[i].start_pos { count += 1 } }
+        if count > limit { return true }
     }
-
-    // We might have unprocessed lifetime end entries, but we will never have unprocessed lifetime start entries
-    // Not that lifetime end entries can only decrease the current value and do not affect the end result (maximum)
-    max
+    false
 }
 
 fn ConstPropState.clear(mut s: ConstPropState) {
-    for i in 0..=s.max_reg {
-        let reg = i.to_u8()
-        s.tags[reg] = UNKNOWN_TAG
-        s.values[reg] = IrOp {}
-        s.versions[reg] = 0
+    let i: u64 = 0
+    while i <= s.max_reg.to_u64() {
+        forget_registers(mut s.tags[i..i + 32], mut s.values[i..i + 32], mut s.versions[i..i + 32])
+        i += 32
     }
     s.max_reg = 0
     s.inst_pos = 0
@@ -1297,6 +1369,14 @@ fn ConstPropState.clear(mut s: ConstPropState) {
     s.chain_start = s.tick()
     s.invalidate_heap()
     s.invalidate_value_propagation()
+    s.has_cached = false
     s.invalidate_heap_buffer_data()
     s.invalidate_userdata_data()
+}
+
+/// Clears 32 registers at once, which takes a few vector instructions.
+@inline(always) priv fn forget_registers(mut tags: [u8], mut values: [IrOp], mut versions: [u32]) {
+    for k in 0u64..32 { tags[k] = UNKNOWN_TAG }
+    for k in 0u64..32 { values[k] = IrOp {} }
+    for k in 0u64..32 { versions[k] = 0 }
 }

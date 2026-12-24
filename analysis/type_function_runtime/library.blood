@@ -115,29 +115,34 @@ priv fn rt_push_optional(mut vm: luau.vm.Vm, value: Option<RuntimeId>) needs { l
     if value is .Some(x) { rt_push_copy(mut vm, x)? } else { vm.push_nil()? }
 }
 
-/// Pushes a table with copies of these types.
-priv fn rt_push_list(mut vm: luau.vm.Vm, ids: [u32]) needs { luau.vm.Host } fails { luau.vm.LuaError } {
-    vm.create_table(ids.len(), 0)?
-    for i in 0..ids.len() {
-        let id = RuntimeId { raw: ids[i] }
-        if rt_what(vm.guest, id) == RT_GENERIC_PACK { rt_push_generic_pack(mut vm, id)? } else { rt_push_copy(mut vm, id)? }
-        vm.raw_seti(-2, i.to_i32() + 1)?
+/// Pushes a table with copies of the types that these words refer to.
+priv fn rt_push_list(mut vm: luau.vm.Vm, first: u32, count: u32) needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    vm.push_guest_list(count.to_u64())?
+    for i in 0..count.to_u64() {
+        let id = RuntimeId { raw: vm.guest.words[first.to_u64() + i] }
+        let copy = rt_as_type(mut vm.guest, id)
+        vm.set_guest_item(i, TYPE_UDATA + rt_what(vm.guest, copy), copy.raw)
     }
 }
 
-/// Scripts see a generic pack as a type.
-priv fn rt_push_generic_pack(mut vm: luau.vm.Vm, id: RuntimeId) needs { luau.vm.Host } fails { luau.vm.LuaError } {
-    let node = vm.guest.records[id.raw]
-    rt_push_new(mut vm, RT_GENERIC | RT_IS_PACK | (node.what & RT_NAMED), node.a)?
+/// A copy of a type that scripts can have. They see a generic pack as a type.
+priv fn rt_as_type(mut g: luau.vm.GuestMemory, id: RuntimeId) -> RuntimeId {
+    let node = g.records[id.raw]
+    if node.what & RT_WHAT != RT_GENERIC_PACK { return rt_shallow_copy(mut g, id, false) }
+    rt_add(mut g, RT_GENERIC | RT_IS_PACK | (node.what & RT_NAMED), node.a)
 }
 
 /// The type at this index of the stack
 priv fn rt_type_at(vm: luau.vm.Vm, i: i32) -> Option<RuntimeId> {
     let v = vm.at(i)
-    if v.tag != luau.vm.LUA_TUSERDATA { return .None }
-    let id = v.as_udata()
-    let tag = vm.heap.udata[id.raw].tag.to_u32()
-    if tag >= TYPE_UDATA && tag < TYPE_UDATA + RT_TAG_COUNT { .Some(RuntimeId { raw: vm.guest.userdata[id.raw] }) } else { .None }
+    if v.tag == luau.vm.LUA_TUSERDATA && rt_is_type(vm.heap, v) { .Some(RuntimeId { raw: vm.guest.userdata[v.bits] }) } else { .None }
+}
+
+/// Whether this userdata is a type
+@inline(always)
+priv fn rt_is_type(heap: luau.vm.Heap, v: luau.vm.Value) -> bool {
+    let tag = heap.udata[v.bits].tag.to_u32()
+    tag >= TYPE_UDATA && tag < TYPE_UDATA + RT_TAG_COUNT
 }
 
 priv fn rt_check(mut vm: luau.vm.Vm, i: i32) -> RuntimeId needs { luau.vm.Host } fails { luau.vm.LuaError } {
@@ -156,9 +161,14 @@ priv fn rt_get(mut vm: luau.vm.Vm, index: i32, field: u64) needs { luau.vm.Host 
         let _ = vm.get_field(index, rt_field_name(field))?
         return
     }
-    let name = vm.guest.words[field]
-    let v = vm.heap.tables[t.raw].get_str(luau.vm.StrId { raw: name }, vm.heap.strings[name].hash)
+    let v = rt_field(vm, t, field)
     vm.push(v)?
+}
+
+/// The value of a field, whatever the metatable says
+priv fn rt_field(vm: luau.vm.Vm, t: luau.vm.TableId, field: u64) -> luau.vm.Value {
+    let name = vm.guest.words[field]
+    vm.heap.tables[t.raw].get_str(luau.vm.StrId { raw: name }, vm.heap.strings[name].hash)
 }
 
 /// Pops a value and puts it into a field of the new table below it.
@@ -175,14 +185,27 @@ priv fn rt_c_string(s: [u8]) -> [u8] from s {
     s
 }
 
-/// The checker's name for a string of the script, up to its first zero byte
-priv fn rt_intern(vm: luau.vm.Vm, state: std.sync.Mutex<Vec<TypeExecution>>, s: luau.vm.StrId) -> Name {
-    state.with { mut e => e[0].types.names.intern(rt_c_string(vm.str_bytes(s))) }
+/// The checker's name for a string of the script, up to its first zero byte. The VM remembers it.
+priv fn rt_intern(mut vm: luau.vm.Vm, state: std.sync.Mutex<Vec<TypeExecution>>, s: luau.vm.StrId) -> Name {
+    if vm.guest.name_of(s) is .Some(raw) { return Name { raw } }
+    let text = rt_c_string(vm.str_bytes(s))
+    // A string that is remembered stays, which would count against a memory limit.
+    let is_kept = text.len() == vm.str_bytes(s).len() && vm.heap.alloc_limit == std.u64.MAX
+    let name = state.with { mut e => e[0].types.names.intern(text) }
+    if is_kept { vm.name_string(s, name.raw) }
+    name
 }
 
 priv fn rt_push_name(mut vm: luau.vm.Vm, state: std.sync.Mutex<Vec<TypeExecution>>, name: Name) needs { luau.vm.Host } fails { luau.vm.LuaError } {
+    if vm.guest.string_of(name.raw) is .Some(s) {
+        vm.push(luau.vm.Value.str(s))?
+        return
+    }
     let text = state.with { mut e => e[0].types.names.bytes(name).to_vec() }
     vm.push_string_from(move text)?
+    // A string with a zero byte would stand for another name.
+    let s = vm.at(-1).as_str()
+    if rt_c_string(vm.str_bytes(s)).len() == vm.str_bytes(s).len() && vm.heap.alloc_limit == std.u64.MAX { vm.name_string(s, name.raw) }
 }
 
 // Checks
@@ -230,7 +253,7 @@ priv fn rt_eq(mut vm: luau.vm.Vm) -> i32 needs { luau.vm.Host } fails { luau.vm.
     let a = rt_check(mut vm, 1)?
     let b = rt_check(mut vm, 2)?
     let seen: Set<(RuntimeId, RuntimeId)> = Set.new()
-    let eq = rt_equal(vm.guest, a, b, mut seen, 0) catch { InternalCompilerError { message, .. } => fail vm.run_error(message) }
+    let eq = rt_is_copy(vm.guest, a, b) || (rt_equal(vm.guest, a, b, mut seen, 0) catch { InternalCompilerError { message, .. } => fail vm.run_error(message) })
     vm.push_boolean(eq)?
     1
 }
@@ -239,7 +262,7 @@ priv fn rt_singleton(mut vm: luau.vm.Vm, state: std.sync.Mutex<Vec<TypeExecution
     if vm.is_boolean(1) { rt_push_new(mut vm, RT_SINGLETON, if vm.to_boolean(1) { 1 } else { 0 })? }
     else if vm.type_at(1) == luau.vm.LUA_TSTRING.to_i32() {
         let text = vm.check_string(1)?
-        let name = rt_intern(vm, state, text)
+        let name = rt_intern(mut vm, state, text)
         rt_push_new(mut vm, RT_SINGLETON, 2, name.raw)?
     } else if vm.is_nil(1) { rt_push_new(mut vm, RT_NIL)? }
     else { fail vm.error("types.singleton: can't create a singleton from a ${std.text.from_utf8_lossy(vm.type_name_at(1))}") }
@@ -250,7 +273,7 @@ priv fn rt_generic(mut vm: luau.vm.Vm, state: std.sync.Mutex<Vec<TypeExecution>>
     let key = vm.check_string(1)?
     let pack = vm.opt_boolean(2, false)?
     if rt_c_string(vm.str_bytes(key)).is_empty() { fail vm.error("types.generic: generic name cannot be empty") }
-    let name = rt_intern(vm, state, key)
+    let name = rt_intern(mut vm, state, key)
     rt_push_new(mut vm, RT_GENERIC | RT_NAMED | (if pack { RT_IS_PACK } else { 0 }), name.raw)?
     1
 }
@@ -336,8 +359,8 @@ priv fn rt_components(mut vm: luau.vm.Vm) -> i32 needs { luau.vm.Host } fails { 
     let x = rt_check(mut vm, 1)?
     let what = rt_what(vm.guest, x)
     if what != RT_UNION && what != RT_INTERSECTION { fail vm.error("type.components: cannot call components of `${rt_tag(vm.guest, x)}` type") }
-    let list = rt_parts(vm.guest, x).to_vec()
-    rt_push_list(mut vm, list)?
+    let node = vm.guest.records[x.raw]
+    rt_push_list(mut vm, node.first, node.count)?
     1
 }
 

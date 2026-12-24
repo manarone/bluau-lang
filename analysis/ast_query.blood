@@ -13,32 +13,62 @@ pub fn ExprOrLocal.name(item: ExprOrLocal, tree: luau.ast.Ast) -> Option<luau.as
     if name == luau.ast.NO_NAME { .None } else { .Some(name) }
 }
 
-/// The nodes of a list that can reach a position, as a range. `begin(i)` is where the node at `i` begins.
+/// Nodes in the order of the text, for finding those at a position.
+priv trait NodeList {
+    fn count(l: Self) -> u64
+    /// Where the node at `i` begins
+    fn begin(l: Self, i: u64) -> luau.ast.Position
+}
+
+@derive(Copy) priv struct Statements { tree: view luau.ast.Ast, body: [luau.ast.StatId] }
+@derive(Copy) priv struct Items { tree: view luau.ast.Ast, items: [luau.ast.TableItem] }
+
+impl NodeList for Statements {
+    @inline(always) fn count(l: Self) -> u64 { l.body.len() }
+    @inline(always) fn begin(l: Self, i: u64) -> luau.ast.Position { l.tree.stat(l.body[i]).loc.begin }
+}
+
+impl NodeList for Items {
+    @inline(always) fn count(l: Self) -> u64 { l.items.len() }
+    @inline(always) fn begin(l: Self, i: u64) -> luau.ast.Position { l.tree.expr(l.items[i].key ?? l.items[i].value).loc.begin }
+}
+
+/// How many of the nodes begin at a position or before it
+priv fn nodes_until<L: NodeList>(l: L, pos: luau.ast.Position) -> u64 {
+    let end: u64 = 0
+    let above = l.count()
+    while end < above {
+        let middle = end + (above - end) / 2
+        if l.begin(middle) <= pos { end = middle + 1 } else { above = middle }
+    }
+    end
+}
+
+/// The nodes that can reach a position, as a range.
 ///
 /// Nodes begin in the order of the text, but in code with errors one can end after the next begins: its end can be that of
 /// the first token that it didn't take. So one is out of reach once three later beginnings are at the position or before
 /// it: the second is at the end of that token or after it.
-priv fn nodes_around(count: u64, pos: luau.ast.Position, begin: u64 -> luau.ast.Position) -> (u64, u64) {
-    let end: u64 = 0
-    let above = count
-    while end < above {
-        let middle = end + (above - end) / 2
-        if begin(middle) <= pos { end = middle + 1 } else { above = middle }
-    }
+priv fn nodes_around<L: NodeList>(l: L, pos: luau.ast.Position) -> (u64, u64) {
+    let end = nodes_until(l, pos)
     let start = end
     let beginnings: u64 = 0
-    while start > 0 && beginnings < 3 {
+    let last = luau.ast.MISSING
+    while start > 0 {
+        let begin = l.begin(start - 1)
+        if begin != last {
+            if beginnings == 3 { break }
+            beginnings += 1
+            last = begin
+        }
         start -= 1
-        if start + 1 == end || begin(start) != begin(start + 1) { beginnings += 1 }
     }
-    // The others that begin where the third does
-    while start > 0 && begin(start - 1) == begin(start) { start -= 1 }
     (start, end)
 }
 
-priv fn statements_around(tree: luau.ast.Ast, body: [luau.ast.StatId], pos: luau.ast.Position) -> (u64, u64) {
-    nodes_around(body.len(), pos) { i => tree.stat(body[i]).loc.begin }
-}
+priv fn statements_around(tree: luau.ast.Ast, body: [luau.ast.StatId], pos: luau.ast.Position) -> (u64, u64) { nodes_around(Statements { tree, body }, pos) }
+
+priv fn items_around(tree: luau.ast.Ast, items: [luau.ast.TableItem], pos: luau.ast.Position) -> (u64, u64) { nodes_around(Items { tree, items }, pos) }
 
 /// The children of a node in order, without those of a long list that can't reach a position.
 priv fn children_around(tree: luau.ast.Ast, node: luau.ast.NodeId, pos: luau.ast.Position, mut out: Vec<luau.ast.NodeId>) {
@@ -48,7 +78,7 @@ priv fn children_around(tree: luau.ast.Ast, node: luau.ast.NodeId, pos: luau.ast
         for i in start..end { out.push(.Stat(body[i])) }
     } else if node is .Expr(id) && tree.expr_kind(id) is .Table { items } {
         let items = tree.list(items)
-        let (start, end) = nodes_around(items.len(), pos) { i => tree.expr(items[i].key ?? items[i].value).loc.begin }
+        let (start, end) = items_around(tree, items, pos)
         for i in start..end {
             if items[i].key is .Some(key) { out.push(.Expr(key)) }
             out.push(.Expr(items[i].value))
@@ -95,49 +125,122 @@ pub fn find_ast_ancestry_of_position(tree: luau.ast.Ast, root: luau.ast.StatId, 
     search.nodes
 }
 
-/// The last node in the order of a visitor that holds the position, so this goes backwards. `stack` has the children that
-/// are still to be looked at, of all nodes around this one.
-priv fn find_innermost(tree: luau.ast.Ast, node: luau.ast.NodeId, pos: luau.ast.Position, end: luau.ast.Position, mut stack: Vec<luau.ast.NodeId>) -> Option<luau.ast.NodeId> {
-    if node is .Type(_) | .TypePack(_) { return .None }
-    let inside = holds_position(tree.location(node), pos, end)
-    if node is .Stat(id) {
-        match tree.stat_kind(id) {
-            .Function { name, func } => {
-                let part = function_part(tree, name, func, pos)
-                if part is .Some(n) && find_innermost(tree, n, pos, end, mut stack) is .Some(found) { return .Some(found) }
-                return if inside { .Some(node) } else { .None }
+/// Finds the last node in the order of a visitor that holds the position, so it goes backwards. The children of a node that
+/// holds it only matter if they do too, except that what is in a block or function statement can reach past its end.
+@derive(Copy) priv struct NodeSearch { tree: view luau.ast.Ast, pos: luau.ast.Position, end: luau.ast.Position }
+
+@inline(always)
+priv fn holds(s: NodeSearch, e: luau.ast.ExprId) -> bool { holds_position(s.tree.expr(e).loc, s.pos, s.end) }
+
+priv fn last_expr(s: NodeSearch, list: [luau.ast.ExprId]) -> Option<luau.ast.NodeId> {
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        if holds(s, list[i]) { return .Some(.Expr(list[i])) }
+    }
+    .None
+}
+
+/// Of two expressions in order
+priv fn last_of(s: NodeSearch, first: luau.ast.ExprId, second: luau.ast.ExprId) -> Option<luau.ast.NodeId> {
+    if holds(s, second) { .Some(.Expr(second)) } else if holds(s, first) { .Some(.Expr(first)) } else { .None }
+}
+
+priv fn stat_or_part(s: NodeSearch, id: luau.ast.StatId) -> Option<luau.ast.NodeId> {
+    if holds_position(s.tree.stat(id).loc, s.pos, s.end) { return .Some(.Stat(id)) }
+    if s.tree.stat_kind(id) is .Block { .. } | .Function { .. } { child_of_stat(s, id) } else { .None }
+}
+
+/// Types don't count.
+priv fn child_of_expr(s: NodeSearch, e: luau.ast.ExprId) -> Option<luau.ast.NodeId> {
+    match s.tree.expr_kind(e) {
+        .Local { .. } | .Global(_) | .ConstantString { .. } | .ConstantNumber { .. } => .None
+        .Group(x) | .IndexName { expr: x, .. } | .Unary { expr: x, .. } | .TypeAssertion { expr: x, .. } | .Instantiate { expr: x, .. } =>
+            if holds(s, x) { .Some(.Expr(x)) } else { .None }
+        .Call { func, args, .. } => {
+            let arg = last_expr(s, s.tree.list(args))
+            if arg.is_some() { arg } else if holds(s, func) { .Some(.Expr(func)) } else { .None }
+        }
+        .IndexExpr { expr: left, index: right } | .Binary { left, right, .. } => last_of(s, left, right)
+        .Function(f) => stat_or_part(s, s.tree.function(f).body)
+        .Table(items) => {
+            let items = s.tree.list(items)
+            let (start, i) = items_around(s.tree, items, s.pos)
+            while i > start {
+                i -= 1
+                if holds(s, items[i].value) { return .Some(.Expr(items[i].value)) }
+                if items[i].key is .Some(key) && holds(s, key) { return .Some(.Expr(key)) }
             }
-            .Block { body, .. } => {
-                let body = tree.list(body)
-                let (start, i) = statements_around(tree, body, pos)
-                while i > start {
-                    i -= 1
-                    if tree.stat(body[i]).loc.end < pos { continue }
-                    if find_innermost(tree, .Stat(body[i]), pos, end, mut stack) is .Some(found) { return .Some(found) }
+            .None
+        }
+        .IfElse { condition, true_expr, false_expr, .. } => last_expr(s, [condition, true_expr, false_expr])
+        .InterpString { expressions, .. } | .Error { expressions, .. } => last_expr(s, s.tree.list(expressions))
+        _ => .None
+    }
+}
+
+priv fn child_of_stat(s: NodeSearch, id: luau.ast.StatId) -> Option<luau.ast.NodeId> {
+    match s.tree.stat_kind(id) {
+        .Block { body, .. } => {
+            let body = s.tree.list(body)
+            let i = nodes_until(Statements { tree: s.tree, body }, s.pos)
+            // As in `nodes_around`, three beginnings are enough. Mostly the first one is it.
+            let beginnings: u64 = 0
+            let last = luau.ast.MISSING
+            while i > 0 {
+                i -= 1
+                let loc = s.tree.stat(body[i]).loc
+                if loc.begin != last {
+                    if beginnings == 3 { break }
+                    beginnings += 1
+                    last = loc.begin
                 }
-                return if inside { .Some(node) } else { .None }
+                if loc.end < s.pos { continue }
+                let found = stat_or_part(s, body[i])
+                if found.is_some() { return found }
             }
-            _ => ()
+            .None
+        }
+        .Function { name, func } => function_part(s.tree, name, func, s.pos)
+        .Expr(e) => if holds(s, e) { .Some(.Expr(e)) } else { .None }
+        .Local { values, .. } | .Return(values) => last_expr(s, s.tree.list(values))
+        .LocalFunction { func: e, .. } | .TypeFunction { body: e, .. } => if holds(s, e) { .Some(.Expr(e)) } else { .None }
+        .CompoundAssign { var, value, .. } => last_of(s, var, value)
+        .If { condition, thenbody, elsebody, .. } => {
+            if elsebody is .Some(other) && stat_or_part(s, other) is .Some(found) { return .Some(found) }
+            let found = stat_or_part(s, thenbody)
+            if found.is_some() { found } else if holds(s, condition) { .Some(.Expr(condition)) } else { .None }
+        }
+        _ => {
+            let children: Vec<luau.ast.NodeId> = []
+            s.tree.children(.Stat(id), mut children)
+            while children.try_pop() is .Some(child) {
+                let found: Option<luau.ast.NodeId> = match child {
+                    .Stat(x) => stat_or_part(s, x)
+                    .Type(_) | .TypePack(_) => .None
+                    _ => if holds_position(s.tree.location(child), s.pos, s.end) { .Some(child) } else { .None }
+                }
+                if found.is_some() { return found }
+            }
+            .None
         }
     }
-    if !inside { return .None }
-    let base = stack.len()
-    children_around(tree, node, pos, mut stack)
-    let i = stack.len()
-    while i > base {
-        i -= 1
-        let child = stack[i]
-        stack.truncate(i)
-        if find_innermost(tree, child, pos, end, mut stack) is .Some(found) { return .Some(found) }
-    }
-    .Some(node)
 }
 
 pub fn find_node_at_position(tree: luau.ast.Ast, root: luau.ast.StatId, pos: luau.ast.Position) -> Option<luau.ast.NodeId> {
     let loc = tree.stat(root).loc
-    if pos < loc.begin { return .Some(.Stat(root)) }
-    let stack: Vec<luau.ast.NodeId> = []
-    find_innermost(tree, .Stat(root), std.num.min(pos, loc.end), loc.end, mut stack)
+    let node = luau.ast.NodeId.Stat(root)
+    let s = NodeSearch { tree, pos: std.num.min(pos, loc.end), end: loc.end }
+    if pos < loc.begin { return .Some(node) }
+    loop {
+        let child: Option<luau.ast.NodeId> = match node {
+            .Expr(e) => child_of_expr(s, e)
+            .Stat(id) => child_of_stat(s, id)
+            _ => .None
+        }
+        let .Some(next) = child else { return .Some(node) }
+        node = next
+    }
 }
 
 pub fn find_expr_at_position(tree: luau.ast.Ast, root: luau.ast.StatId, pos: luau.ast.Position) -> Option<luau.ast.ExprId> {
@@ -148,6 +251,13 @@ pub fn find_expr_at_position(tree: luau.ast.Ast, root: luau.ast.StatId, pos: lua
 pub fn find_type_at_position(m: Module, source: SourceModule, pos: luau.ast.Position) -> Option<TypeId> {
     let expr = find_expr_at_position(source.parsed.ast, source.parsed.root?, pos)?
     m.types.ast_types.lookup(expr)
+}
+
+/// The same for a module of the frontend. `ac` is for what the old solver checked for autocomplete.
+pub fn Frontend.type_at_position(f: Frontend, name: str, pos: luau.ast.Position, ac: bool = false) -> Option<TypeId> {
+    let .Some(id) = f.nodes.lookup(name) else { return .None }
+    let .Some(node) = f.modules[id.raw] else { return .None }
+    if node.checked[check_slot(ac)] is .Some(checked) { find_type_at_position(checked.module, node.source, pos) } else { .None }
 }
 
 pub fn find_expected_type_at_position(m: Module, source: SourceModule, pos: luau.ast.Position) -> Option<TypeId> {

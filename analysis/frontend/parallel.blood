@@ -25,6 +25,8 @@ priv struct WorkPlan {
     owners: Vec<Vec<ModuleId>> = []
     /// The items that wait for this one.
     dependents: Vec<Vec<u32>> = []
+    /// An earlier item whose results do for this one. See `check_equal_modules_once`.
+    equals: Vec<Option<u32>> = []
     /// The work that hangs on an item: its own and that of the longest chain of items after it.
     weights: Vec<u64> = []
     globals: GlobalTypes
@@ -154,7 +156,7 @@ priv fn work_on_items(base: TypeStore, runtime: TypeFunctionRuntime, plan: WorkP
         placed: Vec.filled(plan.owners.len(), .None), members: Vec.filled(plan.owners.len(), []) }
     let item = first
     loop {
-        let failed = check_item(mut w, plan, slots, item)
+        let failed = if plan.equals[item] is .Some(original) { copy_item(plan, slots, item, original); false } else { check_item(mut w, plan, slots, item) }
         let stop = FrontendCallbacks.cancelled()
         let (permits, done) = board.with { b => put_item(plan, mut b, item, failed, stop) }
         work.release(permits)
@@ -181,11 +183,13 @@ priv fn import_item(mut w: Worker, slots: Vec<Mutex<ItemSlot>>, item: u32) {
         let next = work[work.len() - 1]
         let missing = slots[next].with { s =>
             let missing: Vec<u32> = []
-            if w.placed[next].is_none() && s.image is .Some(image) {
+            if w.placed[next].is_none() && std.mem.take(mut s.image) is .Some(taken) {
+                let image = move taken
                 for i in 0..image.interface.uses {
                     if w.placed[image.uses[i].item].is_none() { missing.push(image.uses[i].item) }
                 }
-                if missing.is_empty() { import_one(mut w, image, next) }
+                if missing.is_empty() { import_one(mut w, mut image, next) }
+                s.image = .Some(move image)
             }
             missing
         }
@@ -193,9 +197,9 @@ priv fn import_item(mut w: Worker, slots: Vec<Mutex<ItemSlot>>, item: u32) {
     }
 }
 
-priv fn import_one(mut w: Worker, image: ModuleImage, item: u32) {
+priv fn import_one(mut w: Worker, mut image: ModuleImage, item: u32) {
     let first = w.types.mark().ids
-    let m = import_image(mut w.types, mut w.runtime, image, w.placed, false)
+    let m = import_image(mut w.types, mut w.runtime, mut image, w.placed, false)
     let end = w.types.mark().ids
     let count = IdStart {}
     for k in 0..4 { count.at[k] = end.at[k] - first.at[k] }
@@ -209,16 +213,33 @@ priv fn import_one(mut w: Worker, image: ModuleImage, item: u32) {
     }
 }
 
+/// Takes over the results of an item that is the same but for the name.
+priv fn copy_item(plan: WorkPlan, slots: Vec<Mutex<ItemSlot>>, item: u32, original: u32) {
+    let .Some(group) = slots[item].with { s => std.mem.take(mut s.group) } else { return }
+    let owner = group.sources[0].id
+    let human_readable_name = group.sources[0].source.human_readable_name.clone()
+    let to = group.sources[0].name
+    let done = slots[original].with { s =>
+        let copy = ItemSlot { group: .None, stats: FrontendStats { time_check: 0.0, time_lint: 0.0, ..s.stats } }
+        if s.image is .Some(image) && !s.checked.is_empty() {
+            let m = Renamer { from: s.checked[0].module.name, to, old: plan.counters.start(original), counted: image.counted, new: plan.counters.start(item) }
+            copy.image = .Some(renamed_image(image, mut m, owner, human_readable_name))
+            copy.checked = renamed_results(s.checked, mut m, human_readable_name)
+        }
+        copy
+    }
+    done.group = .Some(SolveGroup { sources: std.mem.take(mut group.sources) })
+    slots[item].with { s => s = move done }
+}
+
 /// Answers whether the check failed.
 priv fn check_item(mut w: Worker, plan: WorkPlan, slots: Vec<Mutex<ItemSlot>>, item: u32) -> bool needs { FrontendCallbacks } {
     let .Some(group) = slots[item].with { s => std.mem.take(mut s.group) } else { return false }
-    for (key, dep, member) in group.pending {
+    let pending = group.pending.clone()
+    for (key, dep, member) in pending {
         import_item(mut w, slots, dep)
         let m = w.members[dep][member]
-        group.dependencies.insert(key.clone(), RequiredModule { kind: m.kind, human_readable_name: m.human_readable_name.clone(), return_type: m.return_type })
-        if group.imports.get_view(key) is .Some(old) {
-            group.imports.insert(key.clone(), RequiredTypes { name: old.name, cyclic: old.cyclic, exported_type_bindings: m.exported_type_bindings.clone() })
-        }
+        add_dependency(mut group, key, m.kind, m.human_readable_name, m.return_type, m.exported_type_bindings)
     }
     forget_check(mut w.runtime)
     w.types.set_counters(plan.counters.start(item))
@@ -244,6 +265,48 @@ priv fn check_item(mut w: Worker, plan: WorkPlan, slots: Vec<Mutex<ItemSlot>>, i
     failed
 }
 
+priv fn same_config(a: luau.config.Config, b: luau.config.Config) -> bool {
+    a.mode == b.mode && a.enabled_lint.warning_mask == b.enabled_lint.warning_mask && a.fatal_lint.warning_mask == b.fatal_lint.warning_mask &&
+        a.lint_errors == b.lint_errors && a.type_errors == b.type_errors && a.globals == b.globals
+}
+
+priv fn same_requires(a: RequireTraceResult, b: RequireTraceResult) -> bool {
+    if a.require_list != b.require_list || a.exprs.len() != b.exprs.len() { return false }
+    for i in 0..a.exprs.len() {
+        let x = a.exprs.values_view()[i]
+        let .Some(y) = b.exprs.get_view(a.exprs.keys_view()[i]) else { return false }
+        if x.name != y.name || x.optional != y.optional { return false }
+    }
+    true
+}
+
+/// Whether a check of `b` finds what one of `a` does. The syntax tree has the same ids if the text is the same.
+priv fn same_but_for_name(a: SolveGroup, b: SolveGroup) -> bool {
+    let x = a.sources[0]
+    let y = b.sources[0]
+    x.text == y.text && x.source.kind == y.source.kind && x.source.mode == y.source.mode &&
+        x.user_defined_classes == y.user_defined_classes && a.environments == b.environments && a.pending == b.pending &&
+        same_config(a.configs[0], b.configs[0]) && same_requires(x.trace, y.trace)
+}
+
+/// For each item, the first one that it equals. A module in a cycle isn't like one outside that requires the same.
+priv fn find_equal_items(items: [BuildItem], groups: [SolveGroup]) -> Vec<Option<u32>> {
+    let equals: Vec<Option<u32>> = Vec.filled(items.len(), .None)
+    let seen: Map<u64, Vec<u32>> = Map.new()
+    for i in 0..items.len() {
+        // The text is only there if it says everything about how it was parsed.
+        if items[i].cyclic || items[i].members.len() != 1 || groups[i].sources[0].text.is_empty() { continue }
+        let length = groups[i].sources[0].text.len()
+        if seen.get_view(length) is .Some(others) {
+            for k in 0..others.len() {
+                if equals[i].is_none() && same_but_for_name(groups[others[k]], groups[i]) { equals[i] = .Some(others[k]) }
+            }
+        }
+        if equals[i].is_none() { seen.push_entry(length, i.to_u32()) }
+    }
+    equals
+}
+
 /// Which items wait for which. A module that requires a later one, in a cycle of modules that return, goes without it.
 priv fn plan_work(f: Frontend, items: [BuildItem], groups: [SolveGroup], globals: GlobalTypes, options: FrontendOptions, workers: u64, progress: bool) -> (WorkPlan, WorkBoard) {
     let plan = WorkPlan { globals, solver: f.solver, options, counters: ItemCounters.new(f.types, items.len()), next_def: f.next_def, workers, progress,
@@ -253,7 +316,14 @@ priv fn plan_work(f: Frontend, items: [BuildItem], groups: [SolveGroup], globals
         plan.owners.push(item.members.clone())
         plan.dependents.push([])
     }
+    plan.equals = if options.check_equal_modules_once { find_equal_items(items, groups) } else { Vec.filled(items.len(), .None) }
     for i in 0..groups.len() {
+        if plan.equals[i] is .Some(original) {
+            plan.dependents[original].push(i.to_u32())
+            board.waiting[i] = 1
+            plan.weights.push(1)
+            continue
+        }
         let seen: Set<u32> = Set.new()
         for (_, dep, _) in groups[i].pending {
             if !seen.insert(dep) { continue }
@@ -275,9 +345,8 @@ priv fn plan_work(f: Frontend, items: [BuildItem], groups: [SolveGroup], globals
     (move plan, move board)
 }
 
-/// Checks the items, which are in the order for one thread, and records their results.
-priv fn check_items_apart(mut f: Frontend, items: [BuildItem], options: FrontendOptions, workers: u64, progress: bool) -> bool
-    needs { FileResolver, ConfigResolver, FrontendCallbacks, std.tasks.Tasks } fails { InternalCompilerError } {
+/// Takes what each item needs out of the frontend, in the order for one thread.
+priv fn prepare_items(mut f: Frontend, items: [BuildItem], options: FrontendOptions) -> Vec<SolveGroup> needs { FileResolver, ConfigResolver } {
     let members: RunMembers = RunMembers {}
     for i in 0..items.len() {
         for k in 0..items[i].members.len() { members.at.insert(items[i].members[k], (i.to_u32(), k.to_u32())) }
@@ -286,13 +355,172 @@ priv fn check_items_apart(mut f: Frontend, items: [BuildItem], options: Frontend
     let groups: Vec<SolveGroup> = []
     for i in 0..items.len() { groups.push(prepare_requires(f, items[i], i.to_u32(), members, options)) }
     for i in 0..items.len() { collect_sources(mut f, items[i], options, f.globals.global_scope, mut groups[i]) }
+    groups
+}
+
+/// The error with the name of the item's module, as `on_internal_error` gets it.
+priv fn report_failure(f: Frontend, item: BuildItem, error: InternalCompilerError) -> InternalCompilerError needs { FrontendCallbacks } {
+    let name: Option<Name> = if f.modules[item.members[0].raw] is .Some(node) { .Some(node.name) } else { .None }
+    let named = InternalCompilerError { module_name: name, ..error.clone() }
+    FrontendCallbacks.on_internal_error(named)
+    named
+}
+
+// One thread
+
+/// What is kept of an item for those that are the same but for the name.
+priv struct KeptItem { image: ModuleImage, checked: Vec<CheckedModule>, stats: FrontendStats, first: Counters }
+
+/// Checks the items one by one in the frontend's own store, in order, and records their results. This is what the results of
+/// several workers have to be like.
+priv fn check_items_here(mut f: Frontend, items: [BuildItem], options: FrontendOptions, progress: bool) -> bool
+    needs { FileResolver, ConfigResolver, FrontendCallbacks } fails { InternalCompilerError } {
+    let groups = prepare_items(mut f, items, options)
+    let equals: Vec<Option<u32>> = if options.check_equal_modules_once { find_equal_items(items, groups) } else { Vec.filled(items.len(), .None) }
+    for group in mut groups { for node in mut group.sources { node.text = [] } }
+    // The keys say which items to keep.
+    let kept: Map<u32, Option<KeptItem>> = Map.new()
+    for original in equals { if original is .Some(i) { kept.insert(i, .None) } }
+    let failure: Option<InternalCompilerError> = .None
+    let failed: u64 = 0
+    let stopped = false
+    for i in 0..items.len() {
+        if !stopped && failure.is_none() && FrontendCallbacks.cancelled() { stopped = true }
+        // The sources go back in any case.
+        if stopped || failure.is_some() { restore_sources(mut f, mut groups[i]); continue }
+        if equals[i] is .Some(original) { copy_kept_item(mut f, mut groups[i], items[i], kept, original) }
+        else {
+            match (try check_item_here(mut f, mut groups[i], items[i], i.to_u32(), i + 1 == items.len(), options, mut kept)) {
+                .Ok(finished) => { if !finished { stopped = true; continue } }
+                .Err(error) => { failure = .Some(error.clone()); failed = i; continue }
+            }
+        }
+        if progress && !FrontendCallbacks.progress(i + 1, items.len()) { stopped = true }
+    }
+    if failure is .Some(error) { fail report_failure(f, items[failed], error) }
+    !stopped
+}
+
+/// Answers whether the check came to its end. The item's types stay where the check began, without what only the check needed.
+priv fn check_item_here(mut f: Frontend, mut group: SolveGroup, item: BuildItem, index: u32, is_last: bool, options: FrontendOptions, mut kept: Map<u32, Option<KeptItem>>) -> bool
+    needs { FrontendCallbacks } fails { InternalCompilerError } {
+    for (key, dep) in required_modules(f, group) {
+        let .Some(node) = f.modules[dep.raw] else { continue }
+        let .Some(checked) = node.checked[check_slot(false)] else { continue }
+        let m = checked.module
+        add_dependency(mut group, key, m.kind, m.human_readable_name, m.return_type, m.exported_type_bindings)
+    }
+    forget_check(mut f.runtime)
+    let start = f.types.mark()
+    let stats = FrontendStats {}
+    // The scopes that know definitions by their ids go away with the check, so every module can start with the same id.
+    let next_def = f.next_def
+    let outcome = try check_prepared(mut f.types, mut f.runtime, mut stats, mut next_def, f.globals, f.solver, mut group, options)
+    restore_sources(mut f, mut group)
+    f.stats.add(stats)
+    let checked = outcome?
+    if (checked.any { result => result.module.cancelled }) { return false }
+    // Moving the results pays for itself when more modules follow.
+    if !is_last || kept.contains(index) {
+        // All names stay, so none has to be copied.
+        let base_names = f.types.names.len().to_u32()
+        let slots: Vec<u32> = []
+        let image = export_image(mut f.types, f.runtime, start, start, base_names, group.interfaces, group.error_nodes, mut slots, mut checked, item.members)
+        let last = f.types.mark().counters
+        f.types.rewind(start)
+        f.types.set_counters(last)
+        if kept.contains(index) { kept.insert(index, .Some(KeptItem { image: image.clone(), checked: checked.clone(), stats, first: start.counters })) }
+        place_results(mut f, mut image, mut checked)
+    } else { f.next_def = next_def }
+    record_results(mut f, item, move checked)
+    true
+}
+
+/// Puts the types of an item into the frontend's store, and has its modules refer to them.
+priv fn place_results(mut f: Frontend, mut image: ModuleImage, mut checked: Vec<CheckedModule>) {
+    let arena = f.types.arenas.len().to_u32()
+    let m = import_image(mut f.types, mut f.runtime, mut image, [], true)
+    settle_modules(mut f.types, mut m, arena, mut checked)
+}
+
+priv fn settle_modules(mut types: TypeStore, mut m: Importer, arena: u32, mut checked: Vec<CheckedModule>) {
+    // The types of the check itself are gone, but a module still has an arena for them.
+    let internal = types.new_arena()
+    types.freeze(internal)
+    for i in 0..checked.len() {
+        move_module(mut m, mut checked[i].module)
+        move_errors(mut m, mut checked[i].module.errors)
+        checked[i].module.interface_types = ArenaId { raw: arena + i.to_u32() }
+        checked[i].module.internal_types = internal
+    }
+}
+
+priv fn record_results(mut f: Frontend, item: BuildItem, move checked: Vec<CheckedModule>) {
+    let results = move checked
+    results.reverse()
+    for id in item.members {
+        let .Some(result) = (try results.pop()).ok() else { break }
+        record_result(mut f, id, check_slot(false), move result)
+    }
+}
+
+/// The modules that `group.pending` stands for.
+priv fn required_modules(f: Frontend, group: SolveGroup) -> Vec<(str, ModuleId)> {
+    let out: Vec<(str, ModuleId)> = []
+    for (key, _, _) in group.pending { if f.nodes.lookup(key) is .Some(id) { out.push((key.clone(), id)) } }
+    out
+}
+
+priv fn add_dependency(mut group: SolveGroup, key: str, kind: SourceCodeType, human_readable_name: str, return_type: Option<TypePackId>, exported: Map<Name, TypeFun>) {
+    group.dependencies.insert(key.clone(), RequiredModule { kind, human_readable_name: human_readable_name.clone(), return_type })
+    if group.imports.get_view(key) is .Some(old) {
+        group.imports.insert(key.clone(), RequiredTypes { name: old.name, cyclic: old.cyclic, exported_type_bindings: exported.clone() })
+    }
+}
+
+priv fn copy_kept_item(mut f: Frontend, mut group: SolveGroup, item: BuildItem, kept: Map<u32, Option<KeptItem>>, original: u32) {
+    let node: view SourceNode = group.sources[0]
+    let owner = node.id
+    let to = node.name
+    let human_readable_name = node.source.human_readable_name.clone()
+    restore_sources(mut f, mut group)
+    let .Some(entry) = kept.get_view(original) else { return }
+    let .Some(k) = entry else { return }
+    let last = f.types.mark().counters
+    let m = Renamer { from: k.checked[0].module.name, to, old: k.first, counted: k.image.counted, new: last }
+    let image = renamed_image(k.image, mut m, owner, human_readable_name)
+    let checked = renamed_results(k.checked, mut m, human_readable_name)
+    f.stats.add(FrontendStats { time_check: 0.0, time_lint: 0.0, ..k.stats })
+    place_results(mut f, mut image, mut checked)
+    for n in 0..5 { last.at[n] += image.counted.at[n] }
+    f.types.set_counters(last)
+    record_results(mut f, item, move checked)
+}
+
+priv fn renamed_results(checked: [CheckedModule], mut m: Renamer, human_readable_name: str) -> Vec<CheckedModule> {
+    let copy = checked.to_vec()
+    for result in mut copy {
+        move_module(mut m, mut result.module)
+        move_errors(mut m, mut result.module.errors)
+        result.module.human_readable_name = human_readable_name.clone()
+    }
+    copy
+}
+
+// Several threads
+
+/// Checks the items, which are in the order for one thread, and records their results.
+priv fn check_items_apart(mut f: Frontend, items: [BuildItem], options: FrontendOptions, workers: u64, progress: bool) -> bool
+    needs { FileResolver, ConfigResolver, FrontendCallbacks, std.tasks.Tasks } fails { InternalCompilerError } {
+    let groups = prepare_items(mut f, items, options)
     let (plan, start) = plan_work(f, items, groups, f.globals, options, workers, progress)
+    for group in mut groups { for node in mut group.sources { node.text = [] } }
     let ready = start.ready.len()
     let slots: Vec<Mutex<ItemSlot>> = Vec.new_linear()
     for group in move groups { slots.push_linear(Mutex.new(ItemSlot { group: .Some(move group) })) }
     let board = Mutex.new(move start)
     let work = std.sync.Semaphore.new(ready)
-    std.tasks.parallel_for(workers) { i => work_on_items(f.types, f.runtime, plan, slots, board, work) }
+    std.tasks.parallel_for(workers) { _ => work_on_items(f.types, f.runtime, plan, slots, board, work) }
 
     let over = Mutex.into_inner(move board)
     let placed: Vec<Option<IdStart>> = Vec.filled(items.len(), .None)
@@ -307,17 +535,13 @@ priv fn check_items_apart(mut f: Frontend, items: [BuildItem], options: Frontend
         if position == over.failed && slot.failure is .Some(error) {
             renumber.count_on(position, f.types.mark().counters)
             let message = std.bytes.of_str(error.message)
-            renumber_message(mut message, renumber)
+            renumber_message(mut message) { kind, i => renumber.apply(kind, i) }
             failure = .Some(InternalCompilerError { message: std.text.from_utf8_lossy(message), ..error.clone() })
         }
         position += 1
     }
     if failure is .Some(error) {
-        let InternalCompilerError { kind, message, location, .. } = error
-        let name: Option<Name> = if f.modules[items[over.failed].members[0].raw] is .Some(node) { .Some(node.name) } else { .None }
-        let named = InternalCompilerError { kind, message, module_name: name, location }
-        FrontendCallbacks.on_internal_error(named)
-        fail named
+        fail report_failure(f, items[over.failed], error)
     }
     !over.cancelled
 }
@@ -336,21 +560,11 @@ priv fn merge_item(mut f: Frontend, item: BuildItem, mut slot: ItemSlot, positio
     let arena = f.types.arenas.len().to_u32()
     let last = f.types.mark().counters
     renumber.count_on(position, last)
-    let m = import_image(mut f.types, mut f.runtime, image, placed, true, std.mem.replace(mut renumber, Renumber {}))
+    let m = import_image(mut f.types, mut f.runtime, mut image, placed, true, std.mem.replace(mut renumber, Renumber {}))
     for k in 0..5 { last.at[k] += image.counted.at[k] }
     f.types.set_counters(last)
-    // The types of the check itself are gone, but a module still has an arena for them.
-    let internal = f.types.new_arena()
-    f.types.freeze(internal)
-    slot.checked.reverse()
-    for i in 0..item.members.len() {
-        let .Some(result) = (try slot.checked.pop()).ok() else { break }
-        move_module(mut m, mut result.module)
-        move_errors(mut m, mut result.module.errors)
-        result.module.interface_types = ArenaId { raw: arena + i.to_u32() }
-        result.module.internal_types = internal
-        record_result(mut f, item.members[i], check_slot(false), move result)
-    }
+    settle_modules(mut f.types, mut m, arena, mut slot.checked)
+    record_results(mut f, item, std.mem.take(mut slot.checked))
     renumber = std.mem.replace(mut m.renumber, Renumber {})
     .Some(first)
 }

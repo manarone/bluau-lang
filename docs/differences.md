@@ -43,6 +43,12 @@ Everything else is meant to be identical. A difference belongs here only if it i
   generic a failed instantiation is reported for. Where autocomplete finds several bindings of one name in a scope, ours takes the
   newest, and upstream nearly always does.
 - **Suggestions are text.** The names that autocomplete suggests are UTF-8: other bytes in a table key become U+FFFD.
+- **Warnings at the same place.** Several warnings of one rule at one place keep the order of the source here, for example one
+  for each `return` of a function that can also end without. Upstream's sort may exchange them in a file with more than 16 warnings.
+- **The line of a stack overflow.** Most library functions run without a call frame of their own here, which makes them faster. So
+  when a recursion reaches the limit of 20,000 calls, the error comes at the next call of a Luau function, where upstream reports
+  it at a call of a library function in front of that. The message and the depth are the same. Next to the limit of 200 native calls
+  inside each other, a loop over `string.gmatch` can still run where upstream already fails.
 - **When the collector runs.** A step of a collection can come a little earlier or later than upstream's, because upstream also counts
   the buffers in which it builds strings. Scripts can see it in `gcinfo()`, in weak tables before a full collection, and in where
   a key goes that was removed and added again, which changes the order of `pairs`.

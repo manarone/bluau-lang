@@ -127,6 +127,20 @@ class Frames:
             return "local %s = function() %s = %s return %s end\nnote(%s(), %s)\n" % (k, v, self.value(have), v, k, v)
         return "X[count] = count\n"
 
+    def deep(self, f):
+        """A recursion of many calls, with something else at its end, that passes and returns different numbers of values."""
+        r = self.r
+        n = r.choice([5, 40, 190, 198, 199, 200, 201, 250, 3000, 19000, 19990, 19995, 20000, 25000])
+        end = r.choice(["return 1, 2, 3", "return", "error(\"deep\")", "error({ code = n })", "error(\"deep\", 2)", "return coroutine.yield(n)", "collectgarbage() return 7", "return #debug.traceback() > 0, debug.info(1, \"nl\")", "return pcall(f1, 1, 2)", "return %s(n)" % f, "return debug.info(3, \"nl\")", "return X + 1"])
+        params, again, back = r.choice([("n", "n - 1", "%s"), ("n, a, b", "n - 1, b", "%s"), ("n, a", "n - 1, a, 1, 2, 3", "%s"), ("n, ...", "n - 1, ...", "%s"), ("n, ...", "n - 1, n, ...", "%s") if n < 250 else ("n", "n - 1", "%s"), ("n", "n - 1", "(%s)"), ("n", "n - 1", "1 + %s"), ("n, a, b, c, d, e", "n - 1, n", "%s, n")])
+        call = "g(%s)" % again
+        if n <= 250:
+            call = r.choice([call, call, "pcall(g, %s)" % again, "coroutine.wrap(g)(%s)" % again, "g2(%s)" % again, "select(2, pcall(g, %s))" % again])
+        use = r.choice(["return " + back % call, "local x, y = %s return x, y, n" % call, "local x = %s if x then return x end return n" % call])
+        s = "do\nlocal g2\nlocal function g(%s)\nif n <= 0 then %s end\n%s\nend\n" % (params, end if end.startswith("return") or end.startswith("error") else "do %s end" % end, use)
+        s += "g2 = function(n, ...) local a, b, c = g(n, ...) return a, b, c end\n"
+        return s + "for i = 1, %d do note(\"deep\", %s) end\nend\n" % (r.choice([1, 3, 12]) if n < 3000 else 2, r.choice(["pcall(g, %d, 5)" % n, "pcall(g, %d)" % n, "coroutine.resume(coroutine.create(g), %d, X)" % n, "pcall(function() return (g(%d)) end)" % n]))
+
     def function(self, name, assign=False):
         r = self.r
         params = [self.fresh("p") for _ in range(r.choice([0, 1, 2, 2, 3, 5]))]
@@ -149,6 +163,8 @@ class Frames:
         for event in list(ARITH) + ["__eq", "__lt", "__le", "__len", "__unm", "__call", "__index", "__newindex", "__tostring", "__iter"]:
             if self.chance(0.85):
                 s += "M.%s = %s\n" % (event, r.choice(["f%d" % r.randrange(1, self.count + 1), self.function("")]) if event != "__iter" or self.chance(0.5) else "function(t) return f%d, t, 1 end" % r.randrange(1, self.count + 1))
+        if self.chance(0.4):
+            s += "fuel = 300\n" + self.deep("f%d" % r.randrange(1, self.count + 1))
         n = r.choice([1, 2, 5, 20])
         f = "f%d" % r.randrange(1, self.count + 1)
         s += "for i = 1, %d do\n" % n

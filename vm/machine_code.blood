@@ -11,6 +11,8 @@ namespace luau.vm
 
 /// Should this function be executed as machine code? Set while a frame goes on in machine code after a call.
 pub const LUA_CALLINFO_NATIVE: u32 = 4
+/// Machine code made this frame, and the function that called it waits in machine code at the address in `CallInfo.dest`.
+pub const LUA_CALLINFO_DIRECT: u32 = 256
 
 // What machine code asks for. Operands are in `MachineState`: `a` to `g` are numbers, mostly registers, and `x` and `y` are handles
 // or the bits of values. An operand that can be a register or a constant is negative for a constant: `-1 - index`.
@@ -81,8 +83,6 @@ pub const MC_SET_LIST: u32 = 28
 pub const MC_TYPEOF: u32 = 29
 /// Executes the instruction at position a, which doesn't jump.
 pub const MC_EXECUTE: u32 = 30
-/// a: LBF_*, x and y: numbers
-pub const MC_MATH: u32 = 31
 /// a: first result, b: values or -1, c: position
 pub const MC_GET_VARARGS: u32 = 32
 /// a: bytes, b: tag
@@ -121,6 +121,24 @@ pub struct MachineState {
     pub period: u32 = 64,
     /// How often a function has to run before `Host.promote_function` gets it, `NONE` for never.
     pub threshold: u32 = NONE,
+    pad: u32 = 0,
+    /// What machine code keeps while it waits for a request: the addresses of the first register, the call frame and the first
+    /// constant of the running function, and where the stack and the call frames were then. Entering it again finds everything out
+    /// again if these are elsewhere.
+    base: u64 = 0,
+    call: u64 = 0,
+    constants: u64 = 0,
+    stack_at: u64 = 0,
+    stack_size: u64 = 0,
+    frames_at: u64 = 0,
+    frame_count: u64 = 0,
+    frames_end: u64 = 0,
+    /// The upper half of the address of all machine code
+    pub code_high: u64 = 0,
+    /// Values that don't fit the registers of the processor
+    pub spills: [u64; 23] = [0; 23],
+    /// Math functions that machine code calls
+    pub math: [u64; 18] = [0; 18],
 }
 
 /// Counts a call or an iteration, and returns whether it's one to look at. The interpreter does this all the time, so it is all that
@@ -129,26 +147,6 @@ pub struct MachineState {
 fn MachineState.tick(mut m: MachineState) -> bool {
     m.ticks -= 1
     m.ticks == 0
-}
-
-/// What one execution of machine code keeps while it waits for a request. Entering it again finds out the addresses again if the
-/// stack, the call frames or the pool of closures are elsewhere.
-@repr(C)
-pub struct MachineFrame {
-    /// Addresses of the running closure, of its function's instructions, of its upvalues, and of the call frame
-    pub closure: u64 = 0,
-    pub code: u64 = 0,
-    pub upvals: u64 = 0,
-    pub ci: u64 = 0,
-    /// Addresses of the first register and the first constant at the last request
-    pub base: u64 = 0,
-    pub constants: u64 = 0,
-    /// Values that don't fit the registers of the processor
-    pub spills: [u64; 23] = [0; 23],
-    /// Where the stack, the call frames and the closures were when the addresses were found out
-    pub stack: u64 = 0,
-    pub frames: u64 = 0,
-    pub closures: u64 = 0,
 }
 
 /// Moves the stack and the pools at the requests, so that code which uses an address from before one is found out. Large ones
@@ -218,6 +216,14 @@ fn Vm.enter_loop(mut vm: Vm, target: u64) -> bool {
     true
 }
 
+/// The frame `ci` goes on in the interpreter, and returns from there. If `pcall` was waiting for it in machine code, the interpreter has
+/// to finish that. (A frame that machine code made has no more than these flags.)
+fn Thread.leave_machine_code(mut th: Thread, ci: u64) {
+    let flags = th.base_ci[ci].flags
+    if flags & LUA_CALLINFO_DIRECT != 0 && th.base_ci[ci - 1].flags & LUA_CALLINFO_PCALL != 0 { flags |= LUA_CALLINFO_RETURN | LUA_CALLINFO_PROTECTED }
+    th.base_ci[ci].flags = flags & ~(LUA_CALLINFO_NATIVE | LUA_CALLINFO_DIRECT)
+}
+
 /// Where the machine code of the current frame starts or goes on, or 0 if it has to be interpreted.
 fn Vm.machine_code_start(mut vm: Vm) -> u64 needs { Host } {
     let ci = vm.cur.ci
@@ -227,7 +233,7 @@ fn Vm.machine_code_start(mut vm: Vm) -> u64 needs { Host } {
     if !started && vm.heap.protos[p].exectarget == 0 { vm.count_work(p, std.num.min(vm.heap.protos[p].code.len(), CALL_WORK)) }
     if vm.heap.protos[p].exectarget == 0 || vm.cur.singlestep || (started && frame.flags & LUA_CALLINFO_NATIVE == 0) ||
         vm.heap.protos[p].execdata[frame.savedpc] == NONE {
-        vm.cur.base_ci[ci].flags &= ~LUA_CALLINFO_NATIVE
+        vm.cur.leave_machine_code(ci)
         return 0
     }
     vm.cur.base_ci[ci].flags |= LUA_CALLINFO_NATIVE
@@ -241,14 +247,26 @@ fn Vm.machine_code_start(mut vm: Vm) -> u64 needs { Host } {
 /// Executes machine code from the address `start` on.
 @inline(never)
 fn Vm.run_machine_code(mut vm: Vm, start: u64) -> MachineExit needs { Host } fails { LuaError } {
-    let frame = MachineFrame {}
-    let resume = start
+    // other machine code can be waiting for a request, with values that it will want back
+    let spills = vm.machine.spills
     vm.machine.stale = 1
+    let exit = vm.serve_machine_code(start) catch { e => {
+        vm.machine.spills = spills
+        vm.machine.stale = 1
+        fail e
+    } }
+    vm.machine.spills = spills
+    vm.machine.stale = 1
+    exit
+}
+
+fn Vm.serve_machine_code(mut vm: Vm, start: u64) -> MachineExit needs { Host } fails { LuaError } {
+    let resume = start
     loop {
         if vm.heap.shuffle == .On { vm.shuffle_memory() }
         // serving a request can execute other machine code, which leaves its own address
         vm.machine.resume = resume
-        let request = Host.enter_machine_code(mut vm, mut frame)
+        let request = Host.enter_machine_code(mut vm)
         resume = vm.machine.resume
         // one by one: a load of several that were just stored one by one would have to wait for them
         let ma = vm.machine.a
@@ -259,10 +277,16 @@ fn Vm.run_machine_code(mut vm: Vm, start: u64) -> MachineExit needs { Host } fai
         let y = vm.machine.y
         let base = vm.cur.base
         match request {
-            MC_RETURNED => { return .Over },
+            MC_RETURNED => {
+                if !vm.finish_coroutine() { return .Over }
+                resume = vm.machine_code_start()
+                if resume == 0 { return .Switched }
+                vm.machine.stale = 1
+            },
             MC_SWITCH => { return .Switched },
             MC_INTERPRET => {
-                vm.cur.base_ci[vm.cur.ci].flags &= ~LUA_CALLINFO_NATIVE
+                let ci = vm.cur.ci
+                vm.cur.leave_machine_code(ci)
                 return .Interpret
             },
             MC_PCALL_RETURNED => {
@@ -276,6 +300,17 @@ fn Vm.run_machine_code(mut vm: Vm, start: u64) -> MachineExit needs { Host } fai
                 let ci = vm.cur.ci
                 let pc = vm.cur.base_ci[ci].savedpc.to_u64()
                 let argtop = if mb == -1 { vm.cur.top } else { ra + 1 + mb.to_u64() }
+                if vm.cur.base_ci[ci].p.is_none() {
+                    // machine code calls the target of `pcall`, which needs more space than there is
+                    vm.cur.top = argtop
+                    let entered = vm.precall(ra, mc)?
+                    assert entered == PCRLUA
+                    vm.cur.base_ci[vm.cur.ci].flags |= LUA_CALLINFO_RETURN | LUA_CALLINFO_PROTECTED
+                    resume = vm.machine_code_start()
+                    if resume == 0 { return .Switched }
+                    vm.machine.stale = 1
+                    continue
+                }
                 if mc <= 3 && vm.cur.stack[ra].tag == LUA_TFUNCTION && vm.heap.closures[vm.cur.stack[ra].bits].is_c && is_quick(vm.heap.closures[vm.cur.stack[ra].bits].f) {
                     let n = quick_native(vm.heap.closures, vm.heap.tables, vm.heap.strings, mut vm.rngstate, mut vm.cur.stack, ra, argtop - ra - 1, mc)
                     if n != 0 {
@@ -287,8 +322,7 @@ fn Vm.run_machine_code(mut vm: Vm, start: u64) -> MachineExit needs { Host } fai
                 let how = vm.op_call(ra, argtop, mc, pc)?
                 if how == CALL_STOPPED { return .Over }
                 resume = vm.machine_code_start()
-                // another thread can have too few slots behind its stack for the interpreter
-                if resume == 0 || vm.cur.stack.len() < vm.cur.stacksize + STACK_SLACK { return .Switched }
+                if resume == 0 { return .Switched }
                 if how == CALL_ENTERED { vm.machine.stale = 1 }
             },
             MC_INTERRUPT => { if vm.op_interrupt(ma.to_u64())? { return .Over } },
@@ -341,9 +375,7 @@ fn Vm.run_machine_code(mut vm: Vm, start: u64) -> MachineExit needs { Host } fai
                 let t = TableId { raw: x.to_u32() }
                 // (TM flags are not used for this)
                 let slot = vm.heap.tables[t.raw].find_num(ma)
-                if slot == NO_SLOT {
-                    slot = vm.heap.tables[t.raw].insert_key(mut vm.heap.spare, mut vm.heap.totalbytes, mut vm.heap.memcatbytes, vm.heap.strings, vm.heap.alloc_limit, Value.num(ma.to_f64()))
-                }
+                if slot == NO_SLOT { slot = vm.heap.insert_key(t.raw.to_u64(), Value.num(ma.to_f64())) }
                 if slot == NO_SLOT { slot = vm.table_new_key(t, Value.num(ma.to_f64()))? }
                 // the answer is the slot's address relative to the array or, when negative, before the end of the nodes
                 vm.machine.result = if slot < NODE_SLOT { slot } else { NODE_BIT | node_of_slot(slot).to_u64() }
@@ -384,7 +416,7 @@ fn Vm.run_machine_code(mut vm: Vm, start: u64) -> MachineExit needs { Host } fai
                 let how = vm.machine_namecall(ma.to_u64())?
                 if how == CALL_STOPPED { return .Over }
                 resume = vm.machine_code_start()
-                if resume == 0 || vm.cur.stack.len() < vm.cur.stacksize + STACK_SLACK { return .Switched }
+                if resume == 0 { return .Switched }
                 if how == CALL_ENTERED { vm.machine.stale = 1 }
             },
             MC_FORG_LOOP => {
@@ -397,7 +429,7 @@ fn Vm.run_machine_code(mut vm: Vm, start: u64) -> MachineExit needs { Host } fai
                 let ci = vm.cur.ci
                 if vm.perform_cally(ra + 3, (mb & 0xff))? {
                     // the interpreter finishes the instruction and goes on from there
-                    vm.cur.base_ci[ci].flags &= ~LUA_CALLINFO_NATIVE
+                    vm.cur.leave_machine_code(ci)
                     return .Over
                 }
                 vm.cur.top = vm.cur.base_ci[vm.cur.ci].top.to_u64()
@@ -415,7 +447,6 @@ fn Vm.run_machine_code(mut vm: Vm, start: u64) -> MachineExit needs { Host } fai
             MC_SET_LIST => { vm.machine_set_list(ma, mb, mc, md)? },
             MC_TYPEOF => { vm.machine.result = vm.type_name_of(vm.reg(ma.to_u64())).raw.to_u64() },
             MC_EXECUTE => { vm.machine_execute(ma.to_u64())? },
-            MC_MATH => { vm.machine.result = machine_math(ma.to_u32(), std.f64.from_bits(x), y).to_bits() },
             MC_GET_VARARGS => {
                 let ci = vm.cur.base_ci[vm.cur.ci]
                 let ra = base + ma.to_u64()
@@ -453,9 +484,9 @@ fn Vm.machine_operand(vm: Vm, op: i32) -> Value { if op < 0 { vm.constant((-1 - 
 /// An indexing operation, which mostly ends in a table, for the register `dest`.
 fn Vm.machine_get(mut vm: Vm, obj: Value, key: Value, dest: u32) needs { Host } fails { LuaError } {
     if obj.is_table() {
-        let (owner, slot) = index_chain(vm.heap.tables, vm.heap.strings, vm.tmname[TM_INDEX], obj.bits, key)
-        if slot != ASK_SLOT { return vm.set_reg(dest.to_u64(), if slot == NO_SLOT { NIL } else { vm.heap.tables[owner].slot_value(slot) }) }
-        if vm.enter_index_tm(owner, key, dest) { return vm.finish_metamethod()? }
+        let (bits, rest) = vm.heap.value_get(vm.tmkey[TM_INDEX], obj.bits, key.bits, key.rest())
+        if tag_found(rest) != TAG_ASK { return vm.set_reg(dest.to_u64(), value_found(bits, rest)) }
+        if vm.enter_index_tm(bits, key, dest) { return vm.finish_metamethod()? }
     }
     let v = vm.val_get(obj, key)?
     vm.set_reg(dest.to_u64(), v)
@@ -463,12 +494,9 @@ fn Vm.machine_get(mut vm: Vm, obj: Value, key: Value, dest: u32) needs { Host } 
 
 fn Vm.machine_set(mut vm: Vm, obj: Value, key: Value, v: Value) needs { Host } fails { LuaError } {
     if obj.is_table() {
-        let slot = vm.heap.set_in_chain(vm.tmname[TM_NEWINDEX], obj.bits, key, v)
-        if slot < ASK_SLOT { return }
-        if slot == ASK_SLOT {
-            let (owner, _) = newindex_chain(vm.heap.tables, vm.heap.strings, vm.tmname[TM_NEWINDEX], obj.bits, key)
-            if vm.enter_newindex_tm(owner, key, v) { return vm.finish_metamethod()? }
-        }
+        let slot = vm.set_quickly(obj.bits, key, v)
+        if slot < ASK { return }
+        if vm.enter_newindex_tm(slot & 0xffffffff, key, v) { return vm.finish_metamethod()? }
     }
     vm.val_set(obj, key, v)?
 }
@@ -497,7 +525,7 @@ fn Vm.machine_fastcall(mut vm: Vm, id: u32, result: i32, first: i32, second: i32
             }
         }
     }
-    if id == luau.bytecode.LBF_TABLE_UNPACK && wanted == LUA_MULTRET && a.tag == LUA_TTABLE && n <= 3 && (n < 2 || b.is_num()) && (n < 3 || c.is_num()) {
+    if id == luau.bytecode.LBF_TABLE_UNPACK && wanted == LUA_MULTRET && a.tag == LUA_TTABLE && n >= 1 && n <= 3 && (n < 2 || b.is_num()) && (n < 3 || c.is_num()) {
         let first = if n < 2 { 1 } else { num_to_int(b.as_num()) }
         let last = if n < 3 { UNPACK_ALL } else { num_to_int(c.as_num()).to_i64() }
         if vm.heap.tables[a.bits].unpack_to(mut vm.cur, ra, first, last, 0) { return (vm.cur.top - ra).to_i32() }
@@ -618,14 +646,13 @@ fn Vm.machine_get_field(mut vm: Vm, insn: u32, pc: u64) needs { Host } fails { L
     let obj = vm.reg(insn_b(insn))
     let last = NONE.to_u64()
     if obj.is_table() {
-        let key = vm.constant(vm.code_at(pc - 1)).bits
-        let (owner, slot) = index_chain_str(vm.heap.tables, vm.heap.strings, vm.tmname[TM_INDEX], obj.bits, key, insn_c(insn))
-        last = owner
-        if slot != ASK_SLOT {
-            vm.set_reg(insn_a(insn), if slot == NO_SLOT { NIL } else { vm.heap.tables[owner].node[slot - NODE_SLOT].val })
-            if slot != NO_SLOT { vm.patch_c(pc, node_of_slot(slot)) }
+        let (bits, rest) = field_get(vm.heap.tables, vm.tmkey[TM_INDEX], obj.bits, vm.constant(vm.code_at(pc - 1)).str_key())
+        if tag_found(rest) != TAG_ASK {
+            vm.set_reg(insn_a(insn), value_found(bits, rest))
+            if tag_found(rest) != LUA_TNIL { vm.patch_c(pc, (rest >> 40).to_i32()) }
             return
         }
+        last = bits
     } else if obj.tag == LUA_TVECTOR {
         let name: [u8] = vm.heap.strings[vm.constant(vm.code_at(pc - 1)).bits].bytes()
         // fast-path: quick case-insensitive comparison with "X"/"Y"/"Z"
@@ -645,15 +672,12 @@ fn Vm.machine_set_field(mut vm: Vm, insn: u32, pc: u64) needs { Host } fails { L
     if obj.is_table() {
         let key = vm.constant(vm.code_at(pc - 1))
         let v = vm.reg(insn_a(insn))
-        let slot = vm.heap.set_in_chain(vm.tmname[TM_NEWINDEX], obj.bits, key, v)
-        if slot < ASK_SLOT {
-            vm.patch_c(pc, node_of_slot(slot))
+        let slot = vm.heap.field_set(vm.tmkey[TM_NEWINDEX], obj.bits, key.str_key(), v.bits, v.rest())
+        if slot < ASK {
+            vm.patch_c(pc, slot.to_i32())
             return
         }
-        if slot == ASK_SLOT {
-            let (owner, _) = newindex_chain(vm.heap.tables, vm.heap.strings, vm.tmname[TM_NEWINDEX], obj.bits, key)
-            last = owner
-        }
+        last = slot & 0xffffffff
     }
     if vm.op_set_field(insn, pc, last)? { vm.finish_metamethod()? }
 }
@@ -670,38 +694,16 @@ fn Vm.finish_metamethod(mut vm: Vm) needs { Host } fails { LuaError } {
 fn Vm.machine_method(mut vm: Vm, insn: u32, pc: u64) needs { Host } fails { LuaError } {
     let obj = vm.reg(insn_b(insn))
     if obj.is_table() {
-        let key = vm.constant(vm.code_at(pc - 1)).bits
-        let (owner, slot) = index_chain_str(vm.heap.tables, vm.heap.strings, vm.tmname[TM_INDEX], obj.bits, key, insn_c(insn))
-        if slot < ASK_SLOT {
+        let (bits, rest) = field_get(vm.heap.tables, vm.tmkey[TM_INDEX], obj.bits, vm.constant(vm.code_at(pc - 1)).str_key())
+        if tag_found(rest) != TAG_ASK && tag_found(rest) != LUA_TNIL {
             // note: order of copies allows us to handle when ra+1 is the object register
             vm.set_reg(insn_a(insn) + 1, obj)
-            vm.set_reg(insn_a(insn), vm.heap.tables[owner].node[slot - NODE_SLOT].val)
-            vm.patch_c(pc, node_of_slot(slot))
+            vm.set_reg(insn_a(insn), value_found(bits, rest))
+            vm.patch_c(pc, (rest >> 40).to_i32())
             return
         }
     }
     vm.op_namecall(insn, pc)?
-}
-
-/// `INVOKE_LIBM` for the binary logarithm, which has no builtin of its own.
-pub const MC_MATH_LOG2: u32 = 256
-
-/// The math functions that machine code has no instructions for. `y` has the bits of the second operand, which is an integer for
-/// `math.ldexp`.
-fn machine_math(id: u32, x: f64, y: u64) -> f64 {
-    match id {
-        luau.bytecode.LBF_MATH_POW => num_pow(x, std.f64.from_bits(y)),
-        luau.bytecode.LBF_MATH_FMOD => luau.vm.kernel.math_fmod(x, std.f64.from_bits(y)),
-        luau.bytecode.LBF_MATH_ATAN2 => luau.libm.atan2(x, std.f64.from_bits(y)),
-        luau.bytecode.LBF_MATH_LDEXP => luau.vm.kernel.math_ldexp(x, y.to_u32().to_i32()),
-        luau.bytecode.LBF_MATH_SINH => luau.libm.sinh(x),
-        luau.bytecode.LBF_MATH_COSH => luau.libm.cosh(x),
-        luau.bytecode.LBF_MATH_TANH => luau.libm.tanh(x),
-        luau.bytecode.LBF_MATH_LOG10 => luau.libm.log10(x),
-        luau.bytecode.LBF_MATH_ROUND => num_round(x),
-        MC_MATH_LOG2 => luau.libm.log2(x),
-        _ => transcendental(id, x),
-    }
 }
 
 /// The memory that all machine code of a VM is in, one range of addresses that is only backed by memory where it is used. The code
@@ -716,6 +718,10 @@ pub struct CodeArena {
     /// The length of the shared code, and where its routines start
     pub shared_bytes: u64 = 0,
     pub shared: Vec<u32> = [],
+    /// `Closure.entry` for functions that aren't known to have machine code
+    pub slow_call: u64 = 0,
+    /// Where the function starts that reads memory for `luau.native`
+    pub peek: u64 = 0,
 }
 
 /// Memory with the machine code of functions that were compiled together.
@@ -740,12 +746,28 @@ pub fn Vm.is_code_running(vm: Vm, block: u32) -> bool {
     false
 }
 
-/// Makes a function interpreted from now on.
-pub fn Heap.disable_machine_code(mut h: Heap, p: u32) {
-    h.unused_code.push(h.protos[p].execblock)
-    h.protos[p].exectarget = 0
-    h.protos[p].execdata = []
-    h.protos[p].execguards = []
+/// Makes a function interpreted from now on, also where it waits for calls that it made.
+pub fn Vm.disable_machine_code(mut vm: Vm, p: u32) {
+    vm.heap.unused_code.push(vm.heap.protos[p].execblock)
+    vm.heap.protos[p].exectarget = 0
+    vm.heap.protos[p].execdata = []
+    vm.heap.protos[p].execguards = []
+    vm.heap.forget_entries(p)
+    vm.cur.return_slowly(p)
+    for i in 0..vm.heap.threads.len() { vm.heap.threads[i].state.return_slowly(p) }
+}
+
+/// Makes calls of a function from machine code look for its current version again.
+pub fn Heap.forget_entries(mut h: Heap, p: u32) {
+    h.protos[p].callentry = 0
+    let slow = h.code_arena.slow_call
+    for c in mut h.closures { if !c.is_c && c.p.raw == p { c.entry = slow } }
+}
+
+/// Calls that the function `p` made in this thread come back to it in the way that finds out how it goes on.
+fn Thread.return_slowly(mut th: Thread, p: u32) {
+    let above = if th.base_ci.len() == 0 { 0 } else { th.ci + 1 }
+    for i in 1..above { if th.base_ci[i - 1].p.raw == p { th.base_ci[i].flags &= ~LUA_CALLINFO_DIRECT } }
 }
 
 /// Gives every pool and the stack another address.
@@ -786,11 +808,12 @@ pub struct LayoutSamples {
     pub upvals: Vec<UpVal>,
     pub udata: Vec<Udata>,
     pub buffers: Vec<Buffer>,
+    pub threads: Vec<ThreadSlot>,
     pub frames: Vec<CallInfo>,
 }
 
 pub fn LayoutSamples.new() -> LayoutSamples {
-    let s = LayoutSamples { strings: [], tables: [], marks: [1, 6], closures: [], protos: [], upvals: [], udata: [], buffers: [], frames: [] }
+    let s = LayoutSamples { strings: [], tables: [], marks: [1, 6], closures: [], protos: [], upvals: [], udata: [], buffers: [], threads: [], frames: [] }
     // the second one shows the size as well
     for _ in 0..2 {
         s.strings.push(Str { memcat: 1, atom: 2, hash: 3, next: 4, len: 5, few: [6; 24], many: Vec.filled(7, 0u8) })
@@ -800,7 +823,7 @@ pub fn LayoutSamples.new() -> LayoutSamples {
         })
         s.closures.push(Closure {
             memcat: 2, is_c: true, nupvalues: 3, stacksize: 4, preload: false, env: TableId { raw: 5 }, p: ProtoId { raw: 6 }, f: 7, cont: 8, debugname: StrId { raw: 9 },
-            upvals: Vec.filled(10, NIL),
+            upvals: Vec.filled(10, NIL), entry: 11,
         })
         let p = Proto.vacant()
         p.memcat = 2
@@ -818,6 +841,7 @@ pub fn LayoutSamples.new() -> LayoutSamples {
         p.funid = 13
         p.optimized = ProtoId { raw: 14 }
         p.deoptimized = ProtoId { raw: 15 }
+        p.callentry = 16
         s.protos.push(move p)
         s.upvals.push(UpVal {
             marked: 1, memcat: 2, markedopen: false, open: true, thread: ThreadId { raw: 3 }, index: 4, prev: UpvalId { raw: 5 }, next: UpvalId { raw: 6 },
@@ -825,6 +849,21 @@ pub fn LayoutSamples.new() -> LayoutSamples {
         })
         s.udata.push(Udata { marked: 1, memcat: 2, tag: 3, metatable: TableId { raw: 4 }, data: Vec.filled(5, 0u8) })
         s.buffers.push(Buffer { marked: 1, memcat: 2, data: Vec.filled(3, 0u8) })
+        let th = Thread.vacant()
+        th.status = 1
+        th.activememcat = 2
+        th.isactive = true
+        th.top = 3
+        th.base = 4
+        th.ci = 5
+        th.stack = Vec.filled(6, NIL)
+        th.stacksize = 7
+        th.base_ci = Vec.filled(8, NO_CALL)
+        th.nccalls = 9
+        th.baseccalls = 10
+        th.openupval = UpvalId { raw: 11 }
+        th.namecall = StrId { raw: 12 }
+        s.threads.push(ThreadSlot { marked: 13, memcat: 14, wrapped: true, waits: true, resumer: ThreadId { raw: 15 }, gt: TableId { raw: 16 }, state: move th })
         s.frames.push(CallInfo { base: 1, func: 2, top: 3, p: ProtoId { raw: 4 }, savedpc: 5, nresults: -6, flags: 7, dest: 8 })
     }
     s

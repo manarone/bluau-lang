@@ -21,5 +21,3 @@ Known gaps, with what is known about them. Delete an entry in the commit that cl
   prints `false not enough memory` upstream. `bluau` stops with the trap `arena_out_of_memory` and status 101, because a Blood
   allocation can't fail. Without a limit the system kills both. The VM already raises this error when an allocation is larger than
   `heap.alloc_limit`, and type functions keep that at what is left of a budget: a command could do the same with `RLIMIT_AS`.
-- **Parallel checking.** Queued checks run serially. To support a host task executor, separate
-  the mutable arenas of independent components and merge their results in dependency order.

@@ -7,7 +7,9 @@ namespace luau.codegen
 //   r14  the first register of the running function, as in upstream's code
 //   r13  the pool of tables
 //   r12  the constants of the running function, as in upstream's code
-//   rbp  MachineFrame, with the spilled values
+//   rbp  its call frame
+//
+// Spilled values are in MachineState.
 //
 // Machine code never calls into the VM. It leaves with a request in eax, after noting where it goes on, and the function that
 // entered it does what was asked and enters it again there. That loses all registers. See vm/machine_code.blood.
@@ -18,9 +20,11 @@ namespace luau.codegen
 // results of instructions like GET_ARR_ADDR are such addresses.
 const R_MACHINE_X64: RegisterX64 = R15
 const R_TABLES_X64: RegisterX64 = R13
-const R_FRAME_X64: RegisterX64 = RBP
+const R_CALL_X64: RegisterX64 = RBP
 
 const LUA_CALLINFO_NATIVE_BIT: i32 = 4
+/// The flags of a frame that another function's machine code made and waits for
+const DIRECT_CALL: i32 = 260
 
 /// What an address is needed of. The pools hold the first ones; the others are the memory that an object owns.
 @derive(Copy, Eq)
@@ -56,7 +60,8 @@ fn emit_object_address(mut build: AssemblyBuilderX64, to: RegisterX64, named: Re
             build.add(to, machine_qword(VM_UPVALS))
         }
         .Closure => {
-            build.imul_imm(to, handle, SIZEOF_BLUAU_CLOSURE)
+            if to != handle { build.mov(to, handle) }
+            build.shl(to, BLUAU_CLOSURE_SIZE_LOG2)
             build.add(to, machine_qword(VM_CLOSURES))
         }
         .Proto => {
@@ -65,6 +70,25 @@ fn emit_object_address(mut build: AssemblyBuilderX64, to: RegisterX64, named: Re
         }
     }
 }
+
+/// The address of the running closure. Its value is in the stack, at the start of the call.
+fn emit_running_closure(mut build: AssemblyBuilderX64, to: RegisterX64) {
+    build.mov(dword_reg(to), dword(R_CALL_X64, BLUAU_CI_FUNC))
+    build.shl(to, TVALUE_SIZE_LOG2)
+    build.add(to, machine_qword(VM_STACK))
+    build.mov(dword_reg(to), dword(to, TVALUE_VALUE))
+    emit_object_address(mut build, to, to, .Closure)
+}
+
+/// The same for the code of a function, where it is directly in front of the registers unless there are variable arguments.
+fn IrLoweringX64.load_running_closure(mut l: IrLoweringX64, to: RegisterX64) {
+    if l.function.proto.is_vararg { return emit_running_closure(mut l.build, to) }
+    l.build.mov(dword_reg(to), dword(R_BASE_X64, TVALUE_VALUE - SIZEOF_TVALUE))
+    emit_object_address(mut l.build, to, to, .Closure)
+}
+
+/// The address of an instruction of the running function, whose slot for a lookup the machine code reads and writes.
+fn IrLoweringX64.instruction_address(l: IrLoweringX64, pcpos: i32) -> i64 { (l.function.proto.code_at + pcpos.to_u64() * 4).to_i64() }
 
 /// The address of an object that stays in a register for the instructions after the one that computed it, because most guards come in
 /// groups. It is dropped at the end of the block, at a request, and when somebody needs the register.
@@ -171,18 +195,6 @@ fn request_operand(op: IrOp) -> i32 {
     vm_reg_op(op)
 }
 
-/// Stores a number for a request.
-fn IrLoweringX64.set_number_operand(mut l: IrLoweringX64, offset: i32, op: IrOp) {
-    if op.kind() == .Inst {
-        l.build.vmovsd(machine_qword(offset), l.reg_op(op))
-        return
-    }
-    let tmp = l.scoped_reg(.Xmmword)
-    defer { tmp.drop(mut l) }
-    l.build.vmovsd(tmp.reg, l.mem_reg_double_op(op))
-    l.build.vmovsd(machine_qword(offset), tmp.reg)
-}
-
 /// The handle of a constant that is a string, if it is known now. The function keeps its constants alive, so it doesn't change.
 fn IrLoweringX64.string_handle(l: IrLoweringX64, op: IrOp) -> Option<i32> {
     if op.kind() != .VmConst || l.function.proto.string_handles.is_empty() { return .None }
@@ -205,8 +217,8 @@ fn IrLoweringX64.unsupported(mut l: IrLoweringX64) -> bool {
 
 /// The table's node that the running instruction expects its key in.
 priv fn IrLoweringX64.emit_slot_node(mut l: IrLoweringX64, result: RegisterX64, tmp: RegisterX64, table: RegisterX64, pcpos: i32) {
-    l.build.mov(tmp, qword(R_FRAME_X64, FRAME_CODE))
-    l.build.movzx(dword_reg(tmp), byte_ptr(tmp, pcpos * SIZEOF_INSTRUCTION + OFFSET_OF_INSTRUCTION_C))
+    l.build.mov64(tmp, l.instruction_address(pcpos))
+    l.build.movzx(dword_reg(tmp), byte_ptr(tmp, OFFSET_OF_INSTRUCTION_C))
     l.build.and_(byte_reg(tmp), byte_ptr(table, TABLE_NODEMASK8))
     l.build.shl(dword_reg(tmp), LUA_NODE_SIZE_LOG2)
     l.build.mov(result, qword(table, TABLE_NODE + VEC_DATA))
@@ -221,7 +233,7 @@ fn IrLoweringX64.lower_bluau_memory_inst(mut l: IrLoweringX64, inst: IrInst, ind
     match inst.cmd {
         .LOAD_ENV => {
             let result = l.define(index, l.alloc_reg(.Qword, index))
-            l.build.mov(result, qword(R_FRAME_X64, FRAME_CLOSURE))
+            l.load_running_closure(result)
             l.build.mov(dword_reg(result), dword(result, BLUAU_CLOSURE_ENV))
         }
         .GET_SLOT_NODE_ADDR => {
@@ -249,7 +261,8 @@ fn IrLoweringX64.lower_bluau_memory_inst(mut l: IrLoweringX64, inst: IrInst, ind
         .GET_CLOSURE_UPVAL_ADDR => {
             if inst.ops[0].kind() == .Undef {
                 let result = l.define(index, l.alloc_reg(.Qword, index))
-                l.build.mov(result, qword(R_FRAME_X64, FRAME_UPVALS))
+                l.load_running_closure(result)
+                l.build.mov(result, qword(result, BLUAU_CLOSURE_UPVALS + VEC_DATA))
                 l.build.add(result, SIZEOF_TVALUE * vm_upvalue_op(inst.ops[1]))
             } else {
                 let closure = l.object_ptr(inst.ops[0], .Closure)
@@ -270,7 +283,8 @@ fn IrLoweringX64.lower_bluau_memory_inst(mut l: IrLoweringX64, inst: IrInst, ind
                 defer { tmp1.drop(mut l) }
                 let tmp2 = l.scoped_reg(.Qword)
                 defer { tmp2.drop(mut l) }
-                l.build.mov(tmp1.reg, qword(R_FRAME_X64, FRAME_UPVALS))
+                l.load_running_closure(tmp1.reg)
+                l.build.mov(tmp1.reg, qword(tmp1.reg, BLUAU_CLOSURE_UPVALS + VEC_DATA))
                 l.build.cmp(dword(tmp1.reg, slot + TVALUE_TT), LUA_TUPVAL.to_i32())
                 l.build.jcc(.NotEqual, mut is_value)
                 l.build.mov(dword_reg(tmp1.reg), dword(tmp1.reg, slot))
@@ -311,7 +325,8 @@ fn IrLoweringX64.lower_bluau_memory_inst(mut l: IrLoweringX64, inst: IrInst, ind
                 defer { tmp1.drop(mut l) }
                 let tmp2 = l.scoped_reg(.Dword)
                 defer { tmp2.drop(mut l) }
-                l.build.mov(tmp1.reg, qword(R_FRAME_X64, FRAME_UPVALS))
+                l.load_running_closure(tmp1.reg)
+                l.build.mov(tmp1.reg, qword(tmp1.reg, BLUAU_CLOSURE_UPVALS + VEC_DATA))
                 l.build.mov(dword_reg(tmp1.reg), dword(tmp1.reg, slot))
                 emit_object_address(mut l.build, tmp1.reg, tmp1.reg, .Upval)
                 // a black upvalue needs a barrier for a new object

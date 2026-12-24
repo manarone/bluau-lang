@@ -1,0 +1,161 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// Protected calls of functions that have machine code, without leaving it: `Vm.op_fast_pcall` in vm/vmops.blood.
+///
+/// The call frames are the same as there: one for the library function, which errors look for, and one for the target. The target is
+/// called like by any other function, but returns to `pcall_return`. Where its frame leaves machine code, `Thread.leave_machine_code`
+/// tells the interpreter what comes afterwards.
+namespace luau.codegen
+
+/// The flags of the library function's frame
+priv const PROTECTING: i32 = (luau.vm.LUA_CALLINFO_HANDLE | luau.vm.LUA_CALLINFO_PCALL | luau.vm.LUA_CALLINFO_DIRECT).to_i32()
+
+/// Calls the target of `pcall` or `xpcall`. The registers are those of a call, see code_gen_bluau_x64.blood, as if the library function
+/// was called, but there is no closure: esi is 0 for `pcall` and 1 for `xpcall`, whose first two arguments were exchanged. This is
+/// also the position of the target in the arguments.
+fn emit_fast_pcall(mut build: AssemblyBuilderX64, mut helpers: ModuleHelpers) {
+    let frame = 1i32 << CALL_INFO_SIZE_LOG2
+    let ask = Label {}
+    let ready = Label {}
+    let all_results = Label {}
+    build.align(FUNCTION_ALIGNMENT_X64, .Ud2)
+    build.set_label(mut helpers.fast_pcall)
+    // r8: the target, r9: where its machine code starts
+    build.mov(R8D, ESI)
+    build.shl(R8, TVALUE_SIZE_LOG2)
+    build.mov(R8D, dword(R_BASE_X64, TVALUE_VALUE, R8))
+    emit_object_address(mut build, R8, R8, .Closure)
+    build.cmp(byte_ptr(R8, BLUAU_CLOSURE_IS_C), 0i32)
+    build.jcc(.NotEqual, mut ask)
+    build.mov(R9, qword(R8, BLUAU_CLOSURE_ENTRY))
+    build.lea_label(RAX, mut helpers.slow_call)
+    build.cmp(R9, RAX)
+    build.jcc(.NotEqual, mut ready)
+    build.mov(R9D, dword(R8, BLUAU_CLOSURE_P))
+    emit_object_address(mut build, R9, R9, .Proto)
+    build.mov(R9, qword(R9, BLUAU_PROTO_CALLENTRY))
+    build.test_(R9, R9)
+    build.jcc(.Zero, mut ask)
+    build.mov(qword(R8, BLUAU_CLOSURE_ENTRY), R9)
+    build.set_label(mut ready)
+
+    // the frame of the library function; the target checks for itself whether there is space for its own
+    build.mov(RAX, R_BASE_X64)
+    build.sub(RAX, machine_qword(VM_STACK))
+    build.shr(RAX, TVALUE_SIZE_LOG2)
+    build.lea(R10, addr(RAX, (luau.vm.LUA_MINSTACK + luau.vm.EXTRA_STACK).to_i32(), RCX))
+    build.cmp(R10, machine_qword(VM_STACKSIZE))
+    build.jcc(.AboveEqual, mut ask)
+    build.lea(R11, addr(R_CALL_X64, frame))
+    build.cmp(R11, machine_qword(MACHINE_FRAMES_END))
+    build.jcc(.AboveEqual, mut ask)
+    build.mov(R_CALL_X64, R11)
+    build.sub(R10D, luau.vm.EXTRA_STACK.to_i32())
+    build.mov(dword(R_CALL_X64, BLUAU_CI_BASE), EAX)
+    build.dec(EAX)
+    build.mov(dword(R_CALL_X64, BLUAU_CI_FUNC), EAX)
+    build.mov(dword(R_CALL_X64, BLUAU_CI_TOP), R10D)
+    build.mov(dword(R_CALL_X64, BLUAU_CI_P), -1i32)
+    build.mov(dword(R_CALL_X64, BLUAU_CI_SAVEDPC), ESI)
+    build.mov(dword(R_CALL_X64, BLUAU_CI_NRESULTS), EDX)
+    build.mov(dword(R_CALL_X64, BLUAU_CI_FLAGS), PROTECTING)
+    build.mov(dword(R_CALL_X64, BLUAU_CI_DEST), EDI)
+    build.mov(EAX, dword(R_MACHINE_X64, VM_BUILTIN_PCALL, RSI, 4))
+    build.mov(qword(R_BASE_X64, TVALUE_VALUE - SIZEOF_TVALUE), RAX)
+    build.mov(dword(R_BASE_X64, TVALUE_TT - SIZEOF_TVALUE), LUA_TFUNCTION.to_i32())
+
+    // one result is the status
+    build.test_(EDX, EDX)
+    build.jcc(.LessEqual, mut all_results)
+    build.dec(EDX)
+    build.set_label(mut all_results)
+    build.sub(ECX, ESI)
+    build.dec(ECX)
+    build.inc(ESI)
+    build.shl(RSI, TVALUE_SIZE_LOG2)
+    build.add(R_BASE_X64, RSI)
+    build.mov(RSI, R8)
+    build.lea_label(RDI, mut helpers.pcall_return)
+    build.jmp_to(R9)
+
+    // The VM does it. That needs the registers of the caller.
+    build.set_label(mut ask)
+    build.mov(RAX, R_BASE_X64)
+    build.sub(RAX, machine_qword(VM_STACK))
+    build.shr(RAX, TVALUE_SIZE_LOG2)
+    build.mov(R8D, dword(R_CALL_X64, BLUAU_CI_BASE))
+    build.sub(EAX, R8D)
+    build.dec(EAX)
+    build.shl(R8, TVALUE_SIZE_LOG2)
+    build.add(R8, machine_qword(VM_STACK))
+    build.mov(R_BASE_X64, R8)
+    build.mov(machine_dword(MACHINE_A), EAX)
+    build.mov(machine_dword(MACHINE_B), ESI)
+    build.mov(machine_dword(MACHINE_C), ECX)
+    build.mov(machine_dword(MACHINE_D), EDX)
+    build.mov(EAX, luau.vm.MC_FAST_PCALL.to_i32())
+    build.jmp(mut helpers.exit_no_continue_vm)
+    emit_pcall_return(mut build, mut helpers)
+}
+
+/// The target returned: `Vm.poscall_success`. Its results start in front of its first register at r14, and rbp is the frame of the
+/// library function.
+priv fn emit_pcall_return(mut build: AssemblyBuilderX64, mut helpers: ModuleHelpers) {
+    let frame = 1i32 << CALL_INFO_SIZE_LOG2
+    let shift = Label {}
+    let shifted = Label {}
+    let top_known = Label {}
+    let count_known = Label {}
+    let not_direct = Label {}
+    let interpret = Label {}
+    build.align(FUNCTION_ALIGNMENT_X64, .Ud2)
+    build.set_label(mut helpers.pcall_return)
+    build.mov(EDX, dword(R_CALL_X64, BLUAU_CI_NRESULTS))
+    build.cmp(dword(R_CALL_X64, BLUAU_CI_SAVEDPC), 0i32)
+    build.jcc(.NotEqual, mut shift)
+    build.set_label(mut shifted)
+    build.sub(R_BASE_X64, SIZEOF_TVALUE)
+    build.mov(qword(R_BASE_X64, TVALUE_VALUE - SIZEOF_TVALUE), 1i32)
+    build.mov(dword(R_BASE_X64, TVALUE_EXTRA - SIZEOF_TVALUE), 0i32)
+    build.mov(dword(R_BASE_X64, TVALUE_TT - SIZEOF_TVALUE), LUA_TBOOLEAN.to_i32())
+
+    // pops the frame; the caller's top is its own again unless it wants all results
+    build.mov(EDI, dword(R_CALL_X64, BLUAU_CI_DEST))
+    build.sub(R_CALL_X64, frame)
+    build.test_(EDX, EDX)
+    build.jcc(.Less, mut top_known)
+    build.mov(EAX, dword(R_CALL_X64, BLUAU_CI_TOP))
+    build.mov(machine_qword(VM_TOP), RAX)
+    build.set_label(mut top_known)
+    build.cmp(dword(R_CALL_X64, frame + BLUAU_CI_FLAGS), PROTECTING)
+    build.jcc(.NotEqual, mut not_direct)
+    emit_return_to(mut build, RDI)
+    build.set_label(mut not_direct)
+    emit_go_on(mut build, mut helpers, mut interpret)
+
+    // the results of `xpcall` are behind the error handler, one place too far; ecx: how many there are
+    build.set_label(mut shift)
+    build.lea(RCX, addr(RDX, -1))
+    build.test_(EDX, EDX)
+    build.jcc(.GreaterEqual, mut count_known)
+    build.mov(RCX, R_BASE_X64)
+    build.sub(RCX, machine_qword(VM_STACK))
+    build.shr(RCX, TVALUE_SIZE_LOG2)
+    build.neg(RCX)
+    build.add(RCX, machine_qword(VM_TOP))
+    build.inc(ECX)
+    build.dec(machine_qword(VM_TOP))
+    build.set_label(mut count_known)
+    build.sub(R_BASE_X64, SIZEOF_TVALUE)
+    build.mov(RSI, R_BASE_X64)
+    let next = build.new_label()
+    build.dec(ECX)
+    build.jcc(.Less, mut shifted)
+    build.mov(RAX, qword(RSI, TVALUE_VALUE))
+    build.mov(R8D, dword(RSI, TVALUE_EXTRA))
+    build.mov(R9D, dword(RSI, TVALUE_TT))
+    build.mov(qword(RSI, TVALUE_VALUE - SIZEOF_TVALUE), RAX)
+    build.mov(dword(RSI, TVALUE_EXTRA - SIZEOF_TVALUE), R8D)
+    build.mov(dword(RSI, TVALUE_TT - SIZEOF_TVALUE), R9D)
+    build.add(RSI, SIZEOF_TVALUE)
+    build.jmp(mut next)
+}

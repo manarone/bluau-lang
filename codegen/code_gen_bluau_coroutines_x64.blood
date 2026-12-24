@@ -1,0 +1,303 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE for details
+/// Resuming a coroutine and yielding without leaving machine code: what `Vm.op_resume` and `Vm.op_yield` in vm/do.blood do in the
+/// usual case, instruction by instruction. The state of all threads is the same afterwards. Whatever is unusual is left to them.
+namespace luau.codegen
+
+/// How many values are passed without checking for more space, as in vm/do.blood.
+priv const MAX_PASSED: i32 = luau.vm.LUA_MINSTACK.to_i32() - 1
+
+// What the first four bytes of a thread have
+priv const THREAD_MEMCAT: i32 = 0xff00
+priv const THREAD_ACTIVE: i32 = 0x1_0000
+/// `status` and `singlestep`
+priv const THREAD_UNUSUAL: i32 = -0xff_ff01
+
+/// Calls of the coroutine library. The registers are those of a call, see code_gen_bluau_x64.blood, and r8d is the function's id. Goes to
+/// `other` if that is another function. The VM does the call if anything about it is unusual.
+fn emit_coroutine_call(mut build: AssemblyBuilderX64, mut helpers: ModuleHelpers, mut other: Label) {
+    let yield_ = Label {}
+    let resume = Label {}
+    let wrapped = Label {}
+    let ready = Label {}
+    let give = Label {}
+    build.lea(RAX, addr(R8, -luau.vm.FN_CO_YIELD.to_i32()))
+    build.cmp(EAX, (luau.vm.FN_CO_WRAPPED - luau.vm.FN_CO_YIELD).to_i32())
+    build.jcc(.Above, mut other)
+    build.jcc(.Equal, mut wrapped)
+    build.test_(EAX, EAX)
+    build.jcc(.Zero, mut yield_)
+    build.cmp(EAX, (luau.vm.FN_CO_RESUME - luau.vm.FN_CO_YIELD).to_i32())
+    build.jcc(.NotEqual, mut helpers.ask_for_call)
+
+    // r8: the coroutine, r9d: whether `coroutine.wrap` made the function, r10: the first value, r11d: how many there are
+    build.set_label(mut resume)
+    build.test_(ECX, ECX)
+    build.jcc(.Zero, mut helpers.ask_for_call)
+    build.cmp(dword(R_BASE_X64, TVALUE_TT), LUA_TTHREAD.to_i32())
+    build.jcc(.NotEqual, mut helpers.ask_for_call)
+    build.mov(R8D, dword(R_BASE_X64, TVALUE_VALUE))
+    build.xor_(R9D, R9D)
+    build.lea(R10, addr(R_BASE_X64, SIZEOF_TVALUE))
+    build.lea(R11, addr(RCX, -1))
+    build.jmp(mut ready)
+    build.set_label(mut wrapped)
+    build.mov(R8, qword(RSI, BLUAU_CLOSURE_UPVALS + VEC_DATA))
+    build.mov(R8D, dword(R8, TVALUE_VALUE))
+    build.mov(R9D, 1i32)
+    build.mov(R10, R_BASE_X64)
+    build.mov(R11D, ECX)
+
+    build.set_label(mut ready)
+    build.cmp(R11D, MAX_PASSED)
+    build.jcc(.Above, mut helpers.ask_for_call)
+    build.cmp(R8D, machine_dword(VM_CUR_ID))
+    build.jcc(.Equal, mut helpers.ask_for_call)
+    build.cmp(byte_ptr(R_MACHINE_X64, VM_HOOKS_PRERESUME), 0i32)
+    build.jcc(.NotEqual, mut helpers.ask_for_call)
+    build.cmp(byte_ptr(R_MACHINE_X64, VM_HOOKS_POSTRESUME), 0i32)
+    build.jcc(.NotEqual, mut helpers.ask_for_call)
+    build.cmp(machine_dword(VM_NCCALLS), luau.vm.LUAI_MAXCCALLS.to_i32() - 1)
+    build.jcc(.AboveEqual, mut helpers.ask_for_call)
+    build.test_(machine_dword(VM_CUR), THREAD_UNUSUAL)
+    build.jcc(.NotZero, mut helpers.ask_for_call)
+    // rsi: its place in the pool
+    build.mov(RSI, R8)
+    build.shl(RSI, THREAD_SLOT_SIZE_LOG2)
+    build.add(RSI, machine_qword(VM_THREADS))
+    build.cmp(byte_ptr(RSI, THREAD_WAITS), 0i32)
+    build.jcc(.Equal, mut helpers.ask_for_call)
+    build.cmp(byte_ptr(RSI, THREAD_STATE), luau.vm.LUA_YIELD.to_i32())
+    build.jcc(.NotEqual, mut helpers.ask_for_call)
+    build.test_(byte_ptr(RSI, THREAD_MARKED), luau.vm.BLACKBIT.to_i32())
+    build.jcc(.NotZero, mut helpers.ask_for_call)
+    build.mov(RAX, qword(RSI, THREAD_TOP))
+    build.lea(RAX, addr(RAX, luau.vm.EXTRA_STACK.to_i32(), R11))
+    build.cmp(RAX, qword(RSI, THREAD_STACKSIZE))
+    build.jcc(.AboveEqual, mut helpers.ask_for_call)
+    emit_native_frame(mut build, mut helpers.ask_for_call)
+
+    // rdi: the place of the thread that waits from now on
+    build.mov(EDI, machine_dword(VM_CUR_ID))
+    build.mov(dword(RSI, THREAD_RESUMER), EDI)
+    build.mov(byte_ptr(RSI, THREAD_WRAPPED), byte_reg(R9))
+    build.mov(byte_ptr(RSI, THREAD_WAITS), 0i32)
+    build.shl(RDI, THREAD_SLOT_SIZE_LOG2)
+    build.add(RDI, machine_qword(VM_THREADS))
+    build.mov(qword(RDI, THREAD_BASE), RAX)
+    // the values are taken from its stack
+    build.sub(RAX, R9)
+    build.inc(RAX)
+    build.mov(qword(RDI, THREAD_TOP), RAX)
+    build.mov(EAX, machine_dword(VM_CUR))
+    build.mov(dword(RDI, THREAD_STATE), EAX)
+    build.mov(EAX, machine_dword(VM_NCCALLS))
+    build.mov(dword(RDI, THREAD_NCCALLS), EAX)
+    build.mov(ECX, machine_dword(VM_BASECCALLS))
+    build.mov(dword(RDI, THREAD_BASECCALLS), ECX)
+    build.inc(EAX)
+    build.mov(machine_dword(VM_NCCALLS), EAX)
+    build.mov(machine_dword(VM_BASECCALLS), EAX)
+    build.mov(EAX, dword(RSI, THREAD_STATE))
+    build.and_(EAX, THREAD_MEMCAT)
+    build.or_(EAX, THREAD_ACTIVE)
+    build.mov(machine_dword(VM_CUR), EAX)
+    build.xor_(R9D, R9D)
+    build.jmp(mut give)
+
+    // rbx: the place of the current thread, rsi: that of the one that resumed it, r8d: its handle
+    build.set_label(mut yield_)
+    build.cmp(ECX, MAX_PASSED)
+    build.jcc(.Above, mut helpers.ask_for_call)
+    build.mov(EBX, machine_dword(VM_CUR_ID))
+    build.cmp(EBX, machine_dword(VM_LOOP_THREAD))
+    build.jcc(.Equal, mut helpers.ask_for_call)
+    build.mov(EAX, machine_dword(VM_NCCALLS))
+    build.cmp(EAX, machine_dword(VM_BASECCALLS))
+    build.jcc(.Above, mut helpers.ask_for_call)
+    build.test_(machine_dword(VM_CUR), THREAD_UNUSUAL)
+    build.jcc(.NotZero, mut helpers.ask_for_call)
+    build.shl(RBX, THREAD_SLOT_SIZE_LOG2)
+    build.add(RBX, machine_qword(VM_THREADS))
+    build.mov(R8D, dword(RBX, THREAD_RESUMER))
+    build.mov(RSI, R8)
+    build.shl(RSI, THREAD_SLOT_SIZE_LOG2)
+    build.add(RSI, machine_qword(VM_THREADS))
+    build.test_(byte_ptr(RSI, THREAD_MARKED), luau.vm.BLACKBIT.to_i32())
+    build.jcc(.NotZero, mut helpers.ask_for_call)
+    build.mov(R11D, ECX)
+    emit_native_frame(mut build, mut helpers.ask_for_call)
+
+    build.mov(RDI, RBX)
+    build.mov(byte_ptr(RDI, THREAD_WAITS), 1i32)
+    build.mov(qword(RDI, THREAD_BASE), RAX)
+    build.mov(qword(RDI, THREAD_TOP), RAX)
+    build.mov(EAX, machine_dword(VM_CUR))
+    build.and_(EAX, THREAD_MEMCAT)
+    build.or_(EAX, luau.vm.LUA_YIELD.to_i32())
+    build.mov(dword(RDI, THREAD_STATE), EAX)
+    build.mov(EAX, machine_dword(VM_NCCALLS))
+    build.dec(EAX)
+    build.mov(dword(RDI, THREAD_NCCALLS), EAX)
+    build.mov(dword(RDI, THREAD_BASECCALLS), EAX)
+    build.mov(machine_dword(VM_NCCALLS), EAX)
+    build.mov(EAX, dword(RSI, THREAD_BASECCALLS))
+    build.mov(machine_dword(VM_BASECCALLS), EAX)
+    build.mov(EAX, dword(RSI, THREAD_STATE))
+    build.mov(machine_dword(VM_CUR), EAX)
+    build.mov(R10, R_BASE_X64)
+    // `coroutine.resume` returns true first
+    build.movzx(R9D, byte_ptr(RDI, THREAD_WRAPPED))
+    build.xor_(R9D, 1i32)
+
+    build.set_label(mut give)
+    emit_switch(mut build, mut helpers)
+}
+
+/// Checks that there is space for the call frame of a native function that machine code calls, and makes it. rax is the position of its
+/// first argument afterwards. Uses rdx.
+priv fn emit_native_frame(mut build: AssemblyBuilderX64, mut ask: Label) {
+    let frame = 1i32 << CALL_INFO_SIZE_LOG2
+    // nothing but rax is free yet
+    build.lea(RAX, addr(R_CALL_X64, frame))
+    build.cmp(RAX, machine_qword(MACHINE_FRAMES_END))
+    build.jcc(.AboveEqual, mut ask)
+    build.mov(RAX, R_BASE_X64)
+    build.sub(RAX, machine_qword(VM_STACK))
+    build.shr(RAX, TVALUE_SIZE_LOG2)
+    build.lea(RAX, addr(RAX, (luau.vm.LUA_MINSTACK + luau.vm.EXTRA_STACK).to_i32(), RCX))
+    build.cmp(RAX, machine_qword(VM_STACKSIZE))
+    build.jcc(.AboveEqual, mut ask)
+
+    build.mov(dword(R_CALL_X64, frame + BLUAU_CI_NRESULTS), EDX)
+    build.lea(RDX, addr(RAX, -luau.vm.EXTRA_STACK.to_i32()))
+    build.mov(dword(R_CALL_X64, frame + BLUAU_CI_TOP), EDX)
+    build.sub(RAX, RCX)
+    build.sub(RAX, (luau.vm.LUA_MINSTACK + luau.vm.EXTRA_STACK).to_i32())
+    build.mov(dword(R_CALL_X64, frame + BLUAU_CI_BASE), EAX)
+    build.lea(RDX, addr(RAX, -1))
+    build.mov(dword(R_CALL_X64, frame + BLUAU_CI_FUNC), EDX)
+    build.mov(dword(R_CALL_X64, frame + BLUAU_CI_P), -1i32)
+    build.mov(dword(R_CALL_X64, frame + BLUAU_CI_SAVEDPC), 0i32)
+    build.mov(dword(R_CALL_X64, frame + BLUAU_CI_FLAGS), luau.vm.LUA_CALLINFO_DIRECT.to_i32())
+    build.mov(dword(R_CALL_X64, frame + BLUAU_CI_DEST), EDI)
+}
+
+/// Makes the thread at rsi with the handle r8d the current one, and lets the native function that it waits in return: `true` if r9d is 1,
+/// and the r11d values from r10 on. The state of the current thread goes to rdi, where its base, top and counters are already.
+priv fn emit_switch(mut build: AssemblyBuilderX64, mut helpers: ModuleHelpers) {
+    let frame = 1i32 << CALL_INFO_SIZE_LOG2
+    let values = Label {}
+    let fill = Label {}
+    let done = Label {}
+    let top_known = Label {}
+    let not_direct = Label {}
+    let interpret = Label {}
+
+    // the frame of the current thread's native function is on top of it
+    build.sub(R_CALL_X64, machine_qword(VM_BASE_CI))
+    build.shr(R_CALL_X64, CALL_INFO_SIZE_LOG2)
+    build.inc(R_CALL_X64)
+    build.mov(qword(RDI, THREAD_CI), R_CALL_X64)
+
+    // rbp: the frame of the other one's native function, rbx: where its results go, ecx: how many are wanted or -1
+    build.mov(R_CALL_X64, qword(RSI, THREAD_CI))
+    build.shl(R_CALL_X64, CALL_INFO_SIZE_LOG2)
+    build.add(R_CALL_X64, qword(RSI, THREAD_BASE_CI))
+    build.mov(EBX, dword(R_CALL_X64, BLUAU_CI_FUNC))
+    build.shl(RBX, TVALUE_SIZE_LOG2)
+    build.add(RBX, qword(RSI, THREAD_STACK))
+    build.lea(R_BASE_X64, addr(RBX, SIZEOF_TVALUE))
+    build.mov(ECX, dword(R_CALL_X64, BLUAU_CI_NRESULTS))
+    build.test_(ECX, ECX)
+    build.jcc(.Zero, mut done)
+    build.test_(R9D, R9D)
+    build.jcc(.Zero, mut values)
+    build.mov(qword(RBX, TVALUE_VALUE), 1i32)
+    build.mov(dword(RBX, TVALUE_EXTRA), 0i32)
+    build.mov(dword(RBX, TVALUE_TT), LUA_TBOOLEAN.to_i32())
+    build.add(RBX, SIZEOF_TVALUE)
+    build.dec(ECX)
+    build.jcc(.Zero, mut done)
+
+    // -1 of them never runs out
+    build.set_label(mut values)
+    build.test_(R11D, R11D)
+    build.jcc(.Zero, mut fill)
+    let copy = build.new_label()
+    // in three parts, because that's how they were stored: a load of all 16 bytes would have to wait
+    build.mov(RAX, qword(R10, TVALUE_VALUE))
+    build.mov(qword(RBX, TVALUE_VALUE), RAX)
+    build.mov(EAX, dword(R10, TVALUE_EXTRA))
+    build.mov(EDX, dword(R10, TVALUE_TT))
+    build.mov(dword(RBX, TVALUE_EXTRA), EAX)
+    build.mov(dword(RBX, TVALUE_TT), EDX)
+    build.add(R10, SIZEOF_TVALUE)
+    build.add(RBX, SIZEOF_TVALUE)
+    build.dec(ECX)
+    build.jcc(.Zero, mut done)
+    build.dec(R11D)
+    build.jcc(.NotZero, mut copy)
+    build.set_label(mut fill)
+    build.test_(ECX, ECX)
+    build.jcc(.Less, mut done)
+    let fill_loop = build.new_label()
+    build.mov(dword(RBX, TVALUE_TT), LUA_TNIL.to_i32())
+    build.add(RBX, SIZEOF_TVALUE)
+    build.dec(ECX)
+    build.jcc(.NotZero, mut fill_loop)
+    build.set_label(mut done)
+
+    // the caller's top is its own again unless it wants all results
+    build.mov(EAX, dword(R_CALL_X64, BLUAU_CI_TOP - frame))
+    build.cmp(dword(R_CALL_X64, BLUAU_CI_NRESULTS), 0i32)
+    build.jcc(.GreaterEqual, mut top_known)
+    build.mov(RAX, RBX)
+    build.sub(RAX, qword(RSI, THREAD_STACK))
+    build.shr(RAX, TVALUE_SIZE_LOG2)
+    build.set_label(mut top_known)
+    build.mov(machine_qword(VM_TOP), RAX)
+
+    // The stack with its size and the call frames go from the VM to rdi and from rsi to the VM. The place of a running thread has empty
+    // vectors, which go from rdi to rsi.
+    for (now, there) in [(VM_STACK, THREAD_STACK), (VM_STACK + 16, THREAD_STACK + 16), (VM_BASE_CI, THREAD_BASE_CI)] {
+        build.vmovups(XMM0, xmmword(R_MACHINE_X64, now))
+        build.vmovups(XMM1, xmmword(RSI, there))
+        build.vmovups(XMM2, xmmword(RDI, there))
+        build.vmovups(xmmword(RDI, there), XMM0)
+        build.vmovups(xmmword(R_MACHINE_X64, now), XMM1)
+        build.vmovups(xmmword(RSI, there), XMM2)
+    }
+    build.mov(RAX, machine_qword(VM_BASE_CI + VEC_CAPACITY))
+    build.mov(RCX, qword(RSI, THREAD_BASE_CI + VEC_CAPACITY))
+    build.mov(RDX, qword(RDI, THREAD_BASE_CI + VEC_CAPACITY))
+    build.mov(qword(RDI, THREAD_BASE_CI + VEC_CAPACITY), RAX)
+    build.mov(machine_qword(VM_BASE_CI + VEC_CAPACITY), RCX)
+    build.mov(qword(RSI, THREAD_BASE_CI + VEC_CAPACITY), RDX)
+    build.mov(RAX, machine_qword(VM_OPENUPVAL))
+    build.mov(RCX, qword(RSI, THREAD_OPENUPVAL))
+    build.mov(qword(RDI, THREAD_OPENUPVAL), RAX)
+    build.mov(machine_qword(VM_OPENUPVAL), RCX)
+    build.mov(machine_dword(VM_CUR_ID), R8D)
+
+    // what the gate remembers of the running thread
+    build.mov(RAX, machine_qword(VM_STACK))
+    build.mov(machine_qword(MACHINE_STACK_AT), RAX)
+    build.mov(RAX, machine_qword(VM_STACKSIZE))
+    build.mov(machine_qword(MACHINE_STACK_SIZE), RAX)
+    build.mov(RAX, machine_qword(VM_BASE_CI))
+    build.mov(machine_qword(MACHINE_FRAMES_AT), RAX)
+    build.mov(RCX, machine_qword(VM_BASE_CI + VEC_LEN))
+    build.mov(machine_qword(MACHINE_FRAME_COUNT), RCX)
+    build.shl(RCX, CALL_INFO_SIZE_LOG2)
+    build.add(RCX, RAX)
+    build.mov(machine_qword(MACHINE_FRAMES_END), RCX)
+
+    // goes on in the caller of the native function
+    build.mov(EDI, dword(R_CALL_X64, BLUAU_CI_DEST))
+    build.sub(R_CALL_X64, frame)
+    build.cmp(dword(R_CALL_X64, frame + BLUAU_CI_FLAGS), luau.vm.LUA_CALLINFO_DIRECT.to_i32())
+    build.jcc(.NotEqual, mut not_direct)
+    emit_return_to(mut build, RDI)
+    build.set_label(mut not_direct)
+    emit_go_on(mut build, mut helpers, mut interpret)
+}

@@ -101,6 +101,25 @@ struct Counters
     }
 };
 
+// What reading the counters itself takes: the least of many tries.
+static Counters::Sample overhead(Counters& counters)
+{
+    Counters::Sample least;
+    least.instructions = least.cycles = ~0ull;
+    for (int i = 0; i < 200; ++i)
+    {
+        Counters::Sample before = counters.read(), after = counters.read();
+        least.instructions = std::min(least.instructions, after.instructions - before.instructions);
+        least.cycles = std::min(least.cycles, after.cycles - before.cycles);
+    }
+    return least;
+}
+
+static uint64_t without(uint64_t used, uint64_t nothing)
+{
+    return used > nothing ? used - nothing : 0;
+}
+
 static long residentKib()
 {
     long pages = 0, resident = 0;
@@ -201,6 +220,7 @@ int main(int argc, char** argv)
     Counters::Sample after = counters.read();
     std::string out = "check " + std::to_string(after.instructions - before.instructions) + " " + std::to_string(after.cycles - before.cycles) + " " +
                       std::to_string(after.ns - before.ns) + " " + std::to_string(residentKib()) + "\n";
+    Counters::Sample nothing = overhead(counters);
     size_t step = std::max<size_t>(10, text.size() / positions);
     int line = 0, column = 0, k = 0;
     for (size_t i = 0; i <= text.size(); ++i)
@@ -227,8 +247,8 @@ int main(int argc, char** argv)
                 {
                 }
                 after = counters.read();
-                out += std::to_string(line) + "," + std::to_string(column) + " " + std::to_string(after.instructions - before.instructions) + " " +
-                       std::to_string(after.cycles - before.cycles) + " " + std::to_string(after.ns - before.ns) + " " + std::to_string(size) + "\n";
+                out += std::to_string(line) + "," + std::to_string(column) + " " + std::to_string(without(after.instructions - before.instructions, nothing.instructions)) + " " +
+                       std::to_string(without(after.cycles - before.cycles, nothing.cycles)) + " " + std::to_string(after.ns - before.ns) + " " + std::to_string(size) + "\n";
             }
         }
         if (i < text.size() && text[i] == '\n')

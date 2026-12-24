@@ -12,7 +12,7 @@ priv fn setup_block_entry_state(mut build: IrBuilder, block_idx: u32, mut state:
         state.tags[argument.reg] = argument.tag
     }
     let known = propagate_tags_from_predecessors(build.function, block_idx, mut state.tags)
-    if known != 0 { state.max_reg = std.num.max(state.max_reg, known.to_i32() - 1) }
+    if known.previous(256) is .Some(last) { state.max_reg = std.num.max(state.max_reg, last.to_i32()) }
 }
 
 /// The tags of the registers that were seen in the current block chain
@@ -34,22 +34,40 @@ priv fn update_fallback_entry_tags(mut f: IrFunction, inst_idx: u32, state: Cons
 }
 
 priv fn const_prop_in_block(mut build: IrBuilder, block_idx: u32, mut state: ConstPropState) {
-    state.cover(build.function.instructions.len())
     // Block might establish a safe environment right at the start
     if (build.function.blocks[block_idx].flags & BLOCK_FLAG_SAFE_ENV_CHECK) != 0 { state.in_safe_env = true }
     let index = build.function.blocks[block_idx].start
 
-    // Replacing an instruction by a jump makes the block end there
-    while index <= build.function.blocks[block_idx].finish {
-        apply_substitutions(mut build.function, index)
-        if can_fold(build.function.instructions[index].cmd) { fold_constants(mut build, block_idx, index) }
-        if has_block_ops(build.function.instructions[index].cmd) { update_fallback_entry_tags(mut build.function, index, state) }
+    let finish = build.function.blocks[block_idx].finish
+    while index <= finish {
+        // Most of the time every substitution has been applied
+        if build.function.substitution_count != 0 { apply_substitutions(mut build.function, index) }
+        let cmd = build.function.instructions[index].cmd
+        let changed = false
+        if can_fold(cmd) {
+            fold_constants(mut build, block_idx, index)
+            cmd = build.function.instructions[index].cmd
+            changed = true
+        }
+        if has_block_ops(cmd) { update_fallback_entry_tags(mut build.function, index, state) }
 
         // If limits have been reached, substitutions and folds still apply
-        if !state.reached_limits { const_prop_in_inst(mut state, mut build, block_idx, index) }
+        if !state.reached_limits {
+            if can_propagate(cmd) {
+                if can_fill_caches(cmd) { state.has_cached = true }
+                const_prop_in_inst(mut state, mut build, block_idx, index)
+                changed = true
+            } else {
+                state.inst_pos += 1
+            }
+        }
+        if changed {
+            // Optimizations might have killed the current block
+            if build.function.blocks[block_idx].kind == .Dead { break }
 
-        // Optimizations might have killed the current block
-        if build.function.blocks[block_idx].kind == .Dead { break }
+            // Replacing an instruction by a jump makes the block end there
+            finish = build.function.blocks[block_idx].finish
+        }
         index += 1
     }
 }
@@ -78,8 +96,7 @@ priv fn const_prop_in_block_chain(mut build: IrBuilder, mut visited: Vec<u8>, st
         build.function.blocks[block_idx].chainkey = chain_pos
         chain_pos += 1
         if state.reached_limits { break }
-        let term_inst_idx = build.function.blocks[block_idx].finish
-        let term_inst = build.function.instructions[term_inst_idx]
+        let term_inst: view IrInst = build.function.instructions[build.function.blocks[block_idx].finish]
         let next_block: Option<u32> = .None
 
         // Unconditional jump into a block with a single user (current block) allows us to continue optimization
@@ -148,7 +165,7 @@ priv fn collect_direct_block_jump_path(f: IrFunction, mut visited: Vec<u8>, star
     let path: Vec<u32> = []
     let block_idx = start_idx
     loop {
-        let term_inst = f.instructions[f.blocks[block_idx].finish]
+        let term_inst: view IrInst = f.instructions[f.blocks[block_idx].finish]
         let next_block: Option<u32> = .None
 
         // A chain is made from internal blocks that were not a part of bytecode CFG
@@ -186,22 +203,27 @@ priv fn try_create_linear_block(mut build: IrBuilder, mut visited: Vec<u8>, star
     assert visited[block_idx] == 0
     visited[block_idx] = 1
     let term_inst_idx = build.function.blocks[starting_block_idx].finish
-    let term_inst = build.function.instructions[term_inst_idx]
 
     // Block has to end with an unconditional jump
-    if term_inst.cmd != .JUMP { return }
+    if build.function.instructions[term_inst_idx].cmd != .JUMP { return }
     // And it can't be jump to a VM exit or undef
-    if term_inst.ops[0].kind() != .Block { return }
+    let target_op = build.function.instructions[term_inst_idx].ops[0]
+    if target_op.kind() != .Block { return }
     // And it has to jump to a block with more than one user
     // If there's only one use, it should already be optimized by constPropInBlockChain
-    if build.function.blocks[term_inst.ops[0].index()].use_count == 1 { return }
-    let target_block_idx = term_inst.ops[0].index()
+    let target_block_idx = target_op.index()
+    if build.function.blocks[target_block_idx].use_count == 1 { return }
 
     // Check if this path is worth it (and it will also mark path blocks as visited)
     let path = collect_direct_block_jump_path(build.function, mut visited, starting_block_idx)
 
     // If path is too small, we are not going to linearize it
     if path.len().to_i32() < MIN_LINEAR_BLOCK_PATH { return }
+    // The copies need facts as well, and what we find out from here on has to stay. Each block can get a check of its environment
+    let inst_count = build.function.instructions.len()
+    for path_block_idx in path { inst_count += (build.function.blocks[path_block_idx].finish - build.function.blocks[path_block_idx].start).to_u64() + 2 }
+    state.start_facts(inst_count)
+
     // Initialize state with the knowledge of our current block
     state.clear()
     setup_block_entry_state(mut build, starting_block_idx, mut state)
@@ -283,6 +305,7 @@ pub fn const_prop_in_block_chains(mut build: IrBuilder) {
 /// What is known is forgotten between blocks, but the tables for it can be used again by `create_linear_blocks_with`.
 fn const_prop_in_block_chains_with(mut build: IrBuilder, mut state: ConstPropState) {
     let visited: Vec<u8> = Vec.filled(build.function.blocks.len(), 0)
+    state.start_facts(build.function.instructions.len())
     build.function.block_exit_tags.cover(build.function.blocks.len())
     build.function.fallback_entry_tags.cover(build.function.blocks.len())
     for block_idx in 0..build.function.blocks.len().to_u32() {

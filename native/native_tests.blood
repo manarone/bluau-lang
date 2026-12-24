@@ -11,7 +11,7 @@ struct TestState { promotion: Promotion, yielded: bool = false }
 
 layer TestHost(state: std.sync.Mutex<TestState>): luau.vm.Host needs { Engine } {
     fn has_machine_code() -> bool { true }
-    fn enter_machine_code(mut vm: luau.vm.Vm, mut frame: luau.vm.MachineFrame) -> u32 { Engine.enter(mut vm, mut frame) }
+    fn enter_machine_code(mut vm: luau.vm.Vm) -> u32 { Engine.enter(mut vm) }
     fn promote_function(mut vm: luau.vm.Vm, id: luau.vm.ProtoId) { compile_hot(mut vm, id, state) }
     fn examine_function(mut vm: luau.vm.Vm, id: luau.vm.ProtoId) { state.with { s => examine(mut s.promotion, mut vm, id) } }
     fn commit_functions(mut vm: luau.vm.Vm) { provide { TestHost(state) } { commit_all(mut vm, state) } }
@@ -129,6 +129,8 @@ fn check_everywhere(source: str, expected: str) needs { Engine } {
         Setup { optimization: 0 }, Setup {}, Setup { optimization: 2, shuffle: .On }, Setup { interrupt: true },
         // functions start in the interpreter and go on in machine code
         Setup { lazy: .Some(0) }, Setup { lazy: .Some(1) }, Setup { optimization: 2, lazy: .Some(3), interrupt: true },
+        // and here they never do
+        Setup { lazy: .Some(1_000_000) }, Setup { optimization: 2, lazy: .Some(1_000_000) },
     ] {
         let found = run_script(source, setup)
         if found != expected { dbg(found.clone()) }
@@ -318,6 +320,107 @@ test "machine code: coroutines yield from calls, loops and host functions" {
     } }
 }
 
+test "machine code: coroutines pass any number of values" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        // fewer and more values than are expected, in both directions, and all of them
+        check_everywhere("""
+            local out = {}
+            local function note(...) for i = 1, select('#', ...) do out[#out + 1] = tostring((select(i, ...))) end out[#out + 1] = '|' end
+            local co = coroutine.create(function(...)
+                note(...)
+                local a, b, c = coroutine.yield(1)
+                note(a, b, c)
+                note(coroutine.yield())
+                coroutine.yield(1, nil, 3)
+                note((coroutine.yield(4, 5)))
+                return 'end', 6
+            end)
+            note(coroutine.resume(co, 'x', 'y'))
+            local ok, v, w = coroutine.resume(co, 7)
+            note(ok, v, w)
+            coroutine.resume(co, 8, 9, 10)
+            note(coroutine.resume(co))
+            note(coroutine.resume(co, 11, 12))
+            note(coroutine.resume(co))
+            return table.concat(out, ' ')
+            """, "x y | true 1 | 7 nil nil | true nil nil | 8 9 10 | true 4 5 | 11 | true end 6 | false cannot resume dead coroutine |")
+        check_everywhere("""
+            local function numbers(n) return coroutine.wrap(function() for i = 1, n do coroutine.yield(i, i * i) end end) end
+            local sum = 0
+            for round = 1, 20 do
+                local a, b = numbers(9), numbers(5)
+                for i = 1, 5 do local x, y = a() local z = b() sum += x + y + z end
+                for i, square in numbers(4) do sum += square - i end
+            end
+            return sum
+            """, "2100")
+        // a coroutine that resumes others, with upvalues of the stacks that it leaves
+        check_everywhere("""
+            local function filter(p, g) return coroutine.wrap(function() while true do local n = g() if n == nil then return end if n % p ~= 0 then coroutine.yield(n) end end end) end
+            local function count(n) return coroutine.wrap(function() for i = 2, n do coroutine.yield(i) end end) end
+            local g, primes = count(60), {}
+            while true do local p = g() if p == nil then break end primes[#primes + 1] = p g = filter(p, g) end
+            return table.concat(primes, ' ')
+            """, "2 3 5 7 11 13 17 19 23 29 31 37 41 43 47 53 59")
+        check_everywhere("""
+            local co co = coroutine.wrap(function(x) local n = x local function up() n += 1 return n end while true do x = coroutine.yield(up() + x) end end)
+            local s = 0 for i = 1, 30 do s += co(i) end
+            local bad = coroutine.wrap(function() coroutine.yield(1) error('gone', 0) end)
+            bad()
+            local ok, e = pcall(bad)
+            return s .. tostring(ok) .. e .. select('#', pcall(bad))
+            """, "960falsegone2")
+    } }
+}
+
+test "machine code: protected calls return and fail" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        check_everywhere("""
+            local out = {}
+            local function note(...) for i = 1, select('#', ...) do out[#out + 1] = tostring((select(i, ...))) end out[#out + 1] = '|' end
+            local function none() end
+            local function many(a, b) return b, a, a end
+            local function all(...) return ... end
+            local function handler(e) return e .. '!' end
+            for i = 1, 3 do
+                out = {}
+                note(pcall(none)) note(pcall(many, 1, 2)) note(pcall(all, 1, nil))
+                local a, b = pcall(many, 1, 2) note(a, b)
+                local a, b, c, d, e = pcall(many, 1, 2) note(a, b, c, d, e)
+                note((pcall(many)))
+                note(xpcall(none, handler)) note(xpcall(many, handler, 1, 2)) note(xpcall(all, handler, 1, nil))
+                local a, b, c, d, e = xpcall(many, handler, 1, 2) note(a, b, c, d, e)
+                note(pcall(error, 'x', 0)) note(xpcall(error, handler, 'x', 0))
+                note(pcall(function() error('y', 0) end)) note(xpcall(function() error('y', 0) end, handler))
+                pcall(none)
+            end
+            return table.concat(out, ' ')
+            """, "true | true 2 1 1 | true 1 nil | true 2 | true 2 1 1 nil | true | true | true 2 1 1 | true 1 nil | true 2 1 1 nil | false x | false x! | false y | false y! |")
+        // the target yields, waits for others that do, and needs more space than there is
+        check_everywhere("""
+            local function work(n) local s = 0 for i = 1, n do s += coroutine.yield(i) end if s > 100 then error('large', 0) end return s end
+            local co = coroutine.wrap(function() for i = 1, 5 do coroutine.yield('done', pcall(work, i)) end end)
+            local out, x = {}, co()
+            while x do
+                if x == 'done' then x = co() else local a, b, c = co(x * 15) if a == 'done' then out[#out + 1] = tostring(b) .. c end x = a end
+            end
+            return table.concat(out, ' ')
+            """, "true15 true45 true90 falselarge falselarge")
+        check_everywhere("""
+            local function deep(n) if n == 0 then return 0 end local ok, v = pcall(deep, n - 1) if not ok then error(v, 0) end return v + 1 end
+            local function wide(n, ...) if n == 0 then return select('#', ...) end return (wide(n - 1, n, ...)) end
+            local _, w = pcall(wide, 150)
+            return deep(150) .. ' ' .. w
+            """, "150 150")
+        check_everywhere("""
+            local function endless(n) return endless(n + 1) + 1 end
+            local ok, e = pcall(endless, 1)
+            local again = select(2, pcall(function() return 'fine' end))
+            return tostring(ok) .. e .. again
+            """, "falsetest:1: stack overflowfine")
+    } }
+}
+
 test "machine code: strings, buffers and vectors" {
     provide { std.Unsafe } { provide { Machine, Engine.X64 } {
         check_everywhere("""
@@ -395,6 +498,110 @@ test "machine code: a metamethod resumes a coroutine that ends" {
     } }
 }
 
+test "machine code: a builtin without an argument doesn't see what the register had before" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        check_everywhere("""
+            local function f() for a in {1, 2} do end return table.unpack() end
+            local ok, message = pcall(f)
+            return tostring(ok) .. " " .. tostring(message)
+            """, "false test:1: missing argument #1 to 'unpack' (table expected)")
+    } }
+}
+
+test "machine code: a constant that is no bit number" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        check_everywhere("""
+            local out = {}
+            for _, f in {
+                function() return bit32.extract(6, 0/0) end, function() return bit32.extract(6, 32) end, function() return bit32.extract(6, -1) end,
+                function() return bit32.extract(6, -0.5) end, function() return bit32.extract(6, 1.9) end,
+            } do out[#out + 1] = tostring((pcall(f))) .. ":" .. tostring(select(2, pcall(f))):gsub("^.*:%d+: ", ""):sub(1, 12) end
+            return table.concat(out, " ")
+            """, "false:invalid argu false:trying to ac false:invalid argu true:0 true:1")
+    } }
+}
+
+/// Everything that makes a table, and some that change one without assignments: each table gets more fields until it has grown a few times,
+/// and still has to have all of them. Every way to look one up takes part.
+const GROWING_TABLES: str = """
+    local makers = {
+        function(...) return {...} end, function() return {} end, function() return {1, 2, 3} end, function() return {a = 1, b = 2} end,
+        function() return {1, 2, a = 1} end, function() return {[1] = 1, [2.5] = 2, [true] = 3, [vector.create(0, 1, 2)] = 4} end,
+        function() return table.pack() end, function() return table.pack(1, nil, 3) end, function() return table.pack(string.byte("abc", 1, -1)) end,
+        function() return table.create(4) end, function() return table.create(3, "x") end, function() return table.create(0) end,
+        function() return table.clone({}) end, function() return table.clone({a = 1, 5}) end, function() return table.clone(table.pack(1)) end,
+        function() return table.clone(string) end, function() return table.clone(math) end, function() return table.clone(table.freeze({n = 1})) end,
+        function() return table.move({1, 2, 3}, 1, 3, 1, {}) end, function() return table.move({1, 2, 3}, 1, 3, 3, {n = 1}) end,
+        function() return string.split("a,b,c", ",") end, function() return string.split("abc", "") end,
+        function() return os.date("!*t", 0) end, function() return setmetatable({}, {__index = {}}) end, function() return getmetatable(newproxy(true)) end,
+        function() local t = {3, 1, 2} table.sort(t) return t end, function() local t = {n = 1} table.insert(t, 5) table.insert(t, 1, 4) return t end,
+        function() local t = {1, 2, n = 3} table.remove(t) return t end, function() local t = {a = 1, b = 2, 3} table.clear(t) return t end,
+        function() local t = {} rawset(t, "n", 1) rawset(t, 1, 2) return t end,
+        function() return coroutine.wrap(function() coroutine.yield({ n = 1 }) end)() end, function() return select(2, pcall(error, { n = 1 })) end,
+    }
+    local names = {}
+    for i = 1, 40 do names[i] = "field" .. i end
+
+    local function differ(a, b) return a ~= b and (a == a or b == b) end
+    local function check(t, keys, values, what)
+        local count = 0
+        for i, k in keys do
+            if differ(t[k], values[i]) or differ(rawget(t, k), values[i]) then error(what .. ": lost " .. tostring(k)) end
+        end
+        for k in pairs(t) do
+            count += 1
+            if not table.find(keys, k) then error(what .. ": made up " .. tostring(k)) end
+        end
+        if count ~= #keys then error(what .. ": " .. count .. " fields instead of " .. #keys) end
+    end
+
+    for number, make in makers do
+        for _, more in {0, 1, 2, 3, 5, 9, 17, 40} do
+            local t = make(1, 2, 3)
+            local what = number .. " with " .. more
+            local keys, values = {}, {}
+            for k, v in pairs(t) do
+                table.insert(keys, k)
+                table.insert(values, v)
+            end
+            check(t, keys, values, what)
+            local n, a, len, year, pi = t.n, t.a, t.len, t.year, t.pi
+            for i = 1, more do
+                if i == 1 then t.field1 = 1 elseif i == 2 then t.field2 = 2 elseif i == 3 then rawset(t, names[3], 3) else t[names[i]] = i end
+                table.insert(keys, names[i])
+                table.insert(values, i)
+            end
+            check(t, keys, values, what)
+            if t.n ~= n or t.a ~= a or t.len ~= len or t.year ~= year or t.pi ~= pi then error(what .. ": lost a name") end
+            if more >= 2 and (t.field1 ~= 1 or t.field2 ~= 2) then error(what .. ": lost a new name") end
+            -- a field that is removed and added again can go elsewhere
+            local gone = keys[#keys]
+            if gone ~= nil and type(gone) ~= "number" then
+                t[gone] = nil
+                collect()
+                t.another = true
+                t[gone] = values[#keys]
+                table.insert(keys, "another")
+                table.insert(values, true)
+                check(t, keys, values, what .. " after a removal")
+            end
+        end
+    end
+    return "ok"
+    """
+
+test "tables keep their fields when they grow, whoever made them" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        check_everywhere(GROWING_TABLES, "ok")
+        // interpreted, once with a check of the heap at every safe point
+        for setup in [Setup { lazy: .Some(1000000000), stress: .Steps }, Setup { optimization: 2, lazy: .Some(1000000000) }] {
+            let found = run_script(GROWING_TABLES, setup)
+            if found != "ok" { dbg(found.clone()) }
+            assert found == "ok"
+        }
+    } }
+}
+
 test "machine code: a breakpoint makes a function interpreted" {
     provide { std.Unsafe } { provide { Machine, Engine.X64 } {
         assert run_script("""
@@ -421,6 +628,194 @@ test "machine code: functions are compiled once they have run a lot" {
             local s, after = hot(10)
             return s .. tostring(before) .. tostring(after) .. tostring(cold())
             """, Setup { lazy: .Some(100) }) == "55falsetruefalse"
+    } }
+}
+
+test "machine code: math functions that it calls" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        // values are in registers and in memory before and after the calls, and both arguments come from everywhere
+        check_everywhere("""
+            local function near(a, b) return math.abs(a - b) < 1e-9 end
+            local good, all = 0, 0
+            local function check(ok) all += 1 if ok then good += 1 end end
+            for i = 1, 40 do
+                local x, y = i / 7, i / 3 + 1
+                local a, b, c = x * y, x + y, x - y
+                local s, k = math.sin(x), math.cos(x)
+                check(near(s * s + k * k, 1) and a == x * y and b == x + y and c == x - y)
+                check(near(math.tan(x), s / k) and near(math.exp(math.log(y)), y) and near(math.log(x * y), math.log(x) + math.log(y)))
+                check(near(math.atan2(y, x), math.atan(y / x)) and near(math.atan2(x, y) + math.atan2(y, x), math.pi / 2))
+                check(near(math.pow(y, 2.5), y ^ 2.5) and near(y ^ x / math.exp(x * math.log(y)), 1) and near(2 ^ x, math.pow(2, x)))
+                check(near(math.fmod(y, x), y - math.floor(y / x) * x) and math.fmod(-7, 3) == -1 and math.fmod(i, 7) == i % 7)
+                check(math.ldexp(x, 3) == x * 8 and math.ldexp(y, -i) == y / 2 ^ i)
+                check(near(math.asin(math.sin(1 / y)), 1 / y) and near(math.acos(math.cos(1 / y)), 1 / y))
+                check(near(math.cosh(x / 9) ^ 2 - math.sinh(x / 9) ^ 2, 1) and near(math.tanh(x), math.sinh(x) / math.cosh(x)))
+                check(math.log(2 ^ i, 2) == i and near(math.log10(10 ^ (i / 5)), i / 5) and near(math.log(x, 7), math.log(x) / math.log(7)))
+                check(math.round(i + 0.5) == i + 1 and math.round(-i - 0.5) == -i - 1 and math.round(x) == math.floor(x + 0.5))
+            end
+            return good .. " of " .. all
+            """, "400 of 400")
+    } }
+}
+
+/// Runs a script in all ways, and expects what the interpreter does.
+fn check_like_interpreter(source: str) needs { Engine } {
+    let expected = run_script(source, Setup { lazy: .Some(1000000) })
+    if expected.starts_with("error") { dbg(expected.clone()) }
+    assert !expected.starts_with("error")
+    check_everywhere(source, expected)
+    for setup in [Setup { stress: .Steps }, Setup { optimization: 2, stress: .Full, shuffle: .On }] { assert run_script(source, setup) == expected }
+}
+
+test "machine code: elements with keys of every type" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        check_like_interpreter("""
+            local co = coroutine.create(function() end)
+            local keys = {
+                1, 2, 3, 0, -1, 1.5, -0.25, 1e300, 2 ^ 31, -2 ^ 31, 2 ^ 53, 1 / 0, 17, 400, "a", "", "a long key that has a buffer of its own", true, false,
+                {}, {}, print, function() end, co, newproxy(true), buffer.create(4), vector.create(1, 2, 3), vector.zero, "1", 16, 15,
+            }
+            local out = {}
+            local function get(t, k) return t[k] end
+            local function set(t, k, v) t[k] = v end
+            local function text(v) return if type(v) == "table" then "table" else tostring(v) end
+            for round = 1, 3 do
+                local t = {}
+                for i, k in keys do out[#out + 1] = text(get(t, k)) set(t, k, i * round) end
+                for i, k in keys do out[#out + 1] = text(get(t, k)) end
+                local n = 0
+                for k, v in t do n += v end
+                out[#out + 1] = tostring(n)
+                -- some lose their value and get another one, and the places of others are used again
+                for i, k in keys do if i % 3 ~= round % 3 then set(t, k, nil) end end
+                for i, k in keys do if i % 2 == 0 then set(t, k, if i % 4 == 0 then t else "v" .. i) end end
+                for i, k in keys do out[#out + 1] = text(get(t, k)) end
+                n = 0
+                for k, v in t do n += 1 end
+                out[#out + 1] = tostring(n)
+            end
+            return table.concat(out, " ")
+            """)
+        // through metatables, and what isn't allowed
+        check_like_interpreter("""
+            local out = {}
+            local function get(t, k) return t[k] end
+            local function set(t, k, v) t[k] = v end
+            local base = { [10] = "ten", [2.5] = "half", x = "ex", [true] = "yes" }
+            local middle = setmetatable({ y = 1 }, { __index = base })
+            local calls = 0
+            local tables = {
+                setmetatable({}, { __index = middle }),
+                setmetatable({}, { __index = function(t, k) calls += 1 return tostring(k) .. "?" end }),
+                setmetatable({}, { __newindex = base }),
+                setmetatable({}, { __newindex = function(t, k, v) calls += 1 rawset(t, k, v .. "!") end }),
+                setmetatable({}, { __len = function() return 7 end }),
+                setmetatable({}, middle),
+            }
+            for round = 1, 3 do
+                for i, t in tables do
+                    for _, k in { 10, 2.5, "x", "y", true, 11, "z" } do
+                        out[#out + 1] = tostring(get(t, k))
+                        set(t, k, round .. i)
+                        out[#out + 1] = tostring(get(t, k)) .. tostring(rawget(t, k))
+                    end
+                end
+            end
+            local frozen = table.freeze({ 1, a = 2 })
+            for _, try in {
+                function() set(frozen, 1, 2) end, function() set(frozen, "a", nil) end, function() set(frozen, 9, 2) end, function() set({}, nil, 1) end,
+                function() set({}, 0 / 0, 1) end, function() get(nil, 1) end, function() set(5, 1, 1) end, function() out[#out + 1] = tostring(get({}, 0 / 0)) end,
+                function() out[#out + 1] = tostring(get({}, nil)) end, function() out[#out + 1] = get("abc", "len")("abcd") end,
+            } do
+                local ok, message = pcall(try)
+                out[#out + 1] = tostring(ok) .. ":" .. tostring(message)
+            end
+            return calls .. " " .. table.concat(out, " ")
+            """)
+        // fields of the same table that come and go, with the slots that instructions remember
+        check_like_interpreter("""
+            local out = {}
+            local list = {}
+            for i = 1, 60 do
+                local o = { id = i }
+                o.next = list[i - 1]
+                o.prev = nil
+                if i % 2 == 0 then o.value = i end
+                if i % 3 == 0 then o.value = nil o.other = "x" .. i end
+                o.value = o.value
+                o[i] = o
+                o[-i] = i
+                o[i / 2] = "h"
+                list[i] = o
+            end
+            for i, o in list do
+                local n = 0
+                for k, v in o do n += 1 end
+                out[#out + 1] = o.id .. ":" .. n .. ":" .. tostring(o.value) .. ":" .. tostring(o.other) .. ":" .. tostring(o[-i]) .. ":" .. tostring(o[i / 2]) .. ":" .. tostring(o.next and o.next.id)
+            end
+            return table.concat(out, " ")
+            """)
+    } }
+}
+
+test "machine code: new tables, their elements and new closures" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        check_like_interpreter("""
+            local out = {}
+            local function show(t)
+                local keys = {}
+                for k, v in t do keys[#keys + 1] = tostring(k) .. "=" .. tostring(v) end
+                out[#out + 1] = #t .. "{" .. table.concat(keys, ",") .. "}"
+            end
+            local keep = {}
+            for i = 1, 40 do
+                show({}) show({ i }) show({ i, "b", nil, true }) show({ x = i }) show({ x = 1, y = i }) show({ x = i, y = 2, z = 3 }) show({ i, i + 1, x = i })
+                show({ a = 1, b = 2, c = i, d = 4, e = 5 }) show({ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, i }) show({ i, i, i, i, i, i, i, i, i, i, i, i })
+                show({ [i] = 1, [i + 1] = 2, f = 3 })
+                -- some live on, so that slots come back in another order
+                keep[i % 7 + 1] = { i, { x = i }, function() return i end }
+                keep[i % 3 + 9] = { a = i, b = { i, i + 1 } }
+            end
+            for k, v in keep do out[#out + 1] = k .. ":" .. tostring(v[1] or v.a) .. ":" .. tostring((v[2] or v).x or v.b[2]) .. ":" .. tostring(v[3] and v[3]()) end
+            return table.concat(out, " ")
+            """)
+        check_like_interpreter("""
+            local out = {}
+            local a, b, c, d, e, f, g, h, i2 = 1, 2, 3, 4, 5, 6, 7, 8, 9
+            local fs = {}
+            for i = 1, 50 do
+                local j, m = i * 2, 0
+                fs[#fs + 1] = function() return 0 end
+                fs[#fs + 1] = function() return i end
+                fs[#fs + 1] = function() m += 1 return m + j end
+                fs[#fs + 1] = function() m += 10 return a + b + c + i + m end
+                fs[#fs + 1] = function() return a + b + c + d + e + f + g + i end
+                fs[#fs + 1] = function() return a + b + c + d + e + f + g + h + i2 + i end
+                if i % 9 == 0 then for k = 1, #fs, 2 do fs[k] = fs[#fs] end end
+            end
+            for round = 1, 2 do local s = 0 for _, f in fs do s += f() end out[#out + 1] = s end
+            local function curry(x) return function(y) return function(z) return x * 100 + y * 10 + z end end end
+            for i = 1, 5 do out[#out + 1] = curry(i)(i + 1)(i + 2) end
+            return table.concat(out, " ")
+            """)
+    } }
+}
+
+test "machine code: strings in order" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        check_like_interpreter("""
+            local zero, high = string.char(0), string.char(255)
+            local words = {
+                "", zero, "a", "a" .. zero, "a" .. zero .. "b", "b", "ab", "abc", "abcdefgh", "abcdefghi", "abcdefgi", "abcdefghijklmnop", "abcdefghijklmnopq", high,
+                string.char(128) .. "a", "Z", "z", "abcdefghijklmnopqrstuvwx", "abcdefghijklmnopqrstuvwy", "abcdefghijklmnopqrstuvwxy", "abcdefghijklmnopqrstuvwxz",
+                "abcdefghijklmnopqrstuv", "7654321", "1234567",
+            }
+            local out = {}
+            for _, a in words do for _, b in words do
+                out[#out + 1] = (if a < b then "1" else "0") .. (if a <= b then "1" else "0") .. (if a > b then "1" else "0") .. (if a >= b then "1" else "0") .. (if a == b then "1" else "0")
+            end end
+            return table.concat(out)
+            """)
     } }
 }
 
@@ -476,6 +871,97 @@ test "machine code: a function is compiled again for the types it sees" {
             local second = scale(list, 2)
             return tostring(first) .. tostring(second) .. tostring(list[1] == vector.one * 2 ^ 30)
             """, Setup {}) == "truetruetrue"
+    } }
+}
+
+test "machine code: calls between functions" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        // fewer and more arguments and results than there are
+        check_everywhere("""
+            local function none() end
+            local function one(a) return a end
+            local function two(a, b) return b, a end
+            local function four(a, b, c, d) return d, c, b, a end
+            local function all(...) return ... end
+            local function count(...) return select("#", ...) end
+            local out = {}
+            local function show(...) out[#out + 1] = count(...) .. ":" .. table.concat({ ... }, ",") end
+            for i = 1, 3 do
+                local a, b, c, d, e = two(1)
+                show(tostring(a), b, tostring(c))
+                a, b, c, d, e = four(1, 2, 3, 4, 5)
+                show(a, b, c, d, tostring(e))
+                a = four(1, 2, 3)
+                none(a, b)
+                two(4, 5)
+                show(tostring(a), tostring((none())), tostring((one())))
+                show(one(7), two(8, 9))
+                show(four(all(1, 2, 3, 4)))
+                show(all(two(all(5, 6))))
+                show((all(3, 4)))
+                show(none())
+                show(all(nil, 2, 3) == nil and 1 or 0, count(all()), count(all(nil)), count(nil, nil, all(nil, nil)))
+            end
+            return #out .. " " .. table.concat(out, " ", 1, 9)
+            """, "27 3:nil,1,nil 5:4,3,2,1,nil 3:nil,nil,nil 3:7,9,8 4:4,3,2,1 2:6,5 1:3 0: 4:1,0,1,4")
+        // the stack and the call frames grow in the middle of it
+        check_everywhere("""
+            local function depth(n, ...) if n == 0 then return select("#", ...), ... end return depth(n - 1, n, ...) end
+            local function sum(n) if n == 0 then return 0 end local s = sum(n - 1) return s + n end
+            local function odd(n) return n end
+            local function even(n) if n == 0 then return true end return odd(n - 1) end
+            odd = function(n) if n == 0 then return false end return even(n - 1) end
+            return depth(100) .. " " .. sum(5000) .. " " .. tostring(even(5001)) .. " " .. tostring(pcall(function() local function f() return 1 + f() end return f() end))
+            """, "100 12502500 false false")
+        // functions change under a call site, and errors and coroutines leave frames
+        check_everywhere("""
+            local log = {}
+            local function a(x) return "a" .. x end
+            local function b(x) return "b" .. x end
+            local callable = setmetatable({}, { __call = function(_, x) return "c" .. x end })
+            local list = { a, b, callable, a, function(x) return "d" .. x end, tostring, b }
+            for i, f in list do log[i] = f(i) end
+            local function fails(x) if x > 2 then error("no " .. x, 0) end return x end
+            local function middle(x) local v = fails(x) return v * 2 end
+            for i = 1, 4 do log[#log + 1] = tostring(select(2, pcall(middle, i))) end
+            local function inner(x) local y = coroutine.yield(x) return x + y end
+            local function outer(x) local v = inner(x) local w = inner(v) return v * w end
+            local co = coroutine.wrap(outer)
+            log[#log + 1] = co(1) .. "," .. co(10) .. "," .. co(100)
+            return table.concat(log, " ")
+            """, "a1 b2 c3 a4 d5 6 b7 2 4 no 3 no 4 1,11,1221")
+        // native functions that machine code runs by itself
+        check_everywhere("""
+            local bor, bxor, band, lshift, rshift, bnot = bit32.bor, bit32.bxor, bit32.band, bit32.lshift, bit32.rshift, bit32.bnot
+            local function all(...) return ... end
+            local out = {}
+            for i = 1, 2 do
+                local function call(f, ...) return f(...) end
+                out = {
+                    call(bor, 1, 2, 4), call(bor, 9), call(bxor, 7, 2), call(band, 15, 6, 12), call(lshift, 1, 31), call(rshift, 0xffffffff, 28),
+                    call(bnot, 0), call(lshift, 1, 32), call(bor, "3", 4), call(band, -1, 255), bor(all(1, 8)), (bor(all(2, 16))), call(rshift, 256, -1),
+                }
+            end
+            return table.concat(out, " ")
+            """, "7 9 5 4 2147483648 15 4294967295 0 7 255 9 18 512")
+    } }
+}
+
+test "machine code: a breakpoint stops a function that waits for a call" {
+    provide { std.Unsafe } { provide { Machine, Engine.X64 } {
+        // it goes on in the interpreter behind the call, and later calls start there
+        assert run_script("""
+            local function set() breakpoint(caller, 7) return 1 end
+            local before, after
+            function caller()
+                before = is_native()
+                local x = set()
+                after = is_native()
+                return x
+            end
+            caller()
+            return tostring(before) .. tostring(after) .. tostring(caller())
+            """, Setup {}) == "truefalse1"
     } }
 }
 

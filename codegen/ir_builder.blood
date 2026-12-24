@@ -11,7 +11,12 @@ pub struct LoopInfo {
 
 /// Similar to BytecodeBuilder, duplicate constants are removed used the same method: a hash table of the constants of the
 /// current function, whose number is in `stamp`. Slots of earlier functions are free.
+///
+/// Positions in the bytecode are most of the constants, each in the hash table at another place that isn't in the cache, so
+/// they are found by their value instead.
 priv struct ConstantTable {
+    /// One more than the number of the unsigned constant with this value, or 0
+    positions: Vec<u32> = []
     slots: Vec<ConstantSlot> = []
     count: u32 = 0
     stamp: u32 = 1
@@ -73,6 +78,7 @@ pub fn IrBuilder.reset(mut b: IrBuilder, env_info: VmEnvironmentInfo) {
     b.constant_table = std.mem.replace(mut old.constant_table, ConstantTable {})
     b.constant_table.count = 0
     b.constant_table.stamp += 1
+    b.constant_table.positions.clear()
     b.function = std.mem.replace(mut old.function, IrFunction {})
     b.function.reset()
     b.function.env_info = env_info
@@ -135,6 +141,12 @@ pub fn IrBuilder.build_function_ir(mut b: IrBuilder, move proto: Proto) needs { 
 /// `build_function_ir` for the proto that is in the function already.
 fn IrBuilder.build_loaded_function_ir(mut b: IrBuilder) needs { HostIrHooks } {
     let sizecode = b.function.proto.sizecode()
+    refill(mut b.constant_table.positions, sizecode.to_u64(), 0)
+
+    // Room that isn't used costs nothing, but growing copies what is there. Most functions need less than this
+    b.function.instructions.reserve(std.num.min(sizecode.to_u64() * 8, 1 << 20))
+    b.function.blocks.reserve(sizecode.to_u64())
+    b.function.constants.reserve(sizecode.to_u64())
     b.function.variadic = b.function.proto.is_vararg
     b.function.has_proto = true
     load_bytecode_type_info(mut b.function)
@@ -567,7 +579,7 @@ pub fn IrBuilder.clone_blocks(mut b: IrBuilder, source_idxs: [u32], remove_curre
     }
 }
 
-pub fn IrBuilder.undef(_: IrBuilder) -> IrOp { IrOp.new(.Undef, 0) }
+@inline(always) pub fn IrBuilder.undef(_: IrBuilder) -> IrOp { IrOp.new(.Undef, 0) }
 
 priv fn IrBuilder.const_any(mut b: IrBuilder, constant: IrConst, kind: u32, value: u64) -> IrOp {
     if b.constant_table.count * 2 >= b.constant_table.slots.len() { b.constant_table.grow() }
@@ -582,7 +594,15 @@ priv fn IrBuilder.const_any(mut b: IrBuilder, constant: IrConst, kind: u32, valu
 
 pub fn IrBuilder.const_int(mut b: IrBuilder, value: i32) -> IrOp { b.const_any(.Int(value), 0, value.to_u64()) }
 pub fn IrBuilder.const_int64(mut b: IrBuilder, value: i64) -> IrOp { b.const_any(.Int64(value), 1, value.to_u64()) }
-pub fn IrBuilder.const_uint(mut b: IrBuilder, value: u32) -> IrOp { b.const_any(.Uint(value), 2, value.to_u64()) }
+pub fn IrBuilder.const_uint(mut b: IrBuilder, value: u32) -> IrOp {
+    if value >= b.constant_table.positions.len() { return b.const_any(.Uint(value), 2, value.to_u64()) }
+    let entry = b.constant_table.positions[value]
+    if entry != 0 { return IrOp.new(.Constant, entry - 1) }
+    let index = b.function.constants.len().to_u32()
+    b.function.constants.push(.Uint(value))
+    b.constant_table.positions[value] = index + 1
+    IrOp.new(.Constant, index)
+}
 pub fn IrBuilder.const_double(mut b: IrBuilder, value: f64) -> IrOp { b.const_any(.Double(value), 3, value.to_bits()) }
 pub fn IrBuilder.const_tag(mut b: IrBuilder, value: u8) -> IrOp { b.const_any(.Tag(value), 4, value.to_u64()) }
 pub fn IrBuilder.const_import(mut b: IrBuilder, value: u32) -> IrOp { b.const_any(.Import(value), 5, value.to_u64()) }
@@ -615,31 +635,36 @@ pub fn IrBuilder.inst(mut build: IrBuilder, cmd: IrCmd, a: IrOp = IrOp {}, b: Ir
         add_use(mut build.function, c)
         op_count = 3
     }
-    if d != (IrOp {}) {
-        add_use(mut build.function, d)
-        op_count = 4
-    }
-    if e != (IrOp {}) {
-        add_use(mut build.function, e)
-        op_count = 5
-    }
-    if f != (IrOp {}) {
-        add_use(mut build.function, f)
-        op_count = 6
-    }
-    if g != (IrOp {}) {
-        add_use(mut build.function, g)
-        op_count = 7
+    // Few instructions have more
+    if !are_missing(d, e, f, g) {
+        if d != (IrOp {}) {
+            add_use(mut build.function, d)
+            op_count = 4
+        }
+        if e != (IrOp {}) {
+            add_use(mut build.function, e)
+            op_count = 5
+        }
+        if f != (IrOp {}) {
+            add_use(mut build.function, f)
+            op_count = 6
+        }
+        if g != (IrOp {}) {
+            add_use(mut build.function, g)
+            op_count = 7
+        }
     }
     build.function.instructions.push(IrInst { cmd, op_count, ops: [a, b, c, d, e, f, g], last_use: 0, use_count: 0 })
     assert !build.in_terminated_block
-    if is_block_terminator(cmd) {
-        build.function.blocks[build.active_block_idx].finish = index
-        build.in_terminated_block = true
-    }
+    if ends_block_or_changes_environment(cmd) {
+        if is_block_terminator(cmd) {
+            build.function.blocks[build.active_block_idx].finish = index
+            build.in_terminated_block = true
+        }
 
-    // Mark that block has instruction with this flag
-    if can_invalidate_safe_env(cmd) { build.function.blocks[build.active_block_idx].flags |= BLOCK_FLAG_SAFE_ENV_CLEAR }
+        // Mark that block has instruction with this flag
+        if can_invalidate_safe_env(cmd) { build.function.blocks[build.active_block_idx].flags |= BLOCK_FLAG_SAFE_ENV_CLEAR }
+    }
     IrOp.new(.Inst, index)
 }
 
@@ -678,8 +703,8 @@ pub fn IrBuilder.fallback_block(mut b: IrBuilder, pcpos: u32) -> IrOp {
 }
 
 /// Registers are bytes and wrap: a fast call that uses the last ones can name an unused argument past them.
-pub fn IrBuilder.vm_reg(_: IrBuilder, index: i32) -> IrOp { IrOp.new(.VmReg, index.to_u8().to_u32()) }
+@inline(always) pub fn IrBuilder.vm_reg(_: IrBuilder, index: i32) -> IrOp { IrOp.new(.VmReg, index.to_u8().to_u32()) }
 
-pub fn IrBuilder.vm_const(_: IrBuilder, index: u32) -> IrOp { IrOp.new(.VmConst, index) }
-pub fn IrBuilder.vm_upvalue(_: IrBuilder, index: i32) -> IrOp { IrOp.new(.VmUpvalue, index.to_u32()) }
-pub fn IrBuilder.vm_exit(_: IrBuilder, pcpos: u32) -> IrOp { IrOp.new(.VmExit, pcpos) }
+@inline(always) pub fn IrBuilder.vm_const(_: IrBuilder, index: u32) -> IrOp { IrOp.new(.VmConst, index) }
+@inline(always) pub fn IrBuilder.vm_upvalue(_: IrBuilder, index: i32) -> IrOp { IrOp.new(.VmUpvalue, index.to_u32()) }
+@inline(always) pub fn IrBuilder.vm_exit(_: IrBuilder, pcpos: u32) -> IrOp { IrOp.new(.VmExit, pcpos) }

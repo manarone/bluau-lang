@@ -1,10 +1,36 @@
 # Builds
 
-Area: tools/build.sh, tools/pgo/, cli/ and the packages around `require`. State: 2026-12-23. What is still being measured says so.
+Area: tools/build.sh, tools/pgo/, cli/ and the packages around `require`. State: 2026-12-24. What is still being measured says so.
 
 Every number is the mean over programs that the benchmarks use and the training set doesn't have. Cycles are the least of 4 to 9
 alternating runs on a busy PC (Ryzen 9 7900X, clang and lld 23.1.5). When a comparison was repeated, its mean moved by up to 2%, for
 the interpreter by up to 5%. Instructions are exact.
+
+## The interpreter's code, aligned to cache lines
+
+tools/build.sh builds `bluau` and `bluau-vm` through tools/clang-aligned, which adds two options of clang for the few units that define
+a copy of `Vm.run`. **A plain `blood build` doesn't get them, so measure only what tools/build.sh built.** Against the same build
+without them (code of e4f2d14, `--no-codegen`, 13 programs, the same instructions in all):
+
+| | Cycles | Dispatch block fits into a line, of 24 copies of the loop in four states of the source |
+|---|---:|---:|
+| none | 1 | 1 |
+| `-mllvm -align-all-nofallthru-blocks=6`: the code of every opcode starts a line | 0.94 to 0.95 in three runs | 18 |
+| `-falign-loops=64`: the head of the loop starts a line | 1.005 in one run | 22 |
+| **both** | **0.94** in one run | **22** |
+
+- Nearly all of the gain is in the first option. Each alone puts the dispatch block of the measured build at the same place, and only
+  the first made it faster. The second takes care of the copies in which another block falls into the dispatch block. The first
+  leaves those alone.
+- The two copies that never fit have blocks of 59 and 64 bytes. They start 7 bytes into the line, so no more than 57 bytes fit.
+- Best programs: pcmmix 0.81, life 0.90. Worst: crypto-aes 1.01.
+- It costs 200 KB. A rebuild takes no longer.
+- Without LTO, clang's options reach the machine code only when compiling, and the manifest can pass options only to the linker. With
+  LTO it is the other way round, but that costs the interpreter 4 to 5% more instructions. Hence the script.
+- Tried: options that let LLVM copy the dispatch block into each arm (`-tail-dup-size` and its relatives). They copy nothing.
+
+Three states of the interpreter, all aligned like this, against 356e8dc: 3267a5b executes 1.055x the instructions in 1.083x the cycles,
+b57e015 1.019x the instructions in 0.995x the cycles.
 
 ## Link-time optimization (LTO)
 
@@ -21,11 +47,18 @@ Against the plain build (`blood build`, already -O3) of the same code, 1c6c72b, 
 
 The interpreter executes 4 to 5% more instructions. The likely reason, not looked into yet: functions of other units are inlined into its
 loop and take its registers.
-Its cycles are not comparable yet: in the plain build the dispatch block fits into a cache line, in both others it doesn't
-(`tools/check-dispatch.py`, up to 14% by itself). The first figures, 1.11 and 1.08, include that.
+Its cycles were measured before the loop was aligned and say nothing.
 
-Proposal: LTO for `bluau-compile`, `bluau-ast` and `bluau-analyze`, none for `bluau`. It isn't the default of tools/build.sh yet. Open:
-which kind, by the time a build takes after a small edit, and `ld.lld` on the cloud machines, without which builds would differ.
+Building `bluau-analyze` again after a small edit, on the busy PC (two edits):
+
+| | CPU | Until it is done |
+|---|---:|---:|
+| No LTO | 9 s | 28 to 32 s |
+| ThinLTO | 78 to 81 s | 79 to 85 s |
+| Full LTO | 78 to 86 s | 114 to 167 s |
+
+**Proposal, not landed yet:** ThinLTO by default for `bluau-compile`, `bluau-ast` and `bluau-analyze`, with a switch to leave it out for
+builds that nobody measures. It moves the numbers of these three for everybody, and needs `ld.lld` on the cloud machines.
 
 ## Profile-guided optimization (PGO)
 
@@ -38,13 +71,33 @@ PGO alone, against the plain build of the same code (14d11c2, before the work on
 |---|---:|---:|---:|
 | Parse, compile, generate code, JSON | 22 | 0.931 | 0.912 |
 | Type check | 22 | 0.924 | 0.91 to 0.93 |
-| Interpret | 13 | 1.008 | 0.94, 0.98, 0.99 in three runs |
 
-For the interpreter, the dispatch block crosses a cache line in both builds, so they can be compared. A profile neither aligns that block
-nor copies it: one jump is still shared by all opcodes (17.8% of all taken branches in one program).
+**The interpreter gets slower with a profile.** Everything aligned, code of 49ffd1e, 13 programs, against the same build without a profile:
 
-**PGO together with LTO is not known yet.** The builds measured so far (0.89 and 0.85 of the instructions) used a profile from a build
-without LTO, of which LLVM discarded the hottest 800 to 2,300 functions. They are being repeated.
+| | Instructions | Cycles |
+|---|---:|---:|
+| `--no-codegen`, profile for all of `bluau` | 1.042 | 1.04, 1.04 in two runs |
+| `--no-codegen`, profile for all but the loop | 0.995 | 0.98 |
+| Machine code, profile for all of `bluau` | 0.984 | 0.97 |
+| Machine code, profile for all but the loop | 0.984 | 0.99 |
+
+What is left without the loop is within the noise, so a release build of `bluau` should do without a profile. Older figures of 0.94 to 0.99
+for the interpreter came from builds that weren't aligned.
+
+PGO on top of LTO, against LTO alone, and what that means against upstream (code of 49ffd1e):
+
+| | Programs | Instructions | Cycles | Cycles against upstream, both with LTO and PGO | Without PGO: ours with LTO, upstream's usual build |
+|---|---:|---:|---:|---:|---:|
+| Parse, compile, generate code, JSON | 25 | 0.881 | 0.896 | 0.48 | 0.50 |
+| Type check | 22 | 0.847 | 0.881 | 0.45 | 0.41 |
+
+These are means. The worst programs are further from the goal: parsing typeset.lua takes 0.85x upstream's cycles without PGO, checking
+richards.lua with the old solver 0.70x.
+
+**The instrumented build needs the same LTO flags as the final one.** Otherwise the functions have another shape, LLVM discards the
+counts of the hottest ones, and PGO seems to bring nothing: that was the first result here. Blood prints "pgo: N stale fn(s)" after
+such a build. 2,284 of them were the mistake, 5 to 13 are normal. About 200 are normal for `bluau`: small functions that only the
+other commands have on their own.
 
 **A profile ages fast.** After 125 commits, one evening, 70% of the functions and 63% of the counts still matched, and `Vm.run` was among
 the lost. So the profile is made at build time and not checked in.
@@ -83,5 +136,3 @@ So the compiler and the CPU target we use give no advantage by themselves. A PGO
 ## Asks
 
 - Whoever runs the cloud machines: `ld.lld` of their clang's version (18) there, before LTO becomes the default.
-- The dispatch block of the interpreter: whether options of LLVM can align it or copy it into each arm is being tried, together with
-  the `interpreter` area.
