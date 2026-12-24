@@ -8,9 +8,10 @@ The [Luau](https://luau.org) language, ported from C++ to [Blood](https://github
 compared with upstream on every script it ships. It is young, and nobody has reviewed its security: don't run scripts with it
 that you don't trust.
 
-[![The bluau film: a black moon with a red ring, and the name bluau in it](assets/bluau-film.jpg)](assets/bluau.mp4)
+![A film about bluau: a drop of blood turns the moon red, then what is faster, what is bigger, and where the two differ](assets/bluau-film.webp)
 
-34 seconds, with sound. A Blood program drew every frame; the moon is from the maps of NASA's Scientific Visualization Studio.
+[Download it with sound](https://github.com/manarone/bluau-lang/raw/main/assets/bluau.mp4) (34 seconds, 9 MB). A Blood program drew every
+frame; the moon is from the maps of NASA's Scientific Visualization Studio.
 
 ## Why use it
 
